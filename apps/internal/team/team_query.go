@@ -87,12 +87,82 @@ func (t *team) returnedWorkerLinesLocked() []string {
 	return lines
 }
 
+// artifactIneligibleError marks a path that exists but is not an archivable
+// regular file, including any symlink in its path components.
+type artifactIneligibleError struct {
+	name   string
+	reason string
+}
+
+func (e *artifactIneligibleError) Error() string {
+	if e.reason == "" {
+		return fmt.Sprintf("artifact %q is not a regular file", e.name)
+	}
+	return fmt.Sprintf("artifact %q is not a regular file (%s)", e.name, e.reason)
+}
+
+// openRegularArtifact opens name under mroot only when every parent path
+// component is an actual directory and the final entry is a regular file.
+// The archive walk (filepath.WalkDir) never descends through a symbolic link
+// directory, so a path reached through an interior symlink is not eligible.
+// Each parent is checked through its own Root so the lookup itself never
+// follows an interior link.
+func openRegularArtifact(mroot *os.Root, name string) (*os.File, error) {
+	parts := strings.Split(name, "/")
+	cur := mroot
+	owned := false
+	defer func() {
+		if owned {
+			cur.Close()
+		}
+	}()
+	for i := 0; i < len(parts)-1; i++ {
+		st, err := cur.Lstat(parts[i])
+		if err != nil {
+			return nil, fmt.Errorf("stat artifact path: %s", protocol.Diagnostic(err.Error()))
+		}
+		if !st.IsDir() {
+			return nil, &artifactIneligibleError{name: name, reason: fmt.Sprintf("path component %q is not a directory", strings.Join(parts[:i+1], "/"))}
+		}
+		next, err := cur.OpenRoot(parts[i])
+		if err != nil {
+			return nil, fmt.Errorf("open artifact directory: %s", protocol.Diagnostic(err.Error()))
+		}
+		if owned {
+			cur.Close()
+		}
+		cur, owned = next, true
+	}
+	last := parts[len(parts)-1]
+	st, err := cur.Lstat(last)
+	if err != nil {
+		return nil, fmt.Errorf("stat artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	if !st.Mode().IsRegular() {
+		return nil, &artifactIneligibleError{name: name}
+	}
+	f, err := cur.OpenFile(last, os.O_RDONLY|nonblockFlag, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	fst, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("stat artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) {
+		f.Close()
+		return nil, &artifactIneligibleError{name: name}
+	}
+	return f, nil
+}
+
 // openArtifact opens a regular file under dir/artifacts/<member>/<name>.
 // member must be a single path element and name a valid slash-relative
 // path. The artifacts directory and the member directory are resolved
-// with Lstat to reject symlinked members; the per-member os.Root then
-// rejects any file symlink escaping the member directory, including
-// relative ones. O_NONBLOCK keeps named pipes from blocking on open;
+// with Lstat to reject symlinked members; every path component under the
+// member is checked without following symlinks, matching archiveOutputs'
+// WalkDir eligibility. O_NONBLOCK keeps named pipes from blocking on open;
 // they are rejected by the regular-file check afterwards.
 func openArtifact(dir, member, name string) (*os.File, error) {
 	if member == "" || name == "" || name == "." {
@@ -109,20 +179,7 @@ func openArtifact(dir, member, name string) (*os.File, error) {
 		return nil, err
 	}
 	defer mroot.Close()
-	f, err := mroot.OpenFile(name, os.O_RDONLY|nonblockFlag, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open artifact: %s", protocol.Diagnostic(err.Error()))
-	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, fmt.Errorf("stat artifact: %s", protocol.Diagnostic(err.Error()))
-	}
-	if !st.Mode().IsRegular() {
-		f.Close()
-		return nil, fmt.Errorf("artifact %q is not a regular file", name)
-	}
-	return f, nil
+	return openRegularArtifact(mroot, name)
 }
 
 // queryTeam answers a cv_team call with member and/or artifact set. Memory

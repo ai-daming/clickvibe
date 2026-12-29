@@ -84,7 +84,11 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 		return fmt.Errorf("this review is bound to object %q, not %q: a bound review cannot be restated as another object or as the whole candidate", m.mustObject, op.Object)
 	}
 	if op.Object != "" {
-		archived, err := t.resolveArtifact(op.Object)
+		resolve := t.resolveArtifact
+		if m.mustObjectDigest != "" {
+			resolve = t.resolveBoundArtifact
+		}
+		archived, err := resolve(op.Object)
 		if err != nil {
 			return err
 		}
@@ -201,7 +205,11 @@ func (t *team) buildReviewRecord(rev *member, op operation, cand, decision strin
 		return protocol.Review{}, fmt.Errorf("this review is bound to object %q, not %q: a record never binds another object or the whole candidate", rev.mustObject, op.Object)
 	}
 	if op.Object != "" {
-		archived, err := t.resolveArtifact(op.Object)
+		resolve := t.resolveArtifact
+		if rev.mustObjectDigest != "" {
+			resolve = t.resolveBoundArtifact
+		}
+		archived, err := resolve(op.Object)
 		if err != nil {
 			return protocol.Review{}, err
 		}

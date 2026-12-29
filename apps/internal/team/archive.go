@@ -2,7 +2,6 @@ package team
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -138,7 +137,9 @@ type artifactResolutionError struct {
 func (e *artifactResolutionError) Error() string {
 	switch e.kind {
 	case "conflict":
-		return fmt.Sprintf("object %q matches several archived contents; name the exact file (conflicting members: %s)", e.name, strings.Join(e.conflicts, ", "))
+		return fmt.Sprintf("object %q matches several archived contents; have the owner publish the intended file under a unique archive name and retry (conflicting members: %s)", e.name, strings.Join(e.conflicts, ", "))
+	case "ambiguous":
+		return fmt.Sprintf("object %q conflicts with archived content from another member (archived by: %s) while the Lead also has a local output at this name; have the owner publish the intended file under a unique archive name and retry", e.name, strings.Join(e.conflicts, ", "))
 	case "archive":
 		return fmt.Sprintf("object %q is not in the shared archive: publishing its output failed (%s); fix the archive failure and publish the file again before requesting review", e.name, strings.Join(e.failures, "; "))
 	case "invalid":
@@ -157,15 +158,53 @@ type reviewObjectError struct{ err error }
 func (e *reviewObjectError) Error() string { return e.err.Error() }
 func (e *reviewObjectError) Unwrap() error { return e.err }
 
+func validArtifactReference(name string) bool {
+	return name != "." && fs.ValidPath(name)
+}
+
 // resolveArtifact resolves a shared artifact name to its archived content
 // digest, so a non-code review object binds the bytes actually published
 // instead of the model's transcription. The name must match exactly one
 // archived content across members: an unknown name and a name published
 // with conflicting contents are both refused — the program binds the
-// object, never the model's word.
+// object, never the model's word. A current publication failure refuses the
+// reference before either a member map or the recorded history, so a new
+// review can never bind an older digest for content that failed to publish.
 func (t *team) resolveArtifact(name string) (string, error) {
+	return t.resolveArtifactFor(name, false)
+}
+
+// resolveBoundArtifact verifies the content of an already invited object.
+// A later failed publication of the same name must not invalidate a bound
+// conclusion, which keeps referring to its invitation content; the caller
+// still refuses a changed or missing digest. An unmatched name reports the
+// real archive failure rather than calling it missing.
+func (t *team) resolveBoundArtifact(name string) (string, error) {
+	return t.resolveArtifactFor(name, true)
+}
+
+func (t *team) resolveArtifactFor(name string, bound bool) (string, error) {
+	if !validArtifactReference(name) {
+		return "", &artifactResolutionError{name: name, kind: "invalid"}
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	failures := func() []string {
+		var out []string
+		for key, cause := range t.archiveErrs {
+			member, file, ok := strings.Cut(key, "\x00")
+			if ok && file == name {
+				out = append(out, member+": "+cause)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	if !bound {
+		if f := failures(); len(f) > 0 {
+			return "", &artifactResolutionError{name: name, kind: "archive", failures: f}
+		}
+	}
 	ids := make([]string, 0, len(t.members))
 	for id := range t.members {
 		ids = append(ids, id)
@@ -199,176 +238,114 @@ func (t *team) resolveArtifact(name string) (string, error) {
 		}
 		return "", &artifactResolutionError{name: name, kind: "conflict", conflicts: conflicts}
 	}
-	var failures []string
-	for key, cause := range t.archiveErrs {
-		member, file, ok := strings.Cut(key, "\x00")
-		if ok && file == name {
-			failures = append(failures, member+": "+cause)
-		}
-	}
-	if len(failures) > 0 {
-		sort.Strings(failures)
-		return "", &artifactResolutionError{name: name, kind: "archive", failures: failures}
-	}
 	// A redispatched Team can re-review the last recorded version of
 	// an object even though the publishing member's workspace is gone.
-	// The failure check above runs first: a current publication failure
-	// must not silently fall back to a previously recorded digest, or a
-	// new review could bind stale content for an output that never
-	// re-published. Intentional historical reads and recorded bound
-	// reviews with no current failure keep this fallback.
+	// Intentional historical reads without a current publication failure
+	// keep this fallback.
 	for i := len(t.rounds) - 1; i >= 0; i-- {
 		r := t.rounds[i]
 		if r.Object == name && protocol.ArtifactDigest(r.ObjectDigest) {
 			return r.ObjectDigest, nil
 		}
 	}
-	if !fs.ValidPath(name) {
-		return "", &artifactResolutionError{name: name, kind: "invalid"}
+	if bound {
+		if f := failures(); len(f) > 0 {
+			return "", &artifactResolutionError{name: name, kind: "archive", failures: f}
+		}
 	}
 	return "", &artifactResolutionError{name: name, kind: "missing"}
+}
+
+// artifactArchivers returns the sorted member ids whose archived map holds
+// name.
+func (t *team) artifactArchivers(name string) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ids := make([]string, 0, len(t.members))
+	for id := range t.members {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var owners []string
+	for _, id := range ids {
+		if m := t.members[id]; m != nil && m.archived != nil {
+			if _, ok := m.archived[name]; ok {
+				owners = append(owners, id)
+			}
+		}
+	}
+	return owners
 }
 
 // validateReviewObjectInput checks an archive reference at the handoff entry
 // point, before any invitation or review record is written, so a bad
 // reference returns to the caller in the same session for correction. The
-// Lead's own outputs written earlier in this session are archived first, so
-// the archive reference it just produced resolves immediately. Only that
-// exact referenced file is published here, through the same publication
-// logic the archive walk uses, so an unrelated failing output never blocks
-// the review of the file actually requested, and diagnostics name the
-// requested reference rather than a batch result. When the name is already
-// archived by several members with different contents, the Lead's own copy
-// — when it has one — is published under a unique archive name and the
-// diagnostic points at that reference for the corrected retry.
+// Lead's own same-turn output written under that exact archive name is
+// published before re-resolving, using the same single-file publication and
+// eligibility (regular file, no symlinked path component) as the archive
+// walk. An existing conflict or another member's archived copy under the same
+// name is refused instead of overwritten or aliased.
 func (t *team) validateReviewObjectInput(ctx context.Context, m *member, object string) error {
 	if object == "" {
 		return nil
 	}
-	resolved, err := t.resolveArtifact(object)
-	if err != nil {
-		var resolution *artifactResolutionError
-		if m == nil || m.role != "lead" || !errors.As(err, &resolution) ||
-			(resolution.kind != "missing" && resolution.kind != "invalid" &&
-				resolution.kind != "archive" && resolution.kind != "conflict") {
-			return err
+	_, resErr := t.resolveArtifact(object)
+	if m == nil || m.role != "lead" {
+		return resErr
+	}
+	if !validArtifactReference(object) {
+		if resErr != nil {
+			return resErr
 		}
-	} else if m == nil || m.role != "lead" {
+		return &artifactResolutionError{name: object, kind: "invalid"}
+	}
+	if resErr != nil {
+		var resolution *artifactResolutionError
+		if !errors.As(resErr, &resolution) ||
+			(resolution.kind != "missing" && resolution.kind != "archive") {
+			return resErr
+		}
+	}
+	// Probe the exact lead output before any conditional publication. The
+	// handle is closed; eligibility matches the archive walk.
+	f, openErr := openArtifact(t.dir, m.id, object)
+	eligible := openErr == nil
+	if eligible {
+		f.Close()
+	}
+	if resErr == nil && !eligible {
+		// Nothing locally changes the already archived or historical object.
 		return nil
 	}
-	// A file the Lead itself wrote earlier in this session is archived at
-	// turn end today; handle it here so the reference it just produced
-	// resolves without touching unrelated outputs on a bad reference.
-	if _, openErr := openArtifact(t.dir, m.id, object); openErr != nil {
-		// When something exists at the referenced path but is not an
-		// eligible archive file (a symlink, a pipe), say so instead of a
-		// bare missing-reference error.
-		if st, lerr := os.Lstat(filepath.Join(t.dir, "artifacts", m.id, filepath.FromSlash(object))); lerr == nil && !st.Mode().IsRegular() {
-			return fmt.Errorf("%v; %q is not a regular file and cannot be archived", err, object)
+	if resErr != nil && !eligible {
+		var ineligible *artifactIneligibleError
+		if errors.As(openErr, &ineligible) {
+			return fmt.Errorf("%v; %v and cannot be archived", resErr, openErr)
 		}
-		return err
+		return resErr
 	}
-	if resolved != "" {
-		if leadDigest, ok := artifactFileDigest(t.dir, m.id, object); ok && leadDigest == resolved {
-			return nil
-		}
-		// The name resolves to archived content the Lead did not write
-		// (another member's file, or a same-name collision): the intended
-		// copy is published under a unique archive name and the caller
-		// retries with that reference, so the review can never silently
-		// bind a file the Lead did not mean.
-		cause := err
-		if cause == nil {
-			cause = fmt.Errorf("object %q resolves to archived content the Lead did not write", object)
-		}
-		return t.publishLeadCopyUnderUnique(ctx, m, object, cause)
+	if other := t.otherArchivers(object, m.id); len(other) > 0 {
+		return &artifactResolutionError{name: object, kind: "ambiguous", conflicts: other}
 	}
-	if err != nil {
-		var resolution *artifactResolutionError
-		if errors.As(err, &resolution) && resolution.kind == "conflict" {
-			// Several members archived this exact name with different
-			// contents; give the Lead's own copy a nameable reference and
-			// let the caller retry with it.
-			return t.publishLeadCopyUnderUnique(ctx, m, object, err)
+	if archiveErr := t.publishOutput(ctx, m, object, object); archiveErr != nil {
+		if resErr != nil {
+			return fmt.Errorf("%v; publishing %s failed: %s", resErr, object, protocol.Diagnostic(archiveErr.Error()))
 		}
-		if archiveErr := t.publishOutput(ctx, m, object, object); archiveErr != nil {
-			return fmt.Errorf("%v; publishing %s failed: %s", err, object, protocol.Diagnostic(archiveErr.Error()))
-		}
-		_, err = t.resolveArtifact(object)
-		return err
+		return archiveErr
 	}
-	return nil
+	_, err := t.resolveArtifact(object)
+	return err
 }
 
-// artifactFileDigest reads one member artifact and returns its content
-// digest in the archive's sha256 form, reporting false when the file
-// cannot be read or hashed.
-func artifactFileDigest(dir, member, name string) (string, bool) {
-	f, err := openArtifact(dir, member, name)
-	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", false
-	}
-	return fmt.Sprintf("%x", h.Sum(nil)), true
-}
-
-// publishLeadCopyUnderUnique publishes the Lead's own file for object under
-// a unique archive name, so the intended content has a reference the caller
-// can name, and returns an actionable retry hint naming it. Without a usable
-// unique name the original cause stands.
-func (t *team) publishLeadCopyUnderUnique(ctx context.Context, m *member, object string, cause error) error {
-	unique, ok := t.uniqueArchiveName(m, object)
-	if !ok {
-		return cause
-	}
-	if archiveErr := t.publishOutput(ctx, m, object, unique); archiveErr != nil {
-		return fmt.Errorf("%v; publishing your copy as %s failed: %s", cause, unique, protocol.Diagnostic(archiveErr.Error()))
-	}
-	return fmt.Errorf("%v; your own copy was published as %q — retry the review with that reference", cause, unique)
-}
-
-// uniqueArchiveName finds an archive key under the Lead's member that no
-// member has archived and no recorded publication failure covers. It keeps
-// the file extension so the reference stays recognizable, reporting false
-// only when the object is not a usable archive reference itself.
-func (t *team) uniqueArchiveName(m *member, object string) (string, bool) {
-	if !fs.ValidPath(object) || object == "." || strings.HasSuffix(object, "/") {
-		return "", false
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	taken := func(n string) bool {
-		for id, mm := range t.members {
-			if mm == nil {
-				continue
-			}
-			if _, ok := mm.archived[n]; ok {
-				return true
-			}
-			if id != m.id {
-				continue
-			}
-			for key := range t.archiveErrs {
-				if member, file, ok := strings.Cut(key, "\x00"); ok && member == id && file == n {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	ext := filepath.Ext(object)
-	stem := strings.TrimSuffix(object, ext)
-	for i := 0; ; i++ {
-		candidate := object
-		if i > 0 {
-			candidate = fmt.Sprintf("%s-copy-%d%s", stem, i, ext)
-		}
-		if !taken(candidate) {
-			return candidate, true
+// otherArchivers returns the other members that archived name, so the Lead
+// never publishes over or conflicts with another member's archived content.
+func (t *team) otherArchivers(name, self string) []string {
+	owners := t.artifactArchivers(name)
+	other := make([]string, 0, len(owners))
+	for _, id := range owners {
+		if id != self {
+			other = append(other, id)
 		}
 	}
+	return other
 }
