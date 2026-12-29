@@ -14,6 +14,11 @@
 // Re-run the same entry from the install root to re-check or resume; an
 // interrupted run keeps its recorded choices and re-verifies every component
 // from the filesystem.
+//
+// On Windows the entry is launched from an open terminal (PowerShell or
+// Command Prompt: clickvibe-init.exe), not by double-clicking the file: the
+// interactive prompts, the check report and the recovery hints must stay
+// visible while they are answered and after the run ends.
 package main
 
 import (
@@ -70,6 +75,14 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		}
 		fmt.Fprintln(errOut, bootstrap.EntryName()+":", err)
 		return ExitError
+	}
+	if ctx.Err() != nil && bootstrap.Summarize(results) != bootstrap.RecoveryReady {
+		// A signal during the checks is an exit, not a component failure: the
+		// cancelled probes must not be reported as components needing action.
+		// A run that finished verified-ready before the signal still exits ready;
+		// re-running is always idempotent.
+		fmt.Fprintln(errOut, "Exited before the run completed. Recorded choices are kept; re-run this entry from the same directory to resume.")
+		return ExitInterrupted
 	}
 	switch bootstrap.Summarize(results) {
 	case bootstrap.RecoveryReady:

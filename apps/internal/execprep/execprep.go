@@ -58,22 +58,25 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
+	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
 // Stage names the preparation phase a MissingError comes from. They are
 // bounded diagnostic facts, not execution evidence: nothing has run yet.
+// The values are authoritative on the wire in protocol (EnvStage*); these
+// aliases keep one shared vocabulary with no drift.
 const (
-	StageSpec         = "spec"          // the requested version is not a usable release
-	StageHostEntry    = "host-entry"    // a compatible host family binary lacks the requested sibling
-	StageCache        = "cache"         // the managed tool cache is unconfigured or was refused
-	StageReleasePath  = "release-path"  // the planned or acquired release path could not be inspected
-	StageWriteGuard   = "write-guard"   // the caller's sandbox guard refused a release directory
-	StageProvision    = "provision"     // Acquire failed before a release existed
-	StageValidate     = "validate"      // the acquired release failed validation
-	StageReleaseEntry = "release-entry" // the release ships no executable for the requested command
-	StageNPM          = "npm"           // the selected Node distribution's bundled npm cannot satisfy/verify hard npm constraints
+	StageSpec         = protocol.EnvStageSpec
+	StageHostEntry    = protocol.EnvStageHostEntry
+	StageCache        = protocol.EnvStageCache
+	StageReleasePath  = protocol.EnvStageReleasePath
+	StageWriteGuard   = protocol.EnvStageWriteGuard
+	StageProvision    = protocol.EnvStageProvision
+	StageValidate     = protocol.EnvStageValidate
+	StageReleaseEntry = protocol.EnvStageReleaseEntry
+	StageNPM          = protocol.EnvStageNPM
 )
 
 // CacheSource is the caller's managed shared tool cache: path is the
@@ -431,20 +434,23 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 	if req.Cache != nil {
 		cachePath, root, issue = req.Cache()
 	}
-	cacheGap := func(err error) (Selection, func() error, error) {
+	cacheGap := func(err error, unconfigured bool) (Selection, func() error, error) {
 		if hostNPMMismatch != "" {
 			err = fmt.Errorf("%w; %s", err, hostNPMMismatch)
+			// A host family binary that exists but failed its own npm
+			// verification is not a deterministic "tool absent" fact.
+			unconfigured = false
 		}
-		return fail(StageCache, err)
+		return Selection{}, nil, &MissingError{Tool: tool, Version: target, Stage: StageCache, Command: command, Err: err, cacheUnconfigured: unconfigured}
 	}
 	if cachePath == "" {
-		return cacheGap(fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin))
+		return cacheGap(fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin), true)
 	}
 	if root == "" {
 		if issue != "" {
-			return cacheGap(fmt.Errorf("%s: managed tool cache unavailable: %s", tool, issue))
+			return cacheGap(fmt.Errorf("%s: managed tool cache unavailable: %s", tool, issue), false)
 		}
-		return cacheGap(fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin))
+		return cacheGap(fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin), true)
 	}
 	layout := gocache.ToolsLayout(cachePath)
 	if layout.Path != root {

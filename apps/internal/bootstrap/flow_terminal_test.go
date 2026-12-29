@@ -283,14 +283,18 @@ func TestFlowPrepareGateOnMissing(t *testing.T) {
 		CompGit:   Hook{Check: func(context.Context, Request) CheckResult { return CheckResult{Status: StatusReady, Detail: "git"} }},
 	}
 	// Decline prepare: missing status and hint stay visible, choices remain.
+	// A blank answer must decline too: installing on an explicit yes only.
 	var out bytes.Buffer
-	f := &Flow{Term: NewTerminal(strings.NewReader("\n\nn\n"), &out), Hooks: hooks, CWD: root}
+	f := &Flow{Term: NewTerminal(strings.NewReader("\n\n\n"), &out), Hooks: hooks, CWD: root}
 	results, err := f.Run(context.Background())
 	if err != nil {
 		t.Fatalf("Run: %v\n%s", err, out.String())
 	}
 	if prepared != 0 {
-		t.Fatalf("prepare ran after the customer declined")
+		t.Fatalf("prepare ran although the customer answered blank (decline)")
+	}
+	if strings.Contains(out.String(), "After prepare:") {
+		t.Fatalf("prepare report shown although declined:\n%s", out.String())
 	}
 	if Summarize(results) != RecoveryNeedsAction {
 		t.Fatalf("state = %s, want needs-action", Summarize(results))

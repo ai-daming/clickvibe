@@ -81,6 +81,14 @@ type lease struct {
 	// A progress upload may bind to any of them while this exact live lease
 	// still owns the issue; another claim never inherits the list.
 	IssuedDigests []string `json:"issued_digests,omitempty"`
+	// Observation is the optional environment observation the Runner's
+	// authenticated claim poll carried when this lease was admitted
+	// (#1025 wave 2). It is bound to the lease — the lease's RunnerID is
+	// the machine identity — so queue settlement can recognize an
+	// unchanged incompatible environment across polls of the same machine.
+	// It is evidence only: it never widens identity or grants anything
+	// by itself.
+	Observation *p.EnvObservation `json:"env_observation,omitempty"`
 }
 
 type Server struct {
@@ -1140,6 +1148,12 @@ func (s *Server) admit(ctx context.Context, j p.Job) error {
 	now := s.now().UTC()
 	runner, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity)
 	l := &lease{Job: j, BranchMissing: j.BranchMissing, ClaimedAt: now, Until: now.Add(ttl), RunnerID: runner.id, RunnerName: runner.name}
+	// Bind the poll's optional environment observation to this lease
+	// (#1025): validation happened at the transport boundary, an invalid
+	// or absent observation leaves the field nil and nothing degrades.
+	if obs := claimObservationOf(ctx); obs != nil {
+		l.Observation = obs
+	}
 	// A queue verification is the Runner's own claim request with no Team
 	// start event: its lease begins executing at the claim handout. A Team
 	// round waits for the start event recorded by started().

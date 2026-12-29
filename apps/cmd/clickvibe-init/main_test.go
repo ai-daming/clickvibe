@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/bootstrap"
@@ -150,5 +151,137 @@ func TestCoreBuildNeverReportsReadyWithoutHooks(t *testing.T) {
 	}
 	if strings.Contains(out, "Where are the project repositories hosted?") {
 		t.Fatalf("join asked hosting:\n%s", out)
+	}
+}
+
+// A signal (Ctrl+C, closed console) arriving during the checks is an exit,
+// not a component failure: it must not turn the cancelled probes into a
+// needs-action report, and it must keep the recorded choices for the re-run.
+func TestSignalDuringChecksIsInterruptedNotNeedsAction(t *testing.T) {
+	root := t.TempDir()
+	if err := bootstrap.SaveChoices(root, bootstrap.Choices{Mode: bootstrap.ModeNew, Services: bootstrap.ServiceSet{Server: true}, Hosting: bootstrap.HostingLocal}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errOut strings.Builder
+	code := run(ctx, nil, strings.NewReader("\n\n"), &out, &errOut, bootstrap.Hooks{
+		bootstrap.CompPlatform: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			cancel() // the customer pressed Ctrl+C while the checks ran
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "checked before the signal"}
+		}},
+		bootstrap.CompRoot: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: root}
+		}},
+		bootstrap.CompSpace: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "ok"}
+		}},
+		bootstrap.CompGit: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "git"}
+		}},
+	})
+	if code != ExitInterrupted {
+		t.Fatalf("code = %d, want %d. errOut=%q\n%s", code, ExitInterrupted, errOut.String(), out.String())
+	}
+	if !strings.Contains(errOut.String(), "re-run this entry") {
+		t.Fatalf("resume note missing: %q", errOut.String())
+	}
+	if _, state, err := bootstrap.LoadChoices(root); state != bootstrap.RecordPresent || err != nil {
+		t.Fatalf("interrupted run lost the choices: state=%s err=%v", state, err)
+	}
+	// Re-run without a signal completes normally and stays ready.
+	code, _, _ = runIn(t, root, "\n\n", allReadyHooks())
+	if code != ExitReady {
+		t.Fatalf("re-run code = %d, want %d", code, ExitReady)
+	}
+}
+
+func allReadyHooks() bootstrap.Hooks {
+	ready := func(_ context.Context, req bootstrap.Request) bootstrap.CheckResult {
+		return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: string(req.Component)}
+	}
+	h := bootstrap.Hooks{}
+	for _, comp := range bootstrap.OrderedComponents {
+		h[comp] = bootstrap.Hook{Check: ready}
+	}
+	return h
+}
+
+// The real defaults must be what actually runs: a blank answer at every step
+// records Server+Runner with local hosting and the first model CLI, the
+// prepare question defaults to yes, and every hook receives the resolved
+// install root and the manual <root>/bin program directory — the same paths
+// the services and the tool-supply wave consume.
+func TestRealDefaultsCalledWithResolvedPaths(t *testing.T) {
+	root := t.TempDir()
+	var mu sync.Mutex
+	seen := map[bootstrap.Component]bootstrap.Context{}
+	var prepared []bootstrap.Component
+	hooks := bootstrap.Hooks{}
+	for _, comp := range bootstrap.OrderedComponents {
+		comp := comp
+		hooks[comp] = bootstrap.Hook{
+			Check: func(_ context.Context, req bootstrap.Request) bootstrap.CheckResult {
+				mu.Lock()
+				seen[comp] = *req.Context
+				mu.Unlock()
+				return bootstrap.CheckResult{Status: bootstrap.StatusMissing, Detail: "absent", RecoveryHint: "prepare it"}
+			},
+			Prepare: func(_ context.Context, req bootstrap.Request) bootstrap.CheckResult {
+				mu.Lock()
+				seen[comp] = *req.Context
+				prepared = append(prepared, comp)
+				mu.Unlock()
+				return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "prepared"}
+			},
+		}
+	}
+	// Blank answers throughout the choice steps: mode default (new),
+	// services defaults (server+runner, intake off), hosting default (local),
+	// model CLI default (first entry), install dir default. Prepare requires
+	// an explicit yes: the final answer is "y", since a blank must never
+	// authorize the installation.
+	input := "\n\n\n\n\n\n\ny\n"
+	code, out, errOut := runIn(t, root, input, hooks)
+	if code != ExitReady {
+		t.Fatalf("code = %d, want %d. err=%q\n%s", code, ExitReady, errOut, out)
+	}
+	choices, state, err := bootstrap.LoadChoices(root)
+	if err != nil || state != bootstrap.RecordPresent {
+		t.Fatalf("choices not recorded: state=%s err=%v", state, err)
+	}
+	if choices.Mode != bootstrap.ModeNew || !choices.Services.Server || !choices.Services.Runner || choices.Services.Intake {
+		t.Fatalf("default services = %+v", choices.Services)
+	}
+	if choices.Hosting != bootstrap.HostingLocal || choices.ModelCLI != bootstrap.ModelCLIs[0] {
+		t.Fatalf("default hosting/CLI = %s/%s", choices.Hosting, choices.ModelCLI)
+	}
+	// Every hook ran with the resolved root and the manual bin layout, and
+	// only applicable components were probed. Server+Runner needs the model
+	// CLI, its runtime, the Runner's isolation, and no GitHub hosting client.
+	wantApplicable := map[bootstrap.Component]bool{
+		bootstrap.CompPlatform: true, bootstrap.CompRoot: true, bootstrap.CompSpace: true,
+		bootstrap.CompGit: true, bootstrap.CompCLIRuntime: true, bootstrap.CompModelCLI: true,
+		bootstrap.CompIsolation: true, bootstrap.CompHostingTool: false,
+	}
+	resolvedRoot := filepath.Clean(root)
+	for comp, applicable := range wantApplicable {
+		ctx, ok := seen[comp]
+		if applicable {
+			if !ok {
+				t.Fatalf("%s was never checked", comp)
+			}
+			if ctx.Root != resolvedRoot || ctx.BinDir != filepath.Join(resolvedRoot, "bin") {
+				t.Fatalf("%s got Root=%q BinDir=%q", comp, ctx.Root, ctx.BinDir)
+			}
+			if ctx.Choices != choices {
+				t.Fatalf("%s got choices %+v, want %+v", comp, ctx.Choices, choices)
+			}
+		} else if ok {
+			t.Fatalf("%s was checked although the selections do not need it", comp)
+		}
+	}
+	// The prepare step (accepted by its default) ran for every missing probe.
+	if len(prepared) != len(wantApplicable)-1 {
+		t.Fatalf("prepared = %v", prepared)
 	}
 }

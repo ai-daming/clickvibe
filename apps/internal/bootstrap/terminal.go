@@ -150,7 +150,10 @@ func (f *Flow) Run(ctx context.Context) ([]CheckResult, error) {
 	if f.CheckOnly || state != RecoveryNeedsAction || ctx.Err() != nil {
 		return results, nil
 	}
-	do, err := t.confirm("Prepare the components marked missing or failed now?", true)
+	// Installation (network downloads, writes beyond the choice record)
+	// never happens by accident: an explicit yes is required, so a blank
+	// answer or a closed console only declines and leaves the choices saved.
+	do, err := t.confirm("Prepare the components marked missing or failed now? (downloads and writes happen only on an explicit yes)", false)
 	if err != nil {
 		return results, err
 	}
