@@ -3,19 +3,34 @@ package node
 // Issue #1025 wave 2: the Runner's claim-poll environment observation.
 // Every claim poll optionally carries protocol.ClaimPoll with one
 // bounded, read-only EnvObservation: the Runner process's actual runtime
-// platform plus, per managed family (go, node), the probed host version
-// and an opaque digest token of the family's published toolchain
-// releases in this installation's managed tool cache for this platform.
+// platform plus, per managed family (go, node), the probed host version,
+// a digest token of the supported sibling entry executables beside the
+// probed host binary, and a digest token of the family's managed
+// toolchain releases in this installation's managed tool cache for this
+// platform (each release's supported entry executables included).
+//
+// The tokens change when the observed material changes, so the Server can
+// see the same machine's environment recover instead of being blocked
+// forever by an observation that never moves:
+//
+//   - a sibling repaired in place (gofmt beside an unchanged go, npm
+//     beside an unchanged node) changes the sibling token with no
+//     version change;
+//   - a same-version release provisioned, refilled or reclaimed changes
+//     the cache token; so does repairing a missing entry executable
+//     inside an existing version's release directory;
+//   - a configured but empty cache carries the empty-list digest, which
+//     is distinct from absence, so the Server's positive proof can
+//     separate "cache configured and empty" from "cache not configured".
 //
 // The cache token digests the sorted release directory names under
-// <tools>/toolchain/<tool>/<goos>-<goarch> (a single bounded top-level
-// listing, never a recursive walk, never a content hash): it changes
-// when a release is provisioned into the cache or reclaimed from it, so
-// the Server can see a same machine's environment recover — a missing
-// same-version tool installed, or a repaired cache refilled — instead of
-// merely knowing the cache root's path. An unconfigured, unreadable or
-// empty cache carries no token: absence is the observable fact, never an
-// invented one.
+// <tools>/toolchain/<tool>/<goos>-<goarch> in one bounded top-level
+// listing (never a recursive walk, never a content hash). The listing is
+// bounded at the source and fails open: an unreadable directory or one
+// holding more releases than the bound reports nothing at all — the
+// cache state was not proved, so the observation claims neither presence
+// nor absence, and an unchanged environment can never be claimed falsely
+// from an unproved read.
 //
 // Probes are memoized for a short TTL so the claim-poll cadence never
 // re-executes the bounded version probes per poll, while a recovery that
@@ -28,6 +43,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -36,7 +52,9 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // envObservationTTL bounds how long one observation is reused across
@@ -45,11 +63,17 @@ import (
 // is advertised promptly.
 const envObservationTTL = 60 * time.Second
 
-// envObservationMaxReleases bounds the digest input: a directory holding
-// more published releases than this stops being individually enumerated
-// and contributes a stable overflow marker instead, so a hostile or
-// bloated cache can never make the probe unbounded.
+// envObservationMaxReleases bounds the cache listing: a platform
+// directory holding more published releases than this fails the
+// observation open for that family (no cache token at all) instead of
+// digesting an unbounded or ambiguous prefix, so a hostile or bloated
+// cache can never make the probe unbounded or falsely stable.
 const envObservationMaxReleases = 128
+
+// envObservationReadBatch bounds one Readdirnames batch of the bounded
+// listing; the loop never accumulates more than envObservationMaxReleases
+// names before failing open.
+const envObservationReadBatch = 32
 
 // claimPollBody returns the optional claim poll payload: a ClaimPoll
 // when the current observation is fully valid, nil otherwise so the wire
@@ -71,8 +95,6 @@ func (c *Client) envObservation() p.EnvObservation {
 	compute := func() p.EnvObservation { return deriveEnvObservation(c.goBuildCache) }
 	if c.observeOverride != nil {
 		compute = c.observeOverride
-	} else {
-		compute = func() p.EnvObservation { return deriveEnvObservation(c.goBuildCache) }
 	}
 	if !c.envObsAt.IsZero() && time.Since(c.envObsAt) < envObservationTTL {
 		return c.envObs
@@ -84,8 +106,9 @@ func (c *Client) envObservation() p.EnvObservation {
 
 // deriveEnvObservation probes the host families and this installation's
 // managed tool cache. It never writes, downloads or walks: one PATH
-// lookup plus one bounded version command per family, and one top-level
-// directory listing per family's release dir.
+// lookup, one bounded version command and bounded same-dir sibling
+// lookups per family, and one bounded top-level listing per family's
+// release dir.
 func deriveEnvObservation(goBuildCache string) p.EnvObservation {
 	obs := p.EnvObservation{
 		Platform: p.RunnerPlatform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH},
@@ -99,37 +122,83 @@ func deriveEnvObservation(goBuildCache string) p.EnvObservation {
 			continue
 		}
 		fact := p.EnvToolFact{Tool: string(f.Tool), Version: f.Version}
+		if f.Found {
+			fact.Sibling = siblingToken(f.Tool, f.Siblings)
+		}
 		if root != "" {
-			fact.Cache = toolchainCacheToken(root, string(f.Tool))
+			fact.Cache = toolchainCacheToken(root, f.Tool)
 		}
 		obs.Tools = append(obs.Tools, fact)
 	}
 	return obs
 }
 
-// toolchainCacheToken digests the platform's published release names for
-// one family under the managed tool cache root. An absent, unreadable or
-// empty release directory yields "" — the cache state was not proved, so
-// nothing is claimed.
-func toolchainCacheToken(root, tool string) string {
-	dir := filepath.Join(root, gocache.ToolchainTopDir, tool, runtime.GOOS+"-"+runtime.GOARCH)
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) == 0 {
+// siblingToken digests the fixed supported sibling vocabulary of one
+// family against the observed present set, so a sibling repaired in
+// place beside an unchanged host binary changes the token. It is defined
+// here so raw sibling names never travel the wire.
+func siblingToken(tool toolenv.Tool, present []string) string {
+	set := map[string]bool{}
+	for _, s := range present {
+		set[s] = true
+	}
+	h := sha256.New()
+	for _, s := range execprep.FamilySiblings(tool) {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+		if set[s] {
+			h.Write([]byte{'1'})
+		} else {
+			h.Write([]byte{'0'})
+		}
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// toolchainCacheToken digests the platform's published release names and
+// their supported entry executables for one family under the managed
+// tool cache root. The listing is bounded at the source and fails open:
+//
+//   - a platform directory that cannot be opened (an unconfigured cache
+//     root, a symlink or other unreadable shape) reports "" — nothing
+//     was proved;
+//   - a configured but empty cache reports the empty-list digest, which
+//     is a proved fact and distinct from absence;
+//   - a listing overflow or a read error reports "" — an unproved read
+//     must never claim that an unchanged environment stayed unchanged.
+func toolchainCacheToken(root string, tool toolenv.Tool) string {
+	dir := filepath.Join(root, gocache.ToolchainTopDir, string(tool), runtime.GOOS+"-"+runtime.GOARCH)
+	f, err := os.Open(dir)
+	if err != nil {
 		return ""
 	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		names = append(names, e.Name())
+	defer f.Close()
+	var names []string
+	for {
+		batch, err := f.Readdirnames(envObservationReadBatch)
+		names = append(names, batch...)
+		if len(names) > envObservationMaxReleases {
+			return ""
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return ""
+		}
 	}
 	sort.Strings(names)
 	h := sha256.New()
-	for i, n := range names {
-		if i == envObservationMaxReleases {
-			h.Write([]byte("#overflow"))
-			break
-		}
+	for _, n := range names {
 		h.Write([]byte(n))
 		h.Write([]byte{0})
+		for _, sib := range execprep.FamilySiblings(tool) {
+			if _, err := procenv.ExecutableLookup(sib, []string{filepath.Join(dir, n, "bin")}); err == nil {
+				h.Write([]byte(sib))
+				h.Write([]byte{0})
+			}
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

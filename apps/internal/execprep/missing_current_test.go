@@ -113,7 +113,7 @@ func TestMissingErrorCauseFitsEnvMissingWire(t *testing.T) {
 		t.Fatalf("rendered cause is not a bounded single line: %q", line)
 	}
 	m := &protocol.EnvMissing{
-		Claim: "claim", Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40),
+		Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40),
 		CandidateBase: strings.Repeat("c", 40), Synth: strings.Repeat("d", 40),
 		SynthTree: strings.Repeat("e", 40), CheckIndex: 0,
 		ArgvDigest: strings.Repeat("f", 64), Tool: string(e.Tool), Version: e.Version,

@@ -202,13 +202,18 @@ func validEnvTool(t string) bool {
 }
 
 // EnvToolFact is one managed family's observed environment fact. Version
-// is the probed host version (absent when none was proved) and Cache the
-// opaque digest token of the family's configured managed cache root
-// (absent when none is configured or none was proved). Both are bounded
-// tokens, never paths, never times, never process identities.
+// is the probed host version (absent when none was proved), Sibling the
+// opaque digest token of the supported sibling entry executables observed
+// beside the probed host binary (absent when no host binary was proved,
+// so a repaired gofmt/npm sibling still changes the observation without
+// any version change), and Cache the opaque digest token of the family's
+// configured managed cache root (absent when none was configured or
+// nothing was proved). All are bounded tokens: never paths, never binary
+// content, never times, never process identities.
 type EnvToolFact struct {
 	Tool    string `json:"tool"`
 	Version string `json:"version,omitempty"`
+	Sibling string `json:"sibling,omitempty"`
 	Cache   string `json:"cache,omitempty"`
 }
 
@@ -241,11 +246,18 @@ func (o *EnvObservation) Valid() bool {
 		if f.Version != "" && !validEnvObservationToken(f.Version) {
 			return false
 		}
-		if f.Cache != "" && (!isLowerHex(f.Cache) || len(f.Cache) > 64) {
+		if !validObservationDigest(f.Sibling) || !validObservationDigest(f.Cache) {
 			return false
 		}
 	}
 	return true
+}
+
+// validObservationDigest accepts only a bounded lower-hex digest token or
+// full absence. Any other shape makes the whole observation invalid: a
+// hostile or malformed token is never repaired by inference.
+func validObservationDigest(s string) bool {
+	return s == "" || (isLowerHex(s) && len(s) <= 64)
 }
 
 // ClaimPoll is the optional JSON body of one authenticated claim poll.

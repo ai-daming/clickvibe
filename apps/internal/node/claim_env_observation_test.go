@@ -9,6 +9,8 @@ package node
 
 import (
 	"encoding/json"
+	"os/exec"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -93,6 +96,31 @@ func TestClaimPollsCarryEnvObservation(t *testing.T) {
 		if goFact.Cache == "" {
 			t.Fatalf("%s: go cache token missing although the fixture cache holds releases: %+v", op, goFact)
 		}
+		// The host go is real (the suite builds with it): the probed family
+		// must also carry the bounded sibling-entry token beside it.
+		if _, err := exec.LookPath("go"); err == nil && goFact.Version != "" && goFact.Sibling == "" {
+			t.Fatalf("%s: probed host go carries no sibling token: %+v", op, goFact)
+		}
+	}
+}
+
+func TestSiblingTokenTracksSiblingRepair(t *testing.T) {
+	// Repair shape: gofmt appears beside an unchanged host go. The token
+	// changes with no version change, is stable while unchanged, and stays
+	// family-scoped.
+	before := siblingToken(toolenv.Go, nil)
+	after := siblingToken(toolenv.Go, []string{"gofmt"})
+	if before == "" || after == "" {
+		t.Fatalf("sibling tokens must always be bounded digests, got %q / %q", before, after)
+	}
+	if before == after {
+		t.Fatalf("token unchanged although gofmt was repaired beside the host go")
+	}
+	if siblingToken(toolenv.Go, []string{"gofmt"}) != after {
+		t.Fatalf("token not stable across unchanged sibling material")
+	}
+	if siblingToken(toolenv.Node, nil) == before {
+		t.Fatalf("node family token collided with the go family token")
 	}
 }
 
@@ -115,38 +143,95 @@ func TestLegacyServerIgnoresUnknownClaimBody(t *testing.T) {
 
 func TestToolchainCacheTokenTracksMaterialChanges(t *testing.T) {
 	root := fixtureToolCache(t, "node", "26.13.0")
-	if tok := toolchainCacheToken(root, "node"); tok == "" {
+	if tok := toolchainCacheToken(root, toolenv.Node); tok == "" {
 		t.Fatalf("published release produced no token")
-	} else if tok2 := toolchainCacheToken(root, "node"); tok2 != tok {
+	} else if tok2 := toolchainCacheToken(root, toolenv.Node); tok2 != tok {
 		t.Fatalf("token not stable across unchanged material: %s vs %s", tok, tok2)
-	} else if tok == toolchainCacheToken(root, "go") {
-		t.Fatalf("node token collided with the empty go family")
+	} else if tok == toolchainCacheToken(root, toolenv.Go) {
+		t.Fatalf("node token collided with the other family's state")
 	}
 	// Recovery: a same-version release appearing in the cache (an install
 	// into an empty cache, or a repaired cache refill) changes the token.
 	empty := fixtureToolCache(t, "node")
-	if tok := toolchainCacheToken(empty, "node"); tok != "" {
-		t.Fatalf("empty cache reported token %q, want absence", tok)
+	if tok := toolchainCacheToken(empty, toolenv.Node); tok == "" {
+		t.Fatalf("configured empty cache reported no token, want the empty-list digest")
 	}
 	fresh := fixtureToolCache(t, "node", "26.13.0", "26.12.0")
-	a := toolchainCacheToken(fresh, "node")
+	a := toolchainCacheToken(fresh, toolenv.Node)
 	if err := os.Mkdir(filepath.Join(fresh, gocache.ToolchainTopDir, "node", runtime.GOOS+"-"+runtime.GOARCH, "26.14.0"), 0o755); err != nil {
 		t.Fatalf("add release: %v", err)
 	}
-	if b := toolchainCacheToken(fresh, "node"); b == a {
+	if b := toolchainCacheToken(fresh, toolenv.Node); b == a {
 		t.Fatalf("token unchanged after a release was provisioned")
 	}
-	// Trimming the only release away returns to proven absence.
+	// Trimming the only release away returns to the proved configured-empty
+	// digest: still a token, still distinct from absence.
 	other := fixtureToolCache(t, "node", "26.13.0")
-	if err := os.RemoveAll(filepath.Join(other, gocache.ToolchainTopDir)); err != nil {
+	if err := os.RemoveAll(filepath.Join(other, gocache.ToolchainTopDir, "node", runtime.GOOS+"-"+runtime.GOARCH, "26.13.0")); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
-	if tok := toolchainCacheToken(other, "node"); tok != "" {
-		t.Fatalf("cache without releases reported token %q", tok)
+	if tok := toolchainCacheToken(other, toolenv.Node); tok != toolchainCacheToken(empty, toolenv.Node) {
+		t.Fatalf("trimmed cache token %q is not the proved configured-empty digest", tok)
 	}
-	// An unconfigured cache root is proven absence, never a token.
-	if tok := toolchainCacheToken(filepath.Join(t.TempDir(), "missing"), "go"); tok != "" {
+	// An unconfigured cache root stays absence: nothing was proved.
+	if tok := toolchainCacheToken(filepath.Join(t.TempDir(), "missing"), toolenv.Go); tok != "" {
 		t.Fatalf("unreadable cache root reported token %q", tok)
+	}
+}
+
+// writeFixtureReleaseEntry writes one release directory with the named
+// executables under its bin/ directory (plain executable files; the
+// observation only ever checks presence, never runs them).
+func writeFixtureReleaseEntry(t *testing.T, root, tool, release string, entries ...string) {
+	t.Helper()
+	rel := filepath.Join(root, gocache.ToolchainTopDir, tool, runtime.GOOS+"-"+runtime.GOARCH, release)
+	if err := os.MkdirAll(filepath.Join(rel, "bin"), 0o755); err != nil {
+		t.Fatalf("fixture release dir: %v", err)
+	}
+	for _, e := range entries {
+		if err := os.WriteFile(filepath.Join(rel, "bin", e), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("fixture entry %s: %v", e, err)
+		}
+	}
+}
+
+func TestToolchainCacheTokenTracksCachedSiblingRepair(t *testing.T) {
+	// Repair shape: an existing version's release directory shipped node
+	// but its npm sibling was missing; putting npm back in place changes
+	// the token with no release added or removed.
+	root := fixtureToolCache(t, "node", "26.13.0")
+	writeFixtureReleaseEntry(t, root, "node", "26.13.0", "node")
+	broken := toolchainCacheToken(root, toolenv.Node)
+	if broken == "" {
+		t.Fatalf("cache with a release produced no token")
+	}
+	writeFixtureReleaseEntry(t, root, "node", "26.13.0", "npm")
+	if repaired := toolchainCacheToken(root, toolenv.Node); repaired == broken {
+		t.Fatalf("token unchanged after the release's npm sibling was repaired in place")
+	}
+	// A release without any supported entry executable digests differently
+	// from one with them, so a missing-entry repair is also visible.
+	bare := fixtureToolCache(t, "go", "1.27.4")
+	bareWithoutEntries := toolchainCacheToken(bare, toolenv.Go)
+	writeFixtureReleaseEntry(t, bare, "go", "1.27.4", "go", "gofmt")
+	if toolchainCacheToken(bare, toolenv.Go) == bareWithoutEntries {
+		t.Fatalf("entry executables did not change the family token")
+	}
+}
+
+func TestToolchainCacheTokenFailsOpenOnOverflow(t *testing.T) {
+	// A platform directory with more releases than the bound is never
+	// digested: the observation claims neither presence nor absence so an
+	// unchanged environment cannot be claimed falsely from a prefix.
+	root := fixtureToolCache(t, "node")
+	dir := filepath.Join(root, gocache.ToolchainTopDir, "node", runtime.GOOS+"-"+runtime.GOARCH)
+	for i := 0; i <= envObservationMaxReleases; i++ {
+		if err := os.Mkdir(filepath.Join(dir, fmt.Sprintf("26.13.%03d", i)), 0o755); err != nil {
+			t.Fatalf("add release %d: %v", i, err)
+		}
+	}
+	if tok := toolchainCacheToken(root, toolenv.Node); tok != "" {
+		t.Fatalf("overflow cache reported token %q, want unproved absence", tok)
 	}
 }
 
