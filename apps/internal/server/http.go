@@ -456,6 +456,44 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.serveSnippets(w, r)
 			return
 		}
+		if r.URL.Path == identitiesPathPrefix || strings.HasPrefix(r.URL.Path, identitiesPathPrefix+"/") {
+			// #1083: the unified team-identity catalog and preview API. Reads
+			// ride the console gate like /api/status; writes require the
+			// verified admin stamp the gate set above and, for a session
+			// caller, the same-origin JSON mutation contract.
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if !consoleBasicOK(r, user, password) {
+					if !sameOriginLogin(r) {
+						http.Error(w, "拒绝跨站请求", http.StatusForbidden)
+						return
+					}
+					if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+						http.Error(w, "请求体必须为 application/json", http.StatusUnsupportedMediaType)
+						return
+					}
+				}
+			}
+			s.serveIdentities(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.EscapedPath(), projectsPrefix) && isProjectIdentitiesPath(r.URL.EscapedPath()) {
+			// #1083: project-scoped identity layer and overlays, same gate
+			// and mutation contract as the global catalog.
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if !consoleBasicOK(r, user, password) {
+					if !sameOriginLogin(r) {
+						http.Error(w, "拒绝跨站请求", http.StatusForbidden)
+						return
+					}
+					if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+						http.Error(w, "请求体必须为 application/json", http.StatusUnsupportedMediaType)
+						return
+					}
+				}
+			}
+			s.serveProjectIdentities(w, r)
+			return
+		}
 		desk.ServeHTTP(w, r)
 	})
 	return s.observe(mux, append([]string{secret, password}, extraSecrets...)...)
