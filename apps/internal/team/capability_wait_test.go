@@ -444,7 +444,9 @@ func TestCapabilityWaitEndToEndThroughRun(t *testing.T) {
 	if got.Wait.Stage != p.WaitStagePlatform || got.Wait.Platform != "" {
 		t.Fatalf("want platform-open wait, got %+v", got.Wait)
 	}
-	if sink.queries != 1 {
+	// One live query for the work-start context note plus one for the
+	// wait's own view.
+	if sink.queries != 2 {
 		t.Fatalf("live queries: %d", sink.queries)
 	}
 }
