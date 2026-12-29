@@ -1401,7 +1401,10 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// travel with it, and so does the issue's full review history, so the
 	// new Lead and Reviewer can judge what a change invalidated, what
 	// previous reviewers found, and what is still unresolved.
-	job := p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Board: s.board}
+	job := p.Job{Platforms: s.onlinePlatforms(), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Board: s.board}
+	if d.Wait != nil && d.Wait.Stage == p.WaitStagePlatform {
+		job.NativeCheck = d.Wait.Reason
+	}
 	job.ProgressFormat, _ = ctx.Value(claimProgressFormatKey{}).(string)
 	// Read and reconcile the saved ref while dispatch still holds issue
 	// authority, before an incompatible Runner could replace a retained lease.

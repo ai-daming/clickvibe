@@ -280,6 +280,9 @@ const (
 )
 
 type Job struct {
+	NativeCheck string   `json:"native_check,omitempty"` // Previous Team request, never verification or permission.
+	Platforms   []string `json:"platforms,omitempty"`    // Observed execution platforms, never proof of access.
+
 	PriorPR PR      `json:"prior_pr"` // read at claim, independent of the local candidate branch
 	Claim   string  `json:"claim"`
 	Project Project `json:"project"`
@@ -675,14 +678,16 @@ type Result struct {
 type WaitStage string
 
 const (
+	WaitStagePlatform         WaitStage = "platform"
 	WaitStageModelService     WaitStage = "model_service"
 	WaitStageProjectStateRead WaitStage = "project_state_read"
 )
 
 // WaitFailure describes the external failure that interrupted the run.
 type WaitFailure struct {
-	Stage  WaitStage `json:"stage"`
-	Reason string    `json:"reason"` // bounded, redacted cause, prepared with DiagnosticTail
+	Platform string    `json:"platform,omitempty"`
+	Stage    WaitStage `json:"stage"`
+	Reason   string    `json:"reason"` // bounded, redacted cause, prepared with DiagnosticTail
 }
 
 const (

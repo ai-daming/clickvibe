@@ -32,6 +32,9 @@ func (s *Server) Claim(ctx context.Context) (p.Job, error) {
 }
 
 func (s *Server) claim(ctx context.Context, op string) (job p.Job, err error) {
+	if op != p.ClaimQueue {
+		s.observePlatform(ctx)
+	}
 	// Cancellation can race the disk write, including a queue dispatch.
 	defer func() {
 		if cause := ctx.Err(); cause != nil {
@@ -356,6 +359,14 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		return p.Job{}, nil
 	}
 	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey {
+		unlock()
+		return p.Job{}, nil
+	}
+	// A native handoff (#1062) prefers the platform that reported the wait:
+	// while its platform is online and the wait is still fresh, no machine
+	// claims here. It is an independent gate on the plain wait state and
+	// never extends to environment-gap waits, which keep their own binding.
+	if s.preferNative(ctx, d.Wait) {
 		unlock()
 		return p.Job{}, nil
 	}

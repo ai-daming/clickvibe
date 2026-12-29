@@ -55,6 +55,7 @@ var (
 )
 
 type runnerRecord struct {
+	platform string
 	snap     p.RunnerSnapshot
 	lastSeen time.Time
 }
@@ -117,7 +118,12 @@ func (s *Server) heartbeat(snap p.RunnerSnapshot, execToken, adminPassword strin
 			}
 		}
 	}
-	s.runners[snap.ID] = runnerRecord{snap: snap, lastSeen: now}
+	rec := s.runners[snap.ID]
+	if !rec.snap.StartedAt.Equal(snap.StartedAt) {
+		rec.platform = ""
+	}
+	rec.snap, rec.lastSeen = snap, now
+	s.runners[snap.ID] = rec
 	return nil
 }
 
