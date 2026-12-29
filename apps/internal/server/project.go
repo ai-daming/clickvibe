@@ -71,6 +71,8 @@ func git(ctx context.Context, dir string, input []byte, args ...string) (string,
 // Decisions live alongside Git, independently of logs, the runner, or the
 // host's disposable index. update-ref guards against a second writer.
 type decision struct {
+	PublicationMismatch *publicationMismatch `json:"publication_mismatch,omitempty"`
+
 	revision string
 	Prior    *priorIssue `json:"prior_issue,omitempty"`
 	Hold     string      `json:"hold,omitempty"`

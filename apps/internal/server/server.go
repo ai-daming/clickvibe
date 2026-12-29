@@ -1400,7 +1400,10 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	job.FeedbackHuman = humanFeedbackDigest(i.ID, comments)
 	// Archived-approval resume is only offered when no new development
 	// progress exists: saved progress is work the old approval never judged.
-	if jp == nil {
+	// A publication mismatch needs the Lead to inspect the divergence.
+	// Replaying archived approval would simply retry the same write.
+	repair := d.PublicationMismatch != nil && *d.PublicationMismatch == publicationKey(b, head, base, old)
+	if jp == nil && !repair {
 		s.offerResume(ctx, &job, d)
 	}
 	// The complete receipt keeps its precedence: while it resumes, the job
@@ -1411,7 +1414,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// against the actual recovery candidate and names it only when that
 	// basis still verifies; an unverifiable basis takes the ordinary flow
 	// (#820).
-	if job.ResumeEvidence == "" {
+	if job.ResumeEvidence == "" && !repair {
 		s.offerRecovery(ctx, &job, jp, d)
 	}
 	// The last gate before the new lease (#1022): only the proved hard
@@ -1878,6 +1881,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		d.Delivery = nil
 		d.resetQueueFailures()
 		d.CIFixes = 0
+		d.PublicationMismatch = nil
 		d.Wait = nil
 		d.EnvGap = nil
 		laneClear(&d)
