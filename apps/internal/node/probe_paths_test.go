@@ -1,9 +1,9 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -75,57 +75,44 @@ func TestResolveDeclaredPath(t *testing.T) {
 	}
 }
 
-// TestConfigValidateProbePaths exercises the runner.json declarations
-// through Config.Validate: tilde and absolute paths are accepted, relative
-// or bare-user declarations are refused, and duplicates are caught after
-// resolution so "~/bin" and the same absolute home path cannot both be
-// declared. Error text never carries the path or the home directory.
-func TestConfigValidateProbePaths(t *testing.T) {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		t.Skip("no home directory in this test environment")
-	}
+// TestInvalidDeclaredPathsObserveNotAbort pins the #1079 failure contract:
+// a syntactically invalid declaration (relative, empty, another user's
+// home) or a duplicate never aborts Serve — Config.Validate accepts them
+// and the probe reports unavailable/path-invalid at each declaration's own
+// index, while valid entries at their indices still resolve.
+func TestInvalidDeclaredPathsObserveNotAbort(t *testing.T) {
+	good := filepath.Join(t.TempDir(), "codex")
+	scriptFixture(t, good, `echo codex`)
 	cfg := validProbeConfig(t)
-	cfg.ToolchainPaths = []string{"~/tools/jdk-21/bin", "/opt/custom/bin"}
-	cfg.CLIPaths = []string{"~/.local/bin/codex", filepath.Join(home, "bin", "pi")}
+	cfg.CLIPaths = []string{"bin/relative", "", "~other/bin/codex", good}
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("valid absolute + tilde declarations rejected: %v", err)
+		t.Fatalf("invalid declarations must not abort startup: %v", err)
+	}
+	res := probeCLICapabilities(context.Background(), cfg)
+	validateResult(t, res)
+	if len(res.paths) != 4 {
+		t.Fatalf("paths = %+v, want four observations", res.paths)
+	}
+	for i, o := range res.paths[:3] {
+		if o.Kind != p.PathKindCLI || o.Index != i || o.State != p.ObservationUnavailable || o.Reason != p.CLIReasonPathInvalid {
+			t.Fatalf("invalid declaration %d reported %+v, want unavailable/path-invalid at its own index", i, o)
+		}
+	}
+	if o := res.paths[3]; o.State != p.ObservationAvailable || len(o.Tools) != 1 || o.Tools[0].Name != p.CLIToolCodex {
+		t.Fatalf("valid declaration after invalid ones = %+v, want available with codex", o)
 	}
 
-	// ~/bin and <home>/bin are the same local path: the Index correlation
-	// would be ambiguous, so the duplicate is refused.
+	// Duplicate declarations each report by their own distinct index.
 	cfg = validProbeConfig(t)
-	cfg.CLIPaths = []string{"~/bin", filepath.Join(home, "bin")}
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("duplicate after tilde resolution accepted")
+	cfg.CLIPaths = []string{good, good}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("duplicate declarations must not abort startup: %v", err)
 	}
-
-	for _, tc := range []struct {
-		name string
-		set  func(*Config)
-		want string
-	}{
-		{"relative toolchain path", func(c *Config) { c.ToolchainPaths = []string{"tools/jdk-21/bin"} }, "toolchain_paths"},
-		{"relative cli path", func(c *Config) { c.CLIPaths = []string{"bin/codex"} }, "cli_paths"},
-		{"empty cli path", func(c *Config) { c.CLIPaths = []string{""} }, "cli_paths entries must not be empty"},
-		{"blank toolchain path", func(c *Config) { c.ToolchainPaths = []string{"  "} }, "toolchain_paths entries must not be empty"},
-		{"another user's home", func(c *Config) { c.CLIPaths = []string{"~other/bin/codex"} }, "cli_paths"},
-		{"duplicate toolchain path", func(c *Config) { c.ToolchainPaths = []string{"/opt/x", "/opt/x/"} }, "toolchain_paths contains a duplicate entry"},
-	} {
-		cfg := validProbeConfig(t)
-		tc.set(&cfg)
-		err := cfg.Validate()
-		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: got %v, want error containing %q", tc.name, err, tc.want)
-		}
-		// The local configuration error never leaks the declaration.
-		if err != nil {
-			for _, leak := range []string{"tools/jdk-21", "bin/codex", home, "~other"} {
-				if leak != "" && strings.Contains(err.Error(), leak) {
-					t.Errorf("%s: error leaks %q: %v", tc.name, leak, err)
-				}
-			}
-		}
+	res = probeCLICapabilities(context.Background(), cfg)
+	validateResult(t, res)
+	if len(res.paths) != 2 || res.paths[0].Index != 0 || res.paths[1].Index != 1 ||
+		res.paths[0].State != p.ObservationAvailable || res.paths[1].State != p.ObservationAvailable {
+		t.Fatalf("duplicates = %+v, want two available observations at distinct indices", res.paths)
 	}
 }
 

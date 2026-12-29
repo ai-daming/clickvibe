@@ -64,6 +64,15 @@ func (c *Client) probeBaseCapabilities(ctx context.Context) *p.RunnerCapabilitie
 	}
 	caps.ModelLogins = c.probeModelLogins(ctx)
 	caps.Intake = &p.IntakeCapability{State: p.CapabilityUnknown, Reason: p.CapabilityReasonProbeUnsupported}
+	// #1079: the AI CLI and custom path blocks come from the latest
+	// completed probe pass, read atomically — never probed inline, so a
+	// slow CLI or filesystem cannot delay this beat. A pass still running
+	// (or one that has not concluded yet) leaves the blocks omitted.
+	if r := c.cliProbe.Load(); r != nil {
+		caps.CLITools = r.tools
+		caps.ModelCatalog = r.models
+		caps.CustomPaths = r.paths
+	}
 	return caps
 }
 

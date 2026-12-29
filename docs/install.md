@@ -148,6 +148,20 @@ The [Runner](../apps/examples/runner.json) and [Intake](../apps/examples/intake.
 
 To use Pi for Runner, save the [Pi example](../apps/examples/runner-pi.json) as `runner.json`. Verify that `pi` is available and that your account has access to the provider and model for all three roles. Configure the Intake model separately. The [Windows Pi trial in Chinese](design/windows-runner-stage2-acceptance.zh-CN.md) documents the shell used for one real issue. Verify each CLI and model combination you plan to use.
 
+### Local tool and CLI paths
+
+`runner.json` may declare two optional local path lists, reported by the Runner's capability heartbeat (hooks, versions, sandbox launchability and each CLI's available models). Both accept absolute paths or `~/`-anchored paths and are resolved on the Runner only — the configured path itself is never sent to the Server; reports correlate with your declarations by list order.
+
+- `toolchain_paths` — development-tool directories such as `~/tools/jdk-21/bin`. Each is probed for supported tools (`go`, `java`, `node`, `git`, …) and their versions; a directory is never treated as an AI CLI.
+- `cli_paths` — an AI CLI binary or a directory holding one, such as `~/.local/bin/codex`. A known `claude` / `codex` / `pi` binary here resolves into that CLI's own probe and takes precedence over `PATH`.
+
+```json
+"toolchain_paths": ["~/tools/jdk-21/bin"],
+"cli_paths": ["~/.local/bin/codex"]
+```
+
+An invalid, missing or unreadable declaration is reported as `unavailable` with the fixed `path-invalid` reason at its index; it never blocks startup or the heartbeat. `claude`, `codex` and `pi` on `PATH` are probed automatically, and each CLI's launchability is checked inside the real Runner sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) — a CLI the sandbox cannot launch is reported `unavailable` with `sandbox-refused` and no version.
+
 ### Create a sample on the Server host
 
 Run `cd "$HOME/cv-demo"` on Linux or macOS, or `Set-Location "$HOME\cv-demo"` on Windows. Make sure no project named `demo` exists here. These commands set a Git identity only in the sample repository. Keep the existing identity when connecting a real project.
