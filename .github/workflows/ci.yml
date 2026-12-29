@@ -80,11 +80,35 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
-          # GitHub ubuntu 24.04+ defaults kernel.apparmor_restrict_unprivileged_userns=1:
-          # Ubuntu's stock bwrap profile allows a single userns layer but strips
-          # sandboxed children, so the fsbox nested-isolation entry (#1017) cannot
-          # create the second user namespace (clone(CLONE_NEWUSER) EPERM).
+          # GitHub Ubuntu runners enforce unprivileged-userns creation through
+          # two independent layers; the fsbox nested-isolation entry (#1017)
+          # needs real nesting, so both must be lifted on this ephemeral VM:
+          #   Layer 1 (generic): kernel.apparmor_restrict_unprivileged_userns=1
+          #     transitions every unconfined userns creator into the
+          #     unprivileged_userns AppArmor profile, which denies capabilities
+          #     to it and its stacked children, so a second clone(CLONE_NEWUSER)
+          #     inside the sandbox fails with EPERM. Setting it to 0 disables
+          #     this layer entirely (previous candidate did only this).
+          #   Layer 2 (bwrap-specific, independent of the sysctl): the apparmor
+          #     package ships /etc/apparmor.d/bwrap and
+          #     /etc/apparmor.d/bwrap-userns-restrict, which attach to
+          #     /usr/bin/bwrap by path and stack bwrap's children against the
+          #     unpriv_bwrap profile (allow pix /** -> &bwrap//&unpriv_bwrap),
+          #     whose audit deny capability removes CAP_SYS_ADMIN regardless of
+          #     layer 1; on kernels without AppArmor userns mediation (GitHub's
+          #     ubuntu-24.04 image) the inner bwrap then fails with "No
+          #     permissions to create a new namespace" even after layer 1 is
+          #     lifted. Unload and remove these profiles as well.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if command -v apparmor_parser >/dev/null 2>&1; then
+            for profile in /etc/apparmor.d/bwrap /etc/apparmor.d/bwrap-userns-restrict; do
+              if [ -f "$profile" ]; then
+                sudo apparmor_parser -R "$profile" || true
+                sudo rm -f "$profile"
+              fi
+            done
+          fi
+          # Single-layer probe.
           /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
           # Nested probe: the environment must support real nesting; regressions
           # fail here instead of inside the fsbox live tests.
