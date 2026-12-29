@@ -15,12 +15,19 @@ package protocol
 //     candidate/baseline, to the synthesized commit the run actually
 //     checked (with its tree OID, so the Server can reproduce the merge
 //     independently via its own tree comparison), and to the exact formal
-//     check that could not start.
+//     check that could not start. The lease's claim key itself is never
+//     duplicated here: the authenticated result transport alone binds the
+//     report to its lease.
 //   - EnvObservation rides the authenticated claim poll (ClaimPoll,
 //     additive). It lets the Server recognize an unchanged incompatible
 //     environment across polls: machine identity stays the lease's
 //     authenticated RunnerID — the observation itself is evidence about
 //     the environment, never an identity.
+//
+// A queued result never duplicates its raw claim credential: the
+// authenticated result transport alone binds the report to its lease's
+// claim key, and the Server settlement re-derives the binding from the
+// carried Base/Head/CandidateBase/SynthTree and check identity.
 //
 // No field here grants an exemption by itself. A stage value is a bounded
 // diagnostic fact only: spec or provision stages never excuse a result
@@ -198,13 +205,18 @@ func validEnvTool(t string) bool {
 }
 
 // EnvToolFact is one managed family's observed environment fact. Version
-// is the probed host version (absent when none was proved) and Cache the
-// opaque digest token of the family's configured managed cache root
-// (absent when none is configured or none was proved). Both are bounded
-// tokens, never paths, never times, never process identities.
+// is the probed host version (absent when none was proved), Sibling the
+// opaque digest token of the supported sibling entry executables observed
+// beside the probed host binary (absent when no host binary was proved,
+// so a repaired gofmt/npm sibling still changes the observation without
+// any version change), and Cache the opaque digest token of the family's
+// configured managed cache root (absent when none was configured or
+// nothing was proved). All are bounded tokens: never paths, never binary
+// content, never times, never process identities.
 type EnvToolFact struct {
 	Tool    string `json:"tool"`
 	Version string `json:"version,omitempty"`
+	Sibling string `json:"sibling,omitempty"`
 	Cache   string `json:"cache,omitempty"`
 }
 
@@ -237,11 +249,18 @@ func (o *EnvObservation) Valid() bool {
 		if f.Version != "" && !validEnvObservationToken(f.Version) {
 			return false
 		}
-		if f.Cache != "" && (!isLowerHex(f.Cache) || len(f.Cache) > 64) {
+		if !validObservationDigest(f.Sibling) || !validObservationDigest(f.Cache) {
 			return false
 		}
 	}
 	return true
+}
+
+// validObservationDigest accepts only a bounded lower-hex digest token or
+// full absence. Any other shape makes the whole observation invalid: a
+// hostile or malformed token is never repaired by inference.
+func validObservationDigest(s string) bool {
+	return s == "" || (isLowerHex(s) && len(s) <= 64)
 }
 
 // ClaimPoll is the optional JSON body of one authenticated claim poll.

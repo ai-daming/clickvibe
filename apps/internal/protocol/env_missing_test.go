@@ -101,7 +101,7 @@ func TestEnvObservationValid(t *testing.T) {
 	ok := &EnvObservation{
 		Platform: RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"},
 		Tools: []EnvToolFact{
-			{Tool: "go", Version: "1.22.5", Cache: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+			{Tool: "go", Version: "1.22.5", Sibling: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Cache: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 			{Tool: "node", Version: "20.12.2"},
 		},
 	}
@@ -114,6 +114,8 @@ func TestEnvObservationValid(t *testing.T) {
 		"unknown family":     func(o *EnvObservation) { o.Tools[0].Tool = "rust" },
 		"empty family":       func(o *EnvObservation) { o.Tools[0].Tool = "" },
 		"non-hex cache":      func(o *EnvObservation) { o.Tools[0].Cache = "not-hex" },
+		"non-hex sibling":    func(o *EnvObservation) { o.Tools[0].Sibling = "not-hex" },
+		"overlong sibling":   func(o *EnvObservation) { o.Tools[0].Sibling = strings.Repeat("a", 65) },
 		"whitespace version": func(o *EnvObservation) { o.Tools[0].Version = "1.22 5" },
 		"overlong version":   func(o *EnvObservation) { o.Tools[0].Version = string(make([]byte, 129)) },
 	}
@@ -159,8 +161,11 @@ func TestResultEnvMissingRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(b, &back); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if back.EnvMissing == nil || back.EnvMissing.Base != validEnvMissing().Base || back.EnvMissing.CheckIndex != 2 {
+if back.EnvMissing == nil || back.EnvMissing.Base != validEnvMissing().Base || back.EnvMissing.CheckIndex != 2 {
 		t.Fatalf("env_missing did not round-trip: %+v", back.EnvMissing)
+	}
+	if strings.Contains(string(b), "claim") {
+		t.Fatalf("env_missing carries a claim credential on the wire: %s", b)
 	}
 	// Legacy results carry no env_missing field and must decode unchanged.
 	var legacy Result
