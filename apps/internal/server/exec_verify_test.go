@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -53,5 +55,60 @@ func TestExecVerifyReadOnlyCounts(t *testing.T) {
 	}
 	if w := call("GET", "wrong"); w.Code != 401 {
 		t.Fatalf("wrong-token verify must stay refused, got %d", w.Code)
+	}
+}
+
+// Issue numbers are only ever combined in project+issue scope: the same
+// issue number in two projects counts twice, never collapses, and a
+// counting failure keeps the count unknown instead of blocking identity.
+func TestExecVerifyCountsProjectScopedIssueNumbers(t *testing.T) {
+	project := func(name, dir string) (p.Project, *fixture) {
+		return p.Project{Name: name, Kind: "local", Path: dir, Base: "main"},
+			&fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}, {ID: "same", Title: "dup"}}}
+	}
+	p1, f1 := project("demo", testRepo(t))
+	p2, f2 := project("other", testRepo(t))
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, logIndexDirName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, logIndexDirName, logIndexDBName), seed.indexInit, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(root, []p.Project{p1, p2}, map[string]p.Host{"demo": f1, "other": f2}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		s.indexMu.Lock()
+		defer s.indexMu.Unlock()
+		s.dropLogIndexLocked()
+	})
+	h := s.Handler("exec-secret", "admin", "pass", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	req := httptest.NewRequest("GET", "/api/v1/exec/verify", nil)
+	req.Header.Set("Authorization", "Bearer exec-secret")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var view p.VerifyAccess
+	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Projects != 2 {
+		t.Fatalf("projects = %d, want 2", view.Projects)
+	}
+	if view.Issues == nil || *view.Issues != 4 {
+		t.Fatalf("issues = %v, want 4 (same number in two projects counts twice)", view.Issues)
+	}
+	// An unavailable project list must never block identity or produce a
+	// partial count: the count stays unknown.
+	if count, ok := s.verifyIssueCount(t.Context()); !ok || count != 4 {
+		t.Fatalf("verifyIssueCount = %d, %v", count, ok)
+	}
+	delete(s.hosts, "other")
+	if _, ok := s.verifyIssueCount(t.Context()); ok {
+		t.Fatal("a missing host must leave the count unknown")
 	}
 }

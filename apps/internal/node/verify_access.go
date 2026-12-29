@@ -33,7 +33,15 @@ var (
 	// ErrVerifyUnsupported means the Server answered but does not offer the
 	// read-only verification endpoint (older build): reachability is proven,
 	// identity and authorization stay unknown.
+	// ErrVerifyUnsupported means the Server answered but the answer is not
+	// the read-only verification answer: the endpoint is missing (older
+	// build) or the reply has a different shape. Reachability is proven,
+	// identity and authorization stay unknown.
 	ErrVerifyUnsupported = errors.New("existing Server build offers no read-only verification endpoint")
+	// ErrVerifyInterrupted means the check was cancelled or timed out before
+	// the Server answered: reachability, identity and authorization stay
+	// unknown, and this is never reported as the Server being unreachable.
+	ErrVerifyInterrupted = errors.New("the existing Server check was interrupted")
 )
 
 // verifyAccessTimeout bounds one probe when the caller's context carries no
@@ -72,7 +80,7 @@ func VerifyServer(ctx context.Context, serverURL, token string) (p.VerifyAccess,
 	resp, e := client.Do(req)
 	if e != nil {
 		if ctx.Err() != nil {
-			return p.VerifyAccess{}, fmt.Errorf("%w: %v", ErrVerifyUnreachable, ctx.Err())
+			return p.VerifyAccess{}, fmt.Errorf("%w: %v", ErrVerifyInterrupted, ctx.Err())
 		}
 		return p.VerifyAccess{}, fmt.Errorf("%w: %v", ErrVerifyUnreachable, e)
 	}
@@ -87,10 +95,21 @@ func VerifyServer(ctx context.Context, serverURL, token string) (p.VerifyAccess,
 	default:
 		return p.VerifyAccess{}, fmt.Errorf("existing Server verify failed with HTTP %d", resp.StatusCode)
 	}
-	var out p.VerifyAccess
-	dec := json.NewDecoder(io.LimitReader(resp.Body, verifyAccessMaxReply))
-	if e := dec.Decode(&out); e != nil {
-		return p.VerifyAccess{}, fmt.Errorf("existing Server verify answer is not readable: %v", e)
+	// The answer must carry the endpoint's own shape: an unrelated 200 with
+	// an empty or different JSON body never proves identity.
+	var reply struct {
+		Projects *int `json:"projects"`
+		Issues   *int `json:"issues"`
 	}
-	return out, nil
+	dec := json.NewDecoder(io.LimitReader(resp.Body, verifyAccessMaxReply))
+	if e := dec.Decode(&reply); e != nil {
+		if ctx.Err() != nil {
+			return p.VerifyAccess{}, fmt.Errorf("%w: %v", ErrVerifyInterrupted, ctx.Err())
+		}
+		return p.VerifyAccess{}, fmt.Errorf("existing Server verify answer is not readable")
+	}
+	if reply.Projects == nil {
+		return p.VerifyAccess{}, ErrVerifyUnsupported
+	}
+	return p.VerifyAccess{Projects: *reply.Projects, Issues: reply.Issues}, nil
 }

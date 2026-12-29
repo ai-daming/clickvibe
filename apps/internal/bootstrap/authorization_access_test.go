@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,11 +74,16 @@ func TestVerifyInitAccessJoinMissingConfig(t *testing.T) {
 	}
 }
 
+// Validation values are never echoed: an invalid runner.json reduces to the
+// fixed category, without the validator's message.
 func TestVerifyInitAccessJoinInvalidConfig(t *testing.T) {
 	t.Setenv("CV_SERVER_TOKEN", "shared-token")
 	res := verifyInitAccess(context.Background(), joinRequest(t, `{"server": "not a url", "runtime": "/tmp/x", "models": {}}`))
 	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "runner.json is not valid") {
 		t.Fatalf("want needs-action for invalid runner.json, got %+v", res)
+	}
+	if strings.Contains(res.Detail, "not a url") {
+		t.Fatalf("detail must not echo the validation value: %s", res.Detail)
 	}
 }
 
@@ -99,6 +105,23 @@ func TestVerifyInitAccessJoinUnreachable(t *testing.T) {
 	res := verifyInitAccess(context.Background(), joinRequest(t, joinRunnerJSON(url)))
 	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "not reachable") {
 		t.Fatalf("want needs-action for unreachable Server, got %+v", res)
+	}
+}
+
+// An interrupted check must never read as "the Server is not reachable":
+// cancellation and transport are classified honestly.
+func TestVerifyInitAccessJoinInterrupted(t *testing.T) {
+	t.Setenv("CV_SERVER_TOKEN", "shared-token")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { select {} }))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res := verifyInitAccess(ctx, joinRequest(t, joinRunnerJSON(srv.URL)))
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "interrupted") {
+		t.Fatalf("want needs-action naming the interruption, got %+v", res)
+	}
+	if strings.Contains(res.Detail, "not reachable") {
+		t.Fatalf("an interrupted check must not claim unreachability: %s", res.Detail)
 	}
 }
 
@@ -124,7 +147,7 @@ func TestVerifyInitAccessJoinLegacyServer(t *testing.T) {
 }
 
 // gitResults fakes the component phase's verified Git with the real git on
-// PATH, so the access proof runs the same binary class production uses.
+// PATH, so the local-repository proof runs the actual production tool.
 func gitResults(t *testing.T) []CheckResult {
 	t.Helper()
 	exe, err := exec.LookPath("git")
@@ -142,19 +165,127 @@ func newRequest(t *testing.T, hosting Hosting, results []CheckResult) AuthReques
 	}
 }
 
+// localRepo creates a real local repository with one commit, so the access
+// proof reads and fetches actual Git objects.
+func localRepo(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "repo")
+	if _, e := accessCommand(context.Background(), gitResults(t)[0].Resolved, "git",
+		"init", "--quiet", dir); e != nil {
+		t.Skip("git unusable in this environment")
+	}
+	if _, e := accessCommand(context.Background(), gitResults(t)[0].Resolved, "git",
+		"-C", dir, "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "--allow-empty", "-m", "seed"); e != nil {
+		t.Skip("git commit unusable in this environment")
+	}
+	return dir
+}
+
+// serverJSONWithFirstRepo writes an existing-format server.json whose first
+// project is the given repository entry.
+func serverJSONWithFirstRepo(t *testing.T, root, project string) {
+	t.Helper()
+	body := `{"projects": [` + project + `]}`
+	if err := os.WriteFile(filepath.Join(root, "server.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The configured first repository is read and fetched with the real service
+// Git; write permission stays unknown and no sample repository exists.
 func TestVerifyInitAccessNewLocalReadyWriteStaysUnknown(t *testing.T) {
-	res := verifyInitAccess(context.Background(), newRequest(t, HostingLocal, gitResults(t)))
+	req := newRequest(t, HostingLocal, gitResults(t))
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "local", "path": "`+localRepo(t)+`", "base": "HEAD"}`)
+	res := verifyInitAccess(context.Background(), req)
 	if res.Status != AuthReady {
 		t.Fatalf("want ready, got %+v", res)
 	}
-	if !strings.Contains(res.Detail, "upload-pack") || !strings.Contains(res.Detail, "ls-remote") {
-		t.Fatalf("detail must carry the real Git read proof: %s", res.Detail)
+	if !strings.Contains(res.Detail, "read and pull verified") || !strings.Contains(res.Detail, "disposable temporary storage") {
+		t.Fatalf("detail must carry the real fetch proof: %s", res.Detail)
 	}
 	if !strings.Contains(res.Detail, "write permission is intentionally not probed and stays unknown") {
 		t.Fatalf("write permission must stay unknown: %s", res.Detail)
 	}
-	if strings.Contains(res.Detail, "hosted read permission verified") {
-		t.Fatalf("local hosting must not claim a hosted read: %s", res.Detail)
+}
+
+// An unreadable first repository stays needs-action with a bounded
+// category, never raw git output.
+func TestVerifyInitAccessNewLocalUnreadable(t *testing.T) {
+	req := newRequest(t, HostingLocal, gitResults(t))
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "local", "path": "`+filepath.Join(t.TempDir(), "missing")+`"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "unverified") {
+		t.Fatalf("want needs-action for unreadable repository, got %+v", res)
+	}
+	if strings.Contains(res.Detail, "fatal:") || strings.Contains(res.Detail, "does not exist") {
+		t.Fatalf("detail must not echo raw git output: %s", res.Detail)
+	}
+}
+
+// Without any first repository — none configured and no collected input —
+// per-repository read and pull are explicitly unverified; no sample proof
+// may substitute for authorization.
+func TestVerifyInitAccessNewWithoutFirstRepoStaysUnverified(t *testing.T) {
+	res := verifyInitAccess(context.Background(), newRequest(t, HostingLocal, gitResults(t)))
+	if res.Status == AuthReady {
+		t.Fatalf("an unverified per-repository check must not read as ready, got %+v", res)
+	}
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "read and pull are unverified") {
+		t.Fatalf("want needs-action naming unverified read and pull, got %+v", res)
+	}
+}
+
+// The in-round repository question answers once; the answer is verified and
+// never written back into server.json.
+func TestVerifyInitAccessNewFirstRepoQuestion(t *testing.T) {
+	repo := localRepo(t)
+	req := newRequest(t, HostingLocal, gitResults(t))
+	req.Term = NewTerminal(strings.NewReader(repo+"\n"), io.Discard)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthReady {
+		t.Fatalf("want ready from the in-round repository input, got %+v", res)
+	}
+	body, e := os.ReadFile(filepath.Join(req.Context.Root, "server.json"))
+	if e == nil && strings.Contains(string(body), "projects") {
+		t.Fatalf("the access step must never write projects into server.json: %s", body)
+	}
+}
+
+// An empty answer to the repository question is explicitly unknown, never
+// ready and never a hidden failure.
+func TestVerifyInitAccessNewEmptyAnswerStaysUnknown(t *testing.T) {
+	req := newRequest(t, HostingLocal, gitResults(t))
+	req.Term = NewTerminal(strings.NewReader("\n"), io.Discard)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "unverified") {
+		t.Fatalf("want needs-action for an empty answer, got %+v", res)
+	}
+}
+
+// A repository input carrying credentials is refused unread.
+func TestVerifyInitAccessNewCredentialInputRefused(t *testing.T) {
+	req := newRequest(t, HostingLocal, gitResults(t))
+	req.Term = NewTerminal(strings.NewReader("https://user:pass@example.com/repo.git\n"), io.Discard)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "could not be used") {
+		t.Fatalf("want needs-action for a credential-bearing input, got %+v", res)
+	}
+	if strings.Contains(res.Detail, "user:pass") {
+		t.Fatalf("detail must not echo the credentials: %s", res.Detail)
+	}
+}
+
+// Only the resolved verified binary runs: a missing resolved binary is a
+// failure, never a silent PATH fallback.
+func TestVerifyInitAccessNewMissingVerifiedBinary(t *testing.T) {
+	req := newRequest(t, HostingLocal, []CheckResult{{Component: CompGit, Status: StatusReady, Resolved: t.TempDir()}})
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "local", "path": "`+localRepo(t)+`"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "missing from this run's resolved location") {
+		t.Fatalf("want needs-action for the missing resolved binary, got %+v", res)
 	}
 }
 
@@ -165,32 +296,147 @@ func TestVerifyInitAccessNewWithoutVerifiedGit(t *testing.T) {
 	}
 }
 
+func TestVerifyInitAccessNewUnknownHostingKind(t *testing.T) {
+	req := newRequest(t, HostingLocal, gitResults(t))
+	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "svn", "path": "/tmp/x"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "unverified") {
+		t.Fatalf("want needs-action for an unknown kind, got %+v", res)
+	}
+}
+
 func TestVerifyInitAccessNewGitHubNeedsHostingClient(t *testing.T) {
-	res := verifyInitAccess(context.Background(), newRequest(t, HostingGitHub, gitResults(t)))
-	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "hosted read permission unverified") {
+	req := newRequest(t, HostingGitHub, gitResults(t))
+	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "o/r", "base": "main"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "unverified") {
 		t.Fatalf("want needs-action without a verified hosting client, got %+v", res)
 	}
-	if strings.Contains(res.Detail, "hosted read permission verified") {
+	if strings.Contains(res.Detail, "verified for") {
 		t.Fatalf("unverified hosted read must not be marked usable: %s", res.Detail)
 	}
 }
 
-// A verified hosting client that answers a real authenticated read proves
-// the hosted read permission; the stub is a script exactly like the
-// component phase's own launcher stubs.
-func TestVerifyInitAccessNewGitHubHostedReadVerified(t *testing.T) {
+// scriptStub writes an executable stub with the given script text and
+// returns the bin directory, exactly like the component phase's own
+// launcher stubs.
+func scriptStub(t *testing.T, name, script string) string {
+	t.Helper()
 	bin := t.TempDir()
-	script, name := "#!/bin/sh\necho stub-account\n", "gh"
+	full := name
 	if runtime.GOOS == "windows" {
-		script, name = "#!/bin/sh\necho stub-account\r\n", "gh.cmd"
+		full = name + ".cmd"
 	}
-	if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, full), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	results := append(gitResults(t), CheckResult{Component: CompHostingTool, Status: StatusReady, Resolved: bin})
-	res := verifyInitAccess(context.Background(), newRequest(t, HostingGitHub, results))
-	if res.Status != AuthReady || !strings.Contains(res.Detail, "hosted account stub-account") {
-		t.Fatalf("want ready with hosted account, got %+v", res)
+	return bin
+}
+
+const secret = "sup3r-secret-credential"
+
+// GitHub verification proves the hosted API read and the Git fetch
+// separately: both stubs must be invoked, and neither proof may borrow the
+// other's identity wording.
+func TestVerifyInitAccessNewGitHubBothProofsRun(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "fetch.marker")
+	ghBin := scriptStub(t, "gh", "#!/bin/sh\n"+
+		`case "$1 $2" in "api repos/o/r") echo `+secret+`; exit 0;;`+
+		` "auth git-credential") echo "username=u"; echo "password=`+secret+`"; exit 0;; esac`+
+		"\necho unexpected >&2\nexit 1\n")
+	gitBin := scriptStub(t, "git", "#!/bin/sh\n"+
+		`for a in "$@"; do case "$a" in https://github.com/o/r.git) seen=1;; fetch) fetch=1;; esac; done; `+
+		`if [ "$seen" = 1 ] && [ "$fetch" = 1 ]; then touch `+marker+`; fi; echo `+secret+`; exit 0`+"\n")
+	req := newRequest(t, HostingGitHub, []CheckResult{
+		{Component: CompGit, Status: StatusReady, Resolved: gitBin},
+		{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin},
+	})
+	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "o/r", "base": "main"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthReady {
+		t.Fatalf("want ready with both proofs, got %+v", res)
+	}
+	if _, e := os.Stat(marker); e != nil {
+		t.Fatal("the Git fetch of the GitHub repository must actually run as its own proof")
+	}
+	if !strings.Contains(res.Detail, "hosted API read") || !strings.Contains(res.Detail, "Git fetch") {
+		t.Fatalf("detail must name both proofs separately: %s", res.Detail)
+	}
+	if strings.Contains(res.Detail, secret) {
+		t.Fatal("a succeeding probe must not echo its output into the detail")
+	}
+}
+
+// A failing probe reduces to a bounded category: secrets the stub prints on
+// failure must never reach the detail or the hint.
+func TestVerifyInitAccessNewGitHubFailedProbeKeepsSecretsOut(t *testing.T) {
+	ghBin := scriptStub(t, "gh", "#!/bin/sh\necho token "+secret+" >&2\nexit 1\n")
+	gitBin := scriptStub(t, "git", "#!/bin/sh\nexit 0\n")
+	req := newRequest(t, HostingGitHub, []CheckResult{
+		{Component: CompGit, Status: StatusReady, Resolved: gitBin},
+		{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin},
+	})
+	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "o/r", "base": "main"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction {
+		t.Fatalf("want needs-action, got %+v", res)
+	}
+	if strings.Contains(res.Detail, secret) || strings.Contains(res.RecoveryHint, secret) {
+		t.Fatal("a failed probe must never echo its output")
+	}
+	if !strings.Contains(res.Detail, "unverified") {
+		t.Fatalf("detail must keep read and pull unverified: %s", res.Detail)
+	}
+}
+
+// An unrelated 200-style success from the hosting client must not leak its
+// output either: unexpected-success output stays bounded out.
+func TestVerifyInitAccessNewGitHubAuthRejectedCategory(t *testing.T) {
+	ghBin := scriptStub(t, "gh", "#!/bin/sh\necho HTTP 401: "+secret+" >&2\nexit 4\n")
+	gitBin := scriptStub(t, "git", "#!/bin/sh\nexit 0\n")
+	req := newRequest(t, HostingGitHub, []CheckResult{
+		{Component: CompGit, Status: StatusReady, Resolved: gitBin},
+		{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin},
+	})
+	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "o/r", "base": "main"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "service identity was not accepted") {
+		t.Fatalf("want the auth-rejected category, got %+v", res)
+	}
+	if strings.Contains(res.Detail, secret) || strings.Contains(res.Detail, "401") {
+		t.Fatalf("detail must stay a bounded secret-free category: %s", res.Detail)
+	}
+}
+
+// The GitHub locator may come from a local checkout's credential-free https
+// origin; an origin with credentials is refused.
+func TestVerifyInitAccessNewGitHubOriginDerivation(t *testing.T) {
+	repo := localRepo(t)
+	gitBin := gitResults(t)[0].Resolved
+	if _, e := accessCommand(context.Background(), gitBin, "git", "-C", repo, "remote", "add", "origin",
+		"https://github.com/o/derived.git"); e != nil {
+		t.Fatal(e)
+	}
+	req := newRequest(t, HostingGitHub, gitResults(t))
+	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "", "base": "main"}`)
+	// With an empty repo field the entry is incomplete; the in-round input
+	// points at the checkout whose origin names the repository.
+	req.Term = NewTerminal(strings.NewReader(repo+"\n"), io.Discard)
+	ghBin := scriptStub(t, "gh", "#!/bin/sh\necho "+secret+"\nexit 0\n")
+	req.Results = []CheckResult{
+		{Component: CompGit, Status: StatusReady, Resolved: gitBin},
+		{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin},
+	}
+	// The fetch would run against github.com, which this environment does
+	// not serve; replace git with a stub that answers the origin read and
+	// succeeds on the fetch proof.
+	stubGit := scriptStub(t, "git", "#!/bin/sh\n"+
+		`if [ "$3" = "remote" ]; then echo https://github.com/o/derived.git; exit 0; fi; exit 0`+"\n")
+	req.Results[0] = CheckResult{Component: CompGit, Status: StatusReady, Resolved: stubGit}
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthReady || !strings.Contains(res.Detail, "o/derived") {
+		t.Fatalf("want ready from the derived origin, got %+v", res)
 	}
 }
 

@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -127,8 +128,34 @@ func TestVerifyServerHonoursCallerDeadline(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := VerifyServer(ctx, srv.URL, verifyToken); err == nil || !strings.Contains(err.Error(), ErrVerifyUnreachable.Error()) {
-		t.Fatalf("cancelled context must stay unreachable, got %v", err)
+	// A cancelled run is an interrupted check, never "the Server is not
+	// reachable": the classification must stay honest about what happened.
+	if _, err := VerifyServer(ctx, srv.URL, verifyToken); err == nil || !strings.Contains(err.Error(), ErrVerifyInterrupted.Error()) {
+		t.Fatalf("cancelled context must classify as interrupted, got %v", err)
+	}
+}
+
+// An unrelated 200 with an empty JSON body is not this endpoint's answer:
+// it must never read as a verified identity.
+func TestVerifyServerRejectsEmptyShape(t *testing.T) {
+	srv := httptest.NewServer(verifyHandler(t, 200, `{}`, nil, nil))
+	defer srv.Close()
+	if _, err := VerifyServer(context.Background(), srv.URL, verifyToken); !errors.Is(err, ErrVerifyUnsupported) {
+		t.Fatalf("empty 200 answer must stay unsupported, got %v", err)
+	}
+}
+
+// A non-JSON 200 answer (for example some other service on the same port)
+// is likewise not a verification answer.
+func TestVerifyServerRejectsNonJSONShape(t *testing.T) {
+	srv := httptest.NewServer(verifyHandler(t, 200, `<html>hello</html>`, nil, nil))
+	defer srv.Close()
+	_, err := VerifyServer(context.Background(), srv.URL, verifyToken)
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("non-JSON 200 answer must fail, got %v", err)
+	}
+	if strings.Contains(err.Error(), "<html>") {
+		t.Fatalf("failure must not echo the answer body: %v", err)
 	}
 }
 
