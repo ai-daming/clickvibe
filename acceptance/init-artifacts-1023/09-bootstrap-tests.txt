@@ -1,2 +1,0 @@
-ok  	github.com/ai-daming/clickvibe/apps/cmd/clickvibe-init	0.003s
-ok  	github.com/ai-daming/clickvibe/apps/internal/bootstrap	0.007s
