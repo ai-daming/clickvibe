@@ -68,10 +68,8 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 		file, err := current.findFile(current.id)
 		switch {
 		case err != nil:
-			if current.pendingRotate == "" {
-				return nil, fmt.Errorf("verify member native session: %w", err)
-			}
-			s.memberSessionNote(current, "verify native state for pointer handoff: "+err.Error())
+			current.rebuild = true
+			s.memberSessionNote(current, "native state verification failed; rebuilding: "+err.Error())
 		case file != "" && (current.file == "" || current.file == file):
 			current.file = file
 			if current.pendingRotate == "" {
@@ -103,7 +101,7 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 	}
 	t.sessMu.Unlock()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("prepare member native session root: %s", t.modelCallCause(err))
 	}
 	g := &memberSession{cli: cli, key: key, cwd: cwd, hostConfig: hostConfig}
 	if cli != nativeCLICodex {
@@ -131,7 +129,7 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("provision member native session g%d (%s): %s", g.number, cli, t.modelCallCause(err))
 		}
 		g.envKey, g.dir = envKey, state
 		if loginNote != "" {
@@ -191,7 +189,8 @@ func (s *toolSession) completeMemberSession(id, stdout string, runErr error) mem
 	}
 	file, err := g.findFile(id)
 	if err != nil {
-		s.memberSessionNote(g, "native state verification failed: "+err.Error())
+		g.rebuild = true
+		s.memberSessionNote(g, "native state verification failed; rebuilding: "+err.Error())
 		return memberContext{}
 	}
 	if file == "" {
