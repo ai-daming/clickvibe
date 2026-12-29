@@ -188,7 +188,14 @@ func TestArgvSystemRuntimeMinimized(t *testing.T) {
 	if !strings.Contains(joined, "--ro-bind\n/usr\n/usr") {
 		t.Fatalf("system runtime missing /usr bind: %v", argv)
 	}
-	if strings.Contains(joined, "/lib32") {
+	// The closed superset list includes /lib32; whether it enters depends on
+	// the host (some runner images install it), so the assertion adapts:
+	// present hosts bind it (at its resolved target), absent hosts skip it.
+	if _, err := os.Lstat("/lib32"); err == nil {
+		if !strings.Contains(joined, "--ro-bind\n/usr/lib32\n/lib32") && !strings.Contains(joined, "--ro-bind\n/lib32\n/lib32") {
+			t.Fatalf("host has /lib32 but it is not bound into the system runtime: %v", argv)
+		}
+	} else if strings.Contains(joined, "/lib32") {
 		t.Fatalf("absent distribution entry /lib32 must be skipped: %v", argv)
 	}
 	for _, want := range []string{"--tmpfs\n/usr/local", "--tmpfs\n/etc/ssl/private"} {

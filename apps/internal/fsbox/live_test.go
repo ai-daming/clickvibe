@@ -15,12 +15,20 @@ import (
 
 // requireLive skips the real-sandbox tests only when the host cannot run
 // the primitive at all; the skip message states the unverified scope rather
-// than a pass.
+// than a pass. A host where bubblewrap runs but the kernel ignores the
+// mount flags (fsbox.ErrNotEnforced, seen on a restricted CI runner, Issue
+// #1017) is a real boundary defect: it must fail, not skip, so a hosted CI
+// run can never turn ineffective isolation into a green suite.
 func requireLive(t *testing.T) {
 	t.Helper()
-	if err := Available(); err != nil {
-		t.Skipf("fsbox unavailable on this host, live isolation unverified: %v", err)
+	err := Available()
+	if err == nil {
+		return
 	}
+	if errors.Is(err, ErrNotEnforced) {
+		t.Fatalf("host accepts the sandbox but does not enforce read-only mounts; live isolation fails, not skips: %v", err)
+	}
+	t.Skipf("fsbox unavailable on this host, live isolation unverified: %v", err)
 }
 
 // runIn runs argv inside the sandbox described by spec and returns the
@@ -266,6 +274,39 @@ func TestAvailableDiagnostics(t *testing.T) {
 	err := Available()
 	if err == nil || !strings.Contains(err.Error(), "bubblewrap") || !strings.Contains(err.Error(), "re-run") {
 		t.Fatalf("missing-tool diagnostic not actionable: %v", err)
+	}
+}
+
+// TestAvailableDetectsInertEnforcement replays the runner defect: a runtime
+// that accepts the sandbox argv but launches the payload without applying
+// the mounts (read-only flags inert, Issue #1017 CI run 52464598294). The
+// fake tool executes the payload after `--` directly, so the enforcement
+// probe's writes all succeed and Available must fail closed instead of
+// reporting an usable boundary.
+func TestAvailableDetectsInertEnforcement(t *testing.T) {
+	fake := filepath.Join(t.TempDir(), "bwrap-inert")
+	script := "#!/bin/sh\n" +
+		"# Simulate a bubblewrap that starts the payload without enforcing mounts.\n" +
+		"while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n" +
+		"shift\nexec \"$@\"\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := toolPath
+	toolPath = fake
+	defer func() { toolPath = old }()
+	err := Available()
+	if err == nil {
+		t.Fatal("inert mount enforcement must fail Available")
+	}
+	if !errors.Is(err, ErrNotEnforced) {
+		t.Fatalf("inert enforcement must be the typed ErrNotEnforced, got: %v", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{"read-only mount enforcement", "Do not start the command without isolation", "re-run"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("enforcement diagnostic missing %q: %v", want, msg)
+		}
 	}
 }
 
