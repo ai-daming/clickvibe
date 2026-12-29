@@ -36,16 +36,21 @@ func alignMerge(ctx context.Context, pr p.Project, host p.Host, branch, head str
 	next := remote.Head
 	if other != local {
 		// The PR can still point at a parallel merge from an earlier
-		// round. Only bridge it when that one commit is missing and
-		// its exact tree and ordered parents already occur locally.
+		// round. Only bridge a single missing merge, never a series of external edits.
 		missing, err := git(ctx, pr.Path, nil, "rev-list", "--count", "--max-count=2", head+".."+remote.Head)
 		if err != nil || missing != "1" {
 			return head, err
 		}
 		first := strings.Fields(other)[1]
 		merges, err := git(ctx, pr.Path, nil, "log", "--merges", "--ancestry-path", "--format=%T %P", first+".."+head, "--")
-		if err != nil || !strings.Contains("\n"+merges+"\n", "\n"+other+"\n") {
+		if err != nil {
 			return head, err
+		}
+		if !strings.Contains("\n"+merges+"\n", "\n"+other+"\n") {
+			ok, err := subsumedBaselineMerge(ctx, pr, head, remote, strings.Fields(other), strings.Fields(local)[0])
+			if err != nil || !ok {
+				return head, err
+			}
 		}
 		// Keep all later work, make the next normal push a fast-forward
 		// and send this new commit through fresh review and checks.
@@ -63,7 +68,59 @@ func alignMerge(ctx context.Context, pr p.Project, host p.Host, branch, head str
 	return next, nil
 }
 
+// Both parents are already reachable (only the merge itself was missing).
+// A skipped baseline has no identical local merge. Prove that the PR
+// merged a target ancestor without edits and that integrating it now
+// leaves the complete candidate unchanged, including modes and deletions.
+func subsumedBaselineMerge(ctx context.Context, pr p.Project, head string, remote p.PR, parts []string, tree string) (bool, error) {
+	if !p.GitOID(remote.Base) {
+		return false, nil
+	}
+	onTarget, err := isAncestorSHA(ctx, pr, parts[2], remote.Base)
+	if err != nil || !onTarget {
+		return false, err
+	}
+	firstOnTarget, err := isAncestorSHA(ctx, pr, parts[1], remote.Base)
+	if err != nil || firstOnTarget {
+		return false, err
+	}
+	original, err := synthTreeSHA(ctx, pr.Path, parts[1], parts[2])
+	if err != nil || original != parts[0] {
+		return false, nil
+	}
+	combined, err := synthTreeSHA(ctx, pr.Path, head, remote.Head)
+	return err == nil && combined == tree, nil
+}
+
+// Persist only the last unconfirmed publication across claims and restarts.
+type publicationMismatch struct {
+	Branch, Candidate, Base, PR, Remote string
+}
+
+func publicationKey(branch, head, base string, actual p.PR) publicationMismatch {
+	return publicationMismatch{Branch: branch, Candidate: head, Base: base, PR: actual.ID, Remote: actual.Head}
+}
+
 func (s *Server) changedCandidate(ctx context.Context, pr p.Project, i p.Issue, d *decision, actual p.PR) error {
+	x := d.Delivery
+	if x.Pending == "publish" && actual.ID != "" && actual.Head != "" && actual.Head != x.PR.Head && !actual.Closed && !actual.Merged {
+		key := publicationKey(x.PR.Branch, x.PR.Head, x.PR.Base, actual)
+		reason := p.Diagnostic(fmt.Sprintf("候选 %s 发布未确认，PR %s 仍指向 %s", shortDigest(key.Candidate), shortDigest(key.PR), shortDigest(key.Remote)))
+		if d.PublicationMismatch != nil && *d.PublicationMismatch == key {
+			reason += "。相同版本重复发布失败，已暂停。请核对分支历史和推送权限后恢复。"
+			s.auditDelivery(pr, i, d, "publish", attemptRefused, reason)
+			keepRound(d, reason)
+			d.Delivery = nil
+			d.Wait = nil
+			laneClear(d)
+			d.Hold = "paused"
+			d.clearResult()
+			d.Detail = reason
+			return d.save(ctx, pr, i.ID)
+		}
+		d.PublicationMismatch = &key
+		return s.returnToLead(ctx, pr, i, d, p.Diagnostic(reason+"，退回 Lead 核对分支历史与发布失败原因。"))
+	}
 	cause := p.Diagnostic(fmt.Sprintf("pending write unconfirmed: PR id %s head %s", actual.ID, actual.Head))
 	return s.returnToLead(ctx, pr, i, d, "候选 PR 在交付确认期间被外部改动（"+cause+"），退回独立核对。")
 }

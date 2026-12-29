@@ -737,6 +737,7 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 	if actual.ID == "" || actual.Head != x.PR.Head || actual.Merged || actual.Closed || actual.Branch != x.PR.Branch {
 		return s.uncertain(pr, i, d, errors.New("unexpected published candidate"))
 	}
+	d.PublicationMismatch = nil
 	x.PR.ID, x.PR.URL = actual.ID, actual.URL
 	x.PriorPR = nil
 	// A recovered publish receipt can carry a stale PR base. Only the
