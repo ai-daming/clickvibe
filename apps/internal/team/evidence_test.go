@@ -121,6 +121,37 @@ func TestEvidenceFiltersAdoptedByCandidateAncestry(t *testing.T) {
 	}
 }
 
+func TestIntegratedWorkInMemberSessionByRole(t *testing.T) {
+	repo := initRepoIn(t, t.TempDir())
+	base := headSHA(t, repo)
+	const firstLine = "Implemented the fix and ran go test ./..."
+	summary := firstLine + strings.Repeat("\ngo test ./... -count=1; verbose output", 20)
+	tm := &team{repo: repo, base: base, adopted: []workResult{
+		{id: "previous", base: base, summary: summary, commits: []string{base}},
+		{id: "qa", base: base, summary: "verification-only evidence"},
+	}}
+	for _, role := range []string{"worker", "lead", "reviewer"} {
+		t.Run(role, func(t *testing.T) {
+			m := &member{id: role, role: role, wt: repo}
+			s := &toolSession{team: tm, me: m, native: &memberSession{established: true}}
+			s.nativeFacts = tm.memberSessionFacts(t.Context(), m, s.native)
+			out := s.memberSessionInput("", nil, "")
+			for _, want := range []string{"Integrated work on the current base:", "worker previous (", "commits " + short(base), "based on " + short(base), "worker qa ("} {
+				if !strings.Contains(out, want) {
+					t.Errorf("%s prompt missing %q: %s", role, want, out)
+				}
+			}
+			if role == "worker" {
+				if len(out) > 1200 || strings.Contains(out, "go test") || strings.Contains(out, "verification-only evidence") {
+					t.Errorf("worker prompt includes verbose evidence: %s", out)
+				}
+			} else if !strings.Contains(out, summary) || !strings.Contains(out, "verification-only evidence") {
+				t.Errorf("%s prompt missing complete evidence: %s", role, out)
+			}
+		})
+	}
+}
+
 // A re-assigned worker must see its own previous round result and the latest
 // review finding (including wait reasons and the candidate), and never
 // another worker's unintegrated work. Its stated workspace base is the real
@@ -183,7 +214,10 @@ fi`, []string{
 		t.Fatalf("re-assigned worker with unintegrated edits must see its own prior result: %s", inExtra)
 	}
 	if strings.Contains(inExtra, "v1 shipped") {
-		t.Fatalf("other workers' adopted work must not leak into extra's prompt: %s", inExtra)
+		t.Fatalf("other workers' full summaries must not leak into extra's prompt: %s", inExtra)
+	}
+	if integrated := promptSection(inExtra, "# Integrated work"); !strings.Contains(integrated, "worker dev (commits ") || !strings.Contains(integrated, "based on "+short(j.Base)) {
+		t.Fatalf("extra's prompt missing revision facts for integrated work: %s", inExtra)
 	}
 	ws, cur := promptLine(inExtra, "Workspace base: "), promptLine(inExtra, "Current base: ")
 	if ws == "" || cur == "" || ws == cur {

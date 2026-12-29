@@ -427,7 +427,10 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	t, m := s.team, s.me
 	// The snapshot carries only a recognized fixed tool label; the raw
 	// arguments — and an unrecognized name — never leave the team.
-	s.setActivity(protocol.SafeActivity(name))
+	label := protocol.SafeActivity(name)
+	s.setActivity(label)
+	s.prog.setActiveTool("team:call", label)
+	defer s.prog.setActiveTool("team:call", "")
 	// cv_exec streams its dual output into the record's spool while the
 	// command is live, so its attributable identity and sequence are
 	// allocated before the run and pair the record afterwards.
@@ -929,14 +932,28 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 
 func (t *team) roster() string {
 	t.mu.Lock()
+	now := time.Now()
 	lines := []string{fmt.Sprintf("lead (lead), review (reviewer), workers active: %d, capacity: %d", t.active, t.models.MaxWorkers)}
+	for _, id := range []string{"lead", "review"} {
+		if m := t.members[id]; m != nil {
+			state := t.memberStatusLocked(id)
+			if activity := liveActivitySuffix(m, state, now); activity != "" {
+				lines = append(lines, fmt.Sprintf("%s (%s, %s)%s", id, m.role, state, activity))
+			}
+		}
+	}
 	for _, id := range t.order {
 		m := t.members[id]
 		spec := ""
-		if m != nil && m.prof != nil {
-			spec = ", specialist " + m.prof.def.ID
+		state := t.memberStatusLocked(id)
+		activity := ""
+		if m != nil {
+			if m.prof != nil {
+				spec = ", specialist " + m.prof.def.ID
+			}
+			activity = liveActivitySuffix(m, state, now)
 		}
-		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)", id, t.memberStatusLocked(id), spec))
+		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)%s", id, state, spec, activity))
 	}
 	for _, id := range t.revOrder {
 		if id == "review" {
@@ -946,14 +963,15 @@ func (t *team) roster() string {
 		if m == nil {
 			continue
 		}
-		desc := memberState(m, t.busy[id])
+		state := t.memberStatusLocked(id)
+		desc := state
 		if m.prof != nil {
 			desc += ", specialist " + m.prof.def.ID
 		}
 		if m.kind != "" {
 			desc += ", " + m.kind + " review"
 		}
-		lines = append(lines, fmt.Sprintf("%s (reviewer, %s)", id, desc))
+		lines = append(lines, fmt.Sprintf("%s (reviewer, %s)%s", id, desc, liveActivitySuffix(m, state, now)))
 	}
 	lines = append(lines, t.recoveredRosterLocked(false)...)
 	t.mu.Unlock()
