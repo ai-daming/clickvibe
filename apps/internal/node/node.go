@@ -568,6 +568,11 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 	switch {
 	case result.Status == "ready":
 		e = client.submitGit(work, j, result)
+	case result.EnvMissing != nil:
+		// The task-scoped environment wait shares the bounded reconciliation:
+		// an unknown outcome reads the lease facts back before the single
+		// resend, so a receipt that reached the Server is never replayed.
+		e = postEnvGapResult(work, client, result)
 	default:
 		e = client.post(work, "result", result, nil)
 	}

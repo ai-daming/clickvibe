@@ -127,10 +127,46 @@ func clientlessEnvWait(ctx context.Context, c Config, token string, j p.Job, gap
 	post, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	client := NewClient(c.Server, token, j.Claim, filepath.Join(c.Runtime, j.Claim))
-	if err := client.post(post, "result", result, nil); err != nil {
+	return postEnvGapResult(post, client, result)
+}
+
+// postEnvGapResult delivers one task-scoped EnvMissing result through the
+// ordinary authenticated result transport and, when the write's outcome is
+// unknown (a timeout, a disconnect, a 5xx), reconciles before any resend:
+// a read of the live lease facts decides. The lease still alive proves the
+// result was never executed, so exactly one resend is safe; a revoked
+// answer proves this holder no longer owns the lease — the result either
+// settled or a human action superseded it, so nothing is left to write;
+// an expired or unreadable answer stays unknown, the scene is kept, and
+// the bounded diagnostic reports it. A definitive rejection (a 4xx other
+// than 408) and the revoked first answer are never replayed.
+func postEnvGapResult(ctx context.Context, client *Client, result p.Result) error {
+	err := client.post(ctx, "result", result, nil)
+	if err == nil || errors.Is(err, ErrRevoked) {
+		return nil
+	}
+	if errors.Is(err, errLeaseExpired) {
 		return fmt.Errorf("check project after result submission: %w", err)
 	}
-	return nil
+	var rejection *serverFailure
+	if errors.As(err, &rejection) && rejection.WriteRejected() {
+		return fmt.Errorf("check project after result submission: %w", err)
+	}
+	// The write's outcome is unknown. Read the lease facts back: tick is
+	// the read — live renews, revoked releases, expired refuses to resume
+	// a superseded claim. The revoke of a dead claim is never proof the
+	// result succeeded; only a live lease authorizes the single resend.
+	switch tickErr := client.tick(ctx); {
+	case tickErr == nil:
+		if e := client.post(ctx, "result", result, nil); e != nil && !errors.Is(e, ErrRevoked) {
+			return fmt.Errorf("check project after result submission: %w", e)
+		}
+		return nil
+	case errors.Is(tickErr, ErrRevoked):
+		return nil
+	default:
+		return fmt.Errorf("check project after result submission: %w", err)
+	}
 }
 
 // probeTmpDir proves the target directory accepts a real write: the claim
