@@ -107,7 +107,7 @@ func overrideEnv(env, overrides []string) []string {
 // nothing was downloaded for a refused family/cache. The typed error is
 // *execprep.MissingError, distinct from a real command exit.
 func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
-	result, err := t.prepareToolchain(ctx, argv, wt, tmp, env, extraWritable, nil)
+	result, err := t.prepareToolchain(ctx, argv, wt, tmp, env, extraWritable, nil, nil)
 	if err != nil {
 		return nil, nil, func() {}, err
 	}
@@ -115,18 +115,21 @@ func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, 
 }
 
 // prepareToolchain is Team's compatibility adapter onto the shared
-// execution-preparation contract. requirement, when non-nil, is derived by
+// execution-preparation contract. extra, when non-empty, names the managed
+// families the caller has proven this command invokes through a wrapper
+// (the shared checkenv trace); they are prepared additively and never
+// rewrite the argv. requirement, when non-nil, is derived by
 // the caller from the current worktree's checkenv facts for this command;
-// nil preserves the existing default-release behavior until the downstream
-// check entry wires it. The result carries the per-command selected tool
-// facts for later evidence binding.
-func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, requirement execprep.Requirement) (execprep.Result, error) {
+// nil preserves the existing default-release behavior. The result carries
+// the per-command selected tool facts for later evidence binding.
+func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement) (execprep.Result, error) {
 	return execprep.Prepare(ctx, execprep.Request{
 		Argv:          argv,
 		Worktree:      wt,
 		Tmp:           tmp,
 		Env:           env,
 		ExtraWritable: extraWritable,
+		ExtraFamilies: extra,
 		Cache: func() (path, root, issue string) {
 			if t.cachePath == "" {
 				return "", "", ""

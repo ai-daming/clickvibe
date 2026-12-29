@@ -22,6 +22,7 @@ package checkenv
 import (
 	"context"
 	"errors"
+	"sort"
 )
 
 // Entry is one ordered actual check entry. Argv is the exact argv from the
@@ -120,6 +121,16 @@ type Conflict struct {
 	Note  string
 }
 
+// Invoked is one provable managed-family invocation: during the bounded
+// static trace the entry — directly, or through a script on a provable
+// path — invokes a tool of the family. It is execution-preparation
+// metadata for the shared contract (#1021), never a version constraint:
+// an invoked family with no declared fact keeps the default release.
+type Invoked struct {
+	Entry  int    // the entry index that provably invokes the family
+	Family string // "go" or "node"
+}
+
 // Snapshot is the in-memory result of judging one snapshot's entries. It is
 // derived per candidate and never persisted: after a version file, command,
 // work directory, uncommitted copy or synthesized candidate changes, the
@@ -129,6 +140,24 @@ type Snapshot struct {
 	Facts     []Fact
 	Unknowns  []Unknown
 	Conflicts []Conflict
+	// Invoked records, per entry, the managed Go/Node families the entry
+	// provably invokes — including through its statically traceable shell
+	// and JS scripts on provable paths. Additive metadata: it never gates,
+	// never selects a version and is re-derived per snapshot.
+	Invoked []Invoked
+}
+
+// InvokedFamilies returns the managed families one entry provably
+// invokes, in stable alphabetical order.
+func (s *Snapshot) InvokedFamilies(entry int) []string {
+	var out []string
+	for _, f := range s.Invoked {
+		if f.Entry == entry {
+			out = append(out, f.Family)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // StepFacts returns the facts tied to one entry index, in original order.

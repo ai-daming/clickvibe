@@ -1085,6 +1085,11 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		// resolution problem stays fail-open: a nil requirement keeps the
 		// existing default-release behavior.
 		requirement, requirementErr := checkEntryRequirement(ctx, wt, checkenvEntry(i, argv))
+		// Provable wrapper families (issue #1021): the managed families this
+		// entry invokes through a wrapper script or command string, from the
+		// same static trace — prepared additively, argv untouched. Fail-open:
+		// an unprovable wrapper yields none.
+		families := checkEntryFamilies(ctx, wt, checkenvEntry(i, argv))
 		// The formal check entry (#642): one attributable evidence record per
 		// configured check, real phase and pinned baseline. Checks run with no
 		// member binding — Worker IDs cannot contain '@', and no reviewer or
@@ -1095,7 +1100,7 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
 		var observedCommit string
 		meta := checkEvidenceRun{Index: i, Phase: phase, Baseline: baseline, ObservedCommit: &observedCommit,
-			Requirement: requirement, RequirementErr: requirementErr}
+			Requirement: requirement, RequirementErr: requirementErr, Families: families}
 		if cfg, ok := project.CheckEvidence[i]; ok {
 			desc = t.checkDiagnostic(desc)
 			meta.Config = cfg

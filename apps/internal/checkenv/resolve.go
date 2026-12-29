@@ -90,12 +90,29 @@ import (
 // version file, command, directory, uncommitted change or synthesized
 // candidate change.
 func Resolve(ctx context.Context, reader Reader, entries []Entry) Snapshot {
-	r := &resolver{ctx: ctx, reader: reader}
+	r := &resolver{ctx: ctx, reader: reader, invoked: map[int]map[string]bool{}}
 	r.snap.Entries = append([]Entry(nil), entries...)
 	for _, e := range entries {
 		r.resolveEntry(e)
 	}
 	r.recordConflicts()
+	// Flatten the provable invocations into the shared metadata: stable
+	// entry order, families alphabetical within an entry.
+	indexes := make([]int, 0, len(r.invoked))
+	for idx := range r.invoked {
+		indexes = append(indexes, idx)
+	}
+	sort.Ints(indexes)
+	for _, idx := range indexes {
+		fams := make([]string, 0, len(r.invoked[idx]))
+		for fam := range r.invoked[idx] {
+			fams = append(fams, fam)
+		}
+		sort.Strings(fams)
+		for _, fam := range fams {
+			r.snap.Invoked = append(r.snap.Invoked, Invoked{Entry: idx, Family: fam})
+		}
+	}
 	return r.snap
 }
 
@@ -122,6 +139,10 @@ type resolver struct {
 	reader Reader
 	snap   Snapshot
 	budget int // files left in the current entry's trace budget
+	// invoked collects the provable managed-family invocations per entry
+	// (direct argv and traced scripts on provable paths); flattened into
+	// Snapshot.Invoked at the end of Resolve.
+	invoked map[int]map[string]bool
 }
 
 func (r *resolver) addFact(e Entry, file string, f Fact) {
@@ -137,6 +158,15 @@ func (r *resolver) addFact(e Entry, file string, f Fact) {
 		}
 	}
 	r.snap.Facts = append(r.snap.Facts, f)
+}
+
+// recordInvoked records one provable managed-family invocation for the
+// entry: direct argv or a traced script on a provable path.
+func (r *resolver) recordInvoked(e Entry, family string) {
+	if r.invoked[e.Index] == nil {
+		r.invoked[e.Index] = map[string]bool{}
+	}
+	r.invoked[e.Index][family] = true
 }
 
 func (r *resolver) addUnknown(e Entry, tool string, cause UnknownCause, file string) {
@@ -252,6 +282,9 @@ func programName(p string) string {
 // trace: their absence is recorded but a missing lock or package.json
 // there stays quiet to keep traced noise bounded.
 func (r *resolver) nodeEntry(e Entry, prog, dir string, traced bool) {
+	// The invocation itself is provable whatever the declarations say:
+	// record the family for the shared execution-preparation metadata.
+	r.recordInvoked(e, "node")
 	// Nearest ancestor version file is a hard constraint; a missing one is
 	// an unknown, never a failed hard constraint.
 	if v, st, file := r.nearestFile(e, dir, ".node-version"); st == readOK {
@@ -380,6 +413,7 @@ func (r *resolver) packageManagerUp(dir string) (string, decl, bool) {
 // goEntry applies the Go rules against dir: nearest ancestor go.mod's go
 // directive.
 func (r *resolver) goEntry(e Entry, dir string) {
+	r.recordInvoked(e, "go")
 	src, st, file := r.nearestFile(e, dir, "go.mod")
 	if st == readOK {
 		if v, ok := goDirective(src); ok {

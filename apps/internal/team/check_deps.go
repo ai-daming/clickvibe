@@ -110,7 +110,7 @@ func (t *team) runLockedInstallPreflight(build isolatedCommand, ctx context.Cont
 	// The install command resolves its own toolchain through the same
 	// preparation contract and requirement as the check itself; its
 	// selections are recorded as the preflight's tool facts.
-	toolResult, terr := t.prepareToolchain(ctx, installArgv, wt, tmp, env, stageWritable, requirement)
+	toolResult, terr := t.prepareToolchain(ctx, installArgv, wt, tmp, env, stageWritable, nil, requirement)
 	if terr != nil {
 		pf.Outcome = CheckStartFailed
 		pf.Cause = t.checkDiagnostic(terr.Error())
