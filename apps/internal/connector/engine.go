@@ -553,7 +553,8 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 		}
 		known = item
 	}
-	return e.finishBoundTurn(ctx, conv, key, round, atts, known)
+	turn, err := e.finishBoundTurn(ctx, conv, key, round, atts, known)
+	return turn, err
 }
 
 // Commit the attachment carrier, its evidence and the status receipt together.
@@ -1208,8 +1209,13 @@ func commentMessages(cs []protocol.Comment, local []message) []message {
 		switch c.Role {
 		case "lead":
 			m.RequestID = c.RequestID
-			if len(c.Options) > 0 {
-				m.Options = append([]string(nil), c.Options...)
+			if opts := protocol.NormalizeOptions(c.Options); len(opts) > 0 {
+				m.Options = opts
+				// #1065: the recommendation travels with the options it names;
+				// a value outside them is dropped, never surfaced.
+				if rec, err := protocol.NormalizeRecommendedOption(opts, c.RecommendedOption); err == nil {
+					m.RecommendedOption = rec
+				}
 			}
 		case "user":
 			if c.QuestionID != "" {

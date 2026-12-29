@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { ArrowLeft, X } from 'lucide-react'
-import { apiGet } from '../api/client'
+import { apiGet, discussionQuery } from '../api/client'
 import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../api/types'
 import { chatIssueStatus, currentQuestionText, itemWaitId } from './chatIssueState'
 import { liveQuestionId, replyWaitId } from '../lib/intervention'
+import { recommendedLabel, recommendedOf } from '../lib/recommended'
+import { boundChoices as boundChoicesOf, replyChoiceTarget } from '../lib/questionChoices'
 import AttachmentEditor, { type AttachmentSet } from './AttachmentEditor'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { TicketNote } from './team/TicketNote'
@@ -64,10 +66,6 @@ interface LogsRead {
 
 interface LogsResponse {
   events?: LogEventView[]
-}
-
-function discussionQuery(project: string, issue: string): string {
-  return `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`
 }
 
 function logsQuery(project: string, issue: string): string {
@@ -275,6 +273,15 @@ function DetailBody({
   const messages = discussion?.messages ?? []
   const question = currentQuestionText(item, messages)
   const replyTarget = item ? replyWaitId(item) : ''
+  // #1065: the one-click choices shown beside the reply box are the options
+  // of the Lead message bound to the replyable question identity — shared
+  // confirmation via replyChoiceTarget covers both the running live question
+  // and a truly persisted needs_input hold (whose verified wait identity is
+  // the original Lead comment's request id, so the click binds question_id ==
+  // expected_wait_id to exactly the shown question). A stale or unbound
+  // message never lends its options; legacy holds keep free input.
+  const choiceTarget = replyChoiceTarget(item)
+  const choices = choiceTarget ? boundChoicesOf(messages, choiceTarget) : undefined
   const prUrl = safePRUrl(item?.pr)
   const issueUrl = safeHttpUrl(item?.issue.url)
   const leadQuestions = messages.filter(
@@ -389,9 +396,11 @@ function DetailBody({
                     <TodoReply
                       project={project}
                       issue={issue}
-                      questionId={item.question_id || ''}
+                      questionId={choiceTarget?.questionId || item.question_id || ''}
                       waitId={replyTarget}
                       expectedStatus={item.status}
+                      options={choices?.options}
+                      recommendedOption={choices?.recommended}
                       onSent={() => void refresh()}
                     />
                   </div>
@@ -407,7 +416,18 @@ function DetailBody({
                     <li key={message.id || `${message.at}:${index}`}>
                       <p>{message.text}</p>
                       {message.options && message.options.length > 0 && (
-                        <p className="mt-1 text-xs text-inkMuted">选项：{message.options.join(' / ')}</p>
+                        <p className="mt-1 text-xs text-inkMuted">
+                          选项：
+                          {message.options.map((option, optionIndex) => {
+                            const recommended = recommendedOf(message, message.options ?? [])
+                            return (
+                              <span key={optionIndex}>
+                                {optionIndex > 0 ? ' / ' : ''}
+                                {option === recommended ? `${recommendedLabel} · ${option}` : option}
+                              </span>
+                            )
+                          })}
+                        </p>
                       )}
                     </li>
                   ))}

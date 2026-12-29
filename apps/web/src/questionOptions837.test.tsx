@@ -393,7 +393,10 @@ describe('#837 workspace stale options after refresh', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await openFixtureButton(/#42 登录页记住我/))
-    expect(await screen.findByRole('button', { name: '旧答案' })).toBeInTheDocument()
+    // #1065: the todo entry may mirror the live question's choices; the
+    // stale-option semantics under test live in the conversation pane.
+    const chat = within(screen.getByRole('region', { name: '对话' }))
+    expect(await chat.findByRole('button', { name: '旧答案' })).toBeInTheDocument()
 
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '冲突后保留草稿')
@@ -402,7 +405,7 @@ describe('#837 workspace stale options after refresh', () => {
       new File(['png'], 'conflict-draft.png', { type: 'image/png' }),
     )
     const actionsBefore = fetchMock.mock.calls.filter(([path]) => path === '/api/actions').length
-    await user.click(screen.getByRole('button', { name: '旧答案' }))
+    await user.click(chat.getByRole('button', { name: '旧答案' }))
 
     await waitFor(() => expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument())
     expect(screen.getByRole('button', { name: '新答案' })).toBeInTheDocument()
@@ -446,14 +449,15 @@ describe('#837 workspace stale options after refresh', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await openFixtureButton(/#42 登录页记住我/))
+    const chatAnswered = within(screen.getByRole('region', { name: '对话' }))
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '已答后保留的草稿')
     await user.upload(
-      within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'),
+      chatAnswered.getByLabelText('选择要上传的文件'),
       new File(['png'], 'answered-draft.png', { type: 'image/png' }),
     )
 
-    await user.click(await screen.findByRole('button', { name: '旧答案' }))
+    await user.click(await chatAnswered.findByRole('button', { name: '旧答案' }))
     await waitFor(() => expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument())
     expect(screen.queryByRole('button', { name: '其他答案' })).not.toBeInTheDocument()
     const notice = await screen.findByTestId('option-stale-notice')
@@ -499,7 +503,9 @@ describe('#837 workspace stale options after refresh', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await openFixtureButton(/#42 登录页记住我/))
-    const e2e = screen.getByRole('button', { name: '方案 A' })
+    // #1065: the todo entry may mirror the same choices; scope to the pane.
+    const chat = within(screen.getByRole('region', { name: '对话' }))
+    const e2e = chat.getByRole('button', { name: '方案 A' })
     expect(e2e).toBeVisible()
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '窄屏草稿')

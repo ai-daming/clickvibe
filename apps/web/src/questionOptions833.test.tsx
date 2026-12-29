@@ -347,13 +347,17 @@ describe('#833 workspace discussion integration', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await openFixtureButton(/#42 登录页记住我/))
-    expect(await screen.findByRole('button', { name: '新答案' })).toBeInTheDocument()
+    // #1065: the todo entry beside the conversation may now offer the same
+    // live question's choices too; these tests exercise the conversation
+    // pane's own direct-answer semantics, so scope to the chat region.
+    const chat = within(screen.getByRole('region', { name: '对话' }))
+    expect(await chat.findByRole('button', { name: '新答案' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument()
 
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '保留的草稿文字')
-    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'keep-draft.png', { type: 'image/png' }))
-    await user.click(screen.getByRole('button', { name: '新答案' }))
+    await user.upload(chat.getByLabelText('选择要上传的文件'), new File(['png'], 'keep-draft.png', { type: 'image/png' }))
+    await user.click(chat.getByRole('button', { name: '新答案' }))
     await waitFor(() => expect(writes).toHaveLength(1))
     expect(writes[0]).toMatchObject({
       project: 'demo',

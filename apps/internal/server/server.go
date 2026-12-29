@@ -1545,7 +1545,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			return e
 		}
 		if a.QuestionID != "" {
-			optionReuse, e = s.verifyOptionReply(pr.Name, i.ID, a, cs)
+			optionReuse, e = s.verifyOptionReply(pr.Name, i.ID, a, cs, &d)
 			if e != nil {
 				return e
 			}
@@ -1561,9 +1561,11 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// A stale wait identity on a Web reply is a locally decidable
 			// conflict, never an unknown outcome: map it to the reply-guard
 			// sentinel so the transport layers answer 409 (refresh and
-			// re-decide) instead of a generic failure. Other sources keep
-			// the plain refusal unchanged.
-			if a.Source == "web" && a.Action == "reply" {
+			// re-decide) instead of a generic failure. A clicked option
+			// (#1065) is equally a decidable conflict whatever channel it
+			// arrives from — the card click must refresh, not retry — so it
+			// maps too. Other sources keep the plain refusal unchanged.
+			if (a.Source == "web" || a.QuestionID != "") && a.Action == "reply" {
 				return fmt.Errorf("%w（%s）", p.ErrReplyConflict, e)
 			}
 			return e
@@ -1572,7 +1574,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if a.ExpectedStatus != "" {
 		if status := s.item(pr.Name, i, d).Status; a.ExpectedStatus != status {
 			e := s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+status)
-			if a.Source == "web" && a.Action == "reply" {
+			if (a.Source == "web" || a.QuestionID != "") && a.Action == "reply" {
 				return fmt.Errorf("%w（%s）", p.ErrReplyConflict, e)
 			}
 			return e
