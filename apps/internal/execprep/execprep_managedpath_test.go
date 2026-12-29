@@ -2,6 +2,7 @@ package execprep
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -23,8 +24,8 @@ func TestCacheReleaseDirExactLayoutOnly(t *testing.T) {
 	root := t.TempDir()
 	release := filepath.Join(root, "toolchain", "node", runtime.GOOS+"-"+runtime.GOARCH, "26.13.0")
 	entry := filepath.Join(release, "bin", "node")
-	if got := cacheReleaseDir(entry, root, toolenv.Node); got != release {
-		t.Fatalf("cacheReleaseDir = %q, want %q", got, release)
+	if got, version := cacheReleaseDir(entry, root, toolenv.Node); got != release || version != "26.13.0" {
+		t.Fatalf("cacheReleaseDir = %q/%q, want %q/26.13.0", got, version, release)
 	}
 	for name, path := range map[string]string{
 		"outside root":            "/opt/homebrew/bin/node",
@@ -38,7 +39,7 @@ func TestCacheReleaseDirExactLayoutOnly(t *testing.T) {
 		"root itself":             root,
 		"sibling top-level entry": filepath.Join(root, "toolchain"),
 	} {
-		if got := cacheReleaseDir(path, root, toolenv.Node); got != "" {
+		if got, _ := cacheReleaseDir(path, root, toolenv.Node); got != "" {
 			t.Fatalf("%s: cacheReleaseDir(%s) = %q, want no adoption", name, path, got)
 		}
 	}
@@ -57,6 +58,9 @@ func TestPreparePathResolvedCacheReleaseIsManaged(t *testing.T) {
 	release := toolenv.HostDir(root, spec)
 	binDir := toolenv.BinDir(release)
 	fakeHostBin(t, binDir, "node", "v26.13.1")
+	if err := toolenv.WriteManifest(release, toolenv.Manifest{Tool: toolenv.Node, Version: spec.Version, OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", binDir)
 	base := t.TempDir()
 	wt := filepath.Join(base, "wt")
@@ -99,6 +103,65 @@ func TestPreparePathResolvedCacheReleaseIsManaged(t *testing.T) {
 	}
 	if res.Launch[0] != sel.Entry {
 		t.Fatalf("launch = %v, want pinned to %q", res.Launch, sel.Entry)
+	}
+}
+
+// A directory that merely mimics the managed cache layout — no manifest,
+// or a manifest recording another version — is never promoted to a managed
+// release: the selection stays a plain host entry (entry file only).
+func TestPrepareLayoutMimicWithoutManifestStaysHost(t *testing.T) {
+	for name, manifest := range map[string]*toolenv.Manifest{
+		"no manifest":   nil,
+		"wrong version": {Tool: toolenv.Node, Version: "0.0.1", OS: runtime.GOOS, Arch: runtime.GOARCH},
+		"wrong tool":    {Tool: toolenv.Go, Version: "26.13.1", OS: runtime.GOOS, Arch: runtime.GOARCH},
+		"wrong os":      {Tool: toolenv.Node, Version: "26.13.1", OS: "windows", Arch: runtime.GOARCH},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			spec := toolenv.Spec{Tool: toolenv.Node, Version: "26.13.1"}
+			release := toolenv.HostDir(root, spec)
+			binDir := toolenv.BinDir(release)
+			fakeHostBin(t, binDir, "node", "v26.13.1")
+			if manifest != nil {
+				// Written directly: WriteManifest refuses a record that
+				// contradicts the release directory, which is exactly the
+				// mismatch being simulated here.
+				data, _ := json.Marshal(manifest)
+				if err := os.WriteFile(filepath.Join(release, toolenv.ManifestName), data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", binDir)
+			base := t.TempDir()
+			wt := filepath.Join(base, "wt")
+			tmp := filepath.Join(base, "tmp")
+			for _, d := range []string{wt, tmp} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := Prepare(context.Background(), Request{
+				Argv: []string{"node", "-e", "1"}, Worktree: wt, Tmp: tmp,
+				Cache: func() (string, string, string) { return filepath.Join(root, "go-build"), root, "" },
+				Acquire: func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
+					t.Fatal("must not acquire: the host entry satisfies the requirement")
+					return nil, errors.New("unreachable")
+				},
+				Normalize: func(dir string) (string, error) {
+					t.Fatal("must not normalize: the mimic is never promoted")
+					return dir, nil
+				},
+				Guard: func([]string, string) error { return nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Close()
+			sel := res.Selections[0]
+			if sel.Source != SourceHost || sel.Release != "" {
+				t.Fatalf("selection = %+v, want plain host selection", sel)
+			}
+		})
 	}
 }
 

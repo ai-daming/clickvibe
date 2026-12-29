@@ -412,9 +412,17 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 		source := SourceHost
 		if req.Cache != nil && req.Normalize != nil {
 			if _, root, _ := req.Cache(); root != "" {
-				if dir := cacheReleaseDir(hostEntry, root, tool); dir != "" {
-					release = dir
-					source = SourceManaged
+				if dir, version := cacheReleaseDir(hostEntry, root, tool); dir != "" {
+					// The lexical layout match is a convention, never a
+					// proof: the release's existing manifest must record
+					// exactly this tool, version and host before the
+					// directory is promoted to a managed release. A directory
+					// that merely mimics the layout keeps the plain host
+					// selection (entry file only).
+					if err := toolenv.Validate(dir, toolenv.Spec{Tool: tool, Version: version}, runtime.GOOS, runtime.GOARCH); err == nil {
+						release = dir
+						source = SourceManaged
+					}
 				}
 			}
 		}

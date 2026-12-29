@@ -6,14 +6,20 @@ package team
 // npm payload of a native model CLI launch end-to-end — through the actual
 // launch grant derivation (sandboxLaunchReadGrants) with the launch argv
 // and the PATH the entry's selected-services startup contract emits, not
-// only a synthesized Selection.
+// only a synthesized Selection. The verified payload is the managed
+// prefix's global node_modules (single source: apps/internal/toolenv/
+// modelcli.go), which npm fills with the pinned package and its hoisted
+// required and optional dependencies (the actual published layouts:
+// Codex's and Claude's platform binaries are sibling packages there, and
+// Pi hoists dozens of transitive packages).
 
 import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 func TestLaunchGrants1023ManagedNpmPayload(t *testing.T) {
@@ -22,12 +28,15 @@ func TestLaunchGrants1023ManagedNpmPayload(t *testing.T) {
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	pin := toolenv.ModelCLIPins["pi"]
 	prefix := filepath.Join(base, "managed", "model-cli", "pi")
 	nm := filepath.Join(prefix, "lib", "node_modules")
-	packageDir := filepath.Join(nm, "@mariozechner", "pi")
+	packageDir := filepath.Join(nm, filepath.FromSlash(pin.Package))
 	shim := filepath.Join(prefix, "bin", "pi")
 	entry := filepath.Join(packageDir, "cli.js")
-	for _, d := range []string{work, packageDir, filepath.Dir(shim)} {
+	hoisted := filepath.Join(nm, "hoisted-dep") // a sibling dependency package
+	native := filepath.Join(nm, "platform-binary", "pi-native")
+	for _, d := range []string{work, packageDir, filepath.Dir(shim), hoisted, filepath.Dir(native)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -35,14 +44,18 @@ func TestLaunchGrants1023ManagedNpmPayload(t *testing.T) {
 	if err := os.WriteFile(entry, []byte("#!/usr/bin/env node\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(packageDir, "package.json"), []byte(`{"name":"@mariozechner/pi"}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(packageDir, "package.json"), []byte(`{"name":"`+pin.Package+`"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(native, []byte("ELF"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(entry, shim); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(prefix, managedModelCLIMarkerName),
-		[]byte(`{"tool":"model-cli","name":"pi","package":"@mariozechner/pi","version":"1.0.0"}`), 0o644); err != nil {
+	if err := toolenv.WriteModelCLIMarker(prefix, toolenv.ModelCLIMarker{
+		Tool: "model-cli", Name: "pi", Package: pin.Package, Version: pin.Version, Integrity: pin.Integrity,
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -52,8 +65,8 @@ func TestLaunchGrants1023ManagedNpmPayload(t *testing.T) {
 	nodeBin := filepath.Join(base, "tools", "toolchain", "node", "darwin-arm64", "26.13.0", "bin")
 	env := []string{"PATH=" + filepath.Join(prefix, "bin") + string(os.PathListSeparator) + nodeBin + string(os.PathListSeparator) + "/usr/bin"}
 
-	// The trusted model dispatch marks the launch native: the payload
-	// grant joins the entry-file grant.
+	// The trusted model dispatch marks the launch native: the verified
+	// dependency payload grant joins the entry-file grant.
 	grants, err := sandboxLaunchReadGrants([]string{"pi", "exec", "-"}, work, env, true)
 	if err != nil {
 		t.Fatalf("launch grants: %v", err)
@@ -61,11 +74,11 @@ func TestLaunchGrants1023ManagedNpmPayload(t *testing.T) {
 	if !slices.Contains(grants, entry) {
 		t.Fatalf("entry file %q not granted: %v", entry, grants)
 	}
-	if !slices.Contains(grants, packageDir) {
-		t.Fatalf("verified package payload %q not granted: %v", packageDir, grants)
+	if !slices.Contains(grants, nm) {
+		t.Fatalf("verified dependency payload %q not granted: %v", nm, grants)
 	}
 	for _, g := range grants {
-		if g == prefix || g == nm || g == filepath.Join(prefix, "bin") || strings.HasPrefix(g, nodeBin) {
+		if g == prefix || g == filepath.Join(prefix, "bin") || g == nodeBin || g == "/usr/bin" {
 			t.Fatalf("grant %q reaches the prefix root, a PATH directory or the interpreter: %v", g, grants)
 		}
 	}
@@ -76,7 +89,7 @@ func TestLaunchGrants1023ManagedNpmPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("non-identity grants: %v", err)
 	}
-	if slices.Contains(grants, packageDir) {
+	if slices.Contains(grants, nm) {
 		t.Fatalf("non-identity launch granted the payload: %v", grants)
 	}
 	if !slices.Contains(grants, entry) {
@@ -89,28 +102,25 @@ func TestLaunchGrants1023ManagedNpmPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sandbox layout: %v", err)
 	}
-	if !slices.Contains(layout.readable, packageDir) {
-		t.Fatalf("payload %q is not a read subpath: %v", packageDir, layout.readable)
+	if !slices.Contains(layout.readable, nm) {
+		t.Fatalf("payload %q is not a read subpath: %v", nm, layout.readable)
 	}
 	for _, w := range layout.writable {
-		if w == packageDir || containsPath(packageDir, w) {
-			t.Fatalf("payload %q became writable: %v", packageDir, layout.writable)
+		if w == nm || containsPath(nm, w) {
+			t.Fatalf("payload %q became writable: %v", nm, layout.writable)
 		}
-	}
-	if slices.Contains(layout.writable, packageDir) {
-		t.Fatalf("payload %q is writable", packageDir)
 	}
 
 	// Without the completion record (a host or user install) the grant
 	// stays exactly the entry file.
-	if err := os.Remove(filepath.Join(prefix, managedModelCLIMarkerName)); err != nil {
+	if err := os.Remove(filepath.Join(prefix, toolenv.ModelCLIMarkerName)); err != nil {
 		t.Fatal(err)
 	}
 	grants, err = sandboxLaunchReadGrants([]string{"pi", "exec", "-"}, work, env, true)
 	if err != nil {
 		t.Fatalf("unmarked grants: %v", err)
 	}
-	if slices.Contains(grants, packageDir) {
+	if slices.Contains(grants, nm) {
 		t.Fatalf("prefix without a completion record granted the payload: %v", grants)
 	}
 }

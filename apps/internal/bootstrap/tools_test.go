@@ -487,7 +487,7 @@ func writeFakeNodeNPMIn(t *testing.T, nodeBin, goos string, pin modelCLIPin, con
 	}
 	contentPath := "$cache/_cacache/content-v2/sha512/" + hexSum[:2] + "/" + hexSum[2:4] + "/" + hexSum[4:]
 	indexPath := "$cache/_cacache/index-v5/aa/bb/fixture"
-	targetURL := pin.tarballURL()
+	targetURL := pin.TarballURL(officialNPMRegistry)
 	record := fmt.Sprintf(`{"key":"make-fetch-happen:request-cache:%s","integrity":"%s","metadata":{"url":"%s"}}`, targetURL, integrity, targetURL)
 	goModPath, binDir := "lib/node_modules", "$prefix/bin"
 	launcherPath := binDir + "/codex"
@@ -567,7 +567,7 @@ func TestModelCLICheckManagedPrefixOnRentry(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\necho \"codex "+pin.Version+"\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeModelCLIMarker(prefix, modelCLIMarker{Tool: "model-cli", Name: "codex", Package: pin.Package, Version: pin.Version, Integrity: pin.Integrity}); err != nil {
+	if err := writeModelCLIMarker(prefix, toolenv.ModelCLIMarker{Tool: "model-cli", Name: "codex", Package: pin.Package, Version: pin.Version, Integrity: pin.Integrity}); err != nil {
 		t.Fatal(err)
 	}
 	setPATH(t, t.TempDir())
@@ -586,7 +586,7 @@ func TestModelCLICheckManagedPrefixOnRentry(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(prefixWin, "codex.cmd"), []byte("#!/bin/sh\necho \"codex "+pin.Version+"\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeModelCLIMarker(prefixWin, modelCLIMarker{Tool: "model-cli", Name: "codex", Package: pin.Package, Version: pin.Version, Integrity: pin.Integrity}); err != nil {
+	if err := writeModelCLIMarker(prefixWin, toolenv.ModelCLIMarker{Tool: "model-cli", Name: "codex", Package: pin.Package, Version: pin.Version, Integrity: pin.Integrity}); err != nil {
 		t.Fatal(err)
 	}
 	r = checkModelCLI(context.Background(), Request{Component: CompModelCLI, Stage: StageCheck, Context: NewContext(rootWin, Choices{Mode: ModeJoin, ModelCLI: "codex"})})
@@ -618,7 +618,7 @@ func TestModelCLICheckNeverExecutesIncompletePrefix(t *testing.T) {
 
 	// A marker for a different pinned version also refuses execution.
 	pin := pinnedModelCLIPackages["codex"]
-	if err := writeModelCLIMarker(prefix, modelCLIMarker{Tool: "model-cli", Name: "codex", Package: pin.Package, Version: "0.0.1", Integrity: pin.Integrity}); err != nil {
+	if err := writeModelCLIMarker(prefix, toolenv.ModelCLIMarker{Tool: "model-cli", Name: "codex", Package: pin.Package, Version: "0.0.1", Integrity: pin.Integrity}); err != nil {
 		t.Fatal(err)
 	}
 	r = checkModelCLI(context.Background(), Request{Component: CompModelCLI, Stage: StageCheck, Context: NewContext(root, Choices{Mode: ModeJoin, ModelCLI: "codex"})})
@@ -634,7 +634,7 @@ func TestModelCLICheckMissingNamesPinnedPackage(t *testing.T) {
 	setPATH(t, t.TempDir())
 	bctx := NewContext(t.TempDir(), Choices{Mode: ModeJoin, ModelCLI: "codex"})
 	r := checkModelCLI(context.Background(), Request{Component: CompModelCLI, Stage: StageCheck, Context: bctx})
-	if r.Status != StatusMissing || !strings.Contains(r.RecoveryHint, pinnedModelCLIPackages["codex"].packageSpec()) {
+	if r.Status != StatusMissing || !strings.Contains(r.RecoveryHint, pinnedModelCLIPackages["codex"].PackageSpec()) {
 		t.Fatalf("want missing with pinned package hint, got %+v", r)
 	}
 }

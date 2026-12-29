@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // Explicit read grants for isolated launches (#1016). The macOS boundary
@@ -32,11 +34,17 @@ import (
 // caches (#1015) that already travel in the writable set. For a native
 // model CLI launch whose resolved entry provably lies inside the
 // initializer's published managed npm prefix layout, one further exact
-// grant applies: the entry's own package payload directory (verified by
-// the prefix completion record, see modelcli_payload.go) — without it a
-// Node launcher would start under the entry-file grant and fail on its
-// first require() of the package payload, and a vendored native sibling
-// binary could not exec. A host or user CLI install without that record
+// grant applies: the entry's own verified dependency payload — the
+// global node_modules of the one managed prefix the resolved entry was
+// installed into, proven by the prefix completion record and pinned
+// package identity (single source: apps/internal/toolenv/modelcli.go).
+// The payload is the whole node_modules, not only the pinned package,
+// because npm hoists required and optional dependencies the CLI resolves
+// at runtime (Codex's and Claude's platform binaries are siblings, Pi
+// hoists dozens of transitive packages). Without it a Node launcher would
+// start under the entry-file grant and fail on its first require() of a
+// hoisted dependency or a vendored native sibling binary. A host or user
+// CLI install without that record
 // keeps the entry-file-only grant it had before. Nothing else is granted:
 // no tool installation directory or prefix, no ambient PATH
 // directory, no shebang-interpreter or runtime-library grant (the
@@ -62,7 +70,7 @@ func sandboxLaunchReadGrants(argv []string, dir string, env []string, identity b
 			// The entry's own verified managed npm payload (#1023): read-only,
 			// the exact package directory, only when the published-layout
 			// proof holds; anything else keeps the entry-file-only grant.
-			if payload := modelCLIPayloadDir(name, exe); payload != "" {
+			if payload := toolenv.ModelCLIPayloadDir(name, exe); payload != "" {
 				grants = append(grants, payload)
 			}
 			idGrants, err := cliIdentityReadGrants(name, envEntryValue(env, keyForCLI(name)))

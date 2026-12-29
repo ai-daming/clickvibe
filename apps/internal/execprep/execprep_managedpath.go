@@ -28,17 +28,20 @@ import (
 //
 //	<root>/toolchain/<tool>/<os>-<arch>/<version>/bin/<entry>
 //
-// It returns "" unless every layout component matches exactly — the
-// toolchain top directory, the tool itself, the running host's os-arch
-// pair, a non-empty version, and the release's own bin directory — so a
-// binary merely parked under a similar prefix is never adopted and no
-// directory outside the validated layout is ever claimed as a release.
-func cacheReleaseDir(entry, root string, tool toolenv.Tool) string {
+// It returns the release directory and its version only when every layout
+// component matches exactly — the toolchain top directory, the tool
+// itself, the running host's os-arch pair, a non-empty version, and the
+// release's own bin directory. The lexical match alone is a convention,
+// never a proof: the caller must still confirm the release's existing
+// manifest (toolenv.Validate) records exactly this tool, version and
+// host before treating the directory as a managed release, so a
+// directory that merely mimics the layout is never promoted.
+func cacheReleaseDir(entry, root string, tool toolenv.Tool) (string, string) {
 	root = filepath.Clean(root)
 	entry = filepath.Clean(entry)
 	rel, err := filepath.Rel(root, entry)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-		return ""
+		return "", ""
 	}
 	parts := strings.Split(rel, string(filepath.Separator))
 	// toolchain/<tool>/<os>-<arch>/<version>/bin/<name>
@@ -49,7 +52,7 @@ func cacheReleaseDir(entry, root string, tool toolenv.Tool) string {
 		parts[3] == "" ||
 		parts[4] != "bin" ||
 		parts[5] == "" {
-		return ""
+		return "", ""
 	}
-	return filepath.Join(root, filepath.FromSlash(strings.Join(parts[:4], "/")))
+	return filepath.Join(root, filepath.FromSlash(strings.Join(parts[:4], "/"))), parts[3]
 }

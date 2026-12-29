@@ -198,7 +198,7 @@ func verifyModelCLIInstall(prefix string, pin modelCLIPin, cacheDir string) erro
 	if installed.Name != pin.Package || installed.Version != pin.Version {
 		return fmt.Errorf("installed package is %s@%s, expected pinned %s@%s", installed.Name, installed.Version, pin.Package, pin.Version)
 	}
-	return verifyNPMAuditCache(cacheDir, pin.tarballURL(), pin.Integrity)
+	return verifyNPMAuditCache(cacheDir, pin.TarballURL(officialNPMRegistry), pin.Integrity)
 }
 
 // verifyNPMAuditCache verifies the isolated npm cache: every recorded
