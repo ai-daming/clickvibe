@@ -2,6 +2,7 @@ package team
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -68,32 +69,9 @@ func (t *team) archiveOutputs(ctx context.Context, m *member) error {
 		// event, cv_team's shared-file listing and the archived map all
 		// carry the same name on every platform.
 		name := filepath.ToSlash(rel)
-		in, err := openArtifact(t.dir, m.id, name)
-		if err != nil {
-			t.recordArchiveFailure(m.id, name, err)
+		if err := t.publishOutput(ctx, m, name, name); err != nil {
 			noteFailure(err)
-			return nil
 		}
-		t.mu.Lock()
-		known := m.archived[name]
-		t.mu.Unlock()
-		ev := t.memberEvent(m, protocol.Event{Kind: "artifact", Text: name})
-		digest, err := t.publishArtifact(ctx, ev, in, known)
-		in.Close()
-		if err != nil {
-			t.recordArchiveFailure(m.id, name, err)
-			noteFailure(err)
-			return nil
-		}
-		t.mu.Lock()
-		if m.archived == nil {
-			m.archived = make(map[string]string)
-		}
-		m.archived[name] = digest
-		if t.archiveErrs != nil {
-			delete(t.archiveErrs, archiveErrKey(m.id, name))
-		}
-		t.mu.Unlock()
 		return nil
 	})
 	if err != nil {
@@ -102,6 +80,39 @@ func (t *team) archiveOutputs(ctx context.Context, m *member) error {
 	if firstErr != nil {
 		return errors.New(protocol.ExecutionDiagnosticText(firstErr.Error(), t.dir, t.job.Claim))
 	}
+	return nil
+}
+
+// publishOutput publishes one member output file to the shared archive under
+// the archive key archiveName, reading the file at name. openArtifact applies
+// the same eligibility as the archive walk (regular files only, symlinks and
+// other special files refused), and a real publication failure is recorded
+// for that exact archive name so resolving the reference reports its cause.
+func (t *team) publishOutput(ctx context.Context, m *member, name, archiveName string) error {
+	in, err := openArtifact(t.dir, m.id, name)
+	if err != nil {
+		t.recordArchiveFailure(m.id, archiveName, err)
+		return err
+	}
+	t.mu.Lock()
+	known := m.archived[archiveName]
+	t.mu.Unlock()
+	ev := t.memberEvent(m, protocol.Event{Kind: "artifact", Text: archiveName})
+	digest, err := t.publishArtifact(ctx, ev, in, known)
+	in.Close()
+	if err != nil {
+		t.recordArchiveFailure(m.id, archiveName, err)
+		return err
+	}
+	t.mu.Lock()
+	if m.archived == nil {
+		m.archived = make(map[string]string)
+	}
+	m.archived[archiveName] = digest
+	if t.archiveErrs != nil {
+		delete(t.archiveErrs, archiveErrKey(m.id, archiveName))
+	}
+	t.mu.Unlock()
 	return nil
 }
 
@@ -188,14 +199,6 @@ func (t *team) resolveArtifact(name string) (string, error) {
 		}
 		return "", &artifactResolutionError{name: name, kind: "conflict", conflicts: conflicts}
 	}
-	// A redispatched Team can re-review the last recorded version of
-	// an object even though the publishing member's workspace is gone.
-	for i := len(t.rounds) - 1; i >= 0; i-- {
-		r := t.rounds[i]
-		if r.Object == name && protocol.ArtifactDigest(r.ObjectDigest) {
-			return r.ObjectDigest, nil
-		}
-	}
 	var failures []string
 	for key, cause := range t.archiveErrs {
 		member, file, ok := strings.Cut(key, "\x00")
@@ -207,6 +210,19 @@ func (t *team) resolveArtifact(name string) (string, error) {
 		sort.Strings(failures)
 		return "", &artifactResolutionError{name: name, kind: "archive", failures: failures}
 	}
+	// A redispatched Team can re-review the last recorded version of
+	// an object even though the publishing member's workspace is gone.
+	// The failure check above runs first: a current publication failure
+	// must not silently fall back to a previously recorded digest, or a
+	// new review could bind stale content for an output that never
+	// re-published. Intentional historical reads and recorded bound
+	// reviews with no current failure keep this fallback.
+	for i := len(t.rounds) - 1; i >= 0; i-- {
+		r := t.rounds[i]
+		if r.Object == name && protocol.ArtifactDigest(r.ObjectDigest) {
+			return r.ObjectDigest, nil
+		}
+	}
 	if !fs.ValidPath(name) {
 		return "", &artifactResolutionError{name: name, kind: "invalid"}
 	}
@@ -217,35 +233,142 @@ func (t *team) resolveArtifact(name string) (string, error) {
 // point, before any invitation or review record is written, so a bad
 // reference returns to the caller in the same session for correction. The
 // Lead's own outputs written earlier in this session are archived first, so
-// the archive reference it just produced resolves immediately; a real archive
-// I/O failure keeps its own cause instead of reading as a bad reference.
+// the archive reference it just produced resolves immediately. Only that
+// exact referenced file is published here, through the same publication
+// logic the archive walk uses, so an unrelated failing output never blocks
+// the review of the file actually requested, and diagnostics name the
+// requested reference rather than a batch result. When the name is already
+// archived by several members with different contents, the Lead's own copy
+// — when it has one — is published under a unique archive name and the
+// diagnostic points at that reference for the corrected retry.
 func (t *team) validateReviewObjectInput(ctx context.Context, m *member, object string) error {
 	if object == "" {
 		return nil
 	}
-	_, err := t.resolveArtifact(object)
-	if err == nil {
+	resolved, err := t.resolveArtifact(object)
+	if err != nil {
+		var resolution *artifactResolutionError
+		if m == nil || m.role != "lead" || !errors.As(err, &resolution) ||
+			(resolution.kind != "missing" && resolution.kind != "invalid" &&
+				resolution.kind != "archive" && resolution.kind != "conflict") {
+			return err
+		}
+	} else if m == nil || m.role != "lead" {
 		return nil
 	}
-	if m == nil || m.role != "lead" || !fs.ValidPath(object) {
-		return err
-	}
-	var resolution *artifactResolutionError
-	if !errors.As(err, &resolution) || (resolution.kind != "missing" && resolution.kind != "invalid" && resolution.kind != "archive") {
-		return err
-	}
 	// A file the Lead itself wrote earlier in this session is archived at
-	// turn end today; publish it now only when that exact reference names
-	// the Lead's own output, so the reference it just produced resolves
-	// immediately without touching unrelated outputs on a bad reference.
-	f, openErr := openArtifact(t.dir, m.id, object)
-	if openErr != nil {
+	// turn end today; handle it here so the reference it just produced
+	// resolves without touching unrelated outputs on a bad reference.
+	if _, openErr := openArtifact(t.dir, m.id, object); openErr != nil {
+		// When something exists at the referenced path but is not an
+		// eligible archive file (a symlink, a pipe), say so instead of a
+		// bare missing-reference error.
+		if st, lerr := os.Lstat(filepath.Join(t.dir, "artifacts", m.id, filepath.FromSlash(object))); lerr == nil && !st.Mode().IsRegular() {
+			return fmt.Errorf("%v; %q is not a regular file and cannot be archived", err, object)
+		}
 		return err
 	}
-	f.Close()
-	if archiveErr := t.archiveOutputs(ctx, m); archiveErr != nil {
-		return fmt.Errorf("%v; retaining %s outputs failed: %s", err, m.id, protocol.Diagnostic(archiveErr.Error()))
+	if resolved != "" {
+		if leadDigest, ok := artifactFileDigest(t.dir, m.id, object); ok && leadDigest == resolved {
+			return nil
+		}
+		// The name resolves to archived content the Lead did not write
+		// (another member's file, or a same-name collision): the intended
+		// copy is published under a unique archive name and the caller
+		// retries with that reference, so the review can never silently
+		// bind a file the Lead did not mean.
+		cause := err
+		if cause == nil {
+			cause = fmt.Errorf("object %q resolves to archived content the Lead did not write", object)
+		}
+		return t.publishLeadCopyUnderUnique(ctx, m, object, cause)
 	}
-	_, err = t.resolveArtifact(object)
-	return err
+	if err != nil {
+		var resolution *artifactResolutionError
+		if errors.As(err, &resolution) && resolution.kind == "conflict" {
+			// Several members archived this exact name with different
+			// contents; give the Lead's own copy a nameable reference and
+			// let the caller retry with it.
+			return t.publishLeadCopyUnderUnique(ctx, m, object, err)
+		}
+		if archiveErr := t.publishOutput(ctx, m, object, object); archiveErr != nil {
+			return fmt.Errorf("%v; publishing %s failed: %s", err, object, protocol.Diagnostic(archiveErr.Error()))
+		}
+		_, err = t.resolveArtifact(object)
+		return err
+	}
+	return nil
+}
+
+// artifactFileDigest reads one member artifact and returns its content
+// digest in the archive's sha256 form, reporting false when the file
+// cannot be read or hashed.
+func artifactFileDigest(dir, member, name string) (string, bool) {
+	f, err := openArtifact(dir, member, name)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", false
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), true
+}
+
+// publishLeadCopyUnderUnique publishes the Lead's own file for object under
+// a unique archive name, so the intended content has a reference the caller
+// can name, and returns an actionable retry hint naming it. Without a usable
+// unique name the original cause stands.
+func (t *team) publishLeadCopyUnderUnique(ctx context.Context, m *member, object string, cause error) error {
+	unique, ok := t.uniqueArchiveName(m, object)
+	if !ok {
+		return cause
+	}
+	if archiveErr := t.publishOutput(ctx, m, object, unique); archiveErr != nil {
+		return fmt.Errorf("%v; publishing your copy as %s failed: %s", cause, unique, protocol.Diagnostic(archiveErr.Error()))
+	}
+	return fmt.Errorf("%v; your own copy was published as %q — retry the review with that reference", cause, unique)
+}
+
+// uniqueArchiveName finds an archive key under the Lead's member that no
+// member has archived and no recorded publication failure covers. It keeps
+// the file extension so the reference stays recognizable, reporting false
+// only when the object is not a usable archive reference itself.
+func (t *team) uniqueArchiveName(m *member, object string) (string, bool) {
+	if !fs.ValidPath(object) || object == "." || strings.HasSuffix(object, "/") {
+		return "", false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	taken := func(n string) bool {
+		for id, mm := range t.members {
+			if mm == nil {
+				continue
+			}
+			if _, ok := mm.archived[n]; ok {
+				return true
+			}
+			if id != m.id {
+				continue
+			}
+			for key := range t.archiveErrs {
+				if member, file, ok := strings.Cut(key, "\x00"); ok && member == id && file == n {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	ext := filepath.Ext(object)
+	stem := strings.TrimSuffix(object, ext)
+	for i := 0; ; i++ {
+		candidate := object
+		if i > 0 {
+			candidate = fmt.Sprintf("%s-copy-%d%s", stem, i, ext)
+		}
+		if !taken(candidate) {
+			return candidate, true
+		}
+	}
 }
