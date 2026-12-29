@@ -42,6 +42,12 @@ import (
 // review rounds and hosted CI fixes.
 const maxQueueDrifts = 3
 
+// maxLaneEnvGaps bounds the per-machine environment-gap records one lane
+// slot carries (#1025): one record per machine, pruned when its scope
+// moves on, and never grown past this cap — a further machine simply
+// re-judges its environment on the next dispatch.
+const maxLaneEnvGaps = 8
+
 // Lane stages of one position.
 const (
 	laneWait    = "wait"    // parked: an older candidate or a drift holds it back
