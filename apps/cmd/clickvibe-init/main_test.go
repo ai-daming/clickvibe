@@ -285,3 +285,83 @@ func TestRealDefaultsCalledWithResolvedPaths(t *testing.T) {
 		t.Fatalf("prepared = %v", prepared)
 	}
 }
+
+// A verified-ready run emits ready-to-copy startup commands for the selected
+// services with the chosen model launcher listed before its Node runtime;
+// unselected services get no command and no service is started or written.
+func TestReadyEntryPrintsStartupCommandsForSelectedServices(t *testing.T) {
+	root := t.TempDir()
+	if err := bootstrap.SaveChoices(root, bootstrap.Choices{
+		Mode: bootstrap.ModeNew, Services: bootstrap.ServiceSet{Server: true, Runner: true},
+		Hosting: bootstrap.HostingLocal, ModelCLI: "codex",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	modelDir := filepath.Join(root, "tools", "model bin")
+	runtimeDir := filepath.Join(root, "tools", "node bin")
+	gitDir := filepath.Join(root, "tools", "git bin")
+	hooks := bootstrap.Hooks{}
+	ready := func(comp bootstrap.Component) bootstrap.Hook {
+		return bootstrap.Hook{Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			res := bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: string(comp)}
+			switch comp {
+			case bootstrap.CompModelCLI:
+				res.Resolved = modelDir
+			case bootstrap.CompCLIRuntime:
+				res.Resolved = runtimeDir
+			case bootstrap.CompGit:
+				res.Resolved = gitDir
+			}
+			return res
+		}}
+	}
+	for _, comp := range bootstrap.OrderedComponents {
+		hooks[comp] = ready(comp)
+	}
+	code, out, errOut := runIn(t, root, "\n\n", hooks)
+	if code != ExitReady {
+		t.Fatalf("code = %d, want %d. err=%q\n%s", code, ExitReady, errOut, out)
+	}
+	for _, want := range []string{
+		"Start the selected services",
+		"Server:",
+		"Runner:",
+		"exec ./bin/clickvibe-server -config server.json",
+		"exec ./bin/clickvibe-runner -config runner.json",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("startup output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Intake:") {
+		t.Fatalf("unselected Intake got a startup command:\n%s", out)
+	}
+	for _, title := range []string{"Server:\n", "Runner:\n"} {
+		i := strings.Index(out, title)
+		if i < 0 {
+			t.Fatalf("missing %q in output:\n%s", title, out)
+		}
+		line := out[i+len(title):]
+		if j := strings.IndexByte(line, '\n'); j >= 0 {
+			line = line[:j]
+		}
+		modelIndex := strings.Index(line, modelDir)
+		runtimeIndex := strings.Index(line, runtimeDir)
+		gitIndex := strings.Index(line, gitDir)
+		if modelIndex < 0 || runtimeIndex < 0 || gitIndex < 0 || !(modelIndex < runtimeIndex && runtimeIndex < gitIndex) {
+			t.Fatalf("PATH order model=%d runtime=%d git=%d wrong in %q: %s", modelIndex, runtimeIndex, gitIndex, title, line)
+		}
+	}
+	// Only the choice record exists: startup output writes nothing.
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != bootstrap.StateFileName {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("ready run wrote extra files: %v", names)
+	}
+}

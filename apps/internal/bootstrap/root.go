@@ -38,15 +38,32 @@ type RecognizedLayout struct {
 	Programs   []string `json:"programs,omitempty"`
 	ChoiceFile bool     `json:"has_choice_record"`
 	ConfigFile bool     `json:"has_config"`
+
+	// entryDir is the directory the entry program was found in (root or
+	// bin). Isolated is only true when the prebuilt programs sit directly
+	// beside the entry, as in a just-extracted download; the manual
+	// <root>/bin install layout is never mistaken for the download folder.
+	entryDir string
 }
 
 // Isolated reports whether the directory is plainly the downloaded artifact
-// directory itself: the entry program sits beside the other prebuilt programs
-// and there is no earlier configuration or choice record. Acting as the
-// install root would put the bin/ layout inside the download folder, so the
-// entry asks the customer to confirm or name a different path.
+// directory itself: the entry program sits directly beside the other prebuilt
+// programs (both in the directory itself, not in its bin/ subdirectory) and
+// there is no earlier configuration or choice record. Acting as the install
+// root would put the bin/ layout inside the download folder, so the entry asks
+// the customer to confirm or name a different path. Programs already placed
+// in <root>/bin follow the manual install layout and are never an isolated
+// download folder, even before any choice record exists.
 func (l RecognizedLayout) Isolated() bool {
-	return l.HasEntry && len(l.Programs) > 0 && !l.ChoiceFile && !l.ConfigFile
+	if !l.HasEntry || len(l.Programs) == 0 || l.ChoiceFile || l.ConfigFile || l.entryDir != l.Root {
+		return false
+	}
+	for _, p := range l.Programs {
+		if filepath.Dir(p) == l.Root {
+			return true
+		}
+	}
+	return false
 }
 
 // Known reports whether the directory already looks like an install root: an
@@ -65,6 +82,7 @@ func Recognize(root string) RecognizedLayout {
 	for _, dir := range []string{r, bin} {
 		if _, err := os.Stat(filepath.Join(dir, EntryName())); err == nil {
 			l.HasEntry = true
+			l.entryDir = dir
 			break
 		}
 	}

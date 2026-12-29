@@ -147,6 +147,9 @@ func (f *Flow) Run(ctx context.Context) ([]CheckResult, error) {
 	results := f.Hooks.Run(ctx, RunRequest{Context: fctx, Stage: StageCheck})
 	fmt.Fprintln(t.Out, "\nChecks:")
 	state := WriteReport(t.Out, fctx.Root, results)
+	if state == RecoveryReady {
+		WriteStartupCommands(t.Out, fctx.Root, choices, results)
+	}
 	if f.CheckOnly || state != RecoveryNeedsAction || ctx.Err() != nil {
 		return results, nil
 	}
@@ -163,7 +166,10 @@ func (f *Flow) Run(ctx context.Context) ([]CheckResult, error) {
 	}
 	prepared := f.Hooks.Run(ctx, RunRequest{Context: fctx, Stage: StagePrepare})
 	fmt.Fprintln(t.Out, "\nAfter prepare:")
-	WriteReport(t.Out, fctx.Root, prepared)
+	state = WriteReport(t.Out, fctx.Root, prepared)
+	if state == RecoveryReady {
+		WriteStartupCommands(t.Out, fctx.Root, choices, prepared)
+	}
 	return prepared, nil
 }
 
