@@ -512,7 +512,7 @@ func TestAdmitPreparedExpiredAuthority(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer unlock()
-		return s.admitPrepared(ctx, job, r, expired)
+		return s.admitPrepared(ctx, job, r, expired, "")
 	}
 
 	// A lease the tick renewed keeps its Runner: the re-admission loses.
@@ -616,7 +616,7 @@ func TestAdmitPreparedOrdinaryTierRefusesAnyLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.admitPrepared(ctx, j, rev, ""); !errors.Is(err, errClaimLost) {
+	if err := s.admitPrepared(ctx, j, rev, "", ""); !errors.Is(err, errClaimLost) {
 		unlock()
 		t.Fatalf("ordinary admission replaced an expired lease: %v", err)
 	}
@@ -641,7 +641,7 @@ func TestAdmitPreparedOrdinaryTierRefusesAnyLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.admitPrepared(ctx, j, rev, ""); err != nil {
+	if err := s.admitPrepared(ctx, j, rev, "", ""); err != nil {
 		unlock()
 		t.Fatalf("lease-free ordinary admission refused: %v", err)
 	}
