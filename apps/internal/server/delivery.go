@@ -81,7 +81,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if derr != nil {
 			return derr
 		}
-		if d.Hold != "" || leaseRoundEnded(d, l) {
+		if taskLeaseSettled(d, l) {
 			return ErrStale
 		}
 	}
@@ -171,8 +171,8 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// A proved task-scope environment gap (#1024) settles on its own
 		// path: it never counts as a failure of the work and never enters
 		// the model-failure backoff below.
-		if m := s.provedTaskEnvGap(ctx, pr, j, r); m != nil {
-			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m, false)
+		if m := s.provedTaskEnvGap(ctx, pr, key, j, r); m != nil {
+			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m, false, true)
 		}
 		// The typed unconfirmed handoff (#1024): every typed fact binds but
 		// the head proves nothing about the round's state. The settlement
@@ -180,8 +180,8 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// no machine, schedule, restart or candidate change re-dispatches
 		// it — and names the recovery path; it never counts a model
 		// failure and never claims lossless recovery.
-		if m := s.unconfirmedTaskHandoff(ctx, pr, j, r); m != nil {
-			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m, true)
+		if m, envExempt := s.unconfirmedTaskHandoff(ctx, pr, key, j, r); m != nil {
+			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m, true, envExempt)
 		}
 		// A stable resumed run ends the previous failure streak. A lease
 		// written before ClaimedAt existed cannot prove a stable run.

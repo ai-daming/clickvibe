@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -124,38 +125,22 @@ func (missingTaskEnvReader) Read(context.Context, string) (checkenv.File, error)
 	return checkenv.File{}, checkenv.ErrNotFound
 }
 
-// taskEnvDirectFamilies mirrors execprep.Families for the reported Runner
-// platform: only a bare command name names a managed family, and Windows
-// drops the .exe/.cmd/.bat launcher suffix case-insensitively. Using the
-// reported platform rather than the Server's own lets a Windows Runner's
-// go.exe/node.cmd check be judged on its own command vocabulary.
-func taskEnvDirectFamilies(plat p.RunnerPlatform, argv []string) []string {
-	if len(argv) == 0 {
-		return nil
-	}
-	name := argv[0]
-	if plat.GOOS == "windows" {
-		lower := strings.ToLower(name)
-		for _, suffix := range []string{".exe", ".cmd", ".bat"} {
-			if trimmed, ok := strings.CutSuffix(lower, suffix); ok {
-				name = trimmed
-				break
-			}
-		}
-	}
-	if name == "" || strings.ContainsAny(name, `:/\`) {
-		return nil
-	}
-	switch name {
-	case "go", "gofmt":
-		return []string{"go"}
-	case "node", "nodejs", "npm", "npx", "corepack":
-		return []string{"node"}
-	}
-	return nil
-}
+// taskEnvFamilyProof is the three-way result of binding a running-check
+// report's family to the configured command (#1024 F3):
+//   - Fits: the command provably invokes the reported managed family;
+//   - Mismatch: the command's provable family set is non-empty and excludes
+//     the reported family (for example a bare Go check naming Node);
+//   - Unknown: no family can be proved yet because the wrapper or tree is
+//     unavailable — it grants no environment exemption for any family.
+type taskEnvFamilyProof int
 
-// taskEnvGapCheckFamilyFits proves the report's managed family against the
+const (
+	taskEnvFamilyUnknown taskEnvFamilyProof = iota
+	taskEnvFamilyFits
+	taskEnvFamilyMismatch
+)
+
+// taskEnvGapCheckFamilyProof binds the report's managed family against the
 // configured check entry it names (#1024 F3): the zero-based index and
 // argv digest bind the exact configured command, and the reported family
 // must be one the command actually invokes — directly (platform-aware
@@ -165,18 +150,18 @@ func taskEnvDirectFamilies(plat p.RunnerPlatform, argv []string) []string {
 // read from that candidate; with no verified tree (an empty or
 // unverifiable head) only argv-level proof is possible, never a wrapper
 // claimed by the report. A check named with no digest never reaches this
-// path. Unproved fails closed to the ordinary settlement.
-func (s *Server) taskEnvGapCheckFamilyFits(ctx context.Context, pr p.Project, m *p.EnvMissing, tree string) bool {
+// path.
+func (s *Server) taskEnvGapCheckFamilyProof(ctx context.Context, pr p.Project, m *p.EnvMissing, tree string) taskEnvFamilyProof {
 	if m == nil || m.Tool == "" || m.CheckIndex < 0 || m.CheckIndex >= len(pr.Checks) {
-		return false
+		return taskEnvFamilyMismatch
 	}
 	argv := pr.Checks[m.CheckIndex]
 	if p.EnvMissingArgvDigest(argv) != m.ArgvDigest {
-		return false
+		return taskEnvFamilyMismatch
 	}
 	families := map[string]bool{}
-	for _, fam := range taskEnvDirectFamilies(m.Platform, argv) {
-		families[fam] = true
+	for _, fam := range execprep.FamiliesForOS(argv, m.Platform.GOOS) {
+		families[string(fam)] = true
 	}
 	rctx, cancel := context.WithTimeout(ctx, claimEnvBudget)
 	defer cancel()
@@ -191,7 +176,13 @@ func (s *Server) taskEnvGapCheckFamilyFits(ctx context.Context, pr p.Project, m 
 	for _, fam := range snap.InvokedFamilies(m.CheckIndex) {
 		families[fam] = true
 	}
-	return families[m.Tool]
+	if families[m.Tool] {
+		return taskEnvFamilyFits
+	}
+	if len(families) > 0 {
+		return taskEnvFamilyMismatch
+	}
+	return taskEnvFamilyUnknown
 }
 
 // provedTaskEnvGap reports whether a non-ready ordinary result carries a
@@ -217,8 +208,8 @@ func (s *Server) taskEnvGapCheckFamilyFits(ctx context.Context, pr p.Project, m 
 // Any failed binding leaves the result unproved here. A queue lease
 // never reaches here: the queue settles through its own path, and a
 // task-scoped report can never park a queue head.
-func (s *Server) provedTaskEnvGap(ctx context.Context, pr p.Project, j p.Job, r p.Result) *p.EnvMissing {
-	m := s.bindTaskEnvGap(ctx, pr, j, r)
+func (s *Server) provedTaskEnvGap(ctx context.Context, pr p.Project, key string, j p.Job, r p.Result) *p.EnvMissing {
+	m := s.bindTaskEnvGap(ctx, pr, key, j, r)
 	if m == nil {
 		return nil
 	}
@@ -231,7 +222,7 @@ func (s *Server) provedTaskEnvGap(ctx context.Context, pr p.Project, j p.Job, r 
 	if m.Head != j.Head && !confirmedProgressHead(ctx, pr, j, m.Head) {
 		return nil
 	}
-	if m.ArgvDigest != "" && !s.taskEnvGapCheckFamilyFits(ctx, pr, m, m.Head) {
+	if m.ArgvDigest != "" && s.taskEnvGapCheckFamilyProof(ctx, pr, m, m.Head) != taskEnvFamilyFits {
 		return nil
 	}
 	return m
@@ -247,27 +238,43 @@ func (s *Server) provedTaskEnvGap(ctx context.Context, pr p.Project, j p.Job, r 
 // stale historical ref, or any head the Server cannot verify. The
 // settlement pins the scene to the reporting machine and never claims a
 // lossless recovery; it invents no fact and parses no cause text.
-func (s *Server) unconfirmedTaskHandoff(ctx context.Context, pr p.Project, j p.Job, r p.Result) *p.EnvMissing {
-	m := s.bindTaskEnvGap(ctx, pr, j, r)
+// The returned bool reports whether the report's managed family was
+// actually proved (environment exemption). A typed unconfirmed handoff
+// whose wrapper cannot be proved is still safely paused without one.
+func (s *Server) unconfirmedTaskHandoff(ctx context.Context, pr p.Project, key string, j p.Job, r p.Result) (*p.EnvMissing, bool) {
+	m := s.bindTaskEnvGap(ctx, pr, key, j, r)
 	if m == nil {
-		return nil
+		return nil, false
 	}
 	if m.Head == j.Head && m.Head != "" {
-		return nil
+		return nil, false
 	}
 	if m.Head == "" && j.Head == "" && m.ArgvDigest == "" {
-		return nil
+		return nil, false
 	}
 	if confirmedProgressHead(ctx, pr, j, m.Head) {
-		return nil
+		return nil, false
 	}
 	// The head proves nothing about the round, so no tree is verified:
-	// a managed family can still be proved only from the configured argv
-	// itself, never from a wrapper the report merely declares.
-	if m.ArgvDigest != "" && !s.taskEnvGapCheckFamilyFits(ctx, pr, m, "") {
-		return nil
+	// a managed family can be proved only from the configured argv itself,
+	// never from a wrapper the report merely declares. A wrapper provable
+	// only at the dispatched head or an older saved snapshot is also not
+	// reused here, because the unuploaded current round may have changed it
+	// — that would assume an unchanged wrapper. A probed mismatch (a bare
+	// Go check naming Node) stays on the ordinary model wait; an unknown
+	// wrapper still safe-pauses the unconfirmed handoff for a human but
+	// receives no environment exemption and no machine record.
+	if m.ArgvDigest != "" {
+		switch s.taskEnvGapCheckFamilyProof(ctx, pr, m, "") {
+		case taskEnvFamilyFits:
+			return m, true
+		case taskEnvFamilyUnknown:
+			return m, false
+		default:
+			return nil, false
+		}
 	}
-	return m
+	return m, true
 }
 
 // bindTaskEnvGap runs the head-independent bindings one task-scope
@@ -275,7 +282,7 @@ func (s *Server) unconfirmedTaskHandoff(ctx context.Context, pr p.Project, j p.J
 // (#1024): the exact dedicated disposition, structural validity, the
 // lease's baseline, and the stage/tool/check fit. Anything else proves
 // nothing and stays with the ordinary conservative settlement.
-func (s *Server) bindTaskEnvGap(ctx context.Context, pr p.Project, j p.Job, r p.Result) *p.EnvMissing {
+func (s *Server) bindTaskEnvGap(ctx context.Context, pr p.Project, key string, j p.Job, r p.Result) *p.EnvMissing {
 	m := r.EnvMissing
 	if j.Queue != nil || m == nil || m.Scope != p.EnvScopeTask || !m.Valid() {
 		return nil
@@ -284,6 +291,18 @@ func (s *Server) bindTaskEnvGap(ctx context.Context, pr p.Project, j p.Job, r p.
 		return nil
 	}
 	if !taskEnvGapBound(pr, j, m) {
+		return nil
+	}
+	// The report's platform is evidence about the machine, not an identity:
+	// when the lease carries the machine's own admitted poll observation,
+	// a differing report platform is refused exactly as queue settlement
+	// refuses it, so a Windows command vocabulary can never be borrowed
+	// for a Linux-observed lease (#1024).
+	l, lerr := s.currentLease(key, false)
+	if lerr != nil {
+		return nil
+	}
+	if l.Observation != nil && l.Observation.Platform.String() != m.Platform.String() {
 		return nil
 	}
 	switch m.Stage {
@@ -359,6 +378,23 @@ func taskEnvGapHandoffReason(pr p.Project, m *p.EnvMissing) string {
 	return b.String()
 }
 
+// taskEnvGapSafePauseReason is the user-facing line for an unconfirmed
+// handoff whose wrapper cannot be proved: it stops the round for a human
+// exactly like a confirmed unconfirmed handoff, but never claims a verified
+// environment gap or names a tool family as an exemption.
+func taskEnvGapSafePauseReason(pr p.Project, m *p.EnvMissing) string {
+	var b strings.Builder
+	b.WriteString("运行中断但交接未确认（报告所述工具缺项未能由服务端核实）：执行现场在原机，系统不会自动恢复或改派，现场是否留存需原机核实，续作不视为无损恢复，请人工通过恢复入口处理")
+	if m.ArgvDigest != "" && m.CheckIndex < len(pr.Checks) {
+		b.WriteString("，第 ")
+		b.WriteString(strconv.Itoa(m.CheckIndex + 1))
+		b.WriteString(" 项检查中断")
+	}
+	b.WriteString("：")
+	b.WriteString(m.Cause)
+	return b.String()
+}
+
 // taskEnvGapSettle settles one environment report on an ordinary claim,
 // called from the finish wait branch under the issue's keyed lock. A
 // proved gap (#1024) arms the environment backoff — its own chain, never
@@ -373,22 +409,38 @@ func taskEnvGapHandoffReason(pr p.Project, m *p.EnvMissing) string {
 // be verified on the original machine; only a human reopens it through
 // the existing resume entry. The confirmed progress already lives in the
 // Server's progress ref; the report itself is never adopted as state.
-func (s *Server) taskEnvGapSettle(ctx context.Context, pr p.Project, key string, i p.Issue, d *decision, j p.Job, m *p.EnvMissing, unconfirmed bool) error {
+func (s *Server) taskEnvGapSettle(ctx context.Context, pr p.Project, key string, i p.Issue, d *decision, j p.Job, m *p.EnvMissing, unconfirmed bool, envExempt bool) error {
 	// The machine-scoped record needs the lease's authenticated RunnerID
 	// and its admitted observation. A lease without an authenticated
 	// RunnerID records no machine reference: the next dispatch simply
 	// re-judges the environment, and the backoff alone guards repetition.
 	d.EnvGap = nil
-	if l, lerr := s.currentLease(key, false); lerr == nil && l.RunnerID != "" {
-		d.EnvGap = &taskEnvGap{
-			RunnerID: l.RunnerID, Base: j.Base, Head: j.Head,
-			CheckIndex: m.CheckIndex, ArgvDigest: m.ArgvDigest,
-			Tool: m.Tool, Version: m.Version, Stage: m.Stage,
-			Platform: m.Platform.String(), Cause: m.Cause,
-			Observation: l.Observation, Unconfirmed: unconfirmed,
+	if envExempt {
+		if l, lerr := s.currentLease(key, false); lerr == nil && l.RunnerID != "" {
+			d.EnvGap = &taskEnvGap{
+				RunnerID: l.RunnerID, Base: j.Base, Head: j.Head,
+				CheckIndex: m.CheckIndex, ArgvDigest: m.ArgvDigest,
+				Tool: m.Tool, Version: m.Version, Stage: m.Stage,
+				Platform: m.Platform.String(), Cause: m.Cause,
+				Observation: l.Observation, Unconfirmed: unconfirmed,
+			}
 		}
 	}
 	if unconfirmed {
+		if !envExempt {
+			// Safe pause without an environment exemption: the unconfirmed
+			// handoff still stops automatic re-dispatch for a human, but no
+			// machine/environment record is written and the wait is not an
+			// env wait — an arbitrary valid family cannot buy env standing.
+			reason := taskEnvGapSafePauseReason(pr, m)
+			base := *d
+			base.Wait = nil
+			w, _, _ := computedWait(&base, "claim", p.WaitFailure{Reason: reason}, proofUnknown, time.Time{}, false, false, s.now().UTC())
+			if e := s.pauseWait(ctx, pr, i, d, w); e != nil {
+				return e
+			}
+			return s.release(ctx, key, i, d)
+		}
 		reason := taskEnvGapHandoffReason(pr, m)
 		// Compute the same environment record in memory, then let the
 		// existing pause save it once with Hold=paused. No prior save may

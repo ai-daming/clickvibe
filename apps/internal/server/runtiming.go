@@ -258,6 +258,10 @@ func leaseSettledMarker(key string) string {
 // RunSettled: it counts only together with a terminal decision state, so
 // a timing-only settlement of a still-running lease remains recoverable
 // through the existing run-token rotation.
+func taskLeaseSettled(d decision, l lease) bool {
+	return d.Hold != "" || leaseRoundEnded(d, l)
+}
+
 func leaseRoundEnded(d decision, l lease) bool {
 	if l.Job.Claim == "" || l.Job.Queue != nil {
 		return false

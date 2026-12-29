@@ -392,6 +392,21 @@ func TestTaskEnvGapFamilyBinding(t *testing.T) {
 		}
 	})
 
+	t.Run("direct go check masquerading as node with empty head keeps model wait", func(t *testing.T) {
+		t.Parallel()
+		s, _, pr, _ := setup(t, false)
+		pr = f123SetChecks(t, s, pr, [][]string{{"go", "test", "./..."}})
+		j := taskClaim(t, s, "m1", nil)
+		r := f123GapResult(t, pr, j, 0, "", "node", linux)
+		if err := s.Finish(t.Context(), j.Claim, r); err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+		d := readDecisionOr(t, t.Context(), pr, j.Issue.ID)
+		if d.Wait == nil || d.Wait.Kind != "model" || d.EnvGap != nil || d.Hold != "" {
+			t.Fatalf("a provably mismatched family must not become a safe pause or env wait: hold %q wait %+v gap %+v", d.Hold, d.Wait, d.EnvGap)
+		}
+	})
+
 	t.Run("correct direct command at matching index succeeds", func(t *testing.T) {
 		t.Parallel()
 		s, _, pr, _ := setup(t, false)
@@ -429,16 +444,17 @@ func TestTaskEnvGapFamilyBinding(t *testing.T) {
 		}
 	})
 
-	t.Run("unprovable wrapper and empty or unverifiable head keep model wait", func(t *testing.T) {
+	t.Run("dynamic proved wrapper keeps model wait and unconfirmed unprovable wrapper safe-pauses without env exemption", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
-			name string
-			head func(cand string, j p.Job) string
-			body string
+			name      string
+			head      func(cand string, j p.Job) string
+			body      string
+			safePause bool
 		}{
-			{"dynamic wrapper", func(cand string, _ p.Job) string { return cand }, "#!/bin/sh\n\"$CMD\"\n"},
-			{"empty head with wrapper", func(_ string, _ p.Job) string { return "" }, "#!/bin/sh\nnode -e 'console.log(1)'\n"},
-			{"unverifiable head with wrapper", func(_ string, j p.Job) string { return j.Base }, "#!/bin/sh\nnode -e 'console.log(1)'\n"},
+			{"dynamic wrapper with confirmed head", func(cand string, _ p.Job) string { return cand }, "#!/bin/sh\n\"$CMD\"\n", false},
+			{"empty head with wrapper", func(_ string, _ p.Job) string { return "" }, "#!/bin/sh\nnode -e 'console.log(1)'\n", true},
+			{"unverifiable head with wrapper", func(_ string, j p.Job) string { return j.Base }, "#!/bin/sh\nnode -e 'console.log(1)'\n", true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -453,8 +469,15 @@ func TestTaskEnvGapFamilyBinding(t *testing.T) {
 					t.Fatalf("finish: %v", err)
 				}
 				d := readDecisionOr(t, ctx, pr, j.Issue.ID)
-				if d.Wait == nil || d.Wait.Kind != "model" || d.EnvGap != nil || d.Hold != "" {
-					t.Fatalf("an unprovable wrapper family must keep the ordinary model wait: hold %q wait %+v gap %+v", d.Hold, d.Wait, d.EnvGap)
+				if tc.safePause {
+					if d.Hold != "paused" || d.Wait == nil || d.Wait.Kind == "env" || d.EnvGap != nil {
+						t.Fatalf("an unconfirmed wrapper without family proof must safe-pause without env exemption: hold %q wait %+v gap %+v", d.Hold, d.Wait, d.EnvGap)
+					}
+					if !strings.Contains(d.Wait.Reason, "未能由服务端核实") || strings.Contains(d.Wait.Reason, "已核实的执行环境缺项") {
+						t.Fatalf("the safe pause must not claim a verified env gap: %q", d.Wait.Reason)
+					}
+				} else if d.Wait == nil || d.Wait.Kind != "model" || d.EnvGap != nil || d.Hold != "" {
+					t.Fatalf("an unprovable wrapper family with a confirmed head must keep the ordinary model wait: hold %q wait %+v gap %+v", d.Hold, d.Wait, d.EnvGap)
 				}
 			})
 		}

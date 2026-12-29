@@ -509,9 +509,31 @@ func (s *Server) locked(ctx context.Context, key string) (p.Job, func(), error) 
 	if err != nil {
 		return p.Job{}, nil, err
 	}
-	if _, err := s.current(key, false); err != nil {
+	cur, err := s.currentLease(key, false)
+	if err != nil {
 		unlock()
 		return p.Job{}, nil, err
+	}
+	// A claim-bound write (progress, review round, spec, proposal, lead
+	// comment) shares the same settled-round gate as Finish (#1024 F2): a
+	// lease residue whose decision already ended the round must not write
+	// business state just because its leftover lease file still looks live.
+	// Queue leases keep their own lane path and are not judged here.
+	if cur.Job.Queue == nil {
+		pr, ok := s.projects[cur.Job.Project.Name]
+		if !ok || pr.Path != cur.Job.Project.Path {
+			unlock()
+			return p.Job{}, nil, ErrStale
+		}
+		d, derr := readDecision(ctx, pr, cur.Job.Issue.ID)
+		if derr != nil {
+			unlock()
+			return p.Job{}, nil, derr
+		}
+		if leaseRoundEnded(d, cur) {
+			unlock()
+			return p.Job{}, nil, ErrStale
+		}
 	}
 	return j, unlock, nil
 }
