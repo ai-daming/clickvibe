@@ -1504,7 +1504,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			return e
 		}
 		if a.QuestionID != "" {
-			optionReuse, e = s.verifyOptionReply(pr.Name, i.ID, a, cs)
+			optionReuse, e = s.verifyOptionReply(pr.Name, i.ID, a, cs, &d)
 			if e != nil {
 				return e
 			}

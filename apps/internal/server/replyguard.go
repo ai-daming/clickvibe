@@ -118,17 +118,24 @@ func (s *Server) deliveredAnswerReuseConflict(project, id string, cs []p.Comment
 // selection): the caller completes the answer without writing the comment
 // again. A different answer to an already answered question is refused as
 // a conflict, never duplicated and never applied to another question.
-func (s *Server) verifyOptionReply(project, id string, a p.Action, cs []p.Comment) (bool, error) {
+func (s *Server) verifyOptionReply(project, id string, a p.Action, cs []p.Comment, d *decision) (bool, error) {
 	key, _, current := s.ownership(project, id)
 	if key == "" || current == "" {
-		return false, s.optionConflict(a, "原问题已不在等待答复（可能已回答或已结束），请刷新后核对")
-	}
-	if current != a.QuestionID {
+		// No running Team: a needs_input hold that outlived its Team keeps
+		// its verified wait identity as the persisted ask (#1065). A clicked
+		// option binds question_id == expected_wait_id == that identity; the
+		// original Lead comment on the thread carries the exact options, so
+		// the same membership and reuse rules as a live question apply.
+		current = resultWaitID(d)
+		if current == "" || current != a.QuestionID {
+			return false, s.optionConflict(a, "原问题已不在等待答复（可能已回答或已结束），请刷新后核对")
+		}
+	} else if current != a.QuestionID {
 		return false, s.optionConflict(a, "当前等待的问题已变更，请刷新后对当前问题答复")
 	}
 	var question *p.Comment
 	for i := range cs {
-		if cs[i].Role == "lead" && cs[i].RequestID == a.QuestionID {
+		if cs[i].Role == "lead" && cs[i].RequestID == current {
 			question = &cs[i]
 			break
 		}
