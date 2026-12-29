@@ -119,19 +119,19 @@ type Server struct {
 	// of the per-project decision lock and the keyed issue locks. Lock
 	// order is keyed issue lock, then project compatibility gate, then
 	// repository refresh lock, then leases — never reverse.
-	locks     map[string]*projectLock
-	keyLocks  keyedLocks
-	repoLocks sync.Map // repository path -> *sync.Mutex
-	cursorMu  sync.Mutex
-	cursor    int
-	laneTurn  bool // the last handed-out job was a queue verification
-	waitsMu   sync.Mutex
-	waits     map[string]waitNote // most recent admission failure, display only
-	envMu     sync.Mutex
+	locks      map[string]*projectLock
+	keyLocks   keyedLocks
+	repoLocks  sync.Map // repository path -> *sync.Mutex
+	cursorMu   sync.Mutex
+	cursor     int
+	laneTurn   bool // the last handed-out job was a queue verification
+	waitsMu    sync.Mutex
+	waits      map[string]waitNote // most recent admission failure, display only
+	envMu      sync.Mutex
 	envRunners map[string]envRunnerFact // latest authenticated poll environment per runner, #1027
-	leases    sync.Mutex
-	active    map[string]*lease
-	archive   sync.Mutex
+	leases     sync.Mutex
+	active     map[string]*lease
+	archive    sync.Mutex
 	// auditMu serializes the durable audit preservation spool and its
 	// recovery; lock order is auditMu -> archive, never the reverse.
 	auditMu sync.Mutex
