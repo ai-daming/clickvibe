@@ -649,3 +649,35 @@ func TestGitConfigArchiveControlValues(t *testing.T) {
 		t.Fatalf("identical value from a sensitive setting must still be protected: %q", got)
 	}
 }
+
+// GitHub Actions exports public metadata variables whose values can be
+// ordinary English words (for example GITHUB_REF_NAME=main,
+// GITHUB_EVENT_NAME=push, GITHUB_REF_TYPE=branch, GITHUB_JOB=apps). Those
+// variables stay filtered out of check subprocesses, but must not enter the
+// archive exact-secret table and corrupt event text such as "Which edits
+// remain?". Unlisted GITHUB_* variables (including GITHUB_TOKEN) remain
+// exact secrets.
+func TestArchiveBoundaryKeepsGitHubActionsMetadataOutOfExactSecrets(t *testing.T) {
+	t.Setenv("GITHUB_REF_NAME", "main")
+	t.Setenv("GITHUB_BASE_REF", "main")
+	t.Setenv("GITHUB_EVENT_NAME", "push")
+	t.Setenv("GITHUB_REF_TYPE", "branch")
+	t.Setenv("GITHUB_JOB", "apps")
+	t.Setenv("GITHUB_TOKEN", "GH-META-TEST-SECRET-000000")
+	t.Setenv("GITHUB_CUSTOM_CRED", "custom-github-secret-000000")
+
+	scrub := scrubTextWith(archiveSecretsFor("", ""))
+	const msg = "needs_input: Which edits remain? push branch apps"
+	if got := scrub(msg); got != msg {
+		t.Fatalf("GitHub Actions metadata must not redact ordinary text: got %q, want %q", got, msg)
+	}
+	if !checkCredentialEnv("GITHUB_REF_NAME") || !checkCredentialEnv("GITHUB_EVENT_NAME") {
+		t.Fatalf("GITHUB_* metadata must remain filtered from check subprocesses")
+	}
+	if got := scrub("tok=" + os.Getenv("GITHUB_TOKEN")); got != "tok=[redacted]" {
+		t.Fatalf("GITHUB_TOKEN must stay an exact secret: %q", got)
+	}
+	if got := scrub("cred=" + os.Getenv("GITHUB_CUSTOM_CRED")); got != "cred=[redacted]" {
+		t.Fatalf("unlisted GITHUB_* variable must stay an exact secret: %q", got)
+	}
+}
