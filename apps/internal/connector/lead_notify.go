@@ -231,15 +231,8 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		// the interactive card cannot render; the card's signed buttons
 		// remain the one-click entry.
 		if opts := protocol.NormalizeOptions(c.Options); len(opts) > 0 {
-			parts := make([]string, 0, len(opts))
-			for _, o := range opts {
-				p := clipRunes(o, 40)
-				if o == c.RecommendedOption {
-					p = "★推荐 " + p
-				}
-				parts = append(parts, p)
-			}
-			body += "\n可选：" + strings.Join(parts, " ／ ") + "（点选答复卡片或自由输入均可）"
+			rec, _ := protocol.NormalizeRecommendedOption(opts, c.RecommendedOption)
+			body += "\n" + askListLine(opts, rec)
 		}
 		plainAsk = body
 		// An unseen Lead question carries no producer stamp. Confirm against
@@ -410,7 +403,8 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		// #1065: the verified question's explicit choices travel with the
 		// card, so the topic offers one-click answers bound to the exact
 		// shown question; the recommendation is a display marker only.
-		ch := questionChoices{QuestionID: it.QuestionID, Options: append([]string(nil), c.Options...), Recommend: c.RecommendedOption}
+		ch := questionChoices{QuestionID: it.QuestionID, Options: protocol.NormalizeOptions(c.Options)}
+		ch.Recommend, _ = protocol.NormalizeRecommendedOption(ch.Options, c.RecommendedOption)
 		h.questionActions(ctx, root, c.RequestID, cardItem, ch, c.At)
 		return
 	}
