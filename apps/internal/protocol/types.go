@@ -337,6 +337,8 @@ type Job struct {
 	// ordinary execution; complete ready receipts keep travelling in
 	// ResumeEvidence.
 	Recovery *DeliveryRecovery `json:"recovery,omitempty"`
+	// ArchivedArtifacts previews shared publications separately from Git progress.
+	ArchivedArtifacts *ArchivedArtifactRecovery `json:"archived_artifacts,omitempty"`
 	// ResumeUnavailableReason is a short, safe Server explanation of why
 	// this claim did not use archived delivery recovery. It is display-only
 	// and must never affect recovery or delivery decisions. Empty means no

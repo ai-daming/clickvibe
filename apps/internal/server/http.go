@@ -199,6 +199,11 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			if e = decode(&v); e == nil {
 				e = s.recordRound(ctx, key, v)
 			}
+		case "artifacts":
+			var q p.ArchivedArtifactQuery
+			if e = decode(&q); e == nil {
+				response, e = s.listIssueArtifacts(ctx, key, q)
+			}
 		case "reviews":
 			response, e = s.reviewRounds(ctx, key)
 		case "comment":
