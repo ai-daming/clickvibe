@@ -525,16 +525,27 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				res, err = hres, nil
 			}
 		} else if err != nil && parent.Err() == nil {
-			// A real model command failed with a typed transient cause, or a
-			// project read did: the same conversion turns the failed run into
-			// the auto-wait result. The hard stop above always wins — a fired
-			// breaker is a human decision, never overwritten by an outage —
-			// and an externally cancelled parent keeps its own revoke
-			// semantics, never converted into a wait.
-			if wres, stop, werr := t.extWaitStop(parent); werr != nil {
-				res, err = protocol.Result{}, werr
-			} else if stop {
-				res, err = wres, nil
+			// A proved pre-start missing-tool fact at a formal project check
+			// (#1024) pauses the ordinary claim as a task-scoped environment
+			// wait instead of a code failure; every unproved refusal keeps
+			// the paths below unchanged.
+			if cm, ok := errorsAsCheckMissing(err); ok {
+				if tres, produced := t.taskEnvMissingResult(parent, cm); produced {
+					res, err = tres, nil
+				}
+			}
+			if err != nil {
+				// A real model command failed with a typed transient cause, or a
+				// project read did: the same conversion turns the failed run into
+				// the auto-wait result. The hard stop above always wins — a fired
+				// breaker is a human decision, never overwritten by an outage —
+				// and an externally cancelled parent keeps its own revoke
+				// semantics, never converted into a wait.
+				if wres, stop, werr := t.extWaitStop(parent); werr != nil {
+					res, err = protocol.Result{}, werr
+				} else if stop {
+					res, err = wres, nil
+				}
 			}
 		}
 		// Finalize the async progress saver before private workspaces are

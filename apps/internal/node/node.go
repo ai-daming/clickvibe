@@ -506,13 +506,25 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 	} else {
 		err = scopeErr
 	}
-	if err == nil && (j.Base != "" || j.Head != "") {
+	// The Runner's own pre-start preparation (#1024): a proved refusal —
+	// the git binary, a required CLI, the isolation tool or the claim temp
+	// directory — pauses the claim as a task-scoped environment wait before
+	// the Team starts; every ordinary error keeps the paths below unchanged.
+	gap := prestartEnvGap(dir, c)
+	if gap == nil && err == nil && (j.Base != "" || j.Head != "") {
 		err = client.prepareGit(work, c.Runtime, j)
 		if err == nil {
 			j.LocalRepo = client.git.repo
+		} else if gerr := probeGit(); gerr != nil {
+			// 复测：只有 git 本体无法启动才是可核实的环境缺项；网络、
+			// 磁盘等普通 Git 错误保持原失败路径。
+			gap = &prestartGap{stage: p.EnvStageGit, tool: "git", err: errors.New(redact(c.Runtime, gerr))}
+			err = nil
 		}
 	}
-	if err == nil {
+	if gap != nil {
+		result = envGapResult(j, gap)
+	} else if err == nil {
 		result, err = run(work, j, c.Models, dir, client)
 	}
 	if work.Err() != nil {

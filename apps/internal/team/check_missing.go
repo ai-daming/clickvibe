@@ -112,6 +112,74 @@ func (t *team) queueEnvMissingResult(ctx context.Context, wt string, job protoco
 	return res, true
 }
 
+// taskEnvMissingResult is the ordinary claim's counterpart of
+// queueEnvMissingResult (#1024): a formal project check on a normal team
+// run was interrupted by a typed, proved missing-tool fact, and the run's
+// lease carries the same wait result with a task-scoped EnvMissing. The
+// guards mirror the queue producer, plus the settlement-side binding the
+// Server asked for:
+//
+//   - the parent context must still be live (a cancellation is an
+//     interruption, never an environment fact);
+//   - the typed gap must deterministically mean the tool is currently
+//     absent — and the cache stage is never carried on the task scope:
+//     its positive proof belongs to the queue's cache-unconfigured
+//     binding, so an ordinary run's cache refusal keeps the ordinary
+//     failure path and the model backoff;
+//   - Head travels only as the confirmed progress head: the current HEAD,
+//     accepted only when the worktree is still clean and pinned to it.
+//     A dirty or moved worktree means saved progress cannot be confirmed,
+//     so Head stays empty and the report never claims a lossless
+//     recovery — the evidence line says so, and the local scene keeps
+//     everything it had.
+func (t *team) taskEnvMissingResult(parent context.Context, cm *checkMissingError) (protocol.Result, bool) {
+	if parent.Err() != nil || t.job.Queue != nil || !cm.missing.CurrentlyMissingTool() {
+		return protocol.Result{}, false
+	}
+	if cm.missing.Stage == protocol.EnvStageCache {
+		// Settlement bound: the task scope carries no cache report; its
+		// positive unconfigured proof exists only on the queue scope.
+		return protocol.Result{}, false
+	}
+	confirmed := ""
+	if head, err := revParse(parent, t.repo, "HEAD"); err == nil {
+		head = strings.TrimSpace(head)
+		if protocol.GitOID(head) && t.verifyCandidate(t.repo, head) == nil {
+			confirmed = head
+		}
+	}
+	m := &protocol.EnvMissing{
+		Scope:      protocol.EnvScopeTask,
+		Base:       t.job.Base,
+		Head:       confirmed,
+		CheckIndex: cm.index,
+		ArgvDigest: protocol.EnvMissingArgvDigest(cm.argv),
+		Tool:       string(cm.missing.Tool),
+		Version:    cm.missing.Version,
+		Stage:      cm.missing.Stage,
+		Cause:      oneLine(redactSecrets(cm.missing.Error())),
+		Platform:   protocol.RunnerPlatform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH},
+	}
+	if !m.Valid() {
+		return protocol.Result{}, false
+	}
+	cause := oneLine(cm.missing.Error())
+	handoff := "progress not confirmed; unsaved work remains on this Runner"
+	if confirmed != "" {
+		handoff = "progress confirmed at " + short(confirmed)
+	}
+	res := protocol.Result{
+		Status: "wait",
+		Summary: protocol.ExecutionDiagnosticSummary(
+			"等待环境恢复：check "+fmt.Sprint(cm.index)+" "+cause, 200),
+		EnvMissing: m,
+		Evidence: "task paused before check " + fmt.Sprint(cm.index) +
+			" could start (" + cm.missing.Stage + " stage): " + cause +
+			"\n" + handoff,
+	}
+	return res, true
+}
+
 // errorsAsCheckMissing unwraps a checks-phase failure into its typed
 // pre-start missing-tool fact, when the phase recorded one.
 func errorsAsCheckMissing(err error) (*checkMissingError, bool) {
