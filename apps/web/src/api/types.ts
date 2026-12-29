@@ -315,6 +315,11 @@ export interface Message {
   // ordinary comments and old servers; never inferred from the question
   // text.
   options?: string[]
+  // #1065: the one option this question recommends, as written in the same
+  // options list. Absent on legacy questions and ordinary comments; the
+  // console never invents a recommendation and renders none when the value
+  // does not match an offered option.
+  recommended_option?: string
   // The question a direct option reply answered. Ordinary handwritten
   // replies omit it.
   question_id?: string

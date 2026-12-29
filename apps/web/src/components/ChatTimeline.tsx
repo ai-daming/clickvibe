@@ -10,6 +10,7 @@ import type { ApprovalProps } from './ApproveButton'
 import type { OpsLocateTarget } from './ops/contracts'
 import { dependencyRefs, waitingRefs, waitNextLabel, waitNextText } from './ops/overviewModel'
 import SafeMarkdown from './SafeMarkdown'
+import { recommendedLabel, recommendedOf } from '../lib/recommended'
 
 export interface BodyTabHint {
   tab: 'body'
@@ -141,6 +142,9 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
           conv.issue_id && currentQuestionId && messageQuestionId === currentQuestionId && Array.isArray(m.options)
             ? m.options.filter((o) => typeof o === 'string' && o.trim() !== '')
             : []
+        // #1065: the recommendation only renders on the live bound question,
+        // and only when it names one of that question's offered options.
+        const recommended = options.length > 0 ? recommendedOf(m, options) : ''
         return (
           <div key={i} ref={i === 0 ? originRef : undefined} tabIndex={i === 0 && hasHistory ? -1 : undefined}>
             {origin?.index === i && <Divider label={origin.label} at={origin.at} testId="issue-divider" />}
@@ -152,6 +156,7 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
               hideText={hideText}
               questionId={messageQuestionId}
               options={options}
+              recommendedOption={recommended}
               answerBusy={answerBusy}
               optionIntent={optionIntent}
               onAnswerOption={onAnswerOption}
@@ -231,7 +236,7 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
 }
 
 function TimelineMessage({
-  convID, message, transition, hideText, questionId, options = [], answerBusy, optionIntent, onAnswerOption,
+  convID, message, transition, hideText, questionId, options = [], recommendedOption = '', answerBusy, optionIntent, onAnswerOption,
 }: {
   convID: string
   message: Message
@@ -239,6 +244,7 @@ function TimelineMessage({
   hideText: boolean
   questionId?: string
   options?: string[]
+  recommendedOption?: string
   answerBusy?: boolean
   optionIntent?: { text: string; accepted?: boolean } | null
   onAnswerOption?: (questionId: string, option: string) => void
@@ -282,7 +288,7 @@ function TimelineMessage({
               onClick={() => questionId && onAnswerOption?.(questionId, option)}
               className="min-h-8 max-w-full whitespace-normal break-words rounded-lg border border-accent bg-surface px-3 py-1.5 text-left text-sm text-accent hover:bg-accentSoft disabled:opacity-50"
             >
-              {option}
+              {option === recommendedOption ? `${recommendedLabel} · ${option}` : option}
             </button>
           ))}
         </div>

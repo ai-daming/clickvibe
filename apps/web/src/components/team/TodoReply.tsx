@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ApiError, apiPost } from '../../api/client'
 import { newClientRef } from '../../lib/attachments'
 import { conflictMessage, outcomeUnknown } from '../../lib/writeintent'
+import { recommendedLabel } from '../../lib/recommended'
 
 // #953: one explicit answer to one pending team question, shareable by the
 // ticket detail and any other host. The write reuses the existing
@@ -31,6 +32,13 @@ export interface TodoReplyProps {
   // The ticket status the answer was composed under; the retry reconciles
   // the original request, not the host's current poll.
   expectedStatus?: string
+  // #1065: one-click choices offered with the same question. A click sends
+  // the option text verbatim WITH the question_id (the Server option-verifies
+  // it), pinned under the same request identity rules as the free-text
+  // draft; the textarea stays as the free-input fallback. Options render
+  // only when the host confirmed a replyable question identity.
+  options?: string[]
+  recommendedOption?: string
   disabled?: boolean
   // 409: the Server refused the write (state or wait identity changed).
   // The host refreshes and shows what it can; the draft stays here.
@@ -41,7 +49,7 @@ export interface TodoReplyProps {
 
 export const followUpHint = '追问会发给需求助手，不会清除该待办；此处只处理对应问题。'
 
-export function TodoReply({ project, issue, questionId, waitId, expectedStatus, disabled, onConflict, onSent }: TodoReplyProps) {
+export function TodoReply({ project, issue, questionId, waitId, expectedStatus, disabled, options, recommendedOption, onConflict, onSent }: TodoReplyProps) {
   const [text, setText] = useState('')
   // One send = one identity, pinned at send time: the request id, the text,
   // AND the target the user saw (project/issue/question wait/status). A
@@ -58,6 +66,9 @@ export function TodoReply({ project, issue, questionId, waitId, expectedStatus, 
     issue: string
     waitId: string
     expectedStatus: string
+    // #1065: true when this identity came from an option click — the pinned
+    // retry keeps sending the same question_id binding.
+    option?: boolean
   } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -75,7 +86,7 @@ export function TodoReply({ project, issue, questionId, waitId, expectedStatus, 
 
   const hasReplyTarget = questionId.trim() !== '' || waitId.trim() !== ''
 
-  async function send() {
+  async function send(text: string, asOption = false) {
     const trimmed = text.trim()
     if (!trimmed || busy || disabled || !hasReplyTarget) return
     setError('')
@@ -90,7 +101,11 @@ export function TodoReply({ project, issue, questionId, waitId, expectedStatus, 
     const sendIssue = sameIntent && pinned ? pinned.issue : issue
     const sendWaitId = sameIntent && pinned ? pinned.waitId : waitId
     const sendStatus = sameIntent && pinned ? pinned.expectedStatus : (expectedStatus ?? '')
-    intent.current = { requestId, text: trimmed, project: sendProject, issue: sendIssue, waitId: sendWaitId, expectedStatus: sendStatus }
+    // An option click always rebinds the question it was shown with; a
+    // handwritten reply never sends a question_id (the Server would
+    // option-verify it and refuse plain text).
+    const sendQuestionId = (sameIntent && pinned?.option) || asOption ? questionId.trim() : ''
+    intent.current = { requestId, text: trimmed, project: sendProject, issue: sendIssue, waitId: sendWaitId, expectedStatus: sendStatus, option: asOption || (sameIntent && pinned?.option === true) || undefined }
     try {
       await apiPost('/api/actions', {
         project: sendProject,
@@ -99,8 +114,10 @@ export function TodoReply({ project, issue, questionId, waitId, expectedStatus, 
         text: trimmed,
         expected_status: sendStatus,
         // Always sent: an explicit value is verified, never silently dropped.
-        // No question_id: a non-empty one is option-verified by the Server;
-        // the exact expected_wait_id is the binding for a free-text answer.
+        // A non-empty question_id here is the option-verified path (#1065
+        // one-click choice); free-text answers leave it empty so the exact
+        // expected_wait_id alone binds the answer.
+        ...(sendQuestionId ? { question_id: sendQuestionId } : {}),
         expected_wait_id: sendWaitId,
         request_id: requestId,
       })
@@ -148,12 +165,28 @@ export function TodoReply({ project, issue, questionId, waitId, expectedStatus, 
         onChange={(e) => setText(e.target.value)}
       />
       {error && <div role="alert" className="text-xs text-danger" data-testid="todo-reply-error">{error}</div>}
+      {hasReplyTarget && questionId.trim() !== '' && (options ?? []).length > 0 && (
+        <div className="mt-2 flex min-w-0 flex-wrap gap-2" role="group" aria-label="快捷选择答复" data-testid="todo-reply-options">
+          {(options ?? []).map((option, index) => (
+            <button
+              key={index}
+              type="button"
+              data-testid="todo-reply-option"
+              disabled={locked || busy}
+              onClick={() => void send(option, true)}
+              className="min-h-8 max-w-full whitespace-normal break-words rounded-lg border border-accent bg-surface px-3 py-1.5 text-left text-sm text-accent hover:bg-accentSoft disabled:opacity-50"
+            >
+              {option === recommendedOption ? `${recommendedLabel} · ${option}` : option}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="flex items-center gap-2">
         <button
           type="button"
           className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50"
           disabled={locked || busy || !text.trim()}
-          onClick={() => void send()}
+          onClick={() => void send(text)}
         >
           {busy ? '发送中…' : '发送答复'}
         </button>
