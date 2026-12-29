@@ -186,7 +186,10 @@ describe('#841 team dialog lifecycle on same-selection refresh', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await openFixtureButton(/#42 Review target/))
-    await user.click(await screen.findByRole('button', { name: 'Answer' }))
+    // Both the chat timeline and the ticket detail pane legally render an
+    // option button; scope to the chat intent like questionOptions833/837.
+    const chat = within(screen.getByRole('region', { name: '对话' }))
+    await user.click(await chat.findByRole('button', { name: 'Answer' }))
     await posted
 
     // While the answer response waits, open the team dialog of this ticket
@@ -202,7 +205,7 @@ describe('#841 team dialog lifecycle on same-selection refresh', () => {
     // The accepted answer refreshes the same conversation: the discussion
     // read fails locally and the list clears question_id. The open member
     // detail survives because the real selection did not change.
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Answer' })).not.toBeInTheDocument())
+    await waitFor(() => expect(chat.queryByRole('button', { name: 'Answer' })).not.toBeInTheDocument())
     expect(await screen.findByTestId('option-stale-notice')).toHaveTextContent('原问题已刷新')
     expect(screen.getByText(/读取工单讨论失败（demo #42）/)).toBeInTheDocument()
     expect(screen.getByRole('dialog', { name: /成员详情/ })).toHaveTextContent('worker-7')

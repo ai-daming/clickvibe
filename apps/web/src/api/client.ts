@@ -132,6 +132,14 @@ export async function apiGet<T>(path: string, init?: RequestInit): Promise<T> {
   return apiFetch<T>(path, init)
 }
 
+// The one issue-discussion read every host reuses (待我处理 detail,
+// 关联工单待办's original-comment lookup). Nothing copies discussion facts
+// onto the Item: each entry reads the authoritative comments when it needs
+// them.
+export function discussionQuery(project: string, issue: string): string {
+  return `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`
+}
+
 export function apiGetNDJSON(path: string): Promise<Blob> {
   return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
     const type = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()

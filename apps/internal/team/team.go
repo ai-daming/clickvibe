@@ -94,6 +94,10 @@ type operation struct {
 	// Options are cv_needs_input's explicit answer choices, when the asker
 	// supplied real ones. Empty keeps an ordinary free-form question.
 	Options []string `json:"options"`
+	// RecommendedOption names the one choice among Options the Lead
+	// recommends (#1065). It must exactly match one normalized member of
+	// Options; anything else refuses the ask before it is posted.
+	RecommendedOption string `json:"recommended_option,omitempty"`
 	// ProposedTitle/ProposedBody extend cv_needs_input with a concrete Issue
 	// body correction. The Team records the proposal with the Server, bound
 	// to the claimed issue version, before asking the human.
@@ -953,7 +957,12 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				t.pendingProposal = &prop
 				text += "\n\n" + proposalText(prop)
 			}
-			q := protocol.Comment{RequestID: questionID, Role: "lead", Text: text, NeedsInput: true, Options: questionOptions(out.Options)}
+			opts, rec, err := questionRecommendation(out.Options, out.RecommendedOption)
+			if err != nil {
+				t.note("lead", "Question not sent. recommended_option must name exactly one of options; resend with a valid recommendation or omit it.")
+				continue
+			}
+			q := protocol.Comment{RequestID: questionID, Role: "lead", Text: text, NeedsInput: true, Options: opts, RecommendedOption: rec}
 			if err := t.sink.Comment(ctx, q); err != nil {
 				return protocol.Result{}, t.failf(ctx, "lead", "post comment: %s", protocol.Diagnostic(err.Error()))
 			}
@@ -1029,18 +1038,19 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	}
 }
 
-// questionOptions keeps only the real answer choices supplied to
-// cv_needs_input: surrounding whitespace is removed and blank entries are
-// dropped. With no real choice the question stays free-form and the Comment
-// carries no options field at all.
-func questionOptions(raw []string) []string {
-	var out []string
-	for _, opt := range raw {
-		if opt = strings.TrimSpace(opt); opt != "" {
-			out = append(out, opt)
-		}
+// questionRecommendation normalizes cv_needs_input's answer choices and
+// validates its recommendation against them. Both delegate to the shared
+// protocol rules, so the Team, the Server and every channel agree on the
+// exact stored option text a clicked reply must match. A recommendation on
+// a free-form question, or one that names no real choice, is a Lead tool
+// misuse: the ask is refused unsent instead of publishing a broken marker.
+func questionRecommendation(rawOptions []string, rawRecommendation string) ([]string, string, error) {
+	opts := protocol.NormalizeOptions(rawOptions)
+	rec, err := protocol.NormalizeRecommendedOption(opts, rawRecommendation)
+	if err != nil {
+		return nil, "", err
 	}
-	return out
+	return opts, rec, nil
 }
 
 // discussionNotice opens a reply-only round: no formal decisions or edits,

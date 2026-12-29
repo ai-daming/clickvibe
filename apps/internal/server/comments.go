@@ -50,7 +50,9 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 	}
 	defer unlock()
 	h := s.hosts[project]
-	if h == nil || id == "" || c.Role != "user" || len(c.Options) > 0 {
+	if h == nil || id == "" || c.Role != "user" || len(c.Options) > 0 || c.RecommendedOption != "" {
+		// A user reply is plain text (#1065): question options and a
+		// recommendation are ask metadata only the Lead question carries.
 		return errors.New("invalid issue comment")
 	}
 	if _, err := h.Get(ctx, id); err != nil {
@@ -184,7 +186,19 @@ func (s *Server) leadComment(ctx context.Context, key string, c p.Comment) error
 	}
 	msg := p.Comment{Role: "lead", Text: c.Text, RequestID: c.RequestID}
 	if c.NeedsInput && len(c.Options) > 0 {
-		msg.Options = slices.Clone(c.Options)
+		// The options and the recommendation are normalized and validated by
+		// the shared protocol rules before anything is written (#1065): a
+		// recommendation must name a real choice, so no channel ever renders
+		// a marker for an option the question does not offer. A legacy ask
+		// without the field keeps its historical shape.
+		msg.Options = p.NormalizeOptions(c.Options)
+		rec, err := p.NormalizeRecommendedOption(msg.Options, c.RecommendedOption)
+		if err != nil {
+			return errors.New("invalid Lead comment: " + err.Error())
+		}
+		msg.RecommendedOption = rec
+	} else if c.RecommendedOption != "" {
+		return errors.New("invalid Lead comment: a recommended option belongs only to a question with options")
 	}
 	if err = s.postComment(ctx, j.Project.Name, j.Issue.ID, msg); err != nil {
 		return err

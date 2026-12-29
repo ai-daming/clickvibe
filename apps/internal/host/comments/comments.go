@@ -36,6 +36,10 @@ var roleNames = map[string]string{"user": "User", "lead": "Lead", "assistant": "
 type markerMeta struct {
 	QuestionID string   `json:"question_id,omitempty"`
 	Options    []string `json:"options,omitempty"`
+	// RecommendedOption carries the question's one recommended choice
+	// (#1065); omitted for questions without a recommendation so legacy
+	// payloads and the legacy marker shape stay byte for byte unchanged.
+	RecommendedOption string `json:"recommended_option,omitempty"`
 }
 
 // oneLine flattens a wrapped cause into a single short line.
@@ -50,9 +54,9 @@ func oneLine(err error) string {
 // readers still recognise them.
 func Encode(c protocol.Comment) string {
 	body := "**" + roleNames[c.Role] + "**\n\n" + c.Text + "\n\n<!-- cv:" + c.RequestID + ":" + strconv.FormatInt(time.Now().UnixNano(), 10)
-	if c.QuestionID != "" || len(c.Options) > 0 {
+	if c.QuestionID != "" || len(c.Options) > 0 || c.RecommendedOption != "" {
 		// A struct of strings and string slices always marshals.
-		payload, _ := json.Marshal(markerMeta{QuestionID: c.QuestionID, Options: c.Options})
+		payload, _ := json.Marshal(markerMeta{QuestionID: c.QuestionID, Options: c.Options, RecommendedOption: c.RecommendedOption})
 		body += ":" + base64.RawURLEncoding.EncodeToString(payload)
 	}
 	return body + " -->"
@@ -86,13 +90,14 @@ func Decode(c protocol.Comment, own bool) protocol.Comment {
 				}
 				if ok {
 					return protocol.Comment{
-						ID:         c.ID,
-						Role:       strings.ToLower(m[1]),
-						Text:       m[2],
-						At:         time.Unix(0, ns),
-						RequestID:  m[3],
-						Options:    meta.Options,
-						QuestionID: meta.QuestionID,
+						ID:                c.ID,
+						Role:              strings.ToLower(m[1]),
+						Text:              m[2],
+						At:                time.Unix(0, ns),
+						RequestID:         m[3],
+						Options:           meta.Options,
+						RecommendedOption: meta.RecommendedOption,
+						QuestionID:        meta.QuestionID,
 					}
 				}
 			}
@@ -120,6 +125,9 @@ func Write(c protocol.Comment, read func() ([]protocol.Comment, error), write fu
 			return fmt.Errorf("comment write: invalid option text")
 		}
 	}
+	if !utf8.ValidString(c.RecommendedOption) {
+		return fmt.Errorf("comment write: invalid recommended option text")
+	}
 	// find reports whether c is already applied (id) or conflicts with an
 	// earlier comment under the same request ID.
 	find := func(cs []protocol.Comment) (applied, conflict bool) {
@@ -128,7 +136,8 @@ func Write(c protocol.Comment, read func() ([]protocol.Comment, error), write fu
 				continue
 			}
 			same := e.Role == c.Role && e.Text == c.Text &&
-				e.QuestionID == c.QuestionID && slices.Equal(e.Options, c.Options)
+				e.QuestionID == c.QuestionID && slices.Equal(e.Options, c.Options) &&
+				e.RecommendedOption == c.RecommendedOption
 			return same, !same
 		}
 		return false, false
