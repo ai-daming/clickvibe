@@ -2,6 +2,7 @@ package team
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -175,6 +176,11 @@ func (t *team) reviewObject(ctx context.Context, out operation) (protocol.Result
 	// invitation event and every conclusion.
 	recs, err := t.runReviewerRoster(ctx, roster, out.Summary, "", out.Object)
 	if err != nil {
+		var objectErr *reviewObjectError
+		if errors.As(err, &objectErr) {
+			t.note("lead", fmt.Sprintf("Object review of %s was not started: %v. No invitation or review record was written; correct the archive reference and request the review again.", out.Object, protocol.Diagnostic(err.Error())))
+			return protocol.Result{}, false, nil
+		}
 		return protocol.Result{}, false, err
 	}
 	gap := t.reconcileReviewGap(ctx)
