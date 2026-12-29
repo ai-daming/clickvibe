@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -33,8 +34,8 @@ import (
 //   - the stage names one of the shared positive categories — a host
 //     entry gap, a release entry gap, or a cache gap whose unconfigured
 //     form the machine's own admitted poll observation positively
-//     affirms (the family probed with a version and no configured
-//     cache token). No diagnostic text is ever parsed; a spec,
+//     affirms (the family's cache configuration explicitly proved absent,
+//     whatever the host version probe returned). No diagnostic text is ever parsed; a spec,
 //     provision, release-path, write-guard, validate or npm stage is
 //     structurally valid wire vocabulary but never a qualifying gap.
 //
@@ -42,7 +43,7 @@ import (
 // conservative settlement.
 func (s *Server) provedQueueEnvGap(ctx context.Context, pr p.Project, key string, slot *laneSlot, j p.Job, r p.Result) (*p.EnvMissing, bool) {
 	m := r.EnvMissing
-	if slot == nil || slot.Stage != laneVerify || slot.Head != j.Head {
+	if slot == nil || slot.Stage != laneVerify || slot.Head != j.Head || slot.Claim != key {
 		return nil, false
 	}
 	if m == nil || r.Status != "wait" || r.Wait != nil || r.Head != "" || !m.Valid() {
@@ -50,6 +51,12 @@ func (s *Server) provedQueueEnvGap(ctx context.Context, pr p.Project, key string
 	}
 	qv := j.Queue
 	if qv == nil || m.Base != qv.Base || m.Head != j.Head || m.CandidateBase != qv.CandidateBase {
+		return nil, false
+	}
+	// The lease must be the re-verification of this exact lane round: its
+	// carried review binding is the slot's own, byte for byte. A lease
+	// dispatched against a rewritten review never proves a gap for it.
+	if !sameReview(qv.Review, slot.Review) {
 		return nil, false
 	}
 	if m.CheckIndex >= len(pr.Checks) || p.EnvMissingArgvDigest(pr.Checks[m.CheckIndex]) != m.ArgvDigest {
@@ -64,20 +71,38 @@ func (s *Server) provedQueueEnvGap(ctx context.Context, pr p.Project, key string
 	}
 	switch m.Stage {
 	case p.EnvStageHostEntry, p.EnvStageReleaseEntry:
+		l, lerr := s.currentLease(key, false)
+		if lerr != nil {
+			return nil, false
+		}
+		// The report's declared platform must match the machine's own
+		// admitted observation. Without an admitted observation the gap's
+		// own facts stand alone: the gate can never affirm an unchanged
+		// environment later, so nothing is suppressed by it either.
+		if l.Observation != nil && l.Observation.Platform.String() != m.Platform.String() {
+			return nil, false
+		}
 		return m, true
 	case p.EnvStageCache:
 		// The wire stage alone cannot tell an unconfigured cache from a
-		// refused or unavailable one. Only the machine's own admitted
-		// observation can: the gap-named family must have been probed
-		// with a version and no configured cache token. Anything less
+		// refused, unreadable or unprobed one: an empty cache token also
+		// happens when the probe simply failed, so "version set, token
+		// empty" is not unconfigured. Only the machine's own admitted
+		// observation can decide, with the family's cache configuration
+		// explicitly proved absent (CacheUnconfigured) — the host version
+		// may be absent and never blocks the proof. An absent host family
+		// fact, an unknown or configured cache state, or no observation
 		// stays unproved; the cause text is never parsed.
 		l, lerr := s.currentLease(key, false)
-		if lerr != nil || l.Observation == nil || m.Tool == "" {
+		if lerr != nil || l.Observation == nil {
+			return nil, false
+		}
+		if l.Observation.Platform.String() != m.Platform.String() {
 			return nil, false
 		}
 		for _, f := range l.Observation.Tools {
 			if f.Tool == m.Tool {
-				if f.Version != "" && f.Cache == "" {
+				if f.CacheUnconfigured {
 					return m, true
 				}
 				return nil, false
@@ -116,20 +141,28 @@ func (s *Server) queueEnvGapPark(ctx context.Context, pr p.Project, key string, 
 	}
 	if old.Merged {
 		// A claimed merge is a delivery only over the project's exact
-		// target and the exact parked candidate — the same identity the
-		// ready acceptance proves.
-		inTarget := old.Base == "" || old.Base == base
-		if !inTarget {
-			if ok, aerr := isAncestorSHA(ctx, pr, old.Base, base); aerr != nil {
+		// nonempty target and the exact parked candidate — the queueTurn
+		// rule: a PR with no recorded target never proves this project's
+		// delivery, and neither does any other head.
+		inTarget := false
+		if old.Base != "" {
+			if old.Base == base {
+				inTarget = true
+			} else if ok, aerr := isAncestorSHA(ctx, pr, old.Base, base); aerr != nil {
 				return aerr
 			} else {
 				inTarget = ok
 			}
 		}
-		if inTarget && old.Head == slot.Head {
-			return s.laneResolveDelivered(ctx, pr, i, d, old)
+		if !inTarget {
+			return errors.Join(s.queueWithdraw(ctx, pr, i, d, "候选 PR 的合入记录不指向当前目标分支，无法确认交付，退回独立核对。"), s.release(ctx, key, i, d))
 		}
-		return errors.Join(s.queueWithdraw(ctx, pr, i, d, "候选 PR 在重验期间被外部以其他提交合入，退回独立核对。"), s.release(ctx, key, i, d))
+		if old.Head != slot.Head {
+			return errors.Join(s.queueWithdraw(ctx, pr, i, d, "候选 PR 在重验期间被外部以其他提交合入，退回独立核对。"), s.release(ctx, key, i, d))
+		}
+		// The exact remote identity held: the delivery resolves and the
+		// live lease settles with it.
+		return errors.Join(s.laneResolveDelivered(ctx, pr, i, d, old), s.release(ctx, key, i, d))
 	}
 	if old.Closed {
 		return errors.Join(s.queueWithdraw(ctx, pr, i, d, "候选 PR 在重验期间被外部关闭，退回独立核对。"), s.release(ctx, key, i, d))
@@ -155,23 +188,52 @@ func (s *Server) queueEnvGapPark(ctx context.Context, pr p.Project, key string, 
 		if slot.EnvGaps == nil {
 			slot.EnvGaps = map[string]*laneEnvGap{}
 		}
-		slot.EnvGaps[l.RunnerID] = &laneEnvGap{
-			RunnerID: l.RunnerID, CheckIndex: m.CheckIndex, ArgvDigest: m.ArgvDigest,
-			Base: qv.Base, Head: slot.Head,
-			SynthTree: m.SynthTree,
-			Tool: m.Tool, Version: m.Version, Stage: m.Stage,
-			Platform: m.Platform.String(), Cause: m.Cause,
-			Observation: l.Observation,
+		// Records are bounded two ways: one record per machine (keyed by
+		// the authenticated RunnerID), and records whose scope has moved
+		// on — another baseline, another candidate, a changed check — are
+		// pruned here, so a map never grows over old scopes and two
+		// machines can never clear each other's current-scope record by
+		// alternating claims. A full map simply stops recording: the next
+		// dispatch re-judges the environment normally instead of
+		// fabricating an eviction or entering a retry loop.
+		if _, known := slot.EnvGaps[l.RunnerID]; !known && len(slot.EnvGaps) >= maxLaneEnvGaps {
+			// skip recording
+		} else {
+			slot.EnvGaps[l.RunnerID] = &laneEnvGap{
+				RunnerID: l.RunnerID, CheckIndex: m.CheckIndex, ArgvDigest: m.ArgvDigest,
+				Base: qv.Base, Head: slot.Head,
+				SynthTree: m.SynthTree,
+				Tool:      m.Tool, Version: m.Version, Stage: m.Stage,
+				Platform: m.Platform.String(), Cause: m.Cause,
+				Observation: l.Observation,
+			}
+		}
+		for id, g := range slot.EnvGaps {
+			if g.Base != qv.Base || g.Head != slot.Head || g.CheckIndex >= len(pr.Checks) ||
+				p.EnvMissingArgvDigest(pr.Checks[g.CheckIndex]) != g.ArgvDigest {
+				delete(slot.EnvGaps, id)
+			}
 		}
 	}
 	// Keep the head and its counters exactly as they were: a proved gap
 	// charges no drift and never pauses, so the park below is all that
-	// changes.
+	// changes. The user-facing detail names the check index and the
+	// executable the machine lacked, with the cause kept bounded and
+	// redacted — never a raw credential.
+	check := ""
+	if m.CheckIndex < len(pr.Checks) {
+		check = strings.Join(pr.Checks[m.CheckIndex], " ")
+	}
+	detail := fmt.Sprintf("（第 %d 项检查", m.CheckIndex)
+	if check != "" {
+		detail += "（" + check + "）"
+	}
+	detail += "因缺少可执行文件 " + m.Tool + " 未能启动：" + p.Diagnostic(m.Cause)
 	slot.Stage, slot.Claim = laneWait, ""
 	s.applyLeaseRunToDecision(d, key, s.now())
 	d.Hold = "queue"
 	d.clearResult()
-	d.Detail = "已进入合并队列：" + d.Lane.Note + "（上次重验因环境缺项未能启动检查，已保留队首与重验计数；环境恢复、配置变化或其他机器将重新派发正式重验。）"
+	d.Detail = "已进入合并队列：" + d.Lane.Note + detail + "已保留队首与重验计数；环境恢复、配置变化或其他机器将重新派发正式重验。）"
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}
@@ -184,7 +246,10 @@ func (s *Server) queueEnvGapPark(ctx context.Context, pr p.Project, key string, 
 // carried candidate (a moved target or a changed candidate re-judges), a
 // check configuration whose argv still digests to the recorded value, and
 // a current observation that the machine's own admitted reference can
-// positively affirm as unchanged in the gap-named family and platform.
+// positively affirm as unchanged in the gap-named family and platform
+// (version, sibling, cache digest and proved-unconfigured flag all
+// equal — anything that appeared, disappeared or moved re-runs the
+// normal formal verification).
 // Anything else — no record, another machine, no observation on either
 // side, a changed or absent family fact — re-runs the normal formal
 // verification: another machine, a recovered environment or a changed
@@ -217,19 +282,28 @@ func envGapDispatchBlock(gaps map[string]*laneEnvGap, pr p.Project, base, tip, r
 }
 
 // envFamilyEqual compares one managed family's observed facts between the
-// current poll and the admitted reference. An absent family fact on both
-// sides is equal; a version or cache token that appeared or changed means
-// the environment moved and the machine may re-run the formal checks.
+// current poll and the admitted reference: version, sibling, cache digest
+// and the proved-unconfigured flag. A family absent on one side and
+// present on the other is never equal — a known family that went missing
+// is a change, not a match — and an unknown family is simply never
+// compared, so nothing is suppressed on it.
 func envFamilyEqual(cur, ref *p.EnvObservation, tool string) bool {
-	fact := func(o *p.EnvObservation) (version, cache string) {
-		for _, f := range o.Tools {
-			if f.Tool == tool {
-				return f.Version, f.Cache
+	if tool == "" {
+		return false
+	}
+	fact := func(o *p.EnvObservation) (f p.EnvToolFact, ok bool) {
+		for _, t := range o.Tools {
+			if t.Tool == tool {
+				return t, true
 			}
 		}
-		return "", ""
+		return p.EnvToolFact{}, false
 	}
-	cv, cc := fact(cur)
-	rv, rc := fact(ref)
-	return cv == rv && cc == rc
+	cf, cok := fact(cur)
+	rf, rok := fact(ref)
+	if cok != rok {
+		return false
+	}
+	return cf.Version == rf.Version && cf.Sibling == rf.Sibling &&
+		cf.Cache == rf.Cache && cf.CacheUnconfigured == rf.CacheUnconfigured
 }

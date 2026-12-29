@@ -584,7 +584,11 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		}
 		return err
 	}
-	if r.Status != "ready" {
+	// A ready result that also carries an environment-gap report is a
+	// mixed payload (#1025): the gap rides "wait" only, so it can never
+	// buy or color an acceptance — the round settles conservatively like
+	// any other non-ready result, and the report stays unproved there.
+	if r.Status != "ready" || r.EnvMissing != nil {
 		// A proved pre-start environment gap (#1025 wave 2) keeps the queue
 		// head and its failure count instead of returning the round: the
 		// missing tool is a fact about the machine, not a defect of the

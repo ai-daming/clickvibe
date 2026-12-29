@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -41,11 +42,30 @@ func gapRunnerCtx(ctx context.Context, id string, obs *p.EnvObservation) context
 	return ctx
 }
 
-func gapObservation(nodeVersion, cache string) *p.EnvObservation {
+// gapObservation builds an observation whose node family carries the given
+// probed version; a nonempty cache token means a configured cache, an
+// empty token means no family fact at all.
+func gapObservation(version, cache string) *p.EnvObservation {
 	o := &p.EnvObservation{Platform: p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}}
-	if nodeVersion != "" || cache != "" {
-		o.Tools = []p.EnvToolFact{{Tool: "node", Version: nodeVersion, Cache: cache}}
+	if version != "" || cache != "" {
+		o.Tools = []p.EnvToolFact{{Tool: "node", Version: version, Cache: cache}}
 	}
+	return o
+}
+
+// gapCacheObservation builds an observation with an explicit cache fact on
+// the node family: "unconfigured" sets the proved CacheUnconfigured flag,
+// "configured" sets a cache digest, "error" leaves both empty (unknown).
+func gapCacheObservation(version, cacheFact string) *p.EnvObservation {
+	o := &p.EnvObservation{Platform: p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}}
+	f := p.EnvToolFact{Tool: "node", Version: version}
+	switch cacheFact {
+	case "unconfigured":
+		f.CacheUnconfigured = true
+	case "configured":
+		f.Cache = "c0ffee0011223344"
+	}
+	o.Tools = []p.EnvToolFact{f}
 	return o
 }
 
@@ -68,7 +88,7 @@ func gapResult(t *testing.T, pr p.Project, j p.Job) p.Result {
 		t.Fatalf("synth tree: %v", err)
 	}
 	return p.Result{
-		Status: "wait",
+		Status:  "wait",
 		Summary: "缺少 node 可执行文件",
 		EnvMissing: &p.EnvMissing{
 			Base: j.Queue.Base, Head: j.Head, CandidateBase: j.Queue.CandidateBase,
@@ -153,14 +173,15 @@ func TestQueueEnvGapGateSkipsOnlyUnchangedMachine(t *testing.T) {
 		t.Fatalf("records must not clear each other: %+v", slot.EnvGaps)
 	}
 	// The same machine with a changed relevant observation re-runs.
-	j3 := gapDispatch(t, s, pr, "m1", gapObservation("22.0.0", ""))
+	j3 := gapDispatch(t, s, pr, "m1", gapObservation("22.0.0", "none"))
 	if j3.Claim == "" {
 		t.Fatal("a changed relevant observation must re-run the normal verification")
 	}
 	if err := s.Finish(t.Context(), j3.Claim, gapResult(t, pr, j3)); err != nil {
 		t.Fatal(err)
 	}
-	// A moved target invalidates the records' scope: the machine re-runs.
+	// A moved target invalidates the records' scope: the machine re-runs
+	// and the old-scope records are pruned when the new gap is recorded.
 	advance(t, f, pr, "base0", "1")
 	j4 := gapDispatch(t, s, pr, "m1", gapObservation("", ""))
 	if j4.Claim == "" {
@@ -169,6 +190,9 @@ func TestQueueEnvGapGateSkipsOnlyUnchangedMachine(t *testing.T) {
 	// A changed check configuration re-judges: prove it on a fresh scope.
 	if err := s.Finish(t.Context(), j4.Claim, gapResult(t, pr, j4)); err != nil {
 		t.Fatal(err)
+	}
+	if slot := laneOf(t, pr, "opaque"); slot == nil || len(slot.EnvGaps) != 1 || slot.EnvGaps["m2"] != nil {
+		t.Fatalf("old-scope records must be pruned when a new gap is recorded: %+v", slot)
 	}
 	// A changed check configuration is a delivery-rule change: the existing
 	// policy rule returns the candidate to a real team round before any
@@ -261,7 +285,7 @@ func TestQueueEnvGapUnprovedKeepsOldSettlement(t *testing.T) {
 	expectWithdrawn(t, sCache, prCache)
 
 	sConfigured, _, prConfigured, _ := gapSetup(t)
-	jConfigured := gapDispatch(t, sConfigured, prConfigured, "m1", gapObservation("22.0.0", "abcdef01"))
+	jConfigured := gapDispatch(t, sConfigured, prConfigured, "m1", gapCacheObservation("22.0.0", "configured"))
 	rConfigured := gapResult(t, prConfigured, jConfigured)
 	rConfigured.EnvMissing.Stage = p.EnvStageCache
 	if err := sConfigured.Finish(t.Context(), jConfigured.Claim, rConfigured); err != nil {
@@ -278,10 +302,11 @@ func TestQueueEnvGapUnprovedKeepsOldSettlement(t *testing.T) {
 	}
 	expectWithdrawn(t, sAbsent, prAbsent)
 
-	// The cache category proves only over the admitted observation: a
-	// probed version with no configured cache token.
+	// The cache category proves only over the admitted observation: the
+	// family's cache configuration explicitly proved absent (CacheUnconfigured)
+	// — with or without a probed host version, which never blocks the proof.
 	sUnconf, _, prUnconf, _ := gapSetup(t)
-	jUnconf := gapDispatch(t, sUnconf, prUnconf, "m1", gapObservation("22.0.0", ""))
+	jUnconf := gapDispatch(t, sUnconf, prUnconf, "m1", gapCacheObservation("22.0.0", "unconfigured"))
 	rUnconf := gapResult(t, prUnconf, jUnconf)
 	rUnconf.EnvMissing.Stage = p.EnvStageCache
 	if err := sUnconf.Finish(t.Context(), jUnconf.Claim, rUnconf); err != nil {
@@ -290,6 +315,42 @@ func TestQueueEnvGapUnprovedKeepsOldSettlement(t *testing.T) {
 	if slot := laneOf(t, prUnconf, "opaque"); slot == nil || slot.EnvGaps["m1"] == nil {
 		t.Fatalf("a proved unconfigured-cache gap must park and record: %+v", slot)
 	}
+
+	// A host version the probe could not read does not block the proof:
+	// the explicit "none" cache state is the admitted fact.
+	sUnconfNoVersion, _, prUnconfNoVersion, _ := gapSetup(t)
+	jUnconfNoVersion := gapDispatch(t, sUnconfNoVersion, prUnconfNoVersion, "m1", gapCacheObservation("", "unconfigured"))
+	rUnconfNoVersion := gapResult(t, prUnconfNoVersion, jUnconfNoVersion)
+	rUnconfNoVersion.EnvMissing.Stage = p.EnvStageCache
+	if err := sUnconfNoVersion.Finish(t.Context(), jUnconfNoVersion.Claim, rUnconfNoVersion); err != nil {
+		t.Fatalf("finish unconfigured cache without a probed version: %v", err)
+	}
+	if slot := laneOf(t, prUnconfNoVersion, "opaque"); slot == nil || slot.EnvGaps["m1"] == nil {
+		t.Fatalf("an unconfigured cache without a probed version must still prove: %+v", slot)
+	}
+
+	// A version with no cache token is NOT unconfigured: the token is also
+	// empty when the probe failed or the root was unreadable — only the
+	// explicit state decides.
+	sBareVersion, _, prBareVersion, _ := gapSetup(t)
+	jBareVersion := gapDispatch(t, sBareVersion, prBareVersion, "m1", gapObservation("22.0.0", ""))
+	rBareVersion := gapResult(t, prBareVersion, jBareVersion)
+	rBareVersion.EnvMissing.Stage = p.EnvStageCache
+	if err := sBareVersion.Finish(t.Context(), jBareVersion.Claim, rBareVersion); err != nil {
+		t.Fatal(err)
+	}
+	expectWithdrawn(t, sBareVersion, prBareVersion)
+
+	// An unknown cache state (probe error, not probed) is never an
+	// unconfigured cache.
+	sProbeErr, _, prProbeErr, _ := gapSetup(t)
+	jProbeErr := gapDispatch(t, sProbeErr, prProbeErr, "m1", gapCacheObservation("22.0.0", "error"))
+	rProbeErr := gapResult(t, prProbeErr, jProbeErr)
+	rProbeErr.EnvMissing.Stage = p.EnvStageCache
+	if err := sProbeErr.Finish(t.Context(), jProbeErr.Claim, rProbeErr); err != nil {
+		t.Fatal(err)
+	}
+	expectWithdrawn(t, sProbeErr, prProbeErr)
 
 	// A mixed payload — an interruption wait fact or a ready head riding
 	// the same result — can never buy the exemption.
@@ -438,7 +499,188 @@ func TestQueueEnvGapRepeatsWithoutChargeOrPause(t *testing.T) {
 	if slot == nil || slot.Stage != laneWait || slot.Claim != "" {
 		t.Fatalf("the head must stay parked at the front: %+v", slot)
 	}
-	if len(slot.EnvGaps) != 2 {
-		t.Fatalf("both machines must carry their own gap record: %+v", slot.EnvGaps)
+	// Scope pruning keeps only the records matching the latest dispatch
+	// scope: the last park happened after a target move, so the other
+	// machine's old-scope record was pruned and only the latest scope's
+	// record survives. The head and counters staying intact is asserted
+	// per round above.
+	if len(slot.EnvGaps) > 2 {
+		t.Fatalf("records must stay bounded to the current scope: %+v", slot.EnvGaps)
+	}
+	if slot.EnvGaps["m1"] == nil {
+		t.Fatalf("the latest park's record must survive: %+v", slot.EnvGaps)
+	}
+}
+
+// TestQueueEnvGapBindingAndMixedPayload proves the remaining proof edges:
+// the report's declared platform must match the admitted observation, the
+// lease must carry the slot's own review binding, and a ready result that
+// rides EnvMissing settles conservatively like any other non-ready result.
+func TestQueueEnvGapBindingAndMixedPayload(t *testing.T) {
+	t.Parallel()
+	// Declared platform mismatch: unproved.
+	sP, _, prP, _ := gapSetup(t)
+	jP := gapDispatch(t, sP, prP, "m1", gapObservation("", ""))
+	rP := gapResult(t, prP, jP)
+	rP.EnvMissing.Platform = p.RunnerPlatform{GOOS: "windows", GOARCH: "arm64"}
+	if !rP.EnvMissing.Valid() {
+		t.Fatal("a well-formed foreign platform must stay wire-valid so the Server fail-closes it")
+	}
+	if err := sP.Finish(t.Context(), jP.Claim, rP); err != nil {
+		t.Fatal(err)
+	}
+	expectWithdrawn(t, sP, prP)
+
+	// Rewritten review binding between the slot and the dispatched lease:
+	// unproved even though every other fact matches.
+	sR, _, prR, _ := gapSetup(t)
+	jR := gapDispatch(t, sR, prR, "m1", gapObservation("", ""))
+	d := readDecisionOr(t, t.Context(), prR, "opaque")
+	d.Lane.Review.Base = gitTest(t, prR.Path, "rev-parse", jR.Queue.Base+"~1")
+	if err := d.save(t.Context(), prR, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sR.Finish(t.Context(), jR.Claim, gapResult(t, prR, jR)); err != nil {
+		t.Fatal(err)
+	}
+	expectWithdrawn(t, sR, prR)
+
+	// A ready result with an EnvMissing report is a mixed payload: the
+	// gap can never ride or color an acceptance — conservative settlement.
+	sM, _, prM, _ := gapSetup(t)
+	jM := gapDispatch(t, sM, prM, "m1", gapObservation("", ""))
+	rM := gapResult(t, prM, jM)
+	rM.Status = "ready"
+	rM.Head = jM.Head
+	if err := sM.Finish(t.Context(), jM.Claim, rM); err != nil {
+		t.Fatalf("finish mixed ready payload: %v", err)
+	}
+	expectWithdrawn(t, sM, prM)
+}
+
+// TestQueueEnvGapMergedReceiptIdentity proves the queueTurn rule in the
+// gap path's remote reconciliation: a merged receipt without a recorded
+// target never delivers, an ancestor target delivers, and any other head
+// returns the round.
+func TestQueueEnvGapMergedReceiptIdentity(t *testing.T) {
+	t.Parallel()
+	// Merged with no recorded target: the delivery is not provable.
+	s0, f0, pr0, _ := gapSetup(t)
+	j0 := gapDispatch(t, s0, pr0, "m1", gapObservation("", ""))
+	slot0 := laneOf(t, pr0, "opaque")
+	f0.mu.Lock()
+	f0.pr = p.PR{ID: "PR1", Branch: slot0.Branch, Head: slot0.Head, Base: "", Merged: true}
+	f0.mu.Unlock()
+	if err := s0.Finish(t.Context(), j0.Claim, gapResult(t, pr0, j0)); err != nil {
+		t.Fatalf("finish merged without a target: %v", err)
+	}
+	if slot := laneOf(t, pr0, "opaque"); slot != nil {
+		t.Fatalf("a merge without a recorded target must return the round, not deliver: %+v", slot)
+	}
+	if d := readDecisionOr(t, t.Context(), pr0, "opaque"); d.Delivery != nil {
+		t.Fatalf("nothing may deliver over an unprovable merge: %+v", d.Delivery)
+	}
+
+	// Merged over an ancestor of the current target: the exact candidate
+	// in the exact target's history delivers, and the live lease settles.
+	s1, f1, pr1, _ := gapSetup(t)
+	j1 := gapDispatch(t, s1, pr1, "m1", gapObservation("", ""))
+	slot1 := laneOf(t, pr1, "opaque")
+	parent := gitTest(t, pr1.Path, "rev-parse", j1.Queue.Base+"^")
+	f1.mu.Lock()
+	f1.pr = p.PR{ID: "PR1", Branch: slot1.Branch, Head: slot1.Head, Base: parent, Merged: true}
+	f1.mu.Unlock()
+	if err := s1.Finish(t.Context(), j1.Claim, gapResult(t, pr1, j1)); err != nil {
+		t.Fatalf("finish merged over an ancestor target: %v", err)
+	}
+	d := readDecisionOr(t, t.Context(), pr1, "opaque")
+	if d.Delivery == nil || !d.Delivery.PR.Merged {
+		t.Fatalf("an ancestor-target merge of the exact candidate must deliver: %+v", d.Delivery)
+	}
+	if slot := laneOf(t, pr1, "opaque"); slot != nil {
+		t.Fatalf("a delivered candidate holds no lane position: %+v", slot)
+	}
+	if key := s1.issueLeaseKey(pr1.Name, "opaque"); key != "" {
+		t.Fatalf("the live lease must settle with the resolution, got %q", key)
+	}
+}
+
+// TestQueueEnvGapGateExecutableAndFamily proves the gate compares the new
+// sibling and cache fields: a sibling-fact change re-runs the normal
+// verification, and a known family that disappeared from the poll is a
+// change, never a match.
+func TestQueueEnvGapGateExecutableAndFamily(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := gapSetup(t)
+	ref := gapCacheObservation("", "unconfigured")
+	j := gapDispatch(t, s, pr, "m1", ref)
+	if j.Claim == "" {
+		t.Fatal("the first dispatch must hand out the verify job")
+	}
+	if err := s.Finish(t.Context(), j.Claim, gapResult(t, pr, j)); err != nil {
+		t.Fatal(err)
+	}
+	// Same explicit facts: blocked.
+	if again := gapDispatch(t, s, pr, "m1", gapCacheObservation("", "unconfigured")); again.Claim != "" {
+		t.Fatalf("an unchanged explicit fact must stay gated, got %+v", again)
+	}
+	// The sibling probe flipped: the environment moved, re-run — and the
+	// round parks again so the next poll has a fresh reference.
+	changed := gapCacheObservation("", "unconfigured")
+	changed.Tools[0].Sibling = "s0me11"
+	if moved := gapDispatch(t, s, pr, "m1", changed); moved.Claim == "" {
+		t.Fatal("a changed executable probe must re-run the normal verification")
+	} else if err := s.Finish(t.Context(), moved.Claim, gapResult(t, pr, moved)); err != nil {
+		t.Fatal(err)
+	}
+	// A known family that vanished from the poll is a change, not a match.
+	gone := gapDispatch(t, s, pr, "m1", gapObservation("", ""))
+	if gone.Claim == "" {
+		t.Fatal("a vanished known family must re-run the normal verification")
+	}
+	if err := s.Finish(t.Context(), gone.Claim, gapResult(t, pr, gone)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestQueueEnvGapDetailAndRecordBound proves the user-facing detail names
+// the check index, the check command and the missing executable with a
+// redacted bounded cause, and that per-machine records stay bounded: the
+// cap stops recording instead of growing, and old scopes are pruned.
+func TestQueueEnvGapDetailAndRecordBound(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := gapSetup(t)
+	j := gapDispatch(t, s, pr, "m1", gapObservation("", ""))
+	r := gapResult(t, pr, j)
+	r.EnvMissing.Cause = "token gh ghp_secretvaluehere not found in PATH"
+	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	detail := readDecisionOr(t, t.Context(), pr, "opaque").Detail
+	for _, want := range []string{"第 0 项检查", "npm ci", "node", "[redacted]"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("the park detail must name %q: %s", want, detail)
+		}
+	}
+	if strings.Contains(detail, "ghp_secretvaluehere") {
+		t.Fatalf("the park detail must never carry a raw credential: %s", detail)
+	}
+
+	// The record cap: more machines than the cap simply stop recording —
+	// they keep dispatching and re-judging instead of entering a loop.
+	for i := 1; i <= maxLaneEnvGaps+1; i++ {
+		id := fmt.Sprintf("m%d", i)
+		obs := gapObservation("", fmt.Sprintf("token%d", i))
+		jx := gapDispatch(t, s, pr, id, obs)
+		if jx.Claim == "" {
+			t.Fatalf("machine %s must be dispatched (changed observation)", id)
+		}
+		if err := s.Finish(t.Context(), jx.Claim, gapResult(t, pr, jx)); err != nil {
+			t.Fatalf("machine %s finish: %v", id, err)
+		}
+	}
+	slot := laneOf(t, pr, "opaque")
+	if slot == nil || len(slot.EnvGaps) != maxLaneEnvGaps {
+		t.Fatalf("the record map must stay bounded at the cap: %+v", slot)
 	}
 }
