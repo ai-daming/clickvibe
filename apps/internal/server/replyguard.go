@@ -121,14 +121,21 @@ func (s *Server) deliveredAnswerReuseConflict(project, id string, cs []p.Comment
 func (s *Server) verifyOptionReply(project, id string, a p.Action, cs []p.Comment, d *decision) (bool, error) {
 	key, _, current := s.ownership(project, id)
 	if key == "" || current == "" {
-		// No running Team: a needs_input hold that outlived its Team keeps
-		// its verified wait identity as the persisted ask (#1065). A clicked
-		// option binds question_id == expected_wait_id == that identity; the
-		// original Lead comment on the thread carries the exact options, so
-		// the same membership and reuse rules as a live question apply.
-		current = resultWaitID(d)
+		// Only a persisted ordinary Lead question opens a new option reply
+		// (#1065): the needs_input ask that outlived its Team as a stored
+		// fact bound to this hold. An open body proposal's ask and its
+		// auto-wait flag never admit a clicked option — the proposal is
+		// decided through its own body decision — so proposalWaitID is
+		// deliberately not consulted here. A clicked option also binds
+		// question_id == expected_wait_id == the hold's verified wait
+		// identity; a missing or divergent expectation is refused, unlike
+		// the legacy free-text path where nil keeps the existing behavior.
+		current = persistedQuestionWaitID(d)
 		if current == "" || current != a.QuestionID {
 			return false, s.optionConflict(a, "原问题已不在等待答复（可能已回答或已结束），请刷新后核对")
+		}
+		if a.ExpectedWaitID == nil || *a.ExpectedWaitID != a.QuestionID {
+			return false, s.optionConflict(a, "选项答复缺少与问题绑定的 expected_wait_id，请刷新后重新点选")
 		}
 	} else if current != a.QuestionID {
 		return false, s.optionConflict(a, "当前等待的问题已变更，请刷新后对当前问题答复")

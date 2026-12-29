@@ -155,3 +155,115 @@ func TestPersistedHoldOptionReply(t *testing.T) {
 		t.Fatalf("conflict must not write: %+v", f.comments[id])
 	}
 }
+
+// A persisted option reply carries no expected_wait_id: refused locally
+// before any write (#1065 review fix). question_id alone never proves the
+// caller saw the exact waiting instance.
+func TestPersistedHoldOptionReplyRequiresExpectedWaitID(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	j, _ := ready(t, s)
+	id := j.Issue.ID
+	if f.comments == nil {
+		f.comments = map[string][]p.Comment{}
+	}
+	f.comments[id] = append(f.comments[id],
+		p.Comment{RequestID: "ask-p", Role: "lead", Text: "选哪个？", NeedsInput: true,
+			Options: []string{"方案 A", "方案 B"}, RecommendedOption: "方案 B"})
+	d := persistedAskDecision("选哪个？")
+	if err := d.save(ctx, pr, id); err != nil {
+		t.Fatal(err)
+	}
+	err := s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: id,
+		Text: "方案 B", RequestID: "click-nowait", QuestionID: "ask-p",
+		ExpectedStatus: "needs_input", Source: "feishu"})
+	if !errors.Is(err, p.ErrReplyConflict) {
+		t.Fatalf("missing expected_wait_id must be ErrReplyConflict, got %v", err)
+	}
+	if len(f.comments[id]) != 1 {
+		t.Fatalf("refusal must not write: %+v", f.comments[id])
+	}
+}
+
+// An open body proposal's ask is not an ordinary Lead question: an option
+// forged against its auto-wait identity is refused even when
+// question_id == expected_wait_id == the proposal ask (#1065 review fix).
+// The proposal is decided through its own body decision, never a clicked
+// option, and nothing is written. The legacy free-text proposal reply
+// (expected_wait_id, no question_id) keeps its historical path.
+func TestProposalAskForgedOptionReplyZeroWrite(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	j, _ := ready(t, s)
+	id := j.Issue.ID
+	if f.comments == nil {
+		f.comments = map[string][]p.Comment{}
+	}
+	f.comments[id] = append(f.comments[id],
+		p.Comment{RequestID: "prop-ask", Role: "lead", Text: "选哪个？", NeedsInput: true,
+			Options: []string{"方案 A", "方案 B"}})
+	d, err := readDecision(ctx, pr, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Hold = "needs_input"
+	d.Detail = string(p.ResultNeedsInput) + ": 等待选型"
+	d.Proposal = &proposal{Title: "t", Body: "b", Base: "x", ID: "p1",
+		Question: "prop-ask", Waiting: true}
+	if err := d.save(ctx, pr, id); err != nil {
+		t.Fatal(err)
+	}
+	w := "prop-ask"
+	err = s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: id,
+		Text: "方案 A", RequestID: "click-forged", QuestionID: "prop-ask",
+		ExpectedWaitID: &w, ExpectedStatus: "needs_input", Source: "feishu"})
+	if !errors.Is(err, p.ErrReplyConflict) {
+		t.Fatalf("forged proposal option must be ErrReplyConflict, got %v", err)
+	}
+	if len(f.comments[id]) != 1 {
+		t.Fatalf("refusal must not write: %+v", f.comments[id])
+	}
+
+	// The legacy free-text proposal reply with the same wait identity is
+	// unchanged: it still lands as an unbound supplement.
+	if err := s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: id,
+		Text: "先按 A 做", RequestID: "free-hold", ExpectedWaitID: &w}); err != nil {
+		t.Fatalf("legacy free-text proposal reply must keep working: %v", err)
+	}
+	last := f.comments[id][len(f.comments[id])-1]
+	if last.RequestID != "free-hold" || last.QuestionID != "" {
+		t.Fatalf("legacy reply must stay unbound: %+v", last)
+	}
+}
+
+// A clicked option whose wait identity has been replaced is a locally
+// decidable conflict whatever channel it arrives from: the reply-guard
+// sentinel maps to ErrReplyConflict for Feishu too, so the card tells the
+// user to refresh instead of reporting a generic failure (#1065 review
+// fix).
+func TestFeishuOptionReplyStaleWaitConflict(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	j, _ := ready(t, s)
+	id := j.Issue.ID
+	if err := s.started(j.Claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.leadComment(ctx, j.Claim, p.Comment{RequestID: "q-new", Role: "lead",
+		Text: "选哪个？", NeedsInput: true, Options: []string{"方案 A", "方案 B"}}); err != nil {
+		t.Fatal(err)
+	}
+	stale := "q-old"
+	err := s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: id,
+		Text: "方案 B", RequestID: "click-stale", QuestionID: "q-new",
+		ExpectedWaitID: &stale, Source: "feishu"})
+	if !errors.Is(err, p.ErrReplyConflict) {
+		t.Fatalf("feishu stale wait must be ErrReplyConflict, got %v", err)
+	}
+	if len(f.comments[id]) != 1 {
+		t.Fatalf("refusal must not write: %+v", f.comments[id])
+	}
+}
