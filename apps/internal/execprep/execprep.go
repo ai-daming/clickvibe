@@ -58,22 +58,25 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
+	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
 // Stage names the preparation phase a MissingError comes from. They are
 // bounded diagnostic facts, not execution evidence: nothing has run yet.
+// The values are authoritative on the wire in protocol (EnvStage*); these
+// aliases keep one shared vocabulary with no drift.
 const (
-	StageSpec         = "spec"          // the requested version is not a usable release
-	StageHostEntry    = "host-entry"    // a compatible host family binary lacks the requested sibling
-	StageCache        = "cache"         // the managed tool cache is unconfigured or was refused
-	StageReleasePath  = "release-path"  // the planned or acquired release path could not be inspected
-	StageWriteGuard   = "write-guard"   // the caller's sandbox guard refused a release directory
-	StageProvision    = "provision"     // Acquire failed before a release existed
-	StageValidate     = "validate"      // the acquired release failed validation
-	StageReleaseEntry = "release-entry" // the release ships no executable for the requested command
-	StageNPM          = "npm"           // the selected Node distribution's bundled npm cannot satisfy/verify hard npm constraints
+	StageSpec         = protocol.EnvStageSpec
+	StageHostEntry    = protocol.EnvStageHostEntry
+	StageCache        = protocol.EnvStageCache
+	StageReleasePath  = protocol.EnvStageReleasePath
+	StageWriteGuard   = protocol.EnvStageWriteGuard
+	StageProvision    = protocol.EnvStageProvision
+	StageValidate     = protocol.EnvStageValidate
+	StageReleaseEntry = protocol.EnvStageReleaseEntry
+	StageNPM          = protocol.EnvStageNPM
 )
 
 // CacheSource is the caller's managed shared tool cache: path is the

@@ -1,0 +1,175 @@
+package protocol
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// Contract tests for the #1025 wave 1 shared wire and evidence primitives.
+
+func validEnvMissing() *EnvMissing {
+	return &EnvMissing{
+		Claim:         "claim-1",
+		Base:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Head:          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		CandidateBase: "cccccccccccccccccccccccccccccccccccccccc",
+		Synth:         "dddddddddddddddddddddddddddddddddddddddd",
+		SynthTree:     "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+		CheckIndex:    2,
+		ArgvDigest:    EnvMissingArgvDigest([]string{"go", "test", "./..."}),
+		Tool:          "go",
+		Version:       "1.22.5",
+		Stage:         EnvStageProvision,
+		Cause:         "go 1.22.5 (provision stage, command \"go\"): download refused",
+		Platform:      RunnerPlatform{GOOS: "linux", GOARCH: "amd64"},
+	}
+}
+
+func TestEnvMissingValidAcceptsWellFormedReport(t *testing.T) {
+	m := validEnvMissing()
+	if !m.Valid() {
+		t.Fatalf("well-formed report rejected: %+v", m)
+	}
+}
+
+func TestEnvMissingValidRejectsUnprovedShapes(t *testing.T) {
+	cases := map[string]func(m *EnvMissing){
+		"empty claim":          func(m *EnvMissing) { m.Claim = "" },
+		"bad base":             func(m *EnvMissing) { m.Base = "zz" },
+		"bad synth tree":       func(m *EnvMissing) { m.SynthTree = "short" },
+		"negative check index": func(m *EnvMissing) { m.CheckIndex = -1 },
+		"bad argv digest":      func(m *EnvMissing) { m.ArgvDigest = "AB" + m.ArgvDigest[2:] },
+		"unknown stage":        func(m *EnvMissing) { m.Stage = "exit-1" },
+		"unknown tool":         func(m *EnvMissing) { m.Tool = "rust" },
+		"empty cause":          func(m *EnvMissing) { m.Cause = "" },
+		"multiline cause":      func(m *EnvMissing) { m.Cause = "a\nb" },
+		"control char cause":   func(m *EnvMissing) { m.Cause = "a\x07b" },
+		"unknown platform":     func(m *EnvMissing) { m.Platform = RunnerPlatform{} },
+		"bad platform value":   func(m *EnvMissing) { m.Platform = RunnerPlatform{GOOS: "linux x", GOARCH: "amd64"} },
+	}
+	for name, mutate := range cases {
+		m := validEnvMissing()
+		mutate(m)
+		if m.Valid() {
+			t.Errorf("%s: report accepted, want unproved", name)
+		}
+	}
+}
+
+func TestEnvMissingValidAcceptsEmptyVersionAndTool(t *testing.T) {
+	m := validEnvMissing()
+	m.Tool = ""
+	m.Version = ""
+	if !m.Valid() {
+		t.Errorf("report without family/version rejected; a refusal may precede any version choice")
+	}
+}
+
+func TestEnvMissingValidRejectsOverlongCause(t *testing.T) {
+	m := validEnvMissing()
+	m.Cause = strings.Repeat("a", 513)
+	if m.Valid() {
+		t.Errorf("over-long cause accepted")
+	}
+}
+
+func TestEnvMissingArgvDigestChangesWithArgv(t *testing.T) {
+	a := EnvMissingArgvDigest([]string{"go", "test", "./..."})
+	b := EnvMissingArgvDigest([]string{"go", "test", "./other/..."})
+	if a == b {
+		t.Fatalf("digests equal for different argv")
+	}
+	if a != EnvMissingArgvDigest([]string{"go", "test", "./..."}) {
+		t.Fatalf("digest not stable for the same argv")
+	}
+	if len(a) != 64 {
+		t.Fatalf("digest length = %d, want 64", len(a))
+	}
+}
+
+func TestValidEnvStageFixedVocabulary(t *testing.T) {
+	for _, s := range []string{"spec", "host-entry", "cache", "release-path", "write-guard", "provision", "validate", "release-entry", "npm"} {
+		if !ValidEnvStage(s) {
+			t.Errorf("stage %q rejected", s)
+		}
+	}
+	if ValidEnvStage("") || ValidEnvStage("exit-1") {
+		t.Errorf("empty or invented stage accepted")
+	}
+}
+
+func TestEnvObservationValid(t *testing.T) {
+	ok := &EnvObservation{
+		Platform: RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"},
+		Tools: []EnvToolFact{
+			{Tool: "go", Version: "1.22.5", Cache: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+			{Tool: "node", Version: "20.12.2"},
+		},
+	}
+	if !ok.Valid() {
+		t.Fatalf("well-formed observation rejected")
+	}
+	bad := map[string]func(o *EnvObservation){
+		"unknown platform":   func(o *EnvObservation) { o.Platform = RunnerPlatform{} },
+		"duplicate family":   func(o *EnvObservation) { o.Tools[1].Tool = "go" },
+		"unknown family":     func(o *EnvObservation) { o.Tools[0].Tool = "rust" },
+		"empty family":       func(o *EnvObservation) { o.Tools[0].Tool = "" },
+		"non-hex cache":      func(o *EnvObservation) { o.Tools[0].Cache = "not-hex" },
+		"whitespace version": func(o *EnvObservation) { o.Tools[0].Version = "1.22 5" },
+		"overlong version":   func(o *EnvObservation) { o.Tools[0].Version = string(make([]byte, 129)) },
+	}
+	for name, mutate := range bad {
+		o := *ok
+		o.Tools = append([]EnvToolFact(nil), ok.Tools...)
+		mutate(&o)
+		if o.Valid() {
+			t.Errorf("%s: observation accepted", name)
+		}
+	}
+	empty := &EnvObservation{Platform: RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}}
+	if !empty.Valid() {
+		t.Errorf("observation without tool facts rejected; absence of facts is a valid state")
+	}
+	var nilObs *EnvObservation
+	if nilObs.Valid() {
+		t.Errorf("nil observation accepted")
+	}
+}
+
+func TestClaimPollAdditiveJSON(t *testing.T) {
+	b, err := json.Marshal(ClaimPoll{EnvObservation: &EnvObservation{Platform: RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}}})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if string(b) != `{"env_observation":{"platform":{"goos":"linux","goarch":"amd64"}}}` {
+		t.Fatalf("unexpected wire shape: %s", b)
+	}
+	var empty ClaimPoll
+	if b, _ := json.Marshal(empty); string(b) != "{}" {
+		t.Fatalf("empty poll not omitempty: %s", b)
+	}
+}
+
+func TestResultEnvMissingRoundTrip(t *testing.T) {
+	r := Result{Status: "wait", EnvMissing: validEnvMissing()}
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back Result
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back.EnvMissing == nil || back.EnvMissing.Claim != "claim-1" || back.EnvMissing.CheckIndex != 2 {
+		t.Fatalf("env_missing did not round-trip: %+v", back.EnvMissing)
+	}
+	// Legacy results carry no env_missing field and must decode unchanged.
+	var legacy Result
+	if err := json.Unmarshal([]byte(`{"status":"wait"}`), &legacy); err != nil {
+		t.Fatalf("legacy decode: %v", err)
+	}
+	if legacy.EnvMissing != nil {
+		t.Fatalf("legacy result gained env_missing")
+	}
+}
