@@ -37,10 +37,10 @@ type capturedLaunch struct {
 func captureCheckBuild(calls *[]capturedLaunch) isolatedCommand {
 	return func(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
 		if len(argv) > 0 && argv[0] == "git" {
-			return exec.CommandContext(ctx, "/bin/true"), func() error { return nil }, nil
+			return exec.CommandContext(ctx, "/bin/sh", "-c", "exit 0"), func() error { return nil }, nil
 		}
 		*calls = append(*calls, capturedLaunch{argv: append([]string(nil), argv...), grants: append([]string(nil), toolReadGrants(ctx)...)})
-		return exec.CommandContext(ctx, "/bin/true"), func() error { return nil }, nil
+		return exec.CommandContext(ctx, "/bin/sh", "-c", "exit 0"), func() error { return nil }, nil
 	}
 }
 

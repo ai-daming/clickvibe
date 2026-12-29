@@ -6,15 +6,16 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 const queryChunk = 8192
@@ -32,6 +33,9 @@ func memberState(m *member, busy bool) string {
 		return "working"
 	case busy:
 		return "queued"
+	case !m.sessStart.IsZero():
+		// Lead turns and member discussion turns can run outside capacity.
+		return "working"
 	}
 	return "idle"
 }
@@ -46,8 +50,9 @@ func (t *team) memberStatusLocked(id string) string {
 	if m == nil {
 		return "idle"
 	}
-	if m.stopped || t.busy[id] || m.role != "worker" {
-		return memberState(m, t.busy[id])
+	state := memberState(m, t.busy[id])
+	if state != "idle" || m.role != "worker" {
+		return state
 	}
 	if r := t.resultLocked(id); r != nil {
 		if r.adopted {
@@ -55,7 +60,21 @@ func (t *team) memberStatusLocked(id string) string {
 		}
 		return "returned, awaiting integration"
 	}
-	return "idle"
+	return state
+}
+
+// liveActivitySuffix uses only the current round's in-flight observations.
+// The caller holds t.mu to keep the state, start time and tracker consistent.
+func liveActivitySuffix(m *member, state string, now time.Time) string {
+	if state != "working" || m.sessStart.IsZero() || m.prog == nil {
+		return ""
+	}
+	label := protocol.SafeActivity(m.prog.activeTool())
+	if label == "" {
+		return ""
+	}
+	elapsed := max(0, now.Sub(m.sessStart)).Truncate(time.Second)
+	return fmt.Sprintf(" — activity: %s, round elapsed: %s", label, elapsed)
 }
 
 // returnedWorkerLinesLocked lists the current completed results the Lead has
@@ -211,6 +230,7 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 	// result, which the worker goroutines and handlers mutate under t.mu:
 	// keep it inside the critical section.
 	task, state := mem.task, t.memberStatusLocked(id)
+	activity := liveActivitySuffix(mem, state, time.Now())
 	item, round := mem.item, mem.deleg
 	desc := mem.role
 	if mem.prof != nil {
@@ -236,7 +256,7 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 		return t.readArtifactPage(id, artifact, offset)
 	}
 	var lines []string
-	lines = append(lines, fmt.Sprintf("%s (%s, %s)", id, desc, state))
+	lines = append(lines, fmt.Sprintf("%s (%s, %s)%s", id, desc, state, activity))
 	if task != "" {
 		lines = append(lines, "task: "+task)
 	}

@@ -31,6 +31,7 @@ type checkTestRun struct {
 	id          string
 	dir         string
 	env         []string
+	planFile    string
 	resultsRoot *os.Root
 	started     time.Time
 	bodies      map[string]string
@@ -85,7 +86,8 @@ func (t *team) runCheckTestPlan(build isolatedCommand, ctx context.Context, wt s
 		return fmt.Errorf("open test plan directory: %w", err)
 	}
 	defer root.Close()
-	r.env = append(r.env, "CV_CHECK_PLAN_PATH="+filepath.Join(dir, "plan.json"))
+	planFile := filepath.Join(dir, "plan.json")
+	r.env = append(r.env, "CV_CHECK_PLAN_PATH="+planFile)
 	started := time.Now().Truncate(time.Second)
 	ident.Seq = t.nextCheckEvidenceSeq(ident.Member)
 	planMeta := checkEvidenceRun{Index: meta.Index, Phase: meta.Phase + "-plan", Baseline: meta.Baseline, StageEnv: r.env, StageDir: dir}
@@ -121,6 +123,7 @@ func (t *team) runCheckTestPlan(build isolatedCommand, ctx context.Context, wt s
 		selected[item.ID] = true
 	}
 	meta.Tests.Plan = plan
+	r.planFile = planFile
 	return nil
 }
 
