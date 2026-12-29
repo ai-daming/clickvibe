@@ -12,6 +12,7 @@ import type {
   TeamSnapshotView,
   TeamStatusView,
 } from '../../api/types'
+import { normalizeRunnerCapabilities } from './runnerCapabilities'
 
 // Known maps only accept own properties, so prototype keys cannot count as
 // states, queue stages or wait kinds.
@@ -308,6 +309,12 @@ function readRunner(raw: unknown, index: number, report: ReportProblem): Runtime
   }
   const fields: string[] = []
   const invalid = (label: string) => fields.push(label)
+  let capabilities
+  if (raw.capabilities !== undefined && raw.capabilities !== null) {
+    const normalized = normalizeRunnerCapabilities(raw.capabilities)
+    capabilities = normalized.capabilities
+    for (const label of normalized.invalidFields) invalid(label)
+  }
   const runner = {
     id: raw.id,
     name: optionalText(raw.name),
@@ -317,6 +324,7 @@ function readRunner(raw: unknown, index: number, report: ReportProblem): Runtime
     online: readField(raw.online, isBoolean, '联系状态', invalid),
     started_at: readField(raw.started_at, isDateString, '启动时间', invalid),
     last_seen: readField(raw.last_seen, isDateString, '最近联系', invalid),
+    capabilities,
   }
   if (fields.length) report(`${runner.id} 的 ${fields.join('、')} 格式异常`)
   return runner
