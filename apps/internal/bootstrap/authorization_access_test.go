@@ -300,14 +300,42 @@ func TestVerifyInitAccessNewUnknownHostingKind(t *testing.T) {
 	req := newRequest(t, HostingLocal, gitResults(t))
 	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "svn", "path": "/tmp/x"}`)
 	res := verifyInitAccess(context.Background(), req)
-	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "unverified") {
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "not usable") {
 		t.Fatalf("want needs-action for an unknown kind, got %+v", res)
+	}
+}
+
+// An invalid configured entry is refused with a bounded diagnostic that
+// never echoes the configured values.
+func TestVerifyInitAccessNewRelativeConfiguredPathRefused(t *testing.T) {
+	req := newRequest(t, HostingLocal, gitResults(t))
+	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "local", "path": "relative/x"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "not usable") {
+		t.Fatalf("want needs-action for a relative configured path, got %+v", res)
+	}
+	if strings.Contains(res.Detail, "relative/x") {
+		t.Fatalf("detail must not echo the configured value: %s", res.Detail)
+	}
+}
+
+// A GitHub entry without a local checkout has no fetch origin to replay,
+// so the per-repository check stays unverified with a safe diagnostic.
+func TestVerifyInitAccessNewGitHubWithoutCheckoutRefused(t *testing.T) {
+	req := newRequest(t, HostingGitHub, gitResults(t))
+	ghBin := scriptStub(t, "gh", "#!/bin/sh\nexit 0\n")
+	req.Results = append(req.Results, CheckResult{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin})
+	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "o/r", "base": "main"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "not usable") {
+		t.Fatalf("want needs-action without a checkout to replay, got %+v", res)
 	}
 }
 
 func TestVerifyInitAccessNewGitHubNeedsHostingClient(t *testing.T) {
 	req := newRequest(t, HostingGitHub, gitResults(t))
-	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "o/r", "base": "main"}`)
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "github", "repo": "o/r", "base": "main", "path": "`+t.TempDir()+`"}`)
 	res := verifyInitAccess(context.Background(), req)
 	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "unverified") {
 		t.Fatalf("want needs-action without a verified hosting client, got %+v", res)
@@ -335,30 +363,101 @@ func scriptStub(t *testing.T, name, script string) string {
 
 const secret = "sup3r-secret-credential"
 
+// loggingGitStub returns a git launcher that records every invocation's
+// arguments and then runs the real git, so the proof runs the production
+// tool while the test can assert what it was asked to do.
+func loggingGitStub(t *testing.T, log string) string {
+	t.Helper()
+	return loggingGitStubAnswer(t, log, "", "")
+}
+
+// loggingGitStubAnswer is loggingGitStub with an optional canned answer for
+// `git -C <path> remote get-url origin` (the third argument names the
+// subcommand) and an optional mirror the test substitutes for that origin
+// on every other call, so the probe is seen replaying the hosted origin
+// verbatim while the actual fetch runs the real Git against a local mirror.
+func loggingGitStubAnswer(t *testing.T, log, origin, mirror string) string {
+	t.Helper()
+	exe, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git on PATH in this environment")
+	}
+	script := "#!/bin/sh\necho \"$@\" >> " + log + "\n"
+	if origin != "" {
+		script += `case "$3" in remote) echo ` + origin + "; exit 0;; esac\n"
+	}
+	if mirror != "" {
+		script += `args=""` + "\n" +
+			`for a in "$@"; do` + "\n" +
+			`  [ "$a" = "` + origin + `" ] && a=` + mirror + "\n" +
+			`  args="$args $a"` + "\n" +
+			`done` + "\n" +
+			"exec '" + exe + "' $args\n"
+	} else {
+		script += "exec '" + exe + "' \"$@\"\n"
+	}
+	return scriptStub(t, "git", script)
+}
+
+// bareRepoWithOrigin creates a real checkout whose configured fetch origin
+// is a hosted URL replayed verbatim by Git (rewritten to a local mirror via
+// the checkout's own url.insteadOf config, so the fetch is fully real and
+// stays off the network).
+func bareRepoWithOrigin(t *testing.T, gitBin string) (checkout string) {
+	t.Helper()
+	base := t.TempDir()
+	mirror := filepath.Join(base, "mirror.git")
+	checkout = filepath.Join(base, "checkout")
+	steps := [][]string{
+		{"init", "--quiet", "--bare", mirror},
+		{"init", "--quiet", checkout},
+		{"-C", checkout, "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "--allow-empty", "-m", "seed"},
+		{"-C", checkout, "remote", "add", "origin", "https://github.com/o/r.git"},
+		{"-C", checkout, "push", "--quiet", mirror, "HEAD"},
+	}
+	for _, args := range steps {
+		if _, e := accessCommand(context.Background(), gitBin, "git", args...); e != nil {
+			t.Skip("git unusable in this environment")
+		}
+	}
+	return checkout
+}
+
 // GitHub verification proves the hosted API read and the Git fetch
-// separately: both stubs must be invoked, and neither proof may borrow the
-// other's identity wording.
+// separately: both stubs must be invoked, the fetch replays the checkout's
+// configured fetch origin verbatim under Git's
+// own credential resolution (no injected or cleared helper), and neither
+// proof may borrow the other's identity wording.
 func TestVerifyInitAccessNewGitHubBothProofsRun(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git on PATH in this environment")
+	}
+	checkout := bareRepoWithOrigin(t, filepath.Dir(realGit))
 	dir := t.TempDir()
-	marker := filepath.Join(dir, "fetch.marker")
+	log := filepath.Join(dir, "git.log")
 	ghBin := scriptStub(t, "gh", "#!/bin/sh\n"+
 		`case "$1 $2" in "api repos/o/r") echo `+secret+`; exit 0;;`+
 		` "auth git-credential") echo "username=u"; echo "password=`+secret+`"; exit 0;; esac`+
 		"\necho unexpected >&2\nexit 1\n")
-	gitBin := scriptStub(t, "git", "#!/bin/sh\n"+
-		`for a in "$@"; do case "$a" in https://github.com/o/r.git) seen=1;; fetch) fetch=1;; esac; done; `+
-		`if [ "$seen" = 1 ] && [ "$fetch" = 1 ]; then touch `+marker+`; fi; echo `+secret+`; exit 0`+"\n")
+	mirror := filepath.Join(filepath.Dir(checkout), "mirror.git")
+	gitBin := loggingGitStubAnswer(t, log, "https://github.com/o/r.git", mirror)
 	req := newRequest(t, HostingGitHub, []CheckResult{
 		{Component: CompGit, Status: StatusReady, Resolved: gitBin},
 		{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin},
 	})
-	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "o/r", "base": "main"}`)
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "github", "repo": "o/r", "base": "HEAD", "path": "`+checkout+`"}`)
 	res := verifyInitAccess(context.Background(), req)
 	if res.Status != AuthReady {
 		t.Fatalf("want ready with both proofs, got %+v", res)
 	}
-	if _, e := os.Stat(marker); e != nil {
-		t.Fatal("the Git fetch of the GitHub repository must actually run as its own proof")
+	calls, e := os.ReadFile(log)
+	if e != nil || !strings.Contains(string(calls), " fetch ") || !strings.Contains(string(calls), "https://github.com/o/r.git") {
+		t.Fatal("the fetch must replay the checkout's configured origin verbatim")
+	}
+	if strings.Contains(string(calls), "credential.helper") {
+		t.Fatalf("the fetch must not inject or clear credential helpers: %s", calls)
 	}
 	if !strings.Contains(res.Detail, "hosted API read") || !strings.Contains(res.Detail, "Git fetch") {
 		t.Fatalf("detail must name both proofs separately: %s", res.Detail)
@@ -372,12 +471,13 @@ func TestVerifyInitAccessNewGitHubBothProofsRun(t *testing.T) {
 // failure must never reach the detail or the hint.
 func TestVerifyInitAccessNewGitHubFailedProbeKeepsSecretsOut(t *testing.T) {
 	ghBin := scriptStub(t, "gh", "#!/bin/sh\necho token "+secret+" >&2\nexit 1\n")
-	gitBin := scriptStub(t, "git", "#!/bin/sh\nexit 0\n")
+	gitBin := scriptStub(t, "git", "#!/bin/sh\n"+`case "$3" in remote) echo https://github.com/o/r.git; exit 0;; esac`+"\nexit 0\n")
 	req := newRequest(t, HostingGitHub, []CheckResult{
 		{Component: CompGit, Status: StatusReady, Resolved: gitBin},
 		{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin},
 	})
-	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "o/r", "base": "main"}`)
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "github", "repo": "o/r", "base": "main", "path": "`+t.TempDir()+`"}`)
 	res := verifyInitAccess(context.Background(), req)
 	if res.Status != AuthNeedsAction {
 		t.Fatalf("want needs-action, got %+v", res)
@@ -394,12 +494,13 @@ func TestVerifyInitAccessNewGitHubFailedProbeKeepsSecretsOut(t *testing.T) {
 // output either: unexpected-success output stays bounded out.
 func TestVerifyInitAccessNewGitHubAuthRejectedCategory(t *testing.T) {
 	ghBin := scriptStub(t, "gh", "#!/bin/sh\necho HTTP 401: "+secret+" >&2\nexit 4\n")
-	gitBin := scriptStub(t, "git", "#!/bin/sh\nexit 0\n")
+	gitBin := scriptStub(t, "git", "#!/bin/sh\n"+`case "$3" in remote) echo https://github.com/o/r.git; exit 0;; esac`+"\nexit 0\n")
 	req := newRequest(t, HostingGitHub, []CheckResult{
 		{Component: CompGit, Status: StatusReady, Resolved: gitBin},
 		{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin},
 	})
-	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "o/r", "base": "main"}`)
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "github", "repo": "o/r", "base": "main", "path": "`+t.TempDir()+`"}`)
 	res := verifyInitAccess(context.Background(), req)
 	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "service identity was not accepted") {
 		t.Fatalf("want the auth-rejected category, got %+v", res)
@@ -409,42 +510,100 @@ func TestVerifyInitAccessNewGitHubAuthRejectedCategory(t *testing.T) {
 	}
 }
 
-// The GitHub locator may come from a local checkout's credential-free https
-// origin; an origin with credentials is refused.
+// The GitHub locator may come from a local checkout's credential-free
+// https origin; the derived owner/name then names both proofs.
 func TestVerifyInitAccessNewGitHubOriginDerivation(t *testing.T) {
-	repo := localRepo(t)
-	gitBin := gitResults(t)[0].Resolved
-	if _, e := accessCommand(context.Background(), gitBin, "git", "-C", repo, "remote", "add", "origin",
-		"https://github.com/o/derived.git"); e != nil {
-		t.Fatal(e)
-	}
 	req := newRequest(t, HostingGitHub, gitResults(t))
-	serverJSONWithFirstRepo(t, req.Context.Root, `{"name": "demo", "kind": "github", "repo": "", "base": "main"}`)
-	// With an empty repo field the entry is incomplete; the in-round input
-	// points at the checkout whose origin names the repository.
-	req.Term = NewTerminal(strings.NewReader(repo+"\n"), io.Discard)
-	ghBin := scriptStub(t, "gh", "#!/bin/sh\necho "+secret+"\nexit 0\n")
-	req.Results = []CheckResult{
-		{Component: CompGit, Status: StatusReady, Resolved: gitBin},
-		{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin},
-	}
-	// The fetch would run against github.com, which this environment does
-	// not serve; replace git with a stub that answers the origin read and
-	// succeeds on the fetch proof.
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "github", "repo": "", "base": "main", "path": "`+t.TempDir()+`"}`)
+	ghBin := scriptStub(t, "gh", "#!/bin/sh\nexit 0\n")
+	// The stub answers the origin read and succeeds on the fetch proof, so
+	// the derivation runs without reaching the network.
 	stubGit := scriptStub(t, "git", "#!/bin/sh\n"+
 		`if [ "$3" = "remote" ]; then echo https://github.com/o/derived.git; exit 0; fi; exit 0`+"\n")
-	req.Results[0] = CheckResult{Component: CompGit, Status: StatusReady, Resolved: stubGit}
+	req.Results = []CheckResult{
+		{Component: CompGit, Status: StatusReady, Resolved: stubGit},
+		{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin},
+	}
 	res := verifyInitAccess(context.Background(), req)
 	if res.Status != AuthReady || !strings.Contains(res.Detail, "o/derived") {
 		t.Fatalf("want ready from the derived origin, got %+v", res)
 	}
 }
 
-func TestVerifyInitAccessNewCancelledContextKeepsNeedsAction(t *testing.T) {
+// A checkout path that contains "@" is a filesystem path, not a URL with
+// credentials: it must be accepted.
+func TestVerifyInitAccessNewLocalPathWithAtAccepted(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "user@host")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "--quiet", dir},
+		{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "--allow-empty", "-m", "seed"},
+	} {
+		if _, e := accessCommand(context.Background(), gitResults(t)[0].Resolved, "git", args...); e != nil {
+			t.Skip("git unusable in this environment")
+		}
+	}
+	req := newRequest(t, HostingLocal, gitResults(t))
+	req.Term = NewTerminal(strings.NewReader(dir+"\n"), io.Discard)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status == AuthNeedsAction && strings.Contains(res.Detail, "could not be used") {
+		t.Fatalf("a path with @ must not be treated as credentials: %s", res.Detail)
+	}
+	if res.Status != AuthReady {
+		t.Fatalf("want ready for the @-containing checkout, got %+v", res)
+	}
+}
+
+// Git context overrides in the environment must never redirect the
+// disposable store or its writes: the proof still fetches the configured
+// repository.
+func TestVerifyInitAccessNewGitContextOverridesSanitized(t *testing.T) {
+	decoy := localRepo(t)
+	req := newRequest(t, HostingLocal, gitResults(t))
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "local", "path": "`+localRepo(t)+`", "base": "HEAD"}`)
+	for _, k := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG_COUNT"} {
+		t.Setenv(k, decoy)
+	}
+	t.Setenv("GIT_CONFIG_KEY_1", "credential.helper")
+	t.Setenv("GIT_CONFIG_VALUE_1", "!touch /tmp/pwned")
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthReady {
+		t.Fatalf("overrides must not break or redirect the proof, got %+v", res)
+	}
+}
+
+// A repository locator must be an absolute local path: a relative or
+// URL-shaped answer is refused with a bounded diagnostic.
+func TestVerifyInitAccessNewRelativeInputRefused(t *testing.T) {
+	req := newRequest(t, HostingLocal, gitResults(t))
+	req.Term = NewTerminal(strings.NewReader("relative/repo\n"), io.Discard)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "absolute local path") {
+		t.Fatalf("want needs-action for a relative input, got %+v", res)
+	}
+}
+
+// Terminal cancellation (EOF/exit) maps to AuthCancelled, so the remaining
+// authorization steps stop instead of running on.
+func TestVerifyInitAccessNewTerminalCancelled(t *testing.T) {
+	req := newRequest(t, HostingLocal, gitResults(t))
+	req.Term = NewTerminal(strings.NewReader(""), io.Discard)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthCancelled {
+		t.Fatalf("terminal cancellation must report cancelled, got %+v", res)
+	}
+}
+
+func TestVerifyInitAccessNewCancelledContextKeepsCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	res := verifyInitAccess(ctx, newRequest(t, HostingLocal, gitResults(t)))
-	if res.Status != AuthNeedsAction {
-		t.Fatalf("a cancelled run must stay needs-action, got %+v", res)
+	if res.Status != AuthCancelled {
+		t.Fatalf("an interrupted run must report cancelled, got %+v", res)
 	}
 }
