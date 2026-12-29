@@ -23,34 +23,88 @@ var startupToolOrder = []Component{
 	CompModelCLI, CompCLIRuntime, CompGit, CompIsolation, CompHostingTool,
 }
 
+// RejectedToolDir is one verified directory that cannot be placed on the
+// startup PATH: it carries the target shell's path-list separator, so
+// joining it would silently split one verified path into two entries,
+// neither of which is the directory that was actually verified.
+type RejectedToolDir struct {
+	Component Component
+	Dir       string
+	Reason    string
+}
+
+// absForGOOS reports whether p is absolute for the target platform. The
+// check follows the target shell, not the host: a drive-letter path is
+// absolute for windows even when the check runs on a Unix build host.
+func absForGOOS(goos, p string) bool {
+	if goos == "windows" {
+		if len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+			return true
+		}
+		return strings.HasPrefix(p, `\\`)
+	}
+	return filepath.IsAbs(p)
+}
+
+// startupPathListSeparator is the separator the startup renderer for goos
+// joins PATH directories with. The check uses the same separator the
+// emitted command will use, never both: a Windows drive colon is a normal
+// part of an absolute directory and must not reject it.
+func startupPathListSeparator(goos string) byte {
+	if goos == "windows" {
+		return ';'
+	}
+	return ':'
+}
+
 // VerifiedToolDirs returns the absolute bin directories published by the
 // ready tool-bearing components of one run, in startup PATH order, with
-// duplicates removed. A component that is missing, failed, unimplemented or
-// not applicable contributes nothing.
-func VerifiedToolDirs(results []CheckResult) []string {
+// duplicates removed, plus every verified directory that was rejected. A
+// component that is missing, failed, unimplemented or not applicable
+// contributes nothing; a directory containing the target shell's path-list
+// separator is rejected explicitly instead of being joined, because even a
+// quoted separator splits the PATH value into entries that were never
+// verified.
+func VerifiedToolDirs(results []CheckResult) ([]string, []RejectedToolDir) {
+	return VerifiedToolDirsFor(results, runtime.GOOS)
+}
+
+// VerifiedToolDirsFor is the target-shell parameterized form of
+// VerifiedToolDirs so both renderer branches can be verified from any host.
+func VerifiedToolDirsFor(results []CheckResult, goos string) ([]string, []RejectedToolDir) {
+	sep := startupPathListSeparator(goos)
 	byComp := make(map[Component]CheckResult, len(results))
 	for _, r := range results {
 		byComp[r.Component] = r
 	}
 	seen := map[string]bool{}
 	var dirs []string
+	var rejected []RejectedToolDir
 	for _, comp := range startupToolOrder {
 		r, ok := byComp[comp]
 		if !ok || r.Status != StatusReady {
 			continue
 		}
 		p := strings.TrimSpace(r.Resolved)
-		if p == "" || !filepath.IsAbs(p) {
+		if p == "" || !absForGOOS(goos, p) {
 			continue
 		}
 		p = filepath.Clean(p)
+		if strings.ContainsRune(p, rune(sep)) {
+			rejected = append(rejected, RejectedToolDir{
+				Component: comp,
+				Dir:       p,
+				Reason: fmt.Sprintf("contains the path-list separator %q, so it would be split into two PATH entries instead of the one verified directory", string(sep)),
+			})
+			continue
+		}
 		if seen[p] {
 			continue
 		}
 		seen[p] = true
 		dirs = append(dirs, p)
 	}
-	return dirs
+	return dirs, rejected
 }
 
 // serviceStartup is one selected service's ready-to-copy startup command in
@@ -65,13 +119,14 @@ type serviceStartup struct {
 }
 
 // startupCommands returns one command per selected service when the run is
-// verified ready; otherwise it returns nil so unverified paths are never
-// presented as usable.
-func startupCommands(root string, choices Choices, results []CheckResult) []serviceStartup {
+// verified ready, plus the verified directories the startup PATH had to
+// reject; otherwise it returns nil so unverified paths are never presented
+// as usable.
+func startupCommands(root string, choices Choices, results []CheckResult) ([]serviceStartup, []RejectedToolDir) {
 	if Summarize(results) != RecoveryReady {
-		return nil
+		return nil, nil
 	}
-	dirs := VerifiedToolDirs(results)
+	dirs, rejected := VerifiedToolDirs(results)
 	root = filepath.Clean(root)
 	var out []serviceStartup
 	add := func(service, title, program, config string) {
@@ -91,7 +146,7 @@ func startupCommands(root string, choices Choices, results []CheckResult) []serv
 	if choices.Services.Intake {
 		add("intake", "Intake", "clickvibe-intake", "intake.json")
 	}
-	return out
+	return out, rejected
 }
 
 // posixServiceCommand renders the documented Bash/sh startup command with a
@@ -106,23 +161,28 @@ func posixServiceCommand(root string, dirs []string, program, config string) str
 	return cmd + "exec ./bin/" + program + " -config " + config
 }
 
-// powerShellServiceCommand renders the documented PowerShell startup command
-// with the verified PATH scoped to the launched service process and restored
-// afterwards. Single-quoted PowerShell strings keep spaces, quotes, dollar
-// signs, backticks, ampersands and semicolons literal.
+// powerShellServiceCommand renders the documented PowerShell startup
+// command with the verified PATH scoped to the launched service process and
+// restored afterwards. Single-quoted PowerShell strings keep spaces, quotes,
+// dollar signs, backticks, ampersands and semicolons literal. The whole
+// sequence is one try statement: if Set-Location fails (a missing or
+// renamed root), -ErrorAction Stop raises a terminating error that skips
+// the launch, so the service can never start from the caller's previous
+// working directory, and finally restores the process PATH either way.
 func powerShellServiceCommand(root string, dirs []string, program, config string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Set-Location -LiteralPath %s\n", psQuote(root))
+	b.WriteString("$oldPath = $env:Path\n")
+	b.WriteString("try {\n")
+	fmt.Fprintf(&b, "    Set-Location -LiteralPath %s -ErrorAction Stop\n", psQuote(root))
 	if len(dirs) > 0 {
-		b.WriteString("$oldPath = $env:Path\n")
-		fmt.Fprintf(&b, "$env:Path = %s\n", psQuote(strings.Join(dirs, ";")))
-		b.WriteString("if ($oldPath) { $env:Path += [IO.Path]::PathSeparator + $oldPath }\n")
-		fmt.Fprintf(&b, "try { & %s -config %s } finally { $env:Path = $oldPath }\n",
-			psQuote(`.\bin\`+program), psQuote(`.\`+config))
-	} else {
-		fmt.Fprintf(&b, "& %s -config %s\n", psQuote(`.\bin\`+program), psQuote(`.\`+config))
+		fmt.Fprintf(&b, "    $env:Path = %s\n", psQuote(strings.Join(dirs, ";")))
+		b.WriteString("    if ($oldPath) { $env:Path += [IO.Path]::PathSeparator + $oldPath }\n")
 	}
-	return strings.TrimRight(b.String(), "\n")
+	fmt.Fprintf(&b, "    & %s -config %s\n", psQuote(`.\bin\`+program), psQuote(`.\`+config))
+	b.WriteString("} finally {\n")
+	b.WriteString("    $env:Path = $oldPath\n")
+	b.WriteString("}")
+	return b.String()
 }
 
 // shQuote quotes one value as a POSIX shell single-quoted word.
@@ -140,11 +200,14 @@ func psQuote(s string) string {
 // incomplete or needs-action run, and it never starts a service or changes
 // the current process environment.
 func WriteStartupCommands(w io.Writer, root string, choices Choices, results []CheckResult) {
-	cmds := startupCommands(root, choices, results)
+	cmds, rejected := startupCommands(root, choices, results)
 	if len(cmds) == 0 {
 		return
 	}
 	fmt.Fprintln(w, "\nStart the selected services in separate terminal windows (the verified tool PATH is scoped to each service process; credentials and account login stay as in the documented startup steps):")
+	for _, rj := range rejected {
+		fmt.Fprintf(w, "\nNote: %s's verified directory %s was left off the startup PATH: it %s. Re-prepare %s from a location without a path-list separator, then re-run this entry.", rj.Component, rj.Dir, rj.Reason, rj.Component)
+	}
 	for _, c := range cmds {
 		fmt.Fprintf(w, "\n%s:\n", c.Title)
 		if runtime.GOOS == "windows" {

@@ -41,7 +41,10 @@ func TestVerifiedToolDirsOrderedReadyOnlyAndDeduped(t *testing.T) {
 		{Component: CompModelCLI + "-missing", Status: StatusReady},
 	}
 	// Replace model-cli with a non-ready result in a second list below.
-	got := VerifiedToolDirs(results)
+	got, rejected := VerifiedToolDirs(results)
+	if len(rejected) != 0 {
+		t.Fatalf("unexpected rejected dirs: %+v", rejected)
+	}
 	want := []string{
 		filepath.Join(root, "model", "bin"),
 		filepath.Join(root, "node", "bin"),
@@ -53,7 +56,7 @@ func TestVerifiedToolDirsOrderedReadyOnlyAndDeduped(t *testing.T) {
 	}
 
 	// A missing, failed, unimplemented or non-absolute Resolved is never used.
-	got = VerifiedToolDirs([]CheckResult{
+	got, _ = VerifiedToolDirs([]CheckResult{
 		{Component: CompModelCLI, Status: StatusMissing, Resolved: filepath.Join(root, "missing", "bin")},
 		{Component: CompCLIRuntime, Status: StatusReady, Resolved: "relative/node/bin"},
 		{Component: CompGit, Status: StatusFailed, Resolved: filepath.Join(root, "failed", "bin")},
@@ -65,13 +68,86 @@ func TestVerifiedToolDirsOrderedReadyOnlyAndDeduped(t *testing.T) {
 	}
 }
 
+func TestStartupPathListSeparatorFollowsTargetShell(t *testing.T) {
+	if startupPathListSeparator("windows") != ';' {
+		t.Fatalf("windows separator = %q, want ';'", string(startupPathListSeparator("windows")))
+	}
+	if startupPathListSeparator("linux") != ':' || startupPathListSeparator("darwin") != ':' {
+		t.Fatalf("unix separator = %q, want ':'", string(startupPathListSeparator("linux")))
+	}
+}
+
+func TestVerifiedToolDirsRejectsPathListSeparatorsExplicitly(t *testing.T) {
+	root := t.TempDir()
+
+	// POSIX: a directory containing ':' must not be joined, because the
+	// emitted PATH value would split it into two entries, neither verified.
+	posix := []CheckResult{
+		{Component: CompModelCLI, Status: StatusReady, Resolved: filepath.Join(root, "cla:ude", "bin")},
+		{Component: CompCLIRuntime, Status: StatusReady, Resolved: filepath.Join(root, "node", "bin")},
+	}
+	got, rejected := VerifiedToolDirsFor(posix, "linux")
+	want := []string{filepath.Join(root, "node", "bin")}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("VerifiedToolDirsFor = %v, want %v", got, want)
+	}
+	if len(rejected) != 1 || rejected[0].Component != CompModelCLI || rejected[0].Dir != filepath.Join(root, "cla:ude", "bin") {
+		t.Fatalf("rejected = %+v, want the model-cli ':' directory", rejected)
+	}
+	if !strings.Contains(rejected[0].Reason, "path-list separator") {
+		t.Fatalf("rejection reason does not name the separator: %q", rejected[0].Reason)
+	}
+
+	// Windows: the drive colon is part of an absolute directory and must be
+	// kept; only the ';' join separator rejects.
+	win := []CheckResult{
+		{Component: CompModelCLI, Status: StatusReady, Resolved: "C:\\claude\\bin"},
+		{Component: CompCLIRuntime, Status: StatusReady, Resolved: "D:\\node;evil\\bin"},
+	}
+	got, rejected = VerifiedToolDirsFor(win, "windows")
+	if strings.Join(got, "|") != "C:\\claude\\bin" {
+		t.Fatalf("windows dirs = %v, want only the drive-colon dir kept", got)
+	}
+	if len(rejected) != 1 || rejected[0].Component != CompCLIRuntime {
+		t.Fatalf("windows rejected = %+v, want the cli-runtime ';' directory", rejected)
+	}
+}
+
+func TestStartupCommandsReportRejectedSeparatorDirs(t *testing.T) {
+	root := t.TempDir()
+	choices := Choices{Mode: ModeNew, Services: ServiceSet{Server: true}, Hosting: HostingLocal, ModelCLI: "codex"}
+	results := allReadyWithResolved(t, root)
+	results[3].Resolved = filepath.Join(root, "model:broken", "bin") // model-cli
+	cmds, rejected := startupCommands(root, choices, results)
+	if len(cmds) != 1 || len(rejected) != 1 || rejected[0].Component != CompModelCLI {
+		t.Fatalf("cmds=%d rejected=%+v, want server command plus model-cli rejection", len(cmds), rejected)
+	}
+	// The emitted PATH carries the other verified dirs but never the broken one.
+	if strings.Contains(cmds[0].Shell, "model:broken") {
+		t.Fatalf("rejected dir leaked into the emitted command:\n%s", cmds[0].Shell)
+	}
+	var buf bytes.Buffer
+	WriteStartupCommands(&buf, root, choices, results)
+	text := buf.String()
+	if !strings.Contains(text, "Note: model-cli's verified directory") || !strings.Contains(text, "path-list separator") {
+		t.Fatalf("output does not name the rejected directory:\n%s", text)
+	}
+	// The note names the rejected directory (the customer must know what
+	// was left off), but no PATH assignment ever carries it.
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "PATH=") && strings.Contains(line, "model:broken") {
+			t.Fatalf("rejected dir leaked into a PATH assignment:\n%s", line)
+		}
+	}
+}
+
 func TestStartupCommandsSelectedServicesAndReadinessGate(t *testing.T) {
 	root := t.TempDir()
 	choices := Choices{Mode: ModeNew, Services: ServiceSet{Server: true, Runner: true, Intake: true}, Hosting: HostingLocal, ModelCLI: "codex"}
 	results := allReadyWithResolved(t, root)
-	cmds := startupCommands(root, choices, results)
-	if len(cmds) != 3 {
-		t.Fatalf("startup commands = %d, want 3", len(cmds))
+	cmds, rejected := startupCommands(root, choices, results)
+	if len(cmds) != 3 || len(rejected) != 0 {
+		t.Fatalf("startup commands = %d (rejected %+v), want 3 and none rejected", len(cmds), rejected)
 	}
 	for i, want := range []string{"server", "runner", "intake"} {
 		if cmds[i].Service != want {
@@ -80,13 +156,13 @@ func TestStartupCommandsSelectedServicesAndReadinessGate(t *testing.T) {
 	}
 	// Join mode selects only the Runner, even if the choices carry only Runner.
 	join := Choices{Mode: ModeJoin, Services: JoinServices, ModelCLI: "codex"}
-	cmds = startupCommands(root, join, results)
+	cmds, _ = startupCommands(root, join, results)
 	if len(cmds) != 1 || cmds[0].Service != "runner" {
 		t.Fatalf("join startup commands = %+v", cmds)
 	}
 	// A Server-only local install gets only the Server.
 	serverOnly := Choices{Mode: ModeNew, Services: ServiceSet{Server: true}, Hosting: HostingLocal}
-	cmds = startupCommands(root, serverOnly, results)
+	cmds, _ = startupCommands(root, serverOnly, results)
 	if len(cmds) != 1 || cmds[0].Service != "server" {
 		t.Fatalf("server-only startup commands = %+v", cmds)
 	}
@@ -95,7 +171,7 @@ func TestStartupCommandsSelectedServicesAndReadinessGate(t *testing.T) {
 	for _, state := range []Status{StatusMissing, StatusFailed, StatusNotImplemented} {
 		bad := append([]CheckResult(nil), results...)
 		bad[3].Status = state // model-cli
-		if cmds := startupCommands(root, choices, bad); cmds != nil {
+		if cmds, _ := startupCommands(root, choices, bad); cmds != nil {
 			t.Fatalf("state %s still emitted startup commands: %+v", state, cmds)
 		}
 	}
@@ -177,19 +253,32 @@ func TestPowerShellStartupCommandQuotesPathsAndScopesPATH(t *testing.T) {
 	}
 	cmd := powerShellServiceCommand(root, dirs, "clickvibe-runner.exe", "runner.json")
 	for _, want := range []string{
-		"Set-Location -LiteralPath 'C:\\cv demo ''quote'' $var & ; `echo no`'",
 		"$oldPath = $env:Path",
-		"$env:Path = 'C:\\tool ''one'' $node; & bin;D:\\tool two\\bin'",
-		"if ($oldPath) { $env:Path += [IO.Path]::PathSeparator + $oldPath }",
-		`try { & '.\bin\clickvibe-runner.exe' -config '.\runner.json' } finally { $env:Path = $oldPath }`,
+		"try {",
+		"    Set-Location -LiteralPath 'C:\\cv demo ''quote'' $var & ; `echo no`' -ErrorAction Stop",
+		"    $env:Path = 'C:\\tool ''one'' $node; & bin;D:\\tool two\\bin'",
+		"    if ($oldPath) { $env:Path += [IO.Path]::PathSeparator + $oldPath }",
+		"    & '.\\bin\\clickvibe-runner.exe' -config '.\\runner.json'",
+		"} finally {",
+		"    $env:Path = $oldPath",
+		"}",
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Fatalf("PowerShell command missing %q:\n%s", want, cmd)
 		}
 	}
+	// Set-Location failure can never leave the launch running from the
+	// caller's previous working directory: the launch sits inside the same
+	// try statement, after the guarded Set-Location, so a terminating error
+	// skips the launch entirely.
+	setLoc := strings.Index(cmd, "Set-Location")
+	launch := strings.Index(cmd, "& '.\\bin\\")
+	if setLoc < 0 || launch < 0 || setLoc > launch || !strings.Contains(cmd, "-ErrorAction Stop") {
+		t.Fatalf("Set-Location is not guarded before the launch:\n%s", cmd)
+	}
 	// The emitted single-quoted strings contain no unescaped single quote.
 	for _, line := range strings.Split(cmd, "\n") {
-		if !strings.HasPrefix(line, "Set-Location") && !strings.HasPrefix(line, "$env:Path = ") && !strings.Contains(line, "try {") {
+		if !strings.Contains(line, "'") {
 			continue
 		}
 		rest := line
@@ -204,7 +293,7 @@ func TestPowerShellStartupCommandQuotesPathsAndScopesPATH(t *testing.T) {
 		t.Fatalf("PowerShell command lost documented layout:\n%s", cmd)
 	}
 	plain := powerShellServiceCommand(root, nil, "clickvibe-server.exe", "server.json")
-	if strings.Contains(plain, "$env:Path") || !strings.Contains(plain, `& '.\bin\clickvibe-server.exe' -config '.\server.json'`) {
+	if strings.Contains(plain, "$env:Path = '") || strings.Contains(plain, "$env:Path +=") || !strings.Contains(plain, "Set-Location -LiteralPath") || !strings.Contains(plain, "-ErrorAction Stop") || !strings.Contains(plain, `& '.\bin\clickvibe-server.exe' -config '.\server.json'`) {
 		t.Fatalf("no-dirs PowerShell command = %s", plain)
 	}
 }
