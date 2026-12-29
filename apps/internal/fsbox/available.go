@@ -55,43 +55,29 @@ func Available() error {
 		return fmt.Errorf("fsbox unavailable: probe directory: %w", err)
 	}
 
-	argv, err := Argv([]string{"/bin/true"}, Spec{
-		Dir:           work,
-		SystemRuntime: true,
-	})
-	if err != nil {
-		return fmt.Errorf("fsbox unavailable: %v; the launch must not proceed unprotected", err)
-	}
-	var stderr bytes.Buffer
-	// Time-bound the probe: a host that accepts the launch but hangs in the
-	// namespace setup must fail the probe, not block the caller forever.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stderr = &stderr
-	cmd.Env = []string{"PATH=/usr/bin:/bin"}
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return errors.New("fsbox unavailable: bubblewrap probe did not finish within 10s; check for hung namespace setup (user namespace or mount hooks), then re-run the launch. Do not start the command without isolation.")
-		}
-		return probeFailure(err, stderr.String())
-	}
 	// The launch and enforcement checks share one probe launch: the probe
 	// payload itself proves the sandbox launches (a failed launch is a probe
 	// failure, never a silent pass) and that every read-only location refuses
-	// writes. One bubblewrap run keeps the probe bounded and cheap.
+	// writes and the synthetic root really is read-only. One bubblewrap run
+	// under one 10s bound keeps the probe bounded and cheap.
 	return enforcementProbe(probe, work)
 }
 
 // enforcementProbe runs one sandboxed shell that (1) announces begin and end
 // markers, (2) attempts a write into each read-only location the probe spec
 // grants — the ro-bound canary file, the internal /usr/local mask and the
-// synthetic read-only /tmp, all existing inside the sandbox — and (3) exits
-// 0. Every successful write would print a violation marker; denied writes
-// stay silent, and the end marker proves the payload ran to completion, so
-// a marker-free output is a positive proof of denial, not a failed or
-// truncated command. The canary path travels as positional argv data
-// (referenced as "$1"), never interpolated into the shell source.
+// synthetic read-only /tmp, all existing inside the sandbox — (3) verifies
+// the exact read-only mount status of the synthetic root (the --remount-ro
+// / finalization: /proc/mounts is the namespace's own mount table, and a
+// missing or unreadable entry is reported, never read as protection), and
+// (4) exits 0. Every successful write or unverifiable check prints a
+// violation marker; denied writes stay silent, and the end marker proves
+// the payload ran to completion, so a marker-free output is a positive
+// proof of enforcement, not a failed or truncated command. The canary path
+// travels as positional argv data (referenced as "$1"), never interpolated
+// into the shell source, and the write probes use shell builtins (redirects,
+// read) so an unavailable test command can only fail loudly, never masquerade
+// as an effective protection.
 func enforcementProbe(probe, work string) error {
 	canary := filepath.Join(probe, "ro", "canary")
 	if err := os.MkdirAll(filepath.Dir(canary), 0o700); err != nil {
@@ -103,8 +89,16 @@ func enforcementProbe(probe, work string) error {
 	script := "" +
 		"echo fsbox-probe-begin; " +
 		"if echo x >> \"$1\" 2>/dev/null; then echo fsbox-probe: ro-bind write permitted; fi; " +
-		"if touch /usr/local/fsbox-probe 2>/dev/null; then echo fsbox-probe: mask write permitted; fi; " +
-		"if touch /tmp/fsbox-probe 2>/dev/null; then echo fsbox-probe: tmp write permitted; fi; " +
+		"if ! IFS= read -r cvline < \"$1\" 2>/dev/null && [ -z \"$cvline\" ]; then echo fsbox-probe: ro-bind canary unreadable; fi; " +
+		"if echo x > /usr/local/fsbox-probe 2>/dev/null; then echo fsbox-probe: mask write permitted; fi; " +
+		"if echo x > /tmp/fsbox-probe 2>/dev/null; then echo fsbox-probe: tmp write permitted; fi; " +
+		// Exact read-only status of the synthetic root: the fourth field of
+		// the namespace's own / line must start with ro. An absent or
+		// unreadable mount table is a violation marker, never a pass. Run
+		// last: it consumes the positional parameters.
+		"set -- $(grep '^[^ ]* / ' /proc/mounts 2>/dev/null | head -n 1); " +
+		"if [ $# -lt 4 ]; then echo fsbox-probe: root mount status unverifiable; " +
+		"elif [ \"$4\" = \"${4#ro}\" ]; then echo fsbox-probe: root mount not read-only; fi; " +
 		"echo fsbox-probe-end"
 	argv, err := Argv([]string{"/bin/sh", "-c", script, "fsbox-probe", canary}, Spec{
 		Dir:           work,
@@ -121,6 +115,12 @@ func enforcementProbe(probe, work string) error {
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	// The 10s bound must reach every descendant of the probe: a killed
+	// payload can leave a grandchild holding the stdout/stderr pipes, and
+	// Wait would block on the pipe drain forever. WaitDelay closes the
+	// pipes shortly after the process itself is killed, so the bound is
+	// real (found live with a hanging probe payload, Issue #1017).
+	cmd.WaitDelay = time.Second
 	runErr := cmd.Run()
 	if ctx.Err() != nil {
 		return errors.New("fsbox unavailable: bubblewrap enforcement probe did not finish within 10s; check for hung namespace setup (user namespace or mount hooks), then re-run the launch. Do not start the command without isolation.")
@@ -134,15 +134,12 @@ func enforcementProbe(probe, work string) error {
 	// Markers travel on stdout only, so bwrap diagnostics on stderr can never
 	// masquerade as probe records.
 	outStr := out.String()
+	detail := boundedDetail(outStr)
 	if strings.Contains(outStr, "fsbox-probe:") {
-		detail := strings.Join(strings.Fields(strings.TrimSpace(outStr)), " ")
-		if len(detail) > 400 {
-			detail = detail[:400]
-		}
 		return fmt.Errorf("fsbox unavailable: %w is inert on this runtime: %s; the isolation boundary would be silently absent. Check the bubblewrap setuid state, AppArmor restrictions on unprivileged user namespaces and mounts (sysctl kernel.apparmor_restrict_unprivileged_userns), and the runner/kernel mount support, then re-run the launch. Do not start the command without isolation.", ErrNotEnforced, detail)
 	}
 	if !strings.Contains(outStr, "fsbox-probe-begin") || !strings.Contains(outStr, "fsbox-probe-end") {
-		return fmt.Errorf("fsbox unavailable: enforcement probe payload did not reach completion (missing begin/end marker): %s; the isolation state is unverified and the launch must not proceed. Check the runner/kernel mount support, then re-run the launch. Do not start the command without isolation.", boundedDetail(outStr))
+		return fmt.Errorf("fsbox unavailable: enforcement probe payload did not reach completion (missing begin/end marker): %s; the isolation state is unverified and the launch must not proceed. Check the runner/kernel mount support, then re-run the launch. Do not start the command without isolation.", detail)
 	}
 	return nil
 }
