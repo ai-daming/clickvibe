@@ -13,7 +13,7 @@ Choose [1]: Which model CLI will the selected services use? (account login is co
   * 1) codex
     2) claude
     3) pi
-Choose [1]: 
+Choose [1]:
 Install root: /home/daming/.local/clickvibe/runtime/f5cd24e56fc4d218c6ec19f821e2fea62d6a6a73f565f214/tmp/init-artifacts/evidence-20e8c47b/cv-first
 Programs: /home/daming/.local/clickvibe/runtime/f5cd24e56fc4d218c6ec19f821e2fea62d6a6a73f565f214/tmp/init-artifacts/evidence-20e8c47b/cv-first/bin
 mode: new

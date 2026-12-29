@@ -7,7 +7,10 @@ Base: `e642e1d7db3bb809f561943a41d901a2a1c86118` (includes prior build change `5
 
 Original raw execution records are stored separately in
 [`acceptance/init-artifacts-1023/`](init-artifacts-1023/). This file is the
-summary; the numbered files preserve the commands and captured output.
+summary; the numbered files preserve the commands and captured output. Trailing
+spaces at line ends of terminal prompt lines were stripped from the preserved
+copies to satisfy the repository's `git diff --check` gate; the original
+capture in `$TMPDIR/evidence-20e8c47b` was otherwise unchanged.
 
 ## Scope delivered in this additive commit
 
@@ -73,9 +76,9 @@ finished package without building. No publishing was performed.
 
 | Check | Command | Result |
 | --- | --- | --- |
-| Native full build | `cd apps && ./build.sh` | exit 0; `dist/` has all five programs; each `-version` printed `20e8c47b-dirty` (see [`08-native-build.log`](init-artifacts-1023/08-native-build.log) and [`00-inputs.txt`](init-artifacts-1023/00-inputs.txt)) |
+| Native full build | `cd apps && ./build.sh` | exit 0; `dist/` has all five programs; each `-version` printed `20e8c47b-dirty` (see [`08-native-build.txt`](init-artifacts-1023/08-native-build.txt) and [`00-inputs.txt`](init-artifacts-1023/00-inputs.txt)) |
 | Cross builds | `GOOS/GOARCH` linux/amd64, darwin/arm64, windows/amd64 with `CGO_ENABLED=0 CV_SKIP_WEB_BUILD=1 ./build.sh ./dist/<target>` | exit 0 each; each directory has five programs including `clickvibe-init`/`clickvibe-init.exe`; `file` confirms ELF x86-64, Mach-O arm64 and PE32+ x86-64; cross linux init `-version` `20e8c47b` (see [`07-cross-build.txt`](init-artifacts-1023/07-cross-build.txt)) |
-| Focused Go tests | `cd apps && go test -count=1 ./cmd/clickvibe-init/... ./internal/bootstrap/...` | exit 0; ok both packages (see [`09-bootstrap-tests.log`](init-artifacts-1023/09-bootstrap-tests.log)) |
+| Focused Go tests | `cd apps && go test -count=1 ./cmd/clickvibe-init/... ./internal/bootstrap/...` | exit 0; ok both packages (see [`09-bootstrap-tests.txt`](init-artifacts-1023/09-bootstrap-tests.txt)) |
 | Focused vet | `cd apps && go vet ./cmd/clickvibe-init/... ./internal/bootstrap/...` | exit 0, no output |
 | Release checksum verification | `cd $TMPDIR/v137-download && sha256sum -c SHA256SUMS` | exit 0; all six entries OK (see [`06-release-inputs.txt`](init-artifacts-1023/06-release-inputs.txt)) |
 | Official release binaries `-version` | each `clickvibe-*-v1.37.0-linux-amd64 -version` | `v1.37.0` for server, runner, intake, backup |

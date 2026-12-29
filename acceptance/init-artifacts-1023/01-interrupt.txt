@@ -3,6 +3,6 @@ ClickVibe initialization (runs before any service starts)
 This machine: linux/amd64
 Install root: current directory /home/daming/.local/clickvibe/runtime/f5cd24e56fc4d218c6ec19f821e2fea62d6a6a73f565f214/tmp/init-artifacts/evidence-20e8c47b/cv-interrupt
 Enter another install directory, or press Enter to use this directory.
-Install directory (Enter = /home/daming/.local/clickvibe/runtime/f5cd24e56fc4d218c6ec19f821e2fea62d6a6a73f565f214/tmp/init-artifacts/evidence-20e8c47b/cv-interrupt): 
+Install directory (Enter = /home/daming/.local/clickvibe/runtime/f5cd24e56fc4d218c6ec19f821e2fea62d6a6a73f565f214/tmp/init-artifacts/evidence-20e8c47b/cv-interrupt):
 Exited before the run completed. Recorded choices are kept; re-run this entry from the same directory to resume.
 exit=3
