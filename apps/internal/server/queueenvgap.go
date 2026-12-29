@@ -34,8 +34,8 @@ import (
 //   - the stage names one of the shared positive categories — a host
 //     entry gap, a release entry gap, or a cache gap whose unconfigured
 //     form the machine's own admitted poll observation positively
-//     affirms (the family's cache configuration explicitly proved absent,
-//     whatever the host version probe returned). No diagnostic text is ever parsed; a spec,
+//     affirms (the gap's typed unconfigured-cache marker backed by the
+//     machine's own admitted host fact). No diagnostic text is ever parsed; a spec,
 //     provision, release-path, write-guard, validate or npm stage is
 //     structurally valid wire vocabulary but never a qualifying gap.
 //
@@ -86,13 +86,18 @@ func (s *Server) provedQueueEnvGap(ctx context.Context, pr p.Project, key string
 	case p.EnvStageCache:
 		// The wire stage alone cannot tell an unconfigured cache from a
 		// refused, unreadable or unprobed one: an empty cache token also
-		// happens when the probe simply failed, so "version set, token
-		// empty" is not unconfigured. Only the machine's own admitted
-		// observation can decide, with the family's cache configuration
-		// explicitly proved absent (CacheUnconfigured) — the host version
-		// may be absent and never blocks the proof. An absent host family
-		// fact, an unknown or configured cache state, or no observation
-		// stays unproved; the cause text is never parsed.
+		// happens when the probe simply failed, and a blank config is a
+		// managed default — so "version set, token empty" is never
+		// unconfigured. The positive proof is the typed EnvMissing
+		// CacheUnconfigured marker, which Valid() admits only at the cache
+		// stage; the machine's own admitted observation must still name the
+		// host family (an absent host fact stays unproved) without a cache
+		// digest contradicting the marker, and its platform must match the
+		// report's. The host version may be absent and never blocks the
+		// proof; the cause text is never parsed.
+		if !m.CacheUnconfigured {
+			return nil, false
+		}
 		l, lerr := s.currentLease(key, false)
 		if lerr != nil || l.Observation == nil {
 			return nil, false
@@ -102,7 +107,7 @@ func (s *Server) provedQueueEnvGap(ctx context.Context, pr p.Project, key string
 		}
 		for _, f := range l.Observation.Tools {
 			if f.Tool == m.Tool {
-				if f.CacheUnconfigured {
+				if f.Cache == "" {
 					return m, true
 				}
 				return nil, false
@@ -247,9 +252,8 @@ func (s *Server) queueEnvGapPark(ctx context.Context, pr p.Project, key string, 
 // check configuration whose argv still digests to the recorded value, and
 // a current observation that the machine's own admitted reference can
 // positively affirm as unchanged in the gap-named family and platform
-// (version, sibling, cache digest and proved-unconfigured flag all
-// equal — anything that appeared, disappeared or moved re-runs the
-// normal formal verification).
+// (version, sibling and cache digest all equal — anything that appeared,
+// disappeared or moved re-runs the normal formal verification).
 // Anything else — no record, another machine, no observation on either
 // side, a changed or absent family fact — re-runs the normal formal
 // verification: another machine, a recovered environment or a changed
@@ -282,8 +286,7 @@ func envGapDispatchBlock(gaps map[string]*laneEnvGap, pr p.Project, base, tip, r
 }
 
 // envFamilyEqual compares one managed family's observed facts between the
-// current poll and the admitted reference: version, sibling, cache digest
-// and the proved-unconfigured flag. A family absent on one side and
+// current poll and the admitted reference: version, sibling, cache digest. A family absent on one side and
 // present on the other is never equal — a known family that went missing
 // is a change, not a match — and an unknown family is simply never
 // compared, so nothing is suppressed on it.
@@ -304,6 +307,5 @@ func envFamilyEqual(cur, ref *p.EnvObservation, tool string) bool {
 	if cok != rok {
 		return false
 	}
-	return cf.Version == rf.Version && cf.Sibling == rf.Sibling &&
-		cf.Cache == rf.Cache && cf.CacheUnconfigured == rf.CacheUnconfigured
+	return cf.Version == rf.Version && cf.Sibling == rf.Sibling && cf.Cache == rf.Cache
 }

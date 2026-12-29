@@ -53,20 +53,15 @@ func gapObservation(version, cache string) *p.EnvObservation {
 	return o
 }
 
-// gapCacheObservation builds an observation with an explicit cache fact on
-// the node family: "unconfigured" sets the proved CacheUnconfigured flag,
-// "configured" sets a cache digest, "error" leaves both empty (unknown).
-func gapCacheObservation(version, cacheFact string) *p.EnvObservation {
-	o := &p.EnvObservation{Platform: p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}}
-	f := p.EnvToolFact{Tool: "node", Version: version}
-	switch cacheFact {
-	case "unconfigured":
-		f.CacheUnconfigured = true
-	case "configured":
-		f.Cache = "c0ffee0011223344"
-	}
-	o.Tools = []p.EnvToolFact{f}
-	return o
+// gapFactObservation builds an observation carrying exactly the given
+// family facts.
+func gapFactObservation(facts ...p.EnvToolFact) *p.EnvObservation {
+	return &p.EnvObservation{Platform: p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, Tools: facts}
+}
+
+// gapNodeFact is the node family fact the cache-proof tests dispatch with.
+func gapNodeFact(version, cache string) p.EnvToolFact {
+	return p.EnvToolFact{Tool: "node", Version: version, Cache: cache}
 }
 
 // gapDispatch runs one queue turn as machine id and returns the dispatched job.
@@ -285,9 +280,10 @@ func TestQueueEnvGapUnprovedKeepsOldSettlement(t *testing.T) {
 	expectWithdrawn(t, sCache, prCache)
 
 	sConfigured, _, prConfigured, _ := gapSetup(t)
-	jConfigured := gapDispatch(t, sConfigured, prConfigured, "m1", gapCacheObservation("22.0.0", "configured"))
+	jConfigured := gapDispatch(t, sConfigured, prConfigured, "m1", gapFactObservation(gapNodeFact("22.0.0", "c0ffee0011223344")))
 	rConfigured := gapResult(t, prConfigured, jConfigured)
 	rConfigured.EnvMissing.Stage = p.EnvStageCache
+	rConfigured.EnvMissing.CacheUnconfigured = true // contradicts the poll's cache digest
 	if err := sConfigured.Finish(t.Context(), jConfigured.Claim, rConfigured); err != nil {
 		t.Fatal(err)
 	}
@@ -302,13 +298,15 @@ func TestQueueEnvGapUnprovedKeepsOldSettlement(t *testing.T) {
 	}
 	expectWithdrawn(t, sAbsent, prAbsent)
 
-	// The cache category proves only over the admitted observation: the
-	// family's cache configuration explicitly proved absent (CacheUnconfigured)
-	// — with or without a probed host version, which never blocks the proof.
+	// The cache category proves only through the typed EnvMissing
+	// CacheUnconfigured marker backed by the machine's own admitted host
+	// fact — with or without a probed host version, which never blocks
+	// the proof.
 	sUnconf, _, prUnconf, _ := gapSetup(t)
-	jUnconf := gapDispatch(t, sUnconf, prUnconf, "m1", gapCacheObservation("22.0.0", "unconfigured"))
+	jUnconf := gapDispatch(t, sUnconf, prUnconf, "m1", gapFactObservation(gapNodeFact("22.0.0", "")))
 	rUnconf := gapResult(t, prUnconf, jUnconf)
 	rUnconf.EnvMissing.Stage = p.EnvStageCache
+	rUnconf.EnvMissing.CacheUnconfigured = true
 	if err := sUnconf.Finish(t.Context(), jUnconf.Claim, rUnconf); err != nil {
 		t.Fatalf("finish unconfigured cache: %v", err)
 	}
@@ -317,11 +315,12 @@ func TestQueueEnvGapUnprovedKeepsOldSettlement(t *testing.T) {
 	}
 
 	// A host version the probe could not read does not block the proof:
-	// the explicit "none" cache state is the admitted fact.
+	// the typed marker is the admitted fact.
 	sUnconfNoVersion, _, prUnconfNoVersion, _ := gapSetup(t)
-	jUnconfNoVersion := gapDispatch(t, sUnconfNoVersion, prUnconfNoVersion, "m1", gapCacheObservation("", "unconfigured"))
+	jUnconfNoVersion := gapDispatch(t, sUnconfNoVersion, prUnconfNoVersion, "m1", gapFactObservation(gapNodeFact("", "")))
 	rUnconfNoVersion := gapResult(t, prUnconfNoVersion, jUnconfNoVersion)
 	rUnconfNoVersion.EnvMissing.Stage = p.EnvStageCache
+	rUnconfNoVersion.EnvMissing.CacheUnconfigured = true
 	if err := sUnconfNoVersion.Finish(t.Context(), jUnconfNoVersion.Claim, rUnconfNoVersion); err != nil {
 		t.Fatalf("finish unconfigured cache without a probed version: %v", err)
 	}
@@ -329,11 +328,12 @@ func TestQueueEnvGapUnprovedKeepsOldSettlement(t *testing.T) {
 		t.Fatalf("an unconfigured cache without a probed version must still prove: %+v", slot)
 	}
 
-	// A version with no cache token is NOT unconfigured: the token is also
-	// empty when the probe failed or the root was unreadable — only the
-	// explicit state decides.
+	// A version with no cache token and no typed marker is NOT
+	// unconfigured: the token is also empty when the probe failed or the
+	// root was unreadable, and a blank config is a managed default — only
+	// the typed marker decides.
 	sBareVersion, _, prBareVersion, _ := gapSetup(t)
-	jBareVersion := gapDispatch(t, sBareVersion, prBareVersion, "m1", gapObservation("22.0.0", ""))
+	jBareVersion := gapDispatch(t, sBareVersion, prBareVersion, "m1", gapFactObservation(gapNodeFact("22.0.0", "")))
 	rBareVersion := gapResult(t, prBareVersion, jBareVersion)
 	rBareVersion.EnvMissing.Stage = p.EnvStageCache
 	if err := sBareVersion.Finish(t.Context(), jBareVersion.Claim, rBareVersion); err != nil {
@@ -341,16 +341,19 @@ func TestQueueEnvGapUnprovedKeepsOldSettlement(t *testing.T) {
 	}
 	expectWithdrawn(t, sBareVersion, prBareVersion)
 
-	// An unknown cache state (probe error, not probed) is never an
-	// unconfigured cache.
-	sProbeErr, _, prProbeErr, _ := gapSetup(t)
-	jProbeErr := gapDispatch(t, sProbeErr, prProbeErr, "m1", gapCacheObservation("22.0.0", "error"))
-	rProbeErr := gapResult(t, prProbeErr, jProbeErr)
-	rProbeErr.EnvMissing.Stage = p.EnvStageCache
-	if err := sProbeErr.Finish(t.Context(), jProbeErr.Claim, rProbeErr); err != nil {
+	// The marker alone without an admitted host fact never proves: the
+	// absent host family fact stays unproved (covered by sCache above, no
+	// observation at all — this variant carries an observation of another
+	// family only).
+	sNoHost, _, prNoHost, _ := gapSetup(t)
+	jNoHost := gapDispatch(t, sNoHost, prNoHost, "m1", gapFactObservation(p.EnvToolFact{Tool: "go"}))
+	rNoHost := gapResult(t, prNoHost, jNoHost)
+	rNoHost.EnvMissing.Stage = p.EnvStageCache
+	rNoHost.EnvMissing.CacheUnconfigured = true
+	if err := sNoHost.Finish(t.Context(), jNoHost.Claim, rNoHost); err != nil {
 		t.Fatal(err)
 	}
-	expectWithdrawn(t, sProbeErr, prProbeErr)
+	expectWithdrawn(t, sNoHost, prNoHost)
 
 	// A mixed payload — an interruption wait fact or a ready head riding
 	// the same result — can never buy the exemption.
@@ -545,6 +548,20 @@ func TestQueueEnvGapBindingAndMixedPayload(t *testing.T) {
 	}
 	expectWithdrawn(t, sR, prR)
 
+	// The typed unconfigured-cache marker outside the cache stage is a
+	// malformed report: Valid() rejects it, so the round stays unproved.
+	sSt, _, prSt, _ := gapSetup(t)
+	jSt := gapDispatch(t, sSt, prSt, "m1", gapObservation("", ""))
+	rSt := gapResult(t, prSt, jSt)
+	rSt.EnvMissing.CacheUnconfigured = true
+	if rSt.EnvMissing.Valid() {
+		t.Fatal("the marker outside the cache stage must be wire-invalid")
+	}
+	if err := sSt.Finish(t.Context(), jSt.Claim, rSt); err != nil {
+		t.Fatal(err)
+	}
+	expectWithdrawn(t, sSt, prSt)
+
 	// A ready result with an EnvMissing report is a mixed payload: the
 	// gap can never ride or color an acceptance — conservative settlement.
 	sM, _, prM, _ := gapSetup(t)
@@ -612,7 +629,7 @@ func TestQueueEnvGapMergedReceiptIdentity(t *testing.T) {
 func TestQueueEnvGapGateExecutableAndFamily(t *testing.T) {
 	t.Parallel()
 	s, _, pr, _ := gapSetup(t)
-	ref := gapCacheObservation("", "unconfigured")
+	ref := gapFactObservation(gapNodeFact("", ""))
 	j := gapDispatch(t, s, pr, "m1", ref)
 	if j.Claim == "" {
 		t.Fatal("the first dispatch must hand out the verify job")
@@ -621,12 +638,12 @@ func TestQueueEnvGapGateExecutableAndFamily(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Same explicit facts: blocked.
-	if again := gapDispatch(t, s, pr, "m1", gapCacheObservation("", "unconfigured")); again.Claim != "" {
+	if again := gapDispatch(t, s, pr, "m1", gapFactObservation(gapNodeFact("", ""))); again.Claim != "" {
 		t.Fatalf("an unchanged explicit fact must stay gated, got %+v", again)
 	}
 	// The sibling probe flipped: the environment moved, re-run — and the
 	// round parks again so the next poll has a fresh reference.
-	changed := gapCacheObservation("", "unconfigured")
+	changed := gapFactObservation(gapNodeFact("", ""))
 	changed.Tools[0].Sibling = "s0me11"
 	if moved := gapDispatch(t, s, pr, "m1", changed); moved.Claim == "" {
 		t.Fatal("a changed executable probe must re-run the normal verification")
