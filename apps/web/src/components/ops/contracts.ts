@@ -17,13 +17,21 @@ export const RUNTIME_SUBVIEWS = [
 ] as const
 
 export type RuntimeSubview = (typeof RUNTIME_SUBVIEWS)[number]
-export type OpsSubview = 'overview' | RuntimeSubview['id'] | 'posts' | 'logs' | 'storage' | 'usage'
+export type OpsSubview =
+  | 'overview'
+  | RuntimeSubview['id']
+  | 'posts'
+  | 'logs'
+  | 'rules'
+  | 'storage'
+  | 'usage'
 
 export const OPS_SUBVIEWS: { id: OpsSubview; label: string }[] = [
   { id: 'overview', label: '工单总览' },
   ...RUNTIME_SUBVIEWS,
   { id: 'posts', label: 'Agent 留言板' },
   { id: 'logs', label: '原始日志' },
+  { id: 'rules', label: '项目规则' },
   { id: 'storage', label: '存储与回收' },
   { id: 'usage', label: '模型用量' },
 ]
@@ -43,7 +51,7 @@ export const OPS_ENTRY_LABELS: Record<OpsEntry, string> = {
 
 export const RUNNERS_PAGES: readonly OpsSubview[] = ['runtime', 'runner-team', 'project-runtime']
 export const BOARD_PAGES: readonly OpsSubview[] = ['posts']
-export const SYSTEM_PAGES: readonly OpsSubview[] = ['overview', 'channels', 'audit', 'logs', 'storage', 'usage']
+export const SYSTEM_PAGES: readonly OpsSubview[] = ['overview', 'channels', 'audit', 'logs', 'rules', 'storage', 'usage']
 
 /** The ops subviews surfaced by one top-bar entry. */
 export function entryPages(entry: OpsEntry): readonly OpsSubview[] {

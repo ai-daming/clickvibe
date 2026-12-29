@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
-import { Activity, ChartNoAxesColumn, Database, FolderKanban, List, MessagesSquare, Radio, Server, ShieldCheck, SquareTerminal } from 'lucide-react'
+import { Activity, ChartNoAxesColumn, Database, FolderKanban, List, MessagesSquare, Radio, ScrollText, Server, ShieldCheck, SquareTerminal } from 'lucide-react'
 import { apiGet } from '../../api/client'
 import type { ProjectsResponse } from '../../api/types'
 import type { LogLocate, UsageLocate } from './locate'
@@ -7,6 +7,7 @@ import { OPS_SUBVIEWS, RUNTIME_SUBVIEWS, type BoardScope, type OpsLocateTarget, 
 import OpsLogs from './OpsLogs'
 import OpsOverview from './OpsOverview'
 import OpsPosts from './OpsPosts'
+import OpsRules from './OpsRules'
 import OpsRuntime from './OpsRuntime'
 import OpsStorage from './OpsStorage'
 import OpsUsage from './OpsUsage'
@@ -31,6 +32,7 @@ const VIEWS: Record<Exclude<OpsSubview, 'posts'>, ComponentType<OpsViewProps & {
   channels: OpsRuntime,
   audit: OpsRuntime,
   logs: OpsLogs,
+  rules: OpsRules,
   storage: OpsStorage,
   usage: OpsUsage,
 }
@@ -197,6 +199,7 @@ export default function OpsArea({
     audit: ShieldCheck,
     posts: MessagesSquare,
     logs: SquareTerminal,
+    rules: ScrollText,
     storage: Database,
     usage: ChartNoAxesColumn,
   }
@@ -207,7 +210,7 @@ export default function OpsArea({
   return (
     <>
       <aside className="cv-side" aria-label="系统导航">
-        <div className="cv-group">系统观察</div>
+        <div className="cv-group">系统</div>
         <div role="tablist" aria-label="运维子视图" aria-orientation="vertical">
           {tabs.map((t) => {
             const Icon = icons[t.id]
