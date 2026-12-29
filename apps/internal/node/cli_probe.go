@@ -180,6 +180,17 @@ func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 		if _, ok := targets[name]; ok {
 			continue
 		}
+		// The managed install: runner.json (the normal clickvibe-init
+		// output) carries absolute model launch argvs that may not be in
+		// the Runner PATH. For a CLI with no custom declaration, the first
+		// configured role command/fallback whose entry identity is that
+		// CLI and whose argv[0] is an absolute existing executable file is
+		// probed ahead of the PATH lookup.
+		if exe, ok := managedCLIArgvTarget(cfg, name); ok {
+			targets[name] = exe
+			execs[exe] = true
+			continue
+		}
 		if found, err := exec.LookPath(name); err == nil {
 			targets[name] = found
 			execs[found] = true
@@ -336,7 +347,14 @@ func probeSandboxVersion(ctx context.Context, exe string) *sandboxVersionProbe {
 	defer os.RemoveAll(scratch)
 	env := probeEnv(scratch, exe)
 
-	boxed, boxErr := team.SandboxArgvRead([]string{exe, "--version"}, scratch, []string{scratch}, []string{exe})
+	// The same verified native launch grants the real model launch carries
+	// for this argv (#1016, #1023): the exact executable file, its verified
+	// managed npm payload, and the Pi runtime/sibling helper reads derived
+	// from the same sanitized probe environment. No widened grant: identity
+	// configuration grants cannot apply because the probe passes no private
+	// CLI state. The granted exact file is what execs, exactly like the
+	// real launch.
+	boxed, boxErr := team.SandboxArgvReadLaunch([]string{exe, "--version"}, scratch, []string{scratch}, env)
 	if boxErr != nil {
 		// The boundary itself refused construction, or the platform tool is
 		// unusable: the probe cannot conclude either way, and a host-side
@@ -408,6 +426,31 @@ func configuredModelSelector(cfg Config, cli, exe string) (string, string) {
 		return "", ""
 	}
 	return provider, model
+}
+
+// managedCLIArgvTarget picks the managed install of one trusted CLI from
+// the Runner configuration's model launch argvs (the runner.json written by
+// clickvibe-init): the first role's command or fallback, in lead/worker/
+// reviewer order, whose entry identity is that CLI and whose argv[0] is an
+// absolute regular executable file. Bare names and relative entries are
+// ignored here — the PATH lookup covers them. Selection only: it never
+// changes the role-selector derivation, which keeps requiring agreement
+// across every matching argv.
+func managedCLIArgvTarget(cfg Config, cli string) (string, bool) {
+	for _, role := range []string{"lead", "worker", "reviewer"} {
+		argvs := append([][]string{cfg.Models.Command(role)}, cfg.Models.Fallbacks(role)...)
+		for _, argv := range argvs {
+			if len(argv) == 0 || !filepath.IsAbs(argv[0]) || !sameCLIIdentity(argv, cli) {
+				continue
+			}
+			fi, err := os.Stat(argv[0])
+			if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+				continue
+			}
+			return argv[0], true
+		}
+	}
+	return "", false
 }
 
 // sameExecutable reports whether a configured argv[0] names the same
