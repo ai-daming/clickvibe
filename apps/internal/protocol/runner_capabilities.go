@@ -71,7 +71,7 @@ const (
 // impersonate a capability.
 var (
 	trustedProviderIDs = []string{"zhipu", "openai", "anthropic"}
-	trustedEntryIDs    = []string{"intake"}
+	trustedEntryIDs    = []string{"intake", "platform-verify"}
 )
 
 // ValidModelLoginID reports whether s is a trusted public provider ID.
@@ -126,6 +126,20 @@ type IntakeCapability struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// EntryCapability is one general entry point's observed availability on this
+// Runner, beyond the dedicated Intake field. ID is a trusted public entry
+// identifier (ValidEntryID: "intake" is reported through the dedicated
+// Intake field, "platform-verify" through this list); it never carries
+// account or credential material.
+type EntryCapability struct {
+	ID string `json:"id"`
+	// State and Reason follow the same observation contract as every other
+	// capability: concluded states carry no reason, unknown carries exactly
+	// one fixed reason.
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // RunnerCapabilities is the optional capability block of one online
 // Runner. The zero Platform and nil Intake read as unknown; a Runner that
 // reports nothing omits the whole block.
@@ -140,6 +154,10 @@ type RunnerCapabilities struct {
 	// Intake is the Intake entry's observed availability; nil stays
 	// unknown.
 	Intake *IntakeCapability `json:"intake,omitempty"`
+	// Entries lists observed general entry points (e.g. platform-verify).
+	// Unknown entries are absent; an absent list means no entry state was
+	// reported at all.
+	Entries []EntryCapability `json:"entries,omitempty"`
 }
 
 // Validate checks one capability block's structure. It reports the first
@@ -166,6 +184,19 @@ func (c RunnerCapabilities) Validate() error {
 	}
 	if c.Intake != nil {
 		if err := validateCapabilityObservation(c.Intake.State, c.Intake.Reason); err != nil {
+			return err
+		}
+	}
+	seenEntries := make(map[string]bool, len(c.Entries))
+	for _, e := range c.Entries {
+		if !ValidEntryID(e.ID) || e.ID == "intake" {
+			return errCapability("untrusted entry id")
+		}
+		if seenEntries[e.ID] {
+			return errCapability("duplicate entry id")
+		}
+		seenEntries[e.ID] = true
+		if err := validateCapabilityObservation(e.State, e.Reason); err != nil {
 			return err
 		}
 	}

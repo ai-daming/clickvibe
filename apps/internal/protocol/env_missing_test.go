@@ -34,17 +34,17 @@ func TestEnvMissingValidAcceptsWellFormedReport(t *testing.T) {
 
 func TestEnvMissingValidRejectsUnprovedShapes(t *testing.T) {
 	cases := map[string]func(m *EnvMissing){
-		"bad base":             func(m *EnvMissing) { m.Base = "zz" },
-		"bad synth tree":       func(m *EnvMissing) { m.SynthTree = "short" },
-		"negative check index": func(m *EnvMissing) { m.CheckIndex = -1 },
-		"bad argv digest":      func(m *EnvMissing) { m.ArgvDigest = "AB" + m.ArgvDigest[2:] },
-		"unknown stage":        func(m *EnvMissing) { m.Stage = "exit-1" },
-		"unknown tool":         func(m *EnvMissing) { m.Tool = "rust" },
-		"empty cause":          func(m *EnvMissing) { m.Cause = "" },
-		"multiline cause":      func(m *EnvMissing) { m.Cause = "a\nb" },
-		"control char cause":   func(m *EnvMissing) { m.Cause = "a\x07b" },
-		"unknown platform":     func(m *EnvMissing) { m.Platform = RunnerPlatform{} },
-		"bad platform value":   func(m *EnvMissing) { m.Platform = RunnerPlatform{GOOS: "linux x", GOARCH: "amd64"} },
+		"bad base":                         func(m *EnvMissing) { m.Base = "zz" },
+		"bad synth tree":                   func(m *EnvMissing) { m.SynthTree = "short" },
+		"negative check index":             func(m *EnvMissing) { m.CheckIndex = -1 },
+		"bad argv digest":                  func(m *EnvMissing) { m.ArgvDigest = "AB" + m.ArgvDigest[2:] },
+		"unknown stage":                    func(m *EnvMissing) { m.Stage = "exit-1" },
+		"unknown tool":                     func(m *EnvMissing) { m.Tool = "rust" },
+		"empty cause":                      func(m *EnvMissing) { m.Cause = "" },
+		"multiline cause":                  func(m *EnvMissing) { m.Cause = "a\nb" },
+		"control char cause":               func(m *EnvMissing) { m.Cause = "a\x07b" },
+		"unknown platform":                 func(m *EnvMissing) { m.Platform = RunnerPlatform{} },
+		"bad platform value":               func(m *EnvMissing) { m.Platform = RunnerPlatform{GOOS: "linux x", GOARCH: "amd64"} },
 		"unconfigured outside cache stage": func(m *EnvMissing) { m.CacheUnconfigured = true },
 		"unconfigured with unknown stage":  func(m *EnvMissing) { m.CacheUnconfigured = true; m.Stage = "exit-1" },
 	}
@@ -130,15 +130,15 @@ func TestEnvObservationValid(t *testing.T) {
 		t.Fatalf("well-formed observation rejected")
 	}
 	bad := map[string]func(o *EnvObservation){
-		"unknown platform":                    func(o *EnvObservation) { o.Platform = RunnerPlatform{} },
-		"duplicate family":                    func(o *EnvObservation) { o.Tools[1].Tool = "go" },
-		"unknown family":                      func(o *EnvObservation) { o.Tools[0].Tool = "rust" },
-		"empty family":                        func(o *EnvObservation) { o.Tools[0].Tool = "" },
-		"non-hex cache":                       func(o *EnvObservation) { o.Tools[0].Cache = "not-hex" },
-		"non-hex sibling":                     func(o *EnvObservation) { o.Tools[0].Sibling = "not-hex" },
-		"overlong sibling":                    func(o *EnvObservation) { o.Tools[0].Sibling = strings.Repeat("a", 65) },
-		"whitespace version":                  func(o *EnvObservation) { o.Tools[0].Version = "1.22 5" },
-		"overlong version":                    func(o *EnvObservation) { o.Tools[0].Version = string(make([]byte, 129)) },
+		"unknown platform":   func(o *EnvObservation) { o.Platform = RunnerPlatform{} },
+		"duplicate family":   func(o *EnvObservation) { o.Tools[1].Tool = "go" },
+		"unknown family":     func(o *EnvObservation) { o.Tools[0].Tool = "rust" },
+		"empty family":       func(o *EnvObservation) { o.Tools[0].Tool = "" },
+		"non-hex cache":      func(o *EnvObservation) { o.Tools[0].Cache = "not-hex" },
+		"non-hex sibling":    func(o *EnvObservation) { o.Tools[0].Sibling = "not-hex" },
+		"overlong sibling":   func(o *EnvObservation) { o.Tools[0].Sibling = strings.Repeat("a", 65) },
+		"whitespace version": func(o *EnvObservation) { o.Tools[0].Version = "1.22 5" },
+		"overlong version":   func(o *EnvObservation) { o.Tools[0].Version = string(make([]byte, 129)) },
 	}
 	for name, mutate := range bad {
 		o := *ok

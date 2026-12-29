@@ -225,3 +225,25 @@ func TestCapabilityWireRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestEntryCapabilityValidate(t *testing.T) {
+	ok := RunnerCapabilities{Entries: []EntryCapability{{ID: "platform-verify", State: CapabilityUnknown, Reason: CapabilityReasonProbeFailed}}}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("valid entry rejected: %v", err)
+	}
+	bad := []RunnerCapabilities{
+		{Entries: []EntryCapability{{ID: "intake", State: CapabilityReady}}}, // intake has its dedicated field
+		{Entries: []EntryCapability{{ID: "cvexec", State: CapabilityReady}}}, // untrusted entry id
+		{Entries: []EntryCapability{{ID: "", State: CapabilityReady}}},       // missing id
+		{Entries: []EntryCapability{{ID: "platform-verify", State: CapabilityReady, Reason: CapabilityReasonProbeFailed}}},
+		{Entries: []EntryCapability{
+			{ID: "platform-verify", State: CapabilityReady},
+			{ID: "platform-verify", State: CapabilityUnavailable},
+		}}, // duplicate id
+	}
+	for i, c := range bad {
+		if err := c.Validate(); err == nil {
+			t.Errorf("case %d accepted", i)
+		}
+	}
+}

@@ -72,7 +72,14 @@ type Client struct {
 	// capsRouteUnsupported is sticky once an older Server definitively
 	// refuses the capability heartbeat route (#1064); a transport-level
 	// unknown outcome never sets it.
-	capsRouteUnsupported    atomic.Bool
+	capsRouteUnsupported atomic.Bool
+	// capProbe memoizes the platform-verify entry observation (#1064),
+	// re-probed at most once per TTL so the heartbeat loop never launches
+	// a probe process every beat.
+	capProbeMu              sync.Mutex
+	capProbeState           string
+	capProbeReason          string
+	capProbeAt              time.Time
 	server, token, key, dir string
 	http                    *http.Client
 	git                     *claimGit

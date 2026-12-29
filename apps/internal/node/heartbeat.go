@@ -68,7 +68,7 @@ func reportLoop(ctx context.Context, c *Client, base p.RunnerSnapshot, active *a
 		// degrades inside the block to unknown with its fixed reason and
 		// never fabricates ready. The probe can never panic its way past a
 		// beat.
-		snap.Capabilities = probeCapabilities(ctx)
+		snap.Capabilities = c.probeCapabilitiesCached(ctx)
 		attempt, cancel := context.WithTimeout(ctx, heartbeatTimeout)
 		err := c.sendHeartbeat(attempt, snap)
 		cancel()

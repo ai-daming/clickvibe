@@ -50,6 +50,13 @@ const capabilityFileMaxBytes = 1 << 20
 // returns nil: a wholly failed pass still yields a valid block whose
 // observations degrade to unknown with their fixed reasons.
 func probeCapabilities(ctx context.Context) *p.RunnerCapabilities {
+	caps := probeBaseCapabilities(ctx)
+	caps.Entries = []p.EntryCapability{probeVerifyEntryStateEntry(ctx)}
+	return caps
+}
+
+// probeBaseCapabilities observes everything without the entry probe.
+func probeBaseCapabilities(ctx context.Context) *p.RunnerCapabilities {
 	ctx, cancel := context.WithTimeout(ctx, capabilityProbeTimeout)
 	defer cancel()
 	caps := &p.RunnerCapabilities{}
@@ -61,6 +68,20 @@ func probeCapabilities(ctx context.Context) *p.RunnerCapabilities {
 		probeLogin(ctx, "CLAUDE_CONFIG_DIR", ".claude", ".credentials.json", claudeLoginState),
 	}
 	caps.Intake = &p.IntakeCapability{State: p.CapabilityUnknown, Reason: p.CapabilityReasonProbeUnsupported}
+	return caps
+}
+
+// probeVerifyEntryStateEntry is the uncached wrapper for tests.
+func probeVerifyEntryStateEntry(ctx context.Context) p.EntryCapability {
+	state, reason := probeVerifyEntryState(ctx)
+	return p.EntryCapability{ID: "platform-verify", State: state, Reason: reason}
+}
+
+// probeCapabilitiesCached is the heartbeat path: base observations fresh
+// every beat, the platform-verify entry memoized per TTL.
+func (c *Client) probeCapabilitiesCached(ctx context.Context) *p.RunnerCapabilities {
+	caps := probeBaseCapabilities(ctx)
+	caps.Entries = []p.EntryCapability{c.verifyEntryCapability(ctx)}
 	return caps
 }
 
