@@ -16,7 +16,7 @@ func TestAdvertiseWindowsForms(t *testing.T) {
 	h := Handler{Definitions: defs, Steer: func() (string, string) { return "", "" }}
 	dir := t.TempDir()
 
-	args, env, cleanup, err := h.advertise([]string{`C:\npm\claude.cmd`, "-p", "hi"}, dir, "http://127.0.0.1:1/mcp/t")
+	args, env, _, cleanup, err := h.advertise([]string{`C:\npm\claude.cmd`, "-p", "hi"}, dir, "http://127.0.0.1:1/mcp/t")
 	defer cleanup()
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +28,7 @@ func TestAdvertiseWindowsForms(t *testing.T) {
 		t.Fatalf("claude env: %v", env)
 	}
 
-	args, env, cleanup2, err := h.advertise([]string{`CODEX.EXE`, "exec", "-"}, dir, "http://127.0.0.1:1/mcp/t")
+	args, env, _, cleanup2, err := h.advertise([]string{`CODEX.EXE`, "exec", "-"}, dir, "http://127.0.0.1:1/mcp/t")
 	defer cleanup2()
 	if err != nil {
 		t.Fatal(err)
@@ -37,7 +37,7 @@ func TestAdvertiseWindowsForms(t *testing.T) {
 		t.Fatalf("CODEX.EXE missing MCP options: %v", args)
 	}
 
-	args, env, cleanup3, err := h.advertise([]string{`pi.cmd`, "--tools", "read", "-p"}, dir, "http://127.0.0.1:1/mcp/t")
+	args, env, _, cleanup3, err := h.advertise([]string{`pi.cmd`, "--tools", "read", "-p"}, dir, "http://127.0.0.1:1/mcp/t")
 	defer cleanup3()
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ func TestAdvertiseWindowsForms(t *testing.T) {
 	}
 
 	// An ordinary wrapper gets no transport at all.
-	args, env, cleanup4, err := h.advertise([]string{`run.cmd`, "-p"}, dir, "http://127.0.0.1:1/mcp/t")
+	args, env, _, cleanup4, err := h.advertise([]string{`run.cmd`, "-p"}, dir, "http://127.0.0.1:1/mcp/t")
 	defer cleanup4()
 	if err != nil || !slices.Equal(args, []string{`run.cmd`, "-p"}) || len(env) != 2 {
 		t.Fatalf("wrapper transport injected: %v %v %v", args, env, err)

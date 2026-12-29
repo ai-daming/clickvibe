@@ -17,7 +17,7 @@ type isolatedCommand func(ctx context.Context, argv []string, dir string, writab
 func (build isolatedCommand) gitCommand(ctx context.Context, args []string, wt string) (*exec.Cmd, func() error, error) {
 	argv := append(append([]string{"git"}, privateGitOverrides...), args...)
 	ctx = withSandboxReadOnly(ctx, trustedCloneObjectDirs(wt)...)
-	return build(ctx, argv, wt, nil, scrubEnv(), false)
+	return build(ctx, argv, wt, nil, privateGitEnv(wt), false)
 }
 
 // trustedGitCommand builds a plain trusted-repository git command.
@@ -76,7 +76,11 @@ func preparePrivateRepo(ctx context.Context, repo, wt, at string) error {
 	if err := checkoutPrivateCopy(ctx, wt, at); err != nil {
 		return err
 	}
-	return verifyPrivateCheckout(ctx, wt)
+	if err := verifyPrivateCheckout(ctx, wt); err != nil {
+		return err
+	}
+	rememberClone(repo, wt)
+	return nil
 }
 
 func preservePrivateIdentity(ctx context.Context, repo, wt string) error {

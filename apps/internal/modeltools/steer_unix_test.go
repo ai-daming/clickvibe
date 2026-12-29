@@ -15,7 +15,7 @@ func TestPiSteeringUnixForm(t *testing.T) {
 	h := Handler{Steer: func() (string, string) { return "", "" }}
 	dir := t.TempDir()
 	for _, argv := range [][]string{{"PI.CMD", "-p"}, {"pi.exe", "-p"}, {"Pi", "-p"}, {"wrapper.cmd", "-p"}} {
-		_, env, cleanup, err := h.advertise(argv, dir, "http://127.0.0.1:1/mcp/t")
+		_, env, _, cleanup, err := h.advertise(argv, dir, "http://127.0.0.1:1/mcp/t")
 		cleanup()
 		if err != nil {
 			t.Fatal(err)

@@ -237,7 +237,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// exec or load under the macOS default-deny read boundary. Nothing
 	// writable is added, and a native argv[0] entry stays granted exactly
 	// as before by the launch's own executable grant.
-	launchCtx = withToolReadGrants(launchCtx, toolResult.Selections)
+	launchCtx = withToolReadGrants(launchCtx, toolResult.Selections, ep.ReadFile)
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in

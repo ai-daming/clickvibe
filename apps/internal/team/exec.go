@@ -945,6 +945,7 @@ func (t *team) cleanup(ctx context.Context) {
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
+		forgetClone(wt)
 		_ = os.RemoveAll(wt)
 		forgetTrustedClone(wt)
 		forgetCLIStateSources(wt)
@@ -953,6 +954,7 @@ func (t *team) cleanup(ctx context.Context) {
 
 // A worker tip includes all its commits, including any conflict resolution.
 func captureCommits(ctx context.Context, repo, wt, base, id string) ([]string, error) {
+	defer rememberClone(repo, wt)()
 	if !fullGitSHA(base) {
 		return nil, fmt.Errorf("phase base: invalid full commit SHA")
 	}
