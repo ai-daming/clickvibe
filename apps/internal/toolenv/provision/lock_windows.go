@@ -4,15 +4,26 @@ package provision
 
 import (
 	"errors"
+	"fmt"
 	"os"
+
+	"golang.org/x/sys/windows"
 )
 
 var errLockBusy = errors.New("release lock busy")
 
-// lockExclusive on windows: provisioning itself is refused before any
-// lock is taken (windows hosts are not provisioned in this wave), so a
-// plain unsupported error keeps the contract expressible without native
-// lock plumbing.
+// lockExclusive takes a non-blocking exclusive lock on the first byte of
+// the open lock file, mirroring the Unix flock contract: contention is
+// reported as errLockBusy so the caller polls with its context.
 func lockExclusive(f *os.File) error {
-	return errors.New("per-release locks are not supported on windows hosts")
+	err := windows.LockFileEx(windows.Handle(f.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, &windows.Overlapped{})
+	if err != nil {
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			return errLockBusy
+		}
+		return fmt.Errorf("lock release file: %w", err)
+	}
+	return nil
 }

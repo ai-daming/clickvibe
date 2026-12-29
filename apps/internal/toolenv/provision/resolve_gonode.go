@@ -185,6 +185,8 @@ func nodeIndexFileEntries(platformFile string) []string {
 		return []string{base, platformFile}
 	case "darwin":
 		return []string{"osx-" + arch + "-tar", platformFile}
+	case "win":
+		return []string{base + "-zip", platformFile}
 	}
 	return []string{platformFile}
 }
@@ -196,9 +198,13 @@ func nodeArtifactName(version, goos, goarch string) string {
 		return ""
 	}
 	arch := nodeArch(goarch)
-	osName := nodeOS(goos)
+	osName := nodeArtifactOS(goos)
 	if arch == "" || osName == "" {
 		return ""
 	}
-	return fmt.Sprintf("node-v%s-%s-%s.tar.gz", version, osName, arch)
+	ext := "tar.gz"
+	if goos == "windows" {
+		ext = "zip"
+	}
+	return fmt.Sprintf("node-v%s-%s-%s.%s", version, osName, arch, ext)
 }
