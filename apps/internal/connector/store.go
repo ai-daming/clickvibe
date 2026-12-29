@@ -342,6 +342,11 @@ type conversation struct {
 type scopeCardSlot struct {
 	ID      string `json:"id,omitempty"`
 	Version string `json:"version,omitempty"`
+	// At records when the slot was reserved (RFC3339): the fact-check a
+	// lost or unknown delivery receipt needs before any resend — the
+	// bounded platform-history verification can only prove absence within
+	// the window that starts at the reservation, never earlier.
+	At string `json:"at,omitempty"`
 	// Text is the rendered delivery-summary text for the Web-side slot
 	// (#958): the exact user-facing text recorded for Version, so the Web
 	// dialog shows the same deterministic rendering recovery delivered.

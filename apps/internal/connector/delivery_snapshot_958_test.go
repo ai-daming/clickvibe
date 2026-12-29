@@ -46,7 +46,7 @@ func TestDeliverySnapshots958InjectionScopeAndOrder(t *testing.T) {
 	// digest with other items' titles travels, only the group binding and
 	// this issue's own evidence entry (which re-states the group/version/
 	// project binding itself).
-	got := e.deliverySnapshotsLocked(c, []string{"demo-1"})
+	got := e.deliverySnapshotsLocked(c, []string{"demo-1"}, false)
 	if len(got) != 1 || got[0].GroupID != "sg-old" {
 		t.Fatalf("snapshots for demo-1: %+v", got)
 	}
@@ -67,7 +67,7 @@ func TestDeliverySnapshots958InjectionScopeAndOrder(t *testing.T) {
 
 	// An issue of the still-executing group travels nothing: its group is
 	// not settled, so its partial facts can never present as delivered.
-	if got := e.deliverySnapshotsLocked(c, []string{"demo-2"}); len(got) != 0 {
+	if got := e.deliverySnapshotsLocked(c, []string{"demo-2"}, false); len(got) != 0 {
 		t.Fatalf("unsettled group leaked: %+v", got)
 	}
 
@@ -87,7 +87,7 @@ func TestDeliverySnapshots958InjectionScopeAndOrder(t *testing.T) {
 	if got := e.SettleDeliveries(ctx, c.ID); len(got) != 1 || got[0] != "sg-old2" {
 		t.Fatalf("second settle = %v", got)
 	}
-	got = e.deliverySnapshotsLocked(c, []string{"demo-1", "demo-99"})
+	got = e.deliverySnapshotsLocked(c, []string{"demo-1", "demo-99"}, false)
 	if len(got) != 2 || got[0].GroupID != "sg-old2" || got[0].Evidence[0].PRHead != "head-v2-1" ||
 		got[1].GroupID != "sg-old" || got[1].Evidence[0].PRHead != "head-v1-1" {
 		t.Fatalf("snapshots order/binding wrong: %+v", got)
@@ -182,6 +182,12 @@ func TestDeliverySnapshots958SharedRoundScope(t *testing.T) {
 	ev := q.DeliverySnapshots[0].Evidence
 	if len(ev) != 1 || ev[0].IssueID != "demo-1" || ev[0].PRHead != "head-v1-1" {
 		t.Fatalf("snapshot evidence must be demo-1 only: %+v", ev)
+	}
+	// Shared round: the disclosed item's own free-text fields still never
+	// carry private-record fragments — the shared rule replaces them with
+	// the connector-authored statement; the structured safe facts stay.
+	if ev[0].Tests != "测试依据仅保留在其工单会话" || ev[0].Models != "zai/glm-5.3" || ev[0].Description != "" {
+		t.Fatalf("shared snapshot free text must be redacted to the safe statement: %+v", ev[0])
 	}
 	for _, banned := range []string{"demo-4", "登录需求", "私有测试", "私有模型"} {
 		if strings.Contains(q.DeliverySnapshots[0].GroupID+fmtEvidence(ev), banned) {

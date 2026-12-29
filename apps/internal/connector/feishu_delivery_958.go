@@ -19,11 +19,18 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// fsDeliveryVerifyMargin backs off the reservation time by a small margin
+// so a clock skew between the reservation and the platform history's
+// create-time never hides the very card the check looks for.
+const fsDeliveryVerifyMargin = time.Minute
 
 // lockDeliverySend serializes delivery-summary sends per stable key: two
 // concurrent dispatches of the same settled group take turns locally, so
@@ -66,6 +73,111 @@ func (h *feishuHub) fsDeliveryCard(text string) map[string]any {
 		},
 		"body": map[string]any{"elements": elements},
 	}
+}
+
+// verifySentinelDelivery fact-checks a reserved delivery-summary slot
+// before any resend: a lost or unknown receipt is never answered by
+// resending on the strength of an unverified uuid-dedup assumption. It
+// fact-checks the THREAD of the conversation's own topic root — the
+// chat-history listing only returns thread roots, never thread replies —
+// for a card sent by this very bot in the original topic whose body is
+// semantically the card
+// JSON the resend would carry — only meaningful while the facts version is
+// unchanged since the reservation. Outcomes:
+//
+//   - "bind": the platform history proves the card was delivered; the
+//     confirmed message id is persisted into the slot and the outcome is
+//     audited — no resend happens.
+//   - "absent": a completed bounded scan proves the card was not delivered
+//     within the reservation window; the caller may resend under the same
+//     stable key.
+//   - "unknown": the receipt cannot be fact-checked (no read capability,
+//     a read failure, a page cap, a facts-version change or an unrecorded
+//     reservation time). The confirmed settlement results stay; the caller
+//     sends nothing and surfaces the bounded cause.
+func (h *feishuHub) verifySentinelDelivery(convID, groupID string) (string, string, string) {
+	h.eng.mu.Lock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil || c.Chat == "" || strings.TrimSpace(c.Root) == "" {
+		h.eng.mu.Unlock()
+		return "unknown", "", "核对不可用：会话或原话题根缺失"
+	}
+	chat, root := c.Chat, c.Root
+	isGroup := strings.HasPrefix(c.User, fsIDPre+fsChatGrp+":")
+	slot := c.deliveryCardFor(groupID)
+	reservedAt := slot.At
+	h.eng.mu.Unlock()
+
+	var summary protocol.DeliverySummary
+	var text string
+	var ok bool
+	if isGroup {
+		summary, text, ok = h.eng.deliveryGroupText(convID, groupID)
+	} else {
+		summary, text, ok = h.eng.deliverySummaryText(convID, groupID)
+	}
+	if !ok {
+		return "unknown", "", "核对不可用：结算事实不可读"
+	}
+	// A found card can only be matched against the content of the version
+	// the slot reserved; changed facts make the old content unmatchable,
+	// so neither answer is provable.
+	if slot.Version != "" && slot.Version != summary.Version() {
+		return "unknown", "", "事实版本已变更，无法据此核对既有卡"
+	}
+	// Absence is only proven within the window that starts at the
+	// reservation: without a recorded reservation time an earlier unknown
+	// send cannot be excluded, so no resend decision may rest on it.
+	since := time.Time{}
+	if reservedAt != "" {
+		if t, err := time.Parse(time.RFC3339, reservedAt); err == nil {
+			since = t.Add(-fsDeliveryVerifyMargin)
+		}
+	}
+	if since.IsZero() {
+		return "unknown", "", "预留时间未记录，核对窗口不足以排除更早的发送"
+	}
+	if h.cli == nil {
+		return "unknown", "", "核对不可用：无平台读取能力"
+	}
+	cardJSON, err := json.Marshal(h.fsDeliveryCard(text))
+	if err != nil {
+		return "unknown", "", "核对不可用：卡片渲染失败"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
+	defer cancel()
+	id, err := h.cli.findThreadCard(ctx, "feishu 交付总结核对", chat, root, string(cardJSON), since)
+	if err != nil {
+		// Read failure or page cap: nothing is proven. The reserved slot
+		// and the confirmed settlement facts stay; the bounded cause is
+		// surfaced and the next dispatch re-enters the check.
+		return "unknown", "", "平台历史核对失败：" + errMessage(err, h.secrets)
+	}
+	if id == "" {
+		return "absent", "", ""
+	}
+	// The platform history proves the card was delivered: bind the
+	// confirmed message id and audit the reconciliation — no resend.
+	key := fsDeliverySendKey(root, groupID)
+	h.eng.mu.Lock()
+	bound := false
+	if c := h.eng.st.st.Convs[convID]; c != nil && c.deliveryCardFor(groupID).ID == deliveryCardSentinel {
+		c.setDeliveryCardFor(groupID, scopeCardSlot{ID: id, Version: summary.Version(), At: reservedAt})
+		if err := h.eng.st.save(); err != nil {
+			h.eng.mu.Unlock()
+			return "unknown", "", "既有卡已核对但消息号未持久化：" + errMessage(err, h.secrets)
+		}
+		bound = true
+	}
+	h.eng.mu.Unlock()
+	if !bound {
+		return "unknown", "", "核对不可用：槽位已被并发恢复绑定"
+	}
+	f := auditFact{Project: h.cfg.Project, Entry: auditEntryDeliverySend, RequestID: key,
+		MessageID: id, Version: summary.Version(), Outcome: auditConfirmed,
+		Effect: "deliverysummary=" + groupID + "；平台历史核对绑定既有卡，未重发"}
+	h.auditEvent(f.event(h.now()))
+	return "bind", id, ""
 }
 
 // NotifyDeliverySummary delivers (or recovers) the one delivery summary of
@@ -171,6 +283,7 @@ func (h *feishuHub) NotifyDeliverySummary(convID, root, groupID string) {
 		return
 	}
 	slot := c.deliveryCardFor(groupID)
+	wasReserved := slot.ID != ""
 	// Already confirmed for this exact facts version: no write at all.
 	if validFsID(slot.ID) && slot.ID != deliveryCardSentinel && slot.Version == version {
 		h.eng.mu.Unlock()
@@ -190,8 +303,10 @@ func (h *feishuHub) NotifyDeliverySummary(convID, root, groupID string) {
 	if slot.ID == "" {
 		// Reserve the per-group summary slot BEFORE any network step: from
 		// now on a restart, a replayed trigger or an unknown outcome can
-		// never open a second first-send slot for this start group.
-		c.setDeliveryCardFor(groupID, scopeCardSlot{ID: deliveryCardSentinel, Version: version})
+		// never open a second first-send slot for this start group. The
+		// reservation time bounds the later fact-check of a lost receipt.
+		c.setDeliveryCardFor(groupID, scopeCardSlot{ID: deliveryCardSentinel, Version: version,
+			At: h.now().UTC().Format(time.RFC3339)})
 		if err := h.eng.st.save(); err != nil {
 			c.setDeliveryCardFor(groupID, slot)
 			h.eng.mu.Unlock()
@@ -209,6 +324,23 @@ func (h *feishuHub) NotifyDeliverySummary(convID, root, groupID string) {
 	}
 
 	card := h.fsDeliveryCard(text)
+	if wasReserved && slot.ID == deliveryCardSentinel {
+		// A reserved slot from an earlier unconfirmed send: fact-check the
+		// bounded platform history before any resend. A proven delivered
+		// card is bound and never resent; a proven absent card is resent
+		// under the same stable key; an unprovable receipt stays reserved
+		// with a bounded diagnostic — an unverified uuid-dedup assumption
+		// never substitutes for the fact.
+		switch out, id, cause := h.verifySentinelDelivery(convID, groupID); out {
+		case "bind":
+			h.logf("intake: feishu 交付总结平台历史已核对既有卡，绑定不重发：group=%s msg=%s", clipRunes(groupID, 40), clipRunes(id, 40))
+			return
+		case "unknown":
+			h.logf("intake: feishu 交付总结回执无法核对，暂不重发：group=%s %s", clipRunes(groupID, 40), auditLocalCause(cause, h.secrets))
+			return
+		}
+		// "absent": the bounded scan proved no card within the window.
+	}
 	key := fsDeliverySendKey(root, groupID)
 	sendVersion := cardVersion(card)
 	f := auditFact{Project: h.cfg.Project, Entry: auditEntryDeliverySend, RequestID: key,

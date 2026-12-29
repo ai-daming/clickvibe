@@ -718,10 +718,11 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	// 工单的证据条目与最小组绑定，不含其他成员的标题/诊断；Intake 到达
 	// 后还会按自身授权重过滤。持有 e.mu，直接走锁内读取。
 	snapshotScope := q.Issues
-	if q.SessionKey != "" {
+	shared := q.SessionKey != ""
+	if shared {
 		snapshotScope = snapshotScopeIntersect(q.Issues, q.SharedIssues)
 	}
-	q.DeliverySnapshots = e.deliverySnapshotsLocked(c, snapshotScope)
+	q.DeliverySnapshots = e.deliverySnapshotsLocked(c, snapshotScope, shared)
 	if e.archiveEnabledFor(c) {
 		e.ensureArchiveBindingLocked(c)
 		scope := c.archiveScope()

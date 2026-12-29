@@ -29,12 +29,15 @@ const maxRoundDeliverySnapshots = 8
 
 // deliverySnapshotsLocked builds the settled delivery snapshots for the
 // given authorized issue IDs (the round's association set, intersected
-// with the topic's disclosed SharedIssues on a shared round). Caller holds e.mu (the round path already
-// runs under it): the helper reads the conversation's durable state
-// directly instead of the locking accessors, which would deadlock.
-// Newest groups come first so an issue delivered by several rounds
-// resolves to its latest settled snapshot first.
-func (e *Engine) deliverySnapshotsLocked(c *conversation, issueIDs []string) []dialog.SettledDelivery {
+// with the topic's disclosed SharedIssues on a shared round). On a shared
+// round (shared=true) each evidence entry passes through the one shared
+// free-text rule (redactSharedEvidence): the structured safe facts and
+// anchors travel, private-record free text never does. Caller holds e.mu
+// (the round path already runs under it): the helper reads the
+// conversation's durable state directly instead of the locking accessors,
+// which would deadlock. Newest groups come first so an issue delivered by
+// several rounds resolves to its latest settled snapshot first.
+func (e *Engine) deliverySnapshotsLocked(c *conversation, issueIDs []string, shared bool) []dialog.SettledDelivery {
 	if c == nil || len(issueIDs) == 0 || len(c.StartGroups) == 0 {
 		return nil
 	}
@@ -62,7 +65,13 @@ func (e *Engine) deliverySnapshotsLocked(c *conversation, issueIDs []string) []d
 				continue
 			}
 			if ev := rec.Facts[it.IssueID].Evidence; ev != nil {
-				evs = append(evs, *ev)
+				e := *ev
+				if shared {
+					tmp := []protocol.DeliveryItemEvidence{e}
+					redactSharedEvidence(tmp)
+					e = tmp[0]
+				}
+				evs = append(evs, e)
 			}
 		}
 		if len(evs) == 0 {

@@ -178,3 +178,155 @@ func TestDelivery958ConcurrentDispatchSendsOnce(t *testing.T) {
 		t.Fatalf("the confirmed slot must name the delivered message: %+v vs %s", slot, post.msgID)
 	}
 }
+
+// TestDelivery958SentinelVerifiedInPlatformHistory: the first send reached
+// the platform but the receipt was lost (503 after the platform processed
+// the request). Before any resend, the recovery dispatch fact-checks the
+// bounded chat history: it finds the already delivered card, binds its
+// confirmed message id into the slot, and sends nothing — the fact, not an
+// unverified uuid-dedup assumption, closes the unknown receipt.
+func TestDelivery958SentinelVerifiedInPlatformHistory(t *testing.T) {
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	desk.addItem("demo", deliveryItem958("demo", "931", "closed", true, "h931"))
+
+	g := startGroup958("sg-verify", []ScopeItemOutcome{
+		{LocalID: "a", Title: "甲", State: protocol.DeskItemReleased, IssueID: "931"},
+	})
+	convID := deliveryConv958(t, h, "chat958ver", "om_root958ver", g)
+
+	// The platform processes the card and then answers 503: the client
+	// keeps a reserved slot with an unknown receipt; the history holds
+	// the delivered card.
+	fake.setDeliverThenFail(true)
+	if newly := h.eng.SettleDeliveries(t.Context(), convID); len(newly) != 1 {
+		t.Fatalf("settlement = %v", newly)
+	}
+	fake.setDeliverThenFail(false)
+	fake.assertNoCard(t)
+	h.eng.mu.Lock()
+	slot := h.eng.st.st.Convs[convID].deliveryCardFor("sg-verify")
+	h.eng.mu.Unlock()
+	if slot.ID != deliveryCardSentinel || slot.At == "" {
+		t.Fatalf("the unknown receipt must keep the reserved slot with its reservation time: %+v", slot)
+	}
+
+	// Recovery dispatch: the platform history proves the card exists —
+	// bind it, never resend.
+	h.NotifyDeliverySummary(convID, "om_root958ver", "sg-verify")
+	fake.assertNoCard(t)
+	fake.mu.Lock()
+	var histMsgID string
+	for _, hp := range fake.history {
+		histMsgID = hp.msgID
+	}
+	fake.mu.Unlock()
+	h.eng.mu.Lock()
+	slot = h.eng.st.st.Convs[convID].deliveryCardFor("sg-verify")
+	h.eng.mu.Unlock()
+	if slot.ID != histMsgID || slot.ID == deliveryCardSentinel {
+		t.Fatalf("the verified card must be bound from the platform history: slot=%+v history=%s", slot, histMsgID)
+	}
+	// A further dispatch after the binding is a no-op.
+	h.NotifyDeliverySummary(convID, "om_root958ver", "sg-verify")
+	fake.assertNoCard(t)
+}
+
+// TestDelivery958SentinelUnprovableNoResend: the platform processed the
+// first send but the history fact-check itself is unavailable (403). The
+// receipt stays unprovable: nothing is sent, the reserved slot and the
+// confirmed settlement facts stay, and the cause is logged in bounded form.
+func TestDelivery958SentinelUnprovableNoResend(t *testing.T) {
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	desk.addItem("demo", deliveryItem958("demo", "932", "closed", true, "h932"))
+
+	g := startGroup958("sg-unprov", []ScopeItemOutcome{
+		{LocalID: "a", Title: "甲", State: protocol.DeskItemReleased, IssueID: "932"},
+	})
+	convID := deliveryConv958(t, h, "chat958unp", "om_root958unp", g)
+
+	fake.setDeliverThenFail(true)
+	if newly := h.eng.SettleDeliveries(t.Context(), convID); len(newly) != 1 {
+		t.Fatalf("settlement = %v", newly)
+	}
+	fake.setDeliverThenFail(false)
+	fake.setHistDenied(true)
+
+	h.NotifyDeliverySummary(convID, "om_root958unp", "sg-unprov")
+	fake.assertNoCard(t)
+	h.eng.mu.Lock()
+	slot := h.eng.st.st.Convs[convID].deliveryCardFor("sg-unprov")
+	_, settled := h.eng.st.st.Convs[convID].DeliverySettles["sg-unprov"]
+	h.eng.mu.Unlock()
+	if slot.ID != deliveryCardSentinel || !settled {
+		t.Fatalf("an unprovable receipt must keep the reserved slot and the settled facts: slot=%+v settled=%v", slot, settled)
+	}
+}
+
+// TestDelivery958GroupCardGapsAndLinksRedacted: in a shared group topic the
+// card never carries raw settlement gap diagnostics (a gap line may name a
+// LocalID from the owner's own record) nor URLs embedded in disclosed
+// items' free-text evidence fields — only the item's own issue/PR anchors
+// stay, gated on the same disclosure as the issue identity.
+func TestDelivery958GroupCardGapsAndLinksRedacted(t *testing.T) {
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	desk.addItem("demo", deliveryItem958("demo", "941", "closed", true, "h941"))
+	desk.addItem("demo", deliveryItem958("demo", "942", "closed", true, "h942"))
+
+	// Private material embedded in the disclosed item's own evidence
+	// fields, and a settlement gap naming the private item's LocalID.
+	h.eng.SetDeliveryEvidenceSource(&stubEvidence{evs: map[string]protocol.DeliveryItemEvidence{
+		"941": {IssueID: "941", GroupID: "sg-gap", Merged: true,
+			PRHead: "h941", PRBase: "base-h941",
+			IssueURL: "https://desk.example/941", PRURL: "https://github.com/o/r/pull/941",
+			Description: "实现完成，详见 https://private.example/wiki/secret-page",
+			HowTo:       "打开 https://internal.example/staging/preview941 体验",
+			Tests:       "go test ./... 全绿；日志 https://logs.example/run/xyz"},
+	}})
+
+	g := startGroup958("sg-gap", []ScopeItemOutcome{
+		{LocalID: "pub-local", Title: "公开项", State: protocol.DeskItemReleased, IssueID: "941"},
+		{LocalID: "priv-local", Title: "私有项", State: protocol.DeskItemReleased, IssueID: "942"},
+	})
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat958gap", "om_root958gap", "ou_a"), h.cfg.Project, "chat958gap")
+	c.Root = "om_root958gap"
+	c.StartGroups = []StartGroup{g}
+	markDisclosed958(h, c, StartGroup{Items: []ScopeItemOutcome{{IssueID: "941"}}})
+	_ = h.eng.st.save()
+	convID := c.ID
+	h.eng.mu.Unlock()
+
+	if newly := h.eng.SettleDeliveries(t.Context(), convID); len(newly) != 1 {
+		t.Fatalf("settlement = %v", newly)
+	}
+	post := waitChan(t, fake.cards)
+	raw := post.cardRaw
+	for _, want := range []string{"941", "公开项", "https://desk.example/941", "https://github.com/o/r/pull/941"} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("the disclosed item's identity and own anchors must stay: %q missing from %s", want, raw)
+		}
+	}
+	for _, leak := range []string{"942", "私有项", "priv-local", "private.example", "internal.example", "logs.example", "实现完成，详见", "staging/preview941", "run/xyz", "全绿"} {
+		if strings.Contains(raw, leak) {
+			t.Fatalf("the group card must not carry %q: %s", leak, raw)
+		}
+	}
+	// The free-text evidence fields never carry private-record fragments at
+	// all: each is replaced by the connector-authored public statement, not
+	// merely link-stripped.
+	for _, want := range []string{"使用说明仅保留在其工单会话", "测试依据仅保留在其工单会话", "配置要求仅保留在其工单会话"} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("the shared statement %q must replace the private free text: %s", want, raw)
+		}
+	}
+	if !strings.Contains(raw, "未在本会话披露") {
+		t.Fatalf("the disclosure redaction must be stated: %s", raw)
+	}
+	if strings.Contains(raw, "941") && strings.Count(raw, "https://") != 2 {
+		t.Fatalf("only the disclosed item's own issue and PR anchors may remain: %s", raw)
+	}
+	fake.assertNoCard(t)
+}

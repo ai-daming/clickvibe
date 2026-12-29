@@ -21,6 +21,31 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+// Shared-destination evidence free-text rule (#999): a shared topic never
+// carries a free-text fragment projected from a private delivery record —
+// whether linked or not. Every free-text evidence field is replaced by a
+// connector-authored, bounded generic statement (provably public wording);
+// only structured safe facts stay: the confirmed state words, the version
+// anchors (gated on the same disclosure as the issue identity) and the
+// model identities. Personal conversations keep the full evidence.
+const fsEvidencePrivateNotice = "仅保留在其工单会话"
+
+// redactSharedEvidence rewrites one evidence list in place for a shared
+// destination (the group card renderer and the group snapshot injection
+// both call exactly this function), so a private description, test basis,
+// usage note, configuration requirement or unknown line can never reach a
+// shared topic through either path.
+func redactSharedEvidence(ev []protocol.DeliveryItemEvidence) {
+	for i := range ev {
+		e := &ev[i]
+		e.Description = ""
+		e.Tests = "测试依据" + fsEvidencePrivateNotice
+		e.HowTo = "使用说明" + fsEvidencePrivateNotice
+		e.Config = "配置要求" + fsEvidencePrivateNotice
+		e.Unknowns = nil
+	}
+}
+
 // RenderedDelivery is the Web-side presentation of one settled start group's
 // delivery summary: the exact group identity, the facts version that gates
 // re-delivery, and the deterministic rendered text.
@@ -61,6 +86,29 @@ func (e *Engine) deliverySummaryText(convID, groupID string) (protocol.DeliveryS
 		return s, "", false
 	}
 	return s, RenderDelivery(s, e.deliveryEvidenceFor(convID, groupID, s.Version())), true
+}
+
+// redactGroupDelivery is the one shared group-chat redaction entry for the
+// #958 delivery facts (#999 boundary): it rewrites the evidence free text
+// through the one shared rule above and replaces the summary's raw gap
+// diagnostics with safe generic statements. The group card renderer and
+// the group snapshot injection (delivery_snapshot_958.go) both call
+// exactly this rule, so a private fragment or a gap line naming a LocalID
+// can never reach a shared topic through either path. Personal
+// conversations keep the full evidence.
+func redactGroupDelivery(s protocol.DeliverySummary, ev []protocol.DeliveryItemEvidence) (protocol.DeliverySummary, []protocol.DeliveryItemEvidence) {
+	redactSharedEvidence(ev)
+	// The shared facts carry no raw gap diagnostics: a gap line generated
+	// elsewhere in the settlement may name a LocalID or carry private
+	// material from the owner's own record. Whatever the gaps held, the
+	// shared topic sees only safe generic statements, with the full facts
+	// staying in Items and the owner's own conversation.
+	hadGaps := len(s.Gaps) > 0
+	s.Gaps = nil
+	if hadGaps {
+		s.Gaps = append(s.Gaps, "部分结算诊断信息仅保留在其工单会话，不入本群卡片")
+	}
+	return s, ev
 }
 
 // deliveryGroupText is the shared-topic variant of deliverySummaryText
@@ -106,12 +154,10 @@ func (e *Engine) deliveryGroupText(convID, groupID string) (protocol.DeliverySum
 		it.Title, it.LocalID, it.IssueID, it.Undisclosed = "", "", "", true
 		redacted = true
 	}
-	if !redacted {
-		return s, RenderDelivery(s, public), true
+	s, public = redactGroupDelivery(s, public)
+	if redacted {
+		s.Gaps = append(s.Gaps, "部分工单未在本会话披露，其标题与依据不入本群卡片")
 	}
-	// One bounded diagnostic names the redaction explicitly; the facts the
-	// topic may see stay complete in Items.
-	s.Gaps = append(s.Gaps, "部分工单未在本会话披露，其标题与依据不入本群卡片")
 	return s, RenderDelivery(s, public), true
 }
 
