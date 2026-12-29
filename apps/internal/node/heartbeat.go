@@ -54,8 +54,9 @@ func runnerVersion() string {
 }
 
 // reportLoop beats until ctx is done. The identity fields are fixed once by
-// Serve; every beat reads Serve's latest active sample and logs one line
-// per failure episode.
+// Serve; every beat reads Serve's latest active sample, probes the Runner's
+// real capability state (#1064, bounded and side-effect-free) and logs one
+// line per failure episode.
 func reportLoop(ctx context.Context, c *Client, base p.RunnerSnapshot, active *atomic.Int64) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
@@ -63,8 +64,13 @@ func reportLoop(ctx context.Context, c *Client, base p.RunnerSnapshot, active *a
 	for {
 		snap := base
 		snap.Active = int(active.Load())
+		// #1064: a fresh bounded probe every beat; a failed observation
+		// degrades inside the block to unknown with its fixed reason and
+		// never fabricates ready. The probe can never panic its way past a
+		// beat.
+		snap.Capabilities = probeCapabilities(ctx)
 		attempt, cancel := context.WithTimeout(ctx, heartbeatTimeout)
-		err := c.send(attempt, "heartbeat", snap, nil, false)
+		err := c.sendHeartbeat(attempt, snap)
 		cancel()
 		if ctx.Err() != nil {
 			return

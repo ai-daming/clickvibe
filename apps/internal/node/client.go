@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -60,14 +61,18 @@ func (e *serverFailure) LogValue() slog.Value {
 }
 
 type Client struct {
-	runnerID                string
-	runnerName              string
-	goBuildCache            string     // this installation's managed Go build cache path; feeds the claim-poll environment observation
-	envObsMu                sync.Mutex // serializes the claim-poll environment observation memo
-	envObs                  p.EnvObservation
-	envObsAt                time.Time
-	observeOverride         func() p.EnvObservation // test hook; nil in production
-	storageAt               time.Time               // advanced only by the serial storage reporter
+	runnerID        string
+	runnerName      string
+	goBuildCache    string     // this installation's managed Go build cache path; feeds the claim-poll environment observation
+	envObsMu        sync.Mutex // serializes the claim-poll environment observation memo
+	envObs          p.EnvObservation
+	envObsAt        time.Time
+	observeOverride func() p.EnvObservation // test hook; nil in production
+	storageAt       time.Time               // advanced only by the serial storage reporter
+	// capsRouteUnsupported is sticky once an older Server definitively
+	// refuses the capability heartbeat route (#1064); a transport-level
+	// unknown outcome never sets it.
+	capsRouteUnsupported    atomic.Bool
 	server, token, key, dir string
 	http                    *http.Client
 	git                     *claimGit
@@ -131,7 +136,7 @@ func canRetry(op string, err error) bool {
 	}
 	switch opName(op) {
 	case "base", "feedback", "comments", "platforms", "issue", "proposal", "reviews", "tick", "event", "board",
-		"platform-verify/receipt":
+		"platform-verify/receipt", "runner-capabilities":
 		return true // reads, claim renewal, and dedup-ID-guarded writes
 	}
 	return false // ambiguous writes must never be replayed
@@ -246,7 +251,7 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, su
 	if claim {
 		req.Header.Set(p.ClaimPlatformHeader, p.RunnerPlatform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}.String())
 	}
-	if c.runnerID != "" && (claim || opName(op) == "tick" || op == "diagnostic") {
+	if c.runnerID != "" && (claim || opName(op) == "tick" || op == "diagnostic" || op == "runner-capabilities") {
 		req.Header.Set("X-ClickVibe-Runner-ID", c.runnerID)
 		req.Header.Set("X-ClickVibe-Runner-Name", c.runnerName)
 	}
