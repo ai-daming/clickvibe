@@ -210,9 +210,15 @@ func (e *Engine) releaseScopeGroup(ctx context.Context, ops deskOps, c *conversa
 	g := startGroupByID(c.StartGroups, groupID)
 	keys := readyReleaseKeys(*g)
 	if len(keys) == 0 {
-		e.finalizeScopeGroupLocked(c, groupID)
+		done := e.finalizeScopeGroupLocked(c, groupID)
 		if err := e.saveLocked(); err != nil {
 			return e.scopeGroupTurn(c, groupID, failStatus(503, "store", "开工结果已确认但回执落盘失败，可再次点击开工恢复"))
+		}
+		if done {
+			// The Done transition is durable: the delivery settle pass runs
+			// on its own goroutine (#958), so an issue already closed before
+			// the group finished settles now, not at the next restart.
+			e.settleOnGroupDone(c.ID)
 		}
 		return e.scopeGroupTurn(c, groupID, nil)
 	}
@@ -237,9 +243,14 @@ func (e *Engine) releaseScopeGroup(ctx context.Context, ops deskOps, c *conversa
 		return e.scopeGroupTurn(c, groupID, nil)
 	}
 	e.mergeScopeFactsLocked(c, groupID, res.Items)
-	e.finalizeScopeGroupLocked(c, groupID)
+	done := e.finalizeScopeGroupLocked(c, groupID)
 	if err := e.saveLocked(); err != nil {
 		return e.scopeGroupTurn(c, groupID, failStatus(503, "store", "放行已确认但回执落盘失败，可再次点击开工恢复"))
+	}
+	if done {
+		// The Done transition is durable: the delivery settle pass runs on
+		// its own goroutine (#958).
+		e.settleOnGroupDone(c.ID)
 	}
 	return e.scopeGroupTurn(c, groupID, nil)
 }
@@ -316,11 +327,14 @@ func (e *Engine) mergeScopeFactsLocked(c *conversation, groupID string, items []
 // finalizeScopeGroupLocked moves a finished group to its terminal phase.
 // Done when every non-withdrawn item reached created/reused AND released
 // (a reused item adopts an existing issue and needs no label removal);
-// otherwise it stays running with a bounded reason.
-func (e *Engine) finalizeScopeGroupLocked(c *conversation, groupID string) {
+// otherwise it stays running with a bounded reason. The returned flag
+// reports that this call moved the group to its RoundDone terminal phase
+// — the shared completion transition every start entry reaches — so the
+// caller can schedule the delivery settle right after its save (#958).
+func (e *Engine) finalizeScopeGroupLocked(c *conversation, groupID string) bool {
 	g := startGroupByID(c.StartGroups, groupID)
 	if g == nil {
-		return
+		return false
 	}
 	done, allReleased := true, true
 	for _, it := range g.Items {
@@ -339,6 +353,7 @@ func (e *Engine) finalizeScopeGroupLocked(c *conversation, groupID string) {
 		}
 	}
 	if done && allReleased {
+		becameDone := g.Phase != RoundDone
 		g.Phase = RoundDone
 		g.Reason = ""
 		// #957: the authorization is consumed at the shared completion
@@ -350,8 +365,10 @@ func (e *Engine) finalizeScopeGroupLocked(c *conversation, groupID string) {
 		if c.ActiveScope != nil && g.Round == c.ActiveScope.Round && c.DevRound == g.Round {
 			c.DevRound = ""
 		}
+		return becameDone
 	}
 	g.UpdatedAt = e.st.now()
+	return false
 }
 
 // scopeGroupReasonLocked records the group's bounded stop reason.
@@ -432,18 +449,29 @@ func scopeGroupReply(g StartGroup) string {
 	return b.String()
 }
 
-// markWithdrawnLocked flags the prior groups' items whose keys the newly
-// accepted revision no longer contains (`contained` holds the new scope's
-// item keys): already created withdrawn items keep their ignore label and
-// are never released.
+// markWithdrawnLocked flags the still-running groups' not-yet-created
+// items whose keys the newly accepted revision no longer contains
+// (`contained` holds the new scope's item keys). Withdrawal is scoped to
+// facts that can still change (#958): a finished group's receipt is
+// historical fact and a released item is already delivered, so neither is
+// ever re-flagged — LocalIDs repeat across starts, and an unrestricted key
+// scan misflagged unrelated historical groups and overwrote other starts'
+// released items while they were still executing. Already created items
+// of a still-running group keep the #957 rule: dropped items stay flagged
+// so their ignore label is never removed by a later release.
 func (e *Engine) markWithdrawnLocked(c *conversation, contained map[string]bool) {
 	for gi := range c.StartGroups {
 		g := &c.StartGroups[gi]
+		if g.Phase != RoundRunning {
+			continue
+		}
 		for i := range g.Items {
-			if !contained[g.Items[i].Key] && !g.Items[i].Withdrawn {
-				g.Items[i].Withdrawn = true
-				g.UpdatedAt = e.st.now()
+			it := &g.Items[i]
+			if contained[it.Key] || it.Withdrawn || it.State == p.DeskItemReleased {
+				continue
 			}
+			it.Withdrawn = true
+			g.UpdatedAt = e.st.now()
 		}
 	}
 }

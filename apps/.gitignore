@@ -6,3 +6,4 @@
 /worker.json
 /.env
 /.runtime/
+.gopath/
