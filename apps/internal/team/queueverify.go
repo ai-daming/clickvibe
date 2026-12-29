@@ -134,8 +134,15 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 	// Every configured check re-runs on the exact synthesized commit through
 	// the same check phase a team round uses, and the checkout must still be
 	// clean afterwards: a check that tampers with the tree fails the job
-	// exactly like a team round's guard.
+	// exactly like a team round's guard. A typed pre-start missing-tool fact
+	// is preserved through the failure return so the queue report below can
+	// prove it; every other failure keeps the ordinary failure path.
 	if err := t.checks(ctx, wt, "queue-verify"); err != nil {
+		if cm, ok := errorsAsCheckMissing(err); ok {
+			if res, produced := t.queueEnvMissingResult(ctx, wt, job, synth, cm); produced {
+				return res, nil
+			}
+		}
 		return protocol.Result{}, err
 	}
 	if err := t.verifyCandidate(wt, synth); err != nil {

@@ -366,6 +366,24 @@ func platformVerifyReport(req protocol.PlatformVerifyRequest, st protocol.Platfo
 			line += ": " + r.Cause
 		}
 		fmt.Fprintf(&b, "- %s [%s]: %s\n", c.Name, strings.Join(c.Argv, " "), line)
+		for _, t := range r.Tools {
+			fact := fmt.Sprintf("%s %s (actual %s", t.Tool, t.Version, t.Actual)
+			if t.NPM != "" {
+				fact += ", npm " + t.NPM
+			}
+			fact += fmt.Sprintf(", %s, entry %s)", t.Source, t.Entry)
+			fmt.Fprintf(&b, "  tools: %s\n", fact)
+		}
+		if r.Restore != nil {
+			line := r.Restore.Outcome
+			if r.Restore.ExitCode != nil {
+				line += fmt.Sprintf(" (exit %d)", *r.Restore.ExitCode)
+			}
+			if r.Restore.Cause != "" {
+				line += ": " + r.Restore.Cause
+			}
+			fmt.Fprintf(&b, "  restore [%s]: %s\n", strings.Join(r.Restore.Argv, " "), line)
+		}
 	}
 	if r := st.Receipt; r != nil && len(r.Gaps) > 0 {
 		fmt.Fprintf(&b, "Gaps: %s\n", strings.Join(r.Gaps, "; "))

@@ -328,6 +328,8 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		}
 	}
 	plat, declared := claimPlatformOf(ctx)
+	runner, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity)
+	obs := claimObservationOf(ctx)
 	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, head.id, base, tip, true), plat, declared); reason != "" {
 		if slot.Stage == laneVerify {
 			// The interrupted round was already charged above; persist that
@@ -350,6 +352,34 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		return p.Job{}, nil
 	}
 	s.clearWait(pr.Name, head.id)
+	// The environment-gap gate (#1025): a machine whose settled gap still
+	// binds to this exact scope — unchanged dispatch baseline, candidate,
+	// check configuration and relevant observed environment — is skipped:
+	// the lane does not re-dispatch the same incompatible machine. A
+	// different machine, a moved target, a changed candidate or check
+	// configuration, or a changed relevant observation re-runs the normal
+	// formal verification. The gate only postpones a re-claim; every
+	// receipt, review and policy reconciliation above already ran, and the
+	// failure count still bounds the wait at the pause threshold.
+	if reason := envGapDispatchBlock(slot.EnvGaps, pr, base, tip, runner.id, obs); reason != "" {
+		if slot.Stage == laneVerify {
+			// The interrupted round was already charged above: release the
+			// dead claim back to the waiting lane and drop its lease, exactly
+			// like the platform block parks the head.
+			d.Lane.Stage, d.Lane.Claim = laneWait, ""
+			d.Hold = "queue"
+			d.clearResult()
+			d.Detail = "已进入合并队列：" + d.Lane.Note
+			if err := d.save(ctx, pr, head.id); err != nil {
+				return p.Job{}, err
+			}
+			if err := s.dropLease(expiredKey); err != nil {
+				return p.Job{}, err
+			}
+		}
+		s.setWait(pr.Name, head.id, reason)
+		return p.Job{}, nil
+	}
 	previous := *slot
 	d.Lane.Stage, d.Lane.Claim = laneVerify, job.Claim
 	d.Lane.PriorPR, d.Lane.Dispatched = old, true
@@ -554,7 +584,23 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		}
 		return err
 	}
-	if r.Status != "ready" {
+	// A ready result that also carries an environment-gap report is a
+	// mixed payload (#1025): the gap rides "wait" only, so it can never
+	// buy or color an acceptance — the round settles conservatively like
+	// any other non-ready result, and the report stays unproved there.
+	if r.Status != "ready" || r.EnvMissing != nil {
+		// A proved pre-start environment gap (#1025 wave 2) keeps the queue
+		// head and its failure count instead of returning the round: the
+		// missing tool is a fact about the machine, not a defect of the
+		// synthesized candidate. Anything unproved — an absent report, an
+		// invalid one, one that does not bind to this exact lease, check
+		// configuration and independently reproduced synthesis tree — keeps
+		// the conservative handling below: no model statement and no single
+		// error code can buy an exemption, and old results without the
+		// field settle exactly as before.
+		if gap, proved := s.provedQueueEnvGap(ctx, pr, key, slot, j, r); proved {
+			return s.queueEnvGapPark(ctx, pr, key, i, &d, base, gap, qv)
+		}
 		// A conflict, failed check or refused synthesis belongs to the
 		// dispatch baseline. The Runner's diagnostic can contain secrets.
 		cause := ""

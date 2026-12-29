@@ -20,7 +20,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
-var verifySandboxArgv = func(argv []string, work string, writable, toolPath []string) ([]string, error) {
+var verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, fmt.Errorf("verify sandbox: empty argv")
 	}

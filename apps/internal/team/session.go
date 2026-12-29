@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
+	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // withWorkspaceHistory attaches the trusted read-only grants every managed
@@ -195,6 +196,48 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		}()
 		env = append(env, key+"="+state)
 	}
+	// Managed toolchain entry (#1021): the model CLI launch resolves its own
+	// managed Go/Node family entry through the shared preparation before
+	// anything starts — an empty or incompatible host PATH can never make
+	// the launch run a different binary than the one prepared, and a
+	// provably missing prerequisite fails the launch before exec. Active
+	// processes are never touched: resolution happens per launch, before it,
+	// and the member's report argv stays the configured one.
+	launchTmp := filepath.Join(s.team.dir, "tmp", s.me.id)
+	if s.idleBoard {
+		launchTmp = filepath.Join(s.team.dir, "board", s.me.id)
+	}
+	toolResult, terr := s.team.prepareToolchain(s.ctx, args, dir, launchTmp, env, nil,
+		modelLauncherFamilies(args, dir, env), nil)
+	if terr != nil {
+		cause := oneLine(redactSecrets(terr.Error()))
+		s.team.finishLaunch(span, LaunchError, cause, "", false)
+		return operation{}, "", fmt.Errorf("model toolchain: %s", cause)
+	}
+	defer toolResult.Close()
+	// Actual tool evidence (#1021): the launch record carries the managed
+	// toolchain facts the shared preparation selected — never paths, env
+	// values or credentials.
+	if span != nil && len(toolResult.Selections) > 0 {
+		for _, sel := range toolResult.Selections {
+			span.tools = append(span.tools, protocol.LaunchTool{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Actual: sel.ActualVersion, NPM: sel.NPMVersion})
+		}
+	}
+	args = toolResult.Launch
+	toolAdd := toolResult.Additions
+	// The model identity keeps its own private auth HOME/config, temporary
+	// environment and tool endpoint: only the launch dispatch (PATH to the
+	// selected interpreter/runtime, GOTOOLCHAIN) travels from the additive
+	// tool environment (#1021).
+	toolAdd = modelToolAdditions(toolAdd)
+	env = append(overrideEnv(env, toolAdd), toolAdd...)
+	// The selected tools' validated release directories / exact host entry
+	// files travel as explicit read grants to the sandbox boundary (#1021):
+	// a shebang interpreter or wrapper-dispatched runtime can otherwise not
+	// exec or load under the macOS default-deny read boundary. Nothing
+	// writable is added, and a native argv[0] entry stays granted exactly
+	// as before by the launch's own executable grant.
+	launchCtx = withToolReadGrants(launchCtx, toolResult.Selections)
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in

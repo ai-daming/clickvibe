@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -1088,6 +1089,20 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		// problem is logged as unknowns and never changes the checks, their
 		// order or their outcome.
 		t.resolveCheckEnv(ctx, wt, newWorktreeReader(wt), checkenvEntry(i, argv))
+		// Toolchain requirement (issue #1021): the shared execution-preparation
+		// requirement for exactly this entry, derived from the current copy's
+		// hard checkenv facts through the shared contract — never re-derived or
+		// cached here. A typed error means the entry's declared facts provably
+		// have no satisfying toolchain; the check then fails before anything
+		// starts instead of silently running a default release. Any other
+		// resolution problem stays fail-open: a nil requirement keeps the
+		// existing default-release behavior.
+		requirement, requirementErr := checkEntryRequirement(ctx, wt, checkenvEntry(i, argv))
+		// Provable wrapper families (issue #1021): the managed families this
+		// entry invokes through a wrapper script or command string, from the
+		// same static trace — prepared additively, argv untouched. Fail-open:
+		// an unprovable wrapper yields none.
+		families := CheckEntryFamilies(ctx, wt, checkenvEntry(i, argv))
 		// The formal check entry (#642): one attributable evidence record per
 		// configured check, real phase and pinned baseline. Checks run with no
 		// member binding — Worker IDs cannot contain '@', and no reviewer or
@@ -1097,7 +1112,8 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		ident := EvidenceIdent{Kind: EvidenceCheck, Session: t.session, Member: "@checks",
 			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
 		var observedCommit string
-		meta := checkEvidenceRun{Index: i, Phase: phase, Baseline: baseline, ObservedCommit: &observedCommit}
+		meta := checkEvidenceRun{Index: i, Phase: phase, Baseline: baseline, ObservedCommit: &observedCommit,
+			Requirement: requirement, RequirementErr: requirementErr, Families: families}
 		if cfg, ok := project.CheckEvidence[i]; ok {
 			desc = t.checkDiagnostic(desc)
 			meta.Config = cfg
@@ -1134,6 +1150,14 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			}
 			failure := oneLine(fmt.Sprintf("%s failed: %v%s%s", desc+location, err, scope, detail))
 			t.logf(ctx, "team", "system", "check", "", failure)
+			// A typed pre-start missing-prerequisite error keeps its typed
+			// fact alongside the unchanged failure line, bound to this
+			// check's zero-based index and exact configured argv; the
+			// message and the archived start-failed record stay identical.
+			var missing *execprep.MissingError
+			if errors.As(err, &missing) {
+				return &checkMissingError{missing: missing, failure: failure, index: i, argv: append([]string(nil), argv...)}
+			}
 			return errors.New(failure)
 		}
 		line := oneLine(desc + " passed" + location + " — " + checkTestScope(meta.Tests) + detail)

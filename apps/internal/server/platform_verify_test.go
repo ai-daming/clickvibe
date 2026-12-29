@@ -287,9 +287,14 @@ func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 }
 
 // A no-result untested conclusion — a matching Runner claimed it but never
-// delivered an accepted receipt before the deadline — permits a fresh attempt
-// for the same unchanged candidate and request, while an accepted receipt of
-// any outcome stays final against a replayed request (#828 F3).
+// delivered an accepted receipt before the deadline — is an unknown outcome:
+// the claimed command may have started and had side effects, so an identical
+// status requery and a replay of the exact same request never release it for
+// another automatic attempt; the record, binding and reason stay untouched,
+// and the dead attempt's late receipt stays stale. Recovery is an explicit
+// new request id for the same candidate, which another Runner may claim,
+// while a passed or failed accepted receipt stays final against any replay
+// (#828 F3).
 func TestPlatformVerifyFreshAttemptAfterExpiredWait(t *testing.T) {
 	t.Parallel()
 	s, _, _, _, binding := verifyFixture(t)
@@ -306,6 +311,8 @@ func TestPlatformVerifyFreshAttemptAfterExpiredWait(t *testing.T) {
 	// The claiming Runner goes silent and the whole wait expires.
 	jump := time.Now().Add(5 * time.Second)
 	s.now = func() time.Time { return jump.Add(60 * time.Second) }
+	// An identical status requery of the unknown claimed run must not
+	// release it: the outcome is unknown, the record is untouched.
 	var st p.PlatformVerifyStatus
 	w, dec := verifyPost(t, s, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
 	if err := dec(&st); err != nil || st.State != p.PlatformVerifyUntested || st.Reason != p.PlatformVerifyReasonNoResult {
@@ -318,34 +325,46 @@ func TestPlatformVerifyFreshAttemptAfterExpiredWait(t *testing.T) {
 	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptStale {
 		t.Fatalf("late receipt after expiry: %+v %v", ack, err)
 	}
-	// A replay of the exact same request starts a fresh attempt. Decode
-	// into a fresh status: omitted JSON fields must not keep old values.
+	// A replay of the exact same request must not reopen either: a claimed
+	// run without a receipt is an unknown outcome, not a proven absence.
 	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
+	var unknown p.PlatformVerifyStatus
+	if err := dec(&unknown); err != nil || unknown.State != p.PlatformVerifyUntested || unknown.Reason != p.PlatformVerifyReasonNoResult || unknown.Attempt != 1 || unknown.Receipt != nil {
+		t.Fatalf("unknown claimed run must stay closed under replay: %d %+v %v %s", w.Code, unknown, err, w.Body.String())
+	}
+	// The original binding survives the declined reopen untouched.
+	if unknown.Request.Binding != req.Binding || unknown.Deadline != st.Deadline {
+		t.Fatalf("declined reopen must preserve the record: %+v", unknown)
+	}
+	// Recovery is an explicit new request id for the same candidate: another
+	// Runner may claim it and the fresh attempt renumbers from one.
+	retry := req
+	retry.RequestID = req.RequestID + "-retry"
+	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, retry, "X-ClickVibe-Claim", key)
 	var fresh p.PlatformVerifyStatus
 	if err := dec(&fresh); err != nil || fresh.State != p.PlatformVerifyPending || fresh.Reason != "" || len(fresh.Untested) != 0 || fresh.Attempt != 0 || !fresh.Deadline.After(time.Now()) {
-		t.Fatalf("replay must reopen a fresh attempt: %d %+v %v %s", w.Code, fresh, err, w.Body.String())
-	}
-	// The same request id with different content still conflicts.
-	varied := req
-	varied.Scope = "a different scope"
-	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, varied, "X-ClickVibe-Claim", key); w.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("different content under one request id: %d %s", w.Code, w.Body.String())
+		t.Fatalf("explicit new request must open a fresh attempt: %d %+v %v %s", w.Code, fresh, err, w.Body.String())
 	}
 	// A matching Runner can now deliver; the fresh attempt renumbers from one.
 	_, c2 := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "fedcba9876543210")
 	if c2.Lease == "" || c2.Attempt != 1 {
 		t.Fatalf("fresh attempt claim: %+v", c2)
 	}
-	w, dec = verifyPost(t, s, p.PlatformVerifyReceiptPath, verifyReceiptResult(req, c2.Attempt, p.PlatformVerifyPassed), p.PlatformVerifyLeaseHeader, c2.Lease)
+	w, dec = verifyPost(t, s, p.PlatformVerifyReceiptPath, verifyReceiptResult(retry, c2.Attempt, p.PlatformVerifyPassed), p.PlatformVerifyLeaseHeader, c2.Lease)
 	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
 		t.Fatalf("fresh receipt: %+v %v %s", ack, err, w.Body.String())
 	}
-	// The conclusion with an accepted receipt is final: replaying the request
-	// returns the evidence, and the first attempt's receipt never becomes it.
-	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
+	// Both conclusions are final: the retry's accepted receipt stays put and
+	// the unknown claimed run stays unknown; the first attempt's receipt
+	// never becomes either.
+	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, retry, "X-ClickVibe-Claim", key)
 	var final p.PlatformVerifyStatus
 	if err := dec(&final); err != nil || final.State != p.PlatformVerifyPassed || final.Attempt != 1 || final.Receipt == nil {
-		t.Fatalf("accepted receipt stays final under replay: %d %+v %v", w.Code, st, err)
+		t.Fatalf("accepted receipt stays final under replay: %d %+v %v", w.Code, unknown, err)
+	}
+	w, dec = verifyPost(t, s, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
+	if err := dec(&st); err != nil || st.State != p.PlatformVerifyUntested || st.Reason != p.PlatformVerifyReasonNoResult {
+		t.Fatalf("the unknown conclusion must survive: %+v %v", st, err)
 	}
 	w, dec = verifyPost(t, s, p.PlatformVerifyReceiptPath, late, p.PlatformVerifyLeaseHeader, c1.Lease)
 	if err := dec(&ack); err != nil || ack.Outcome == p.PlatformVerifyReceiptAccepted {

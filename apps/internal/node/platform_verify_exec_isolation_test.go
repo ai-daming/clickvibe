@@ -31,7 +31,7 @@ func requireRealVerifySandbox(t *testing.T) {
 	t.Helper()
 	work := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "probe")
-	wrapped, err := verifySandboxArgv([]string{"/bin/sh", "-c", "echo x > " + outside}, work, nil, nil)
+	wrapped, err := verifySandboxArgv([]string{"/bin/sh", "-c", "echo x > " + outside}, work, nil, nil, nil)
 	if err != nil {
 		t.Skipf("filesystem isolation unavailable on this host: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 		res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 			Name: "dump-env",
 			Argv: []string{"sh", "-c", "env > " + out + " || true"},
-		}, 30*time.Second)
+		}, nil, 30*time.Second)
 		if res.Outcome != p.PlatformVerifyPassed {
 			t.Fatalf("dump-env failed: %+v", res)
 		}
@@ -174,12 +174,12 @@ func TestPlatformVerifyIsolationFailureRefusesCommand(t *testing.T) {
 	origSandbox := verifySandboxArgv
 	origLauncher := verifyCommandLauncher
 	failures := 0
-	verifySandboxArgv = func(argv []string, work string, writable, toolPath []string) ([]string, error) {
+	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 		failures++
 		if failures == 1 {
 			return nil, errors.New("sandbox unavailable: injected failure")
 		}
-		return origSandbox(argv, work, writable, toolPath)
+		return origSandbox(argv, work, writable, toolPath, readable)
 	}
 	var launchedArgv []string
 	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
@@ -249,7 +249,7 @@ func TestPlatformVerifyCommandOutsideWriteFails(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "escape",
 		Argv: []string{"sh", "-c", "echo x > " + outside},
-	}, 30*time.Second)
+	}, nil, 30*time.Second)
 	if _, err := os.Stat(outside); !os.IsNotExist(err) {
 		t.Fatalf("command wrote outside its boundary: %v", err)
 	}

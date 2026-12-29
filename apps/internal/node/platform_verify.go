@@ -119,6 +119,10 @@ func (c *Client) runPlatformVerify(ctx context.Context, cfg Config, claim *p.Pla
 	// leftovers are cleared by the next attempt for the same request, and
 	// the expired lease keeps them inert on the Server meanwhile.
 	defer os.RemoveAll(dir)
+	// The managed shared tool cache travels with the attempt context, so
+	// the acceptance commands' managed toolchain preparation resolves the
+	// same cache as the runner's trim and the team flow (#1021).
+	ctx = withCacheContext(ctx, cfg)
 	receipt := c.executePlatformVerify(ctx, dir, claim)
 	if err := receipt.ValidateFor(req, claim.Attempt); err != nil {
 		return "", fmt.Errorf("platform verify: built receipt does not answer the request: %w", err)

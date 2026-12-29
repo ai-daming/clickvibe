@@ -8,6 +8,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // realPath normalizes a fixture path through the host's root aliases
@@ -318,6 +321,62 @@ func TestSandboxArgvReadGrantsCarryExactFiles(t *testing.T) {
 	for _, forbidden := range []string{"(subpath (param \"R", `(param "F2")`, `(param "W1")`, tool, auth, filepath.Dir(tool), filepath.Dir(auth), base} {
 		if strings.Contains(profile, forbidden) {
 			t.Fatalf("profile leaks %q; it must reference parameters only:\n%s", forbidden, profile)
+		}
+	}
+}
+
+// TestSandboxCommandCarriesToolReadGrants proves a launch whose context
+// carries selected tool grants reads them into the boundary's explicit
+// read-grant flow: a managed release directory becomes a recursive read
+// subpath (R), an exact host entry file a literal read file (F), and
+// nothing becomes writable.
+func TestSandboxCommandCarriesToolReadGrants(t *testing.T) {
+	work := t.TempDir()
+	release := filepath.Join(work, "release-node-v1")
+	if err := os.MkdirAll(release, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostEntry := filepath.Join(work, "host-go")
+	if err := os.WriteFile(hostEntry, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx := withToolReadGrants(t.Context(), []execprep.Selection{
+		{Tool: toolenv.Node, Release: release, Entry: filepath.Join(release, "bin", "node")},
+		{Tool: toolenv.Go, Entry: hostEntry},
+	})
+	cmd, _, err := sandboxCommandReadOnly(ctx, []string{"/bin/sh", "-c", "true"}, work, []string{work}, nil, false, false, false)
+	if err != nil {
+		t.Fatalf("sandboxCommandReadOnly: %v", err)
+	}
+	var reads, files []string
+	for i, a := range cmd.Args {
+		if a != "-D" || i+1 >= len(cmd.Args) {
+			continue
+		}
+		if v, ok := strings.CutPrefix(cmd.Args[i+1], "R"); ok {
+			reads = append(reads, v)
+		}
+		if v, ok := strings.CutPrefix(cmd.Args[i+1], "F"); ok {
+			files = append(files, v)
+		}
+	}
+	realRelease, err := filepath.EvalSymlinks(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realEntry, err := filepath.EvalSymlinks(hostEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(reads, realRelease) {
+		t.Fatalf("release directory not granted as a read subpath: %v in %v", realRelease, cmd.Args)
+	}
+	if !slices.Contains(files, realEntry) {
+		t.Fatalf("host entry not granted as an exact read file: %v in %v", realEntry, cmd.Args)
+	}
+	for _, a := range cmd.Args {
+		if strings.HasPrefix(a, "W") && (strings.Contains(a, realRelease) || strings.Contains(a, realEntry)) {
+			t.Fatalf("tool grant leaked into the writable set: %v", cmd.Args)
 		}
 	}
 }

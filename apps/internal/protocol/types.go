@@ -653,6 +653,14 @@ type Result struct {
 	// Summary carries execution facts and recorded progress. RetryAt is a
 	// suggested retry time, with the actual schedule determined by the Server.
 	Wait *WaitFailure `json:"wait,omitempty"`
+	// EnvMissing carries one proved pre-start missing-prerequisite fact
+	// from a merge-queue re-verification (#1025). It is additive: older
+	// results omit it. It rides status "wait" and is a dedicated
+	// disposition: it is never a real task failure, never a substitute for
+	// the formal checks, and never inferred from an exit status or error
+	// text — only a typed execprep.MissingError may produce it. A nil
+	// EnvMissing on a wait result stays an interruption, exactly as before.
+	EnvMissing *EnvMissing `json:"env_missing,omitempty"`
 	// IssueTitle and IssueBody carry the exact issue version this run's
 	// review judged, so the Server can verify the review's digest pairing
 	// instead of trusting it, and a returned round hands over the version

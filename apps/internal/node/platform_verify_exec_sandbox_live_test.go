@@ -60,12 +60,12 @@ func TestFsboxVerifyLiveEntryGrantedAndDenied(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "live-boundary",
 		Argv: []string{"sh", "-c", script},
-	}, 60*time.Second)
+	}, nil, 60*time.Second)
 	if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
 		t.Fatalf("live entry failed: %+v", res)
 	}
 	// The same command, captured directly, proves each grant and refusal.
-	boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath)
+	boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath, nil)
 	if err != nil {
 		t.Fatalf("verify sandbox argv: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestFsboxVerifyLiveUnauthorizedAbsoluteExecutableRejected(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "unauthorized-absolute",
 		Argv: []string{private, "--version"},
-	}, 60*time.Second)
+	}, nil, 60*time.Second)
 	if res.Outcome != p.PlatformVerifyFailed {
 		t.Fatalf("unauthorized absolute executable outcome = %v, want failed", res.Outcome)
 	}
@@ -160,7 +160,7 @@ func TestFsboxVerifyLivePathEntryExactGrantOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	boxed, err := verifySandboxArgv([]string{selected, "--flag"}, work, []string{scratch}, []string{localBin})
+	boxed, err := verifySandboxArgv([]string{selected, "--flag"}, work, []string{scratch}, []string{localBin}, nil)
 	if err != nil {
 		t.Fatalf("verify sandbox argv: %v", err)
 	}
@@ -210,7 +210,7 @@ func TestFsboxVerifyLiveSymlinkedLauncherKeepsPackageContext(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "pi-version",
 		Argv: []string{"pi", "--version"},
-	}, 120*time.Second)
+	}, nil, 120*time.Second)
 	if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
 		t.Fatalf("real pi launcher failed inside the boundary: %+v", res)
 	}
@@ -224,7 +224,7 @@ func TestFsboxVerifyLiveSymlinkedLauncherKeepsPackageContext(t *testing.T) {
 			"cat " + ambient + " 2>/dev/null && echo AMBIENT-READ; " +
 				"test -L " + piPath + " && echo LINK-RESOLVES; " +
 				"readlink -f " + piPath + " | grep -q cli.js && echo REALPATH-KEPT"},
-			work, []string{scratch}, toolPath)
+			work, []string{scratch}, toolPath, nil)
 		if err != nil {
 			t.Fatalf("verify sandbox argv: %v", err)
 		}
@@ -278,12 +278,12 @@ func TestFsboxVerifyLiveChildToolDiscovery(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "child-tools",
 		Argv: []string{"/bin/sh", "-c", script},
-	}, 180*time.Second)
+	}, nil, 180*time.Second)
 	if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
 		t.Fatalf("child tool discovery failed under the boundary: %+v", res)
 	}
 	// Capture the per-tool markers directly.
-	boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath)
+	boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath, nil)
 	if err != nil {
 		t.Fatalf("verify sandbox argv: %v", err)
 	}

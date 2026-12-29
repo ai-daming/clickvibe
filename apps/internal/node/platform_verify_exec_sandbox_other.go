@@ -18,13 +18,14 @@ import (
 // resolution of the already selected argv[0] (the caller resolved it
 // against the same controlled toolPath), so the granted file is the real
 // file the exec runs, including through a symlinked install.
-var verifySandboxArgv = func(argv []string, work string, writable, toolPath []string) ([]string, error) {
+var verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 	if runtime.GOOS == "darwin" {
 		exe, err := team.SandboxExecutable(argv[0], nil)
 		if err != nil {
 			return nil, err
 		}
-		return team.SandboxArgvRead(argv, work, writable, []string{exe})
+		grants := append([]string{exe}, readable...)
+		return team.SandboxArgvRead(argv, work, writable, grants)
 	}
 	return team.SandboxArgv(argv, work, writable)
 }
