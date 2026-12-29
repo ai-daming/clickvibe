@@ -84,11 +84,6 @@ type EnvReverifyOffer struct {
 	Action         string `json:"action"` // always ActionEnvReverify
 	ExpectedStatus string `json:"expected_status,omitempty"`
 	ExpectedWaitID string `json:"expected_wait_id,omitempty"`
-	// VerifyRequestID carries the platform-verify record's own request
-	// identity (verify scope only): the page sends it back untouched so
-	// the settlement re-checks the exact verify record, not just the
-	// issue. Additive: claim/queue offers leave it empty.
-	VerifyRequestID string `json:"verify_request_id,omitempty"`
 }
 
 // EnvVerifyBlock carries the platform-verify-specific projection (issue
@@ -143,9 +138,6 @@ type EnvReverifyRequest struct {
 	// RequestID keeps the existing action idempotency: a repeated click
 	// with the same ID never dispatches twice.
 	RequestID string `json:"request_id,omitempty"`
-	// VerifyRequestID echoes the offer's verify-scope identity (verify
-	// scope only); claim/queue re-verification leaves it empty.
-	VerifyRequestID string `json:"verify_request_id,omitempty"`
 }
 
 // EnvReverifyState names the settled outcome the Server reports.
