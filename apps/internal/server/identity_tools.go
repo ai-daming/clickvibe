@@ -6,9 +6,11 @@ package server
 // actually offers at runtime (team/tools.go toolsForBound + specialist.go
 // checkRoleTools): it may never name a tool the role is never offered, and
 // it may never strip a tool the role needs for communication or formal
-// delivery. The sets below mirror that runtime source exactly; a test in
-// identity_tools_test.go pins them against the team package's rendered tool
-// definitions so the two cannot drift silently.
+// delivery. The sets below mirror that runtime source exactly;
+// TestIdentityToolCatalogMatchesRoleRuntime in identity_http_test.go pins the
+// lead-only cv_comment scope and the per-role required sets the server
+// accepts, and a reviewer must re-check them against team/tools.go whenever
+// the runtime tool definitions change.
 
 import (
 	"fmt"
@@ -19,13 +21,17 @@ import (
 )
 
 // identityRoleToolSet describes the tools one permission scope is actually
-// offered. common are always offered; board are offered only when the
-// deployment mounts the shared board; required are the formal/communication
-// tools an allowlist may never remove; optional are offered only
-// conditionally (cv_exec via the shell fallback) or are narrowable formal
-// tools (cv_reset, cv_withdraw_proposal, cv_platform_verify, cv_sync) that
-// runtime keeps optional so an allowlist written before they existed keeps
-// binding.
+// offered. common are always offered to every role; board are offered only
+// when the deployment mounts the shared board; required are the formal/
+// communication tools a non-empty allowlist may never remove (the legacy
+// Runtime essential-handoff floor); optional are offered only conditionally
+// (cv_exec via the shell fallback) or are narrowable formal tools (cv_reset,
+// cv_withdraw_proposal, cv_platform_verify, cv_sync) that runtime keeps
+// optional so an allowlist written before they existed keeps binding.
+//
+// cv_comment is lead-only: team/tools.go appends commentTool inside the lead
+// role switch only, so it is required for lead and never offered to worker
+// or reviewer.
 type identityRoleToolSet struct {
 	common   []string
 	board    []string
@@ -40,8 +46,13 @@ func identityBoardTools() []string { return []string{"cv_board_read", "cv_board_
 // identityToolSets is the single source for identity tool validation: the
 // server-side mirror of team/tools.go toolsForBound(role, true, false) plus
 // the cv_exec shell fallback and specialist.go checkRoleTools.
+//
+// cv_comment is deliberately NOT common: team/tools.go appends commentTool
+// only inside the lead role switch (toolsForBound), so a worker or reviewer
+// is never offered cv_comment in its own session. The shared communication
+// trio every role is offered is cv_team, cv_talk and cv_inbox.
 func identityToolSets() map[p.IdentityRole]identityRoleToolSet {
-	common := []string{"cv_comment", "cv_team", "cv_talk", "cv_inbox"}
+	common := []string{"cv_team", "cv_talk", "cv_inbox"}
 	return map[p.IdentityRole]identityRoleToolSet{
 		p.IdentityRoleLead: {
 			common: common,
@@ -55,13 +66,13 @@ func identityToolSets() map[p.IdentityRole]identityRoleToolSet {
 		p.IdentityRoleWorker: {
 			common:   common,
 			board:    identityBoardTools(),
-			required: []string{"cv_comment", "cv_team", "cv_talk", "cv_inbox", "cv_done"},
+			required: []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"},
 			optional: []string{"cv_exec", "cv_sync"},
 		},
 		p.IdentityRoleReviewer: {
 			common:   common,
 			board:    identityBoardTools(),
-			required: []string{"cv_comment", "cv_team", "cv_talk", "cv_inbox", "cv_approve", "cv_changes", "cv_wait"},
+			required: []string{"cv_team", "cv_talk", "cv_inbox", "cv_approve", "cv_changes", "cv_wait"},
 			optional: []string{"cv_exec"},
 		},
 	}
@@ -82,8 +93,18 @@ func (s identityRoleToolSet) offered() []string {
 
 // validateIdentityTools refuses an allowlist that names a tool the role is
 // never offered or removes a tool the role needs for communication or formal
-// delivery. nil keeps the role's full set; an explicit empty slice is a
-// valid narrow only when the role has no required tools.
+// delivery.
+//
+// nil keeps the role's full set; an explicit empty slice is the wire/store
+// contract's deliberate "narrow to no tools" (protocol.NormalizeIdentityInput
+// and the identity catalog preserve the nil-vs-empty distinction), so it is
+// accepted here rather than refused: the required-tool floor below is the
+// legacy Runtime rule (specialist.go checkRoleTools) for a non-empty
+// allowlist, and the Runner today treats an empty allowlist as no narrowing at
+// all, never as a way to drop a formal handoff from a bound member.
+//
+// Every name is still checked against what the role is offered, so a list can
+// never grant a tool beyond the permission scope's ceiling.
 func validateIdentityTools(role p.IdentityRole, tools []string) error {
 	set, ok := identityToolSets()[role]
 	if !ok {
@@ -97,6 +118,11 @@ func validateIdentityTools(role p.IdentityRole, tools []string) error {
 		if !slices.Contains(offered, name) {
 			return fmt.Errorf("%w: tool %q is never offered to the %s scope", p.ErrIdentityInvalid, name, role)
 		}
+	}
+	if len(tools) == 0 {
+		// Explicit empty: a deliberate narrow to no tools, not an allowlist
+		// that strips a required handoff.
+		return nil
 	}
 	for _, name := range set.required {
 		if !slices.Contains(tools, name) {

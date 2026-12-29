@@ -36,9 +36,11 @@ package server
 //     reserved "lead"), so a legacy profile may legitimately carry an ID
 //     that collides with a base identity. Such an entry is returned here
 //     with worker semantics; the caller (identity storage) maps a
-//     colliding profile onto the base identity's display fields only while
-//     they are factory defaults and never changes the base Role or creates
-//     a duplicate record.
+//     colliding profile by leaving it out of the catalog: the global base
+//     identity stays canonical (never rewritten by one project's legacy
+//     data) and no duplicate local record is created; legacy claims, log
+//     archives and board `mine` attribution keep reading
+//     Project.WorkerProfiles directly, unchanged.
 //   - An entry whose ID fails ValidIdentityID is skipped: old data on disk
 //     is not refused at startup, and one poisoned alias never blocks the
 //     mapping of the rest.
