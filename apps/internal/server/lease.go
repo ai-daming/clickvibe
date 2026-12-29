@@ -20,8 +20,22 @@ var errLeaseExpired = fmt.Errorf("%w: lease expired", ErrStale)
 
 type claimRunnerKey struct{}
 
+// claimObservationKey carries one authenticated claim poll's optional,
+// validated environment observation (Issue #1025 wave 2). It is evidence
+// about the polling machine's environment as of this poll; the lease's
+// authenticated RunnerID stays the machine identity. A poll without a body
+// or with an invalid observation carries no value here.
+type claimObservationKey struct{}
+
 type runnerIdentity struct {
 	id, name string
+}
+
+// claimObservationOf reads the authenticated poll's optional environment
+// observation; nil when none traveled or none survived validation.
+func claimObservationOf(ctx context.Context) *p.EnvObservation {
+	obs, _ := ctx.Value(claimObservationKey{}).(*p.EnvObservation)
+	return obs
 }
 
 func (l *lease) matchesIssue(project, issue string) bool {

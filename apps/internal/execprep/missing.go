@@ -31,6 +31,13 @@ type MissingError struct {
 	Stage   string       // one of the Stage* constants
 	Command string       // the requested command name (argv[0])
 	Err     error        // the actual gap
+
+	// cacheUnconfigured marks the cache-stage refusal that means no
+	// managed tool cache is configured at all (after the host probe
+	// already found no usable toolchain): a deterministic machine fact,
+	// unlike an unavailable, mismatched or refused cache which may be
+	// transient.
+	cacheUnconfigured bool
 }
 
 func (e *MissingError) Error() string {
@@ -72,6 +79,38 @@ func boundMissingLine(s string, limit int) string {
 }
 
 func (e *MissingError) Unwrap() error { return e.Err }
+
+// CurrentlyMissingTool reports whether the typed gap deterministically
+// proves that the requested tool is currently absent from this machine,
+// after the shared preparation has already run its host probe, cache
+// resolution and acquisition attempt for this exact command:
+//
+//   - host-entry: a compatible host family provably lacks the requested
+//     sibling executable;
+//   - release-entry: the provisioned release provably ships no executable
+//     for the requested command;
+//   - cache in its unconfigured form: the host probe already found no
+//     usable toolchain and no managed tool cache is configured at all.
+//
+// Every other refusal stays generic and must never be read as "the tool is
+// missing": an unusable spec or an unsatisfiable npm constraint is a
+// declaration contradiction, a release-path or write-guard refusal is a
+// sandbox boundary fact, and a failed acquisition, validation or an
+// unavailable/mismatched cache may be transient. The stage value alone is
+// never sufficient evidence; callers combine this fact with their own
+// recovery and settlement rules.
+func (e *MissingError) CurrentlyMissingTool() bool {
+	if e == nil {
+		return false
+	}
+	switch e.Stage {
+	case StageHostEntry, StageReleaseEntry:
+		return true
+	case StageCache:
+		return e.cacheUnconfigured
+	}
+	return false
+}
 
 // Families reports the managed toolchain families a command explicitly
 // names, deduplicated, Go first. Only a bare command name counts: a
