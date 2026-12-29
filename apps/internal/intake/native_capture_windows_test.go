@@ -72,7 +72,7 @@ func TestWindowsIntakeCLIState(t *testing.T) {
 		}
 	}
 	t.Setenv("cv_server_token", "leak")
-	envEntries, err := modelEnv(t.TempDir())
+	envEntries, _, err := modelEnv(t.TempDir())
 	if err != nil {
 		t.Fatalf("modelEnv: %v", err)
 	}
