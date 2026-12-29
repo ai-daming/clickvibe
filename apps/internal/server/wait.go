@@ -621,6 +621,14 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		cause = s.capabilityWaitSummary(w)
 	}
 	d.Detail = composeWaitLine(w, head, cause, tail)
+	if hint := publishManualOpenHint(pr, s.hosts[pr.Name], d, w, i.ID); hint != "" {
+		// The Item projection bounds its detail with p.Diagnostic (400
+		// runes): keep the manual-open hint inside that same budget so the
+		// host link and its instruction survive the display boundary.
+		if room := waitBudget - len([]rune(d.Detail)) - 1; room > 0 {
+			d.Detail += "。" + tailWithin(hint, room)
+		}
+	}
 	s.auditDelivery(pr, i, d, w.Kind, attemptPaused, d.Detail)
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
