@@ -31,6 +31,12 @@ func probeRelease(ctx context.Context, staged string, spec toolenv.Spec, goos, g
 		return probeGit(pctx, staged, spec, goos, goarch)
 	case toolenv.GH:
 		return probeGH(pctx, staged, spec, goos, goarch)
+	case toolenv.JDK:
+		return probeJDK(pctx, staged, spec, goos, goarch)
+	case toolenv.Python:
+		return probePython(pctx, staged, spec, goos, goarch)
+	case toolenv.Pnpm:
+		return probePnpm(pctx, staged, spec, goos, goarch)
 	default:
 		return fmt.Errorf("probe: tool %q has no verifier", spec.Tool)
 	}
@@ -123,14 +129,36 @@ func nodeExecutable(goos string) string {
 // inherited tool cache variables can steer the probe) and a concrete
 // timeout.
 func runProbe(ctx context.Context, bin string, args ...string) (string, error) {
+	env := []string{"PATH=" + filepath.Dir(bin) + ":/usr/bin:/bin", "HOME=" + filepath.Dir(filepath.Dir(bin))}
+	return runProbeCommand(ctx, bin, "", env, args...)
+}
+
+// runProbeCommand executes one probe process with an explicit clean
+// environment and working directory. It keeps the concrete host reason
+// (exec error and launcher stderr) and this host's platform in the
+// failure.
+func runProbeCommand(ctx context.Context, bin, dir string, env []string, args ...string) (string, error) {
+	return runProbeExec(ctx, bin, dir, env, false, args...)
+}
+
+// runProbeCombined is runProbeCommand for tools such as javac -version
+// whose version banner may be written to either standard stream.
+func runProbeCombined(ctx context.Context, bin, dir string, env []string, args ...string) (string, error) {
+	return runProbeExec(ctx, bin, dir, env, true, args...)
+}
+
+func runProbeExec(ctx context.Context, bin, dir string, env []string, combined bool, args ...string) (string, error) {
 	if _, err := os.Stat(bin); err != nil {
 		return "", fmt.Errorf("probe launcher %s: %w", bin, err)
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
-	// The probe runs with a neutral temporary HOME/TMP outside the staged
-	// release: a launcher that writes version/state files on --version can
-	// never mutate the release tree that is about to be published read-only
-	// or touch the customer's home. The neutral tree is removed afterwards.
+	cmd.Dir = dir
+	// The caller-provided environment steers PATH and tool-specific
+	// variables; the probe still runs with a neutral temporary HOME/TMP
+	// appended last (last entry wins in cmd.Env): a launcher that writes
+	// version/state files on --version can never mutate the release tree
+	// that is about to be published read-only or touch the customer's
+	// home. The neutral tree is removed afterwards.
 	probeRoot, err := os.MkdirTemp("", "cv-tool-probe-")
 	if err != nil {
 		return "", fmt.Errorf("prepare neutral probe directory: %w", err)
@@ -143,7 +171,7 @@ func runProbe(ctx context.Context, bin string, args ...string) (string, error) {
 			return "", fmt.Errorf("prepare neutral probe directory %s: %w", d, err)
 		}
 	}
-	env := []string{
+	neutral := []string{
 		"HOME=" + home,
 		"USERPROFILE=" + home,
 		"TMPDIR=" + tmp,
@@ -155,27 +183,23 @@ func runProbe(ctx context.Context, bin string, args ...string) (string, error) {
 		"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
 	}
 	if runtime.GOOS == "windows" {
-		pathDirs := []string{filepath.Dir(bin)}
 		if root := os.Getenv("SystemRoot"); root != "" {
-			pathDirs = append(pathDirs, filepath.Join(root, "System32"))
+			neutral = append(neutral, "SystemRoot="+root)
 		}
-		env = append(env, "PATH="+strings.Join(pathDirs, string(os.PathListSeparator)))
-		if root := os.Getenv("SystemRoot"); root != "" {
-			env = append(env, "SystemRoot="+root)
-		}
-	} else {
-		env = append(env, "PATH="+filepath.Dir(bin)+":/usr/bin:/bin")
 	}
-	cmd.Env = env
+	cmd.Env = append(append([]string{}, env...), neutral...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	if combined {
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stdout
+	}
 	if err := cmd.Run(); err != nil {
-		// Keep the concrete host reason: the underlying exec error (e.g.
-		// ENOENT, EACCES or "exec format error" for a binary of another
-		// architecture) plus the launcher's own stderr survive in the
-		// message, with this host's platform for context.
-		return "", fmt.Errorf("probe %s %s on %s/%s: %w (stderr: %s)", bin, strings.Join(args, " "), runtime.GOOS, runtime.GOARCH, err, truncate(stderr.String(), 200))
+		return "", fmt.Errorf("probe %s %s on %s/%s: %w (stderr: %s)", bin, strings.Join(args, " "), runtime.GOOS, runtime.GOARCH, err, truncate(stderr.String(), 400))
+	}
+	if combined {
+		return stdout.String(), nil
 	}
 	return stdout.String(), nil
 }

@@ -11,8 +11,11 @@
 //   - Requirements: the caller derives one command entry's hard Go/Node/npm
 //     version facts from the current copy's checkenv snapshot with Resolve
 //     and passes the result as Requirement; absent a requirement the
-//     built-in default release applies. Nothing is persisted or reused
-//     across candidates.
+//     built-in default release applies. A short Node declaration remains a
+//     compatibility line resolved through the supply layer's line resolver
+//     with the declared comparator facts applied as a version filter; Go's
+//     go directive remains a minimum and short Go declarations stay lines
+//     when provisioning. Nothing is persisted or reused across candidates.
 //   - Extra families: a caller that has proven a wrapped, shell or model
 //     entry needs another family (for example `sh -c 'npm ci'`) supplies
 //     it through Request.ExtraFamilies. Extra families add prepared tools
@@ -52,10 +55,12 @@ package execprep
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -331,13 +336,18 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 		hostVersion = ProbeVersion(ctx, host, bin, tool)
 	}
 	target, exact := DefaultVersion(tool), false
-	var npmConstraints []string
+	line := false
+	var versionConstraints, npmConstraints []string
+	applyConstraint := func(c Constraint) {
+		if c.Version != "" {
+			target, exact, line = c.Version, c.Exact, c.Line
+		}
+		versionConstraints = append([]string(nil), c.Constraints...)
+		npmConstraints = append([]string(nil), c.NPMConstraints...)
+	}
 	if req.Requirement != nil {
 		if c, ok := req.Requirement(tool, hostVersion); ok {
-			if c.Version != "" {
-				target, exact = c.Version, c.Exact
-			}
-			npmConstraints = append([]string(nil), c.NPMConstraints...)
+			applyConstraint(c)
 		}
 	}
 	target = canonicalVersion(tool, target)
@@ -354,11 +364,21 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 	hostNPMRejected := false
 	if host != "" {
 		// An exact constraint keeps the host only when its probed actual is
-		// the requested release itself; otherwise the shared compatibility
-		// rule applies (same major, not lower than the target).
-		hostCompatible = (exact && hostVersion != "" &&
-			normalizeVersion(tool, hostVersion) == target) ||
-			(!exact && DefaultCompatible(hostVersion, target))
+		// the requested release itself; a compatibility line keeps a stable
+		// host on that same line that satisfies every declared constraint;
+		// otherwise the shared default compatibility rule applies (same
+		// major, not lower than the target).
+		switch {
+		case line:
+			hv := normalizeVersion(tool, hostVersion)
+			_, stable := checkenv.ParseStableVersion(hv)
+			hostCompatible = stable && hostVersion != "" && toolenv.Satisfies(target, hv) &&
+				constraintsAccept(tool, hv, versionConstraints)
+		case exact:
+			hostCompatible = hostVersion != "" && normalizeVersion(tool, hostVersion) == target
+		default:
+			hostCompatible = DefaultCompatible(hostVersion, target)
+		}
 		if hostCompatible && tool == toolenv.Node && len(npmConstraints) > 0 {
 			v, probeErr := probeNPMVersion(ctx, req, filepath.Dir(host))
 			switch {
@@ -432,17 +452,14 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 		}, nil, nil
 	}
 	if hostNPMRejected {
-		// The host Node satisfied the Node range, so Requirement(actual)
+		// The host Node satisfied the Node constraint, so Requirement(actual)
 		// returned the host actual as the target; now that the host is
 		// rejected by its bundled npm, recompute the release target as if
-		// no host were available (the compatible default or the minimal
-		// release in range) before provisioning.
+		// no host were available (the compatible default, the compatibility
+		// line or the minimal release in range) before provisioning.
 		if req.Requirement != nil {
 			if c, ok := req.Requirement(tool, ""); ok {
-				if c.Version != "" {
-					target = c.Version
-				}
-				npmConstraints = append([]string(nil), c.NPMConstraints...)
+				applyConstraint(c)
 			}
 		}
 		target = canonicalVersion(tool, target)
@@ -487,18 +504,31 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 		return fail(StageWriteGuard, fmt.Errorf("%s %s: no sandbox write guard provided; refusing to prepare managed release", tool, spec.Version))
 	}
 	// Check the planned release path before Acquire so an accidentally
-	// writable release/ancestor refuses before any download starts. The
-	// same check runs again on the real Acquire Dir before the command
-	// runs.
-	planned := toolenv.HostDir(root, spec)
-	plannedReal, err := canonicalPlannedDir(req.Normalize, planned)
-	if err != nil {
-		return fail(StageReleasePath, fmt.Errorf("%s %s: inspect managed release path: %w", tool, spec.Version, err))
+	// writable release/ancestor refuses before any download starts. For a
+	// compatibility line the actual release token is resolved during
+	// Acquire, so every already-published compatible release directory is
+	// checked alongside the planned line path. The same check runs again on
+	// the real Acquire Dir before the command runs.
+	plannedPaths := []string{toolenv.HostDir(root, spec)}
+	if line {
+		plannedPaths = appendCompatiblePlannedReleases(plannedPaths[0], plannedPaths)
 	}
-	if err := req.Guard(nil, plannedReal); err != nil {
-		return fail(StageWriteGuard, err)
+	for _, planned := range plannedPaths {
+		plannedReal, err := canonicalPlannedDir(req.Normalize, planned)
+		if err != nil {
+			return fail(StageReleasePath, fmt.Errorf("%s %s: inspect managed release path: %w", tool, spec.Version, err))
+		}
+		if err := req.Guard(nil, plannedReal); err != nil {
+			return fail(StageWriteGuard, err)
+		}
 	}
-	inst, err := req.Acquire(ctx, layout, spec)
+	acquireCtx := ctx
+	if line && len(versionConstraints) > 0 {
+		acquireCtx = provision.WithVersionFilter(acquireCtx, func(exactVersion string) bool {
+			return constraintsAccept(tool, exactVersion, versionConstraints)
+		})
+	}
+	inst, err := req.Acquire(acquireCtx, layout, spec)
 	if err != nil {
 		return fail(StageProvision, fmt.Errorf("%s %s: %w", tool, spec.Version, err))
 	}
@@ -507,8 +537,29 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 		_ = inst.Close()
 		return fail(stage, err)
 	}
-	if err := toolenv.Validate(dir, spec, runtime.GOOS, runtime.GOARCH); err != nil {
+	manifest, merr := toolenv.ReadManifest(dir)
+	if merr != nil {
+		return acquired(StageValidate, fmt.Errorf("%s %s: %w", tool, spec.Version, merr))
+	}
+	if manifest.Tool != tool {
+		return acquired(StageValidate, fmt.Errorf("%s %s: published release manifest names tool %q", tool, spec.Version, manifest.Tool))
+	}
+	if base := filepath.Base(filepath.Clean(dir)); base != manifest.Version {
+		return acquired(StageValidate, fmt.Errorf("%s %s: published release directory %s does not match manifest version %s", tool, spec.Version, base, manifest.Version))
+	}
+	exactSpec := toolenv.Spec{Tool: manifest.Tool, Version: manifest.Version}
+	if err := toolenv.Validate(dir, exactSpec, runtime.GOOS, runtime.GOARCH); err != nil {
 		return acquired(StageValidate, fmt.Errorf("%s %s: %w", tool, spec.Version, err))
+	}
+	if line {
+		if !toolenv.Satisfies(spec.Version, manifest.Version) {
+			return acquired(StageValidate, fmt.Errorf("%s %s: published release version %s does not satisfy the requested compatibility line", tool, spec.Version, manifest.Version))
+		}
+		if !constraintsAccept(tool, manifest.Version, versionConstraints) {
+			return acquired(StageValidate, fmt.Errorf("%s %s: published release version %s does not satisfy the declared constraints %s; declare an exact version and retry", tool, spec.Version, manifest.Version, strings.Join(versionConstraints, ", ")))
+		}
+	} else if manifest.Version != spec.Version {
+		return acquired(StageValidate, fmt.Errorf("%s %s: published release version %s does not satisfy the requested version", tool, spec.Version, manifest.Version))
 	}
 	// The release entry must be the executable the command actually
 	// requested (npm, gofmt, ...). When the release has no such entry,
@@ -579,4 +630,55 @@ func mergeAdditions(total, add []string) []string {
 		out = append(out, kv)
 	}
 	return out
+}
+
+// constraintsAccept reports whether a concrete stable version satisfies every
+// declared comparator constraint. An unproven expression or version never
+// accepts: the caller then refuses rather than running an unverified release.
+func constraintsAccept(tool toolenv.Tool, version string, constraints []string) bool {
+	if len(constraints) == 0 {
+		return true
+	}
+	v, ok := checkenv.ParseStableVersion(normalizeVersion(tool, version))
+	if !ok {
+		return false
+	}
+	for _, expr := range constraints {
+		r, ok := checkenv.ParseVersionConstraint(expr)
+		if !ok || !r.Satisfies(v) {
+			return false
+		}
+	}
+	return true
+}
+
+// appendCompatiblePlannedReleases lists the already-published release
+// directories beside planned that satisfy the requested compatibility line,
+// so the pre-Acquire write guard checks every path the supply layer may
+// reuse before any download starts.
+func appendCompatiblePlannedReleases(planned string, out []string) []string {
+	familyDir := filepath.Dir(planned)
+	entries, err := os.ReadDir(familyDir)
+	if err != nil {
+		return out
+	}
+	request := filepath.Base(filepath.Clean(planned))
+	for _, e := range entries {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if toolenv.Satisfies(request, e.Name()) {
+			out = appendUniquePath(out, filepath.Join(familyDir, e.Name()))
+		}
+	}
+	return out
+}
+
+func appendUniquePath(list []string, p string) []string {
+	for _, x := range list {
+		if x == p {
+			return list
+		}
+	}
+	return append(list, p)
 }

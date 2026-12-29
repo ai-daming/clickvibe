@@ -49,7 +49,11 @@ func TestResolveExactNodePinFromNodeVersion(t *testing.T) {
 	}
 }
 
-func TestResolveGoDirectiveIsMinimum(t *testing.T) {
+// The go.mod go directive is a minimum constraint (#1021): a newer stable
+// host is kept exactly, while a violating/absent host requests the declared
+// short line (never an invented exact patch) so the supply layer resolves a
+// real published release on it.
+func TestResolveGoDirectiveIsMinimumKeepsLineForProvision(t *testing.T) {
 	wt := writeWorktree(t, map[string]string{
 		"go.mod": "module example.com/m\n\ngo 1.23\n",
 	})
@@ -57,24 +61,24 @@ func TestResolveGoDirectiveIsMinimum(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, ok := req(toolenv.Go, "1.27.4"); !ok || c.Version != "1.27.4" || !c.Exact {
-		t.Fatalf("satisfying host must be kept exactly: %+v ok=%v", c, ok)
+	for _, actual := range []string{"1.23.4", "1.27.4"} {
+		c, ok := req(toolenv.Go, actual)
+		if !ok || c.Version != actual || !c.Exact || c.Line {
+			t.Fatalf("go 1.23 minimum with host %q = %+v ok=%v, want kept host %s", actual, c, ok, actual)
+		}
 	}
-	// The host violates the minimum, but the existing default (1.27.4)
-	// satisfies the range: prefer the default rather than guessing a
-	// minimal patch level.
-	if c, ok := req(toolenv.Go, "1.22.1"); !ok || c.Version != DefaultGoVersion || !c.Exact {
-		t.Fatalf("violating host must request the compatible default: %+v ok=%v", c, ok)
-	}
-	if c, ok := req(toolenv.Go, ""); !ok || c.Version != DefaultGoVersion || !c.Exact {
-		t.Fatalf("failed host probe must request the compatible default: %+v ok=%v", c, ok)
+	for _, actual := range []string{"1.22.1", ""} {
+		c, ok := req(toolenv.Go, actual)
+		if !ok || c.Version != "1.23" || !c.Line || c.Exact {
+			t.Fatalf("go 1.23 minimum with host %q = %+v ok=%v, want line 1.23 for provision", actual, c, ok)
+		}
 	}
 	if _, ok := req(toolenv.Node, ""); ok {
 		t.Fatal("unconstrained node family must keep the default")
 	}
 }
 
-func TestResolveGoDirectiveBeyondDefaultUsesReasonableRelease(t *testing.T) {
+func TestResolveGoDirectiveBeyondDefaultKeepsLine(t *testing.T) {
 	wt := writeWorktree(t, map[string]string{
 		"go.mod": "module example.com/m\n\ngo 1.28\n",
 	})
@@ -83,8 +87,62 @@ func TestResolveGoDirectiveBeyondDefaultUsesReasonableRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, ok := req(toolenv.Go, "1.27.4")
-	if !ok || c.Version != "1.28.0" || !c.Exact {
-		t.Fatalf("range beyond default must request the inclusive minimum release: %+v ok=%v", c, ok)
+	if !ok || c.Version != "1.28" || !c.Line || c.Exact {
+		t.Fatalf("go 1.28 line = %+v ok=%v, want compatibility line 1.28", c, ok)
+	}
+}
+
+// Short Node declarations are compatibility lines; comparator facts beside
+// them stay concrete-release constraints instead of collapsing the line to
+// its lowest patch or reporting a false conflict.
+func TestResolveNodeShortLineWithRanges(t *testing.T) {
+	wt := writeWorktree(t, map[string]string{
+		".node-version": "22\n",
+		"package.json":  `{"engines":{"node":">=22.14.0 <23"}}`,
+	})
+	req, err := Resolve(context.Background(), wt, checkenvEntry("node", "x.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, ok := req(toolenv.Node, "")
+	if !ok || c.Version != "22" || !c.Line || c.Exact || strings.Join(c.Constraints, "|") != ">=22.14.0 <23" {
+		t.Fatalf("node line with ranges = %+v ok=%v, want line 22 with constraints", c, ok)
+	}
+	// Provably disjoint line/range stays a typed conflict naming files.
+	wt2 := writeWorktree(t, map[string]string{
+		".node-version": "22\n",
+		"package.json":  `{"engines":{"node":">=24"}}`,
+	})
+	if _, err := Resolve(context.Background(), wt2, checkenvEntry("node", "x.js")); err == nil {
+		t.Fatal("disjoint line 22 and >=24 must conflict")
+	} else {
+		var cerr *ConstraintError
+		if !errors.As(err, &cerr) || !strings.Contains(cerr.Error(), ".node-version") || !strings.Contains(cerr.Error(), "package.json") {
+			t.Fatalf("line/range conflict = %v", err)
+		}
+	}
+	// A three-part pin remains exact (#1021), and an exact release inside
+	// the declared line wins the request while still checking the range.
+	wt3 := writeWorktree(t, map[string]string{
+		".node-version": "22.14.0\n",
+	})
+	req3, err := Resolve(context.Background(), wt3, checkenvEntry("node", "x.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := req3(toolenv.Node, "22.15.0"); !ok || c.Version != "22.14.0" || !c.Exact || c.Line {
+		t.Fatalf("exact pin = %+v ok=%v, want exact 22.14.0", c, ok)
+	}
+	wt4 := writeWorktree(t, map[string]string{
+		".node-version": "22\n",
+		"package.json":  `{"engines":{"node":"22.14.0"}}`,
+	})
+	req4, err := Resolve(context.Background(), wt4, checkenvEntry("node", "x.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := req4(toolenv.Node, ""); !ok || c.Version != "22.14.0" || !c.Exact {
+		t.Fatalf("line + exact inside line = %+v ok=%v, want exact 22.14.0", c, ok)
 	}
 }
 
