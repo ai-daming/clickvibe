@@ -671,7 +671,17 @@ func (s *Server) displayItemFor(n string, i p.Issue, d decision, l lease) p.Item
 		d.clearResult()
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
-	if l.Released || (l.Job.Claim != "" && !s.now().Before(l.Until)) {
+	if l.Released {
+		// A release inside its visibility window keeps the release-transition
+		// rendering — the Team stays, running stays — while the settled round
+		// timing still lands on the item (#1070). Only an expired claim loses
+		// its lease render: the lease has left the Teams, so the issue is
+		// claimable again and must not stay in the running column (#982).
+		it := s.displayItem(n, i, d, l)
+		projectItemRun(&it, d, &l, s.now(), false)
+		return it
+	}
+	if l.Job.Claim != "" && !s.now().Before(l.Until) {
 		it := s.displayItem(n, i, d, lease{})
 		projectItemRun(&it, d, &l, s.now(), false)
 		return it
