@@ -25,9 +25,11 @@ package integration
 //     dispatch entry.
 //
 // The Server-side settlement (queue-head retention, suppression and
-// repair-observation) is integrated by its own wave; until that lands the
-// settlement assertions below are expected to fail while the Runner-side
-// receipt already exercises the real producer.
+// repair-observation) and the Runner-side claim-poll environment
+// observation (ClaimPoll.EnvObservation) are integrated by their own
+// waves; until they land the settlement assertions and the observation
+// assertions below are expected to fail, while the Runner-side receipt
+// already exercises the real producer.
 
 import (
 	"context"
@@ -169,6 +171,45 @@ func (s *envShim) repairGofmt(t *testing.T) {
 	}
 }
 
+// envPoll is one observed authenticated claim poll: the lease's
+// authenticated Runner ID and the raw optional poll body.
+type envPoll struct {
+	runner string
+	body   string
+}
+
+// envToolVersion returns the probed version of one managed family in an
+// observation (empty when the family is absent or unproved).
+func envToolVersion(o *p.EnvObservation, tool string) string {
+	for _, f := range o.Tools {
+		if f.Tool == tool {
+			return f.Version
+		}
+	}
+	return ""
+}
+
+// envPollObservations decodes the claim-poll bodies of one Runner ID from
+// a snapshot of the observed polls.
+func envPollObservations(t *testing.T, snapshot []envPoll, runner string) []*p.EnvObservation {
+	t.Helper()
+	var out []*p.EnvObservation
+	for _, pl := range snapshot {
+		if pl.runner != runner {
+			continue
+		}
+		var cp p.ClaimPoll
+		if json.Unmarshal([]byte(pl.body), &cp) != nil || cp.EnvObservation == nil {
+			continue
+		}
+		if !cp.EnvObservation.Valid() {
+			t.Fatalf("the runner sent a malformed environment observation: %+v", cp.EnvObservation)
+		}
+		out = append(out, cp.EnvObservation)
+	}
+	return out
+}
+
 // receiptRecorder captures the Server's acceptance of one result receipt.
 type receiptRecorder struct {
 	http.ResponseWriter
@@ -194,13 +235,14 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 		body string
 	}
 	var bundles []string
+	var polls []envPoll
 	var fetched atomic.Bool
 	f := newRemoteFixture(t, pr, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case execAPI + p.ExecGitPath + "git-upload-pack":
+			switch {
+			case r.URL.Path == execAPI + p.ExecGitPath + "git-upload-pack":
 				fetched.Store(true)
-			case execAPI + p.ExecBundlePath:
+			case r.URL.Path == execAPI + p.ExecBundlePath:
 				data, err := io.ReadAll(r.Body)
 				if err != nil {
 					w.WriteHeader(400)
@@ -211,7 +253,23 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 				mu.Lock()
 				bundles = append(bundles, string(data))
 				mu.Unlock()
-			case env1025ResultPath:
+			case strings.HasPrefix(r.URL.Path, execAPI+"claim"):
+				// The authenticated claim poll and its optional environment
+				// observation, exactly as the wire carried it.
+				data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+				if err != nil {
+					w.WriteHeader(400)
+					return
+				}
+				_ = r.Body.Close()
+				r.Body = io.NopCloser(strings.NewReader(string(data)))
+				mu.Lock()
+				polls = append(polls, envPoll{
+					runner: r.Header.Get("X-ClickVibe-Runner-ID"),
+					body:   string(data),
+				})
+				mu.Unlock()
+			case r.URL.Path == env1025ResultPath:
 				data, err := io.ReadAll(r.Body)
 				if err != nil {
 					w.WriteHeader(400)
@@ -279,7 +337,9 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 
 	// Third Runner: empty cache, no model CLI, isolated staged queueverify
 	// job, real team.Dispatch. The controlled shim directory leads the PATH
-	// for the duration of each queue job only.
+	// for the duration of each complete node.Serve call — the claim poll
+	// derives the environment observation before any dispatch — and is
+	// restored afterwards. No t.Parallel: the process PATH is replaced.
 	shim := newEnvShim(t)
 	c := f.runner("third")
 	c.Server = f.url
@@ -293,15 +353,21 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 		if j.Base != tip || j.Head != tail.result.Head || j.Queue.CandidateBase != tail.job.Base || j.Queue.Review.Head != tail.result.Head {
 			return p.Result{}, errors.New("the queue verify lease is not bound to the parked candidate and baseline")
 		}
+		return team.Dispatch(ctx, j, models, dir, sink, opts...)
+	}
+	serve := func(serveCtx context.Context) error {
 		oldPath := os.Getenv("PATH")
 		os.Setenv("PATH", shim.dir+string(os.PathListSeparator)+oldPath)
 		defer os.Setenv("PATH", oldPath)
-		return team.Dispatch(ctx, j, models, dir, sink, opts...)
+		return node.Serve(serveCtx, c, "secret", "", true, dispatch)
 	}
 
 	// Phase A — the managed Go toolchain lacks gofmt beside the probed go at
 	// the synthesized commit: a proved, typed pre-start gap.
-	if err := node.Serve(f.ctx, c, "secret", "", true, dispatch); err != nil {
+	mu.Lock()
+	pollsBeforeA := len(polls)
+	mu.Unlock()
+	if err := serve(f.ctx); err != nil {
 		t.Fatalf("the queue verify must settle the proved environment gap, not fail: %v", err)
 	}
 	if dispatches.Load() != 1 {
@@ -357,6 +423,37 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 		t.Fatalf("the echoed review must stay the recorded original: %+v", waitRes.Review)
 	}
 
+	// The claim polls the third Runner actually sent carry its environment
+	// observation: the go family's probed version is the shim's, the gofmt
+	// side entry is still missing, and the Runner ID is the lease identity.
+	mu.Lock()
+	pollsA := append([]envPoll(nil), polls[pollsBeforeA:]...)
+	mu.Unlock()
+	runnerIDs := map[string]bool{}
+	for _, pl := range pollsA {
+		if pl.runner != "" {
+			runnerIDs[pl.runner] = true
+		}
+	}
+	if len(runnerIDs) != 1 {
+		t.Fatalf("the phase-A polls must come from one stable Runner identity: %v", runnerIDs)
+	}
+	runnerID := ""
+	for id := range runnerIDs {
+		runnerID = id
+	}
+	obsA := envPollObservations(t, pollsA, runnerID)
+	if len(obsA) == 0 {
+		t.Fatalf("the polling runner sent no environment observation: %+v", pollsA)
+	}
+	lastA := obsA[len(obsA)-1]
+	if lastA.Platform.GOOS != runtime.GOOS || lastA.Platform.GOARCH != runtime.GOARCH {
+		t.Fatalf("the observation must carry the runner's own platform: %+v", lastA)
+	}
+	if envToolVersion(lastA, "go") == "" || envToolVersion(lastA, "gofmt") != "" {
+		t.Fatalf("the phase-A observation must prove go without gofmt: %+v", lastA)
+	}
+
 	// Nothing was delivered from the verification stage: no delivery bundle
 	// naming the candidate as a prerequisite was uploaded, no merge happened,
 	// the reviewed candidate untouched on its branch. (The journal's own
@@ -387,8 +484,8 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 	if !ok {
 		t.Fatal("the parked head's decision record vanished")
 	}
-	if after.Seq != before.Seq || after.Drifts != before.Drifts || after.DriftBase != before.DriftBase || after.CIFixes != before.CIFixes || after.Hold != "" {
-		t.Fatalf("an environment gap is not a code failure: %+v -> %+v", before, after)
+	if after.Seq != before.Seq || after.Drifts != before.Drifts || after.DriftBase != before.DriftBase || after.CIFixes != before.CIFixes || after.Hold != "queue" {
+		t.Fatalf("an environment gap is not a code failure and keeps the parked queue hold: %+v -> %+v", before, after)
 	}
 	if after.Lane == nil || after.Lane.Claim != "" {
 		t.Fatalf("the gap must release the verify lease without touching the position: %+v", after.Lane)
@@ -412,7 +509,7 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 	// the same incompatible job while the proved gap stands. A fresh Serve
 	// gives a fresh observation window on the same authenticated identity.
 	suppressCtx, stopSuppress := context.WithTimeout(f.ctx, 6*time.Second)
-	_ = node.Serve(suppressCtx, c, "secret", "", true, dispatch)
+	_ = serve(suppressCtx)
 	stopSuppress()
 	if dispatches.Load() != 1 {
 		t.Fatalf("the unchanged incompatible runner was re-dispatched the queue job: %d dispatches", dispatches.Load())
@@ -421,7 +518,10 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 	// Phase B — repair the actual condition on the same runner: the real
 	// gofmt of the same toolchain appears beside the same go.
 	shim.repairGofmt(t)
-	if err := node.Serve(f.ctx, c, "secret", "", true, dispatch); err != nil {
+	mu.Lock()
+	pollsBeforeB := len(polls)
+	mu.Unlock()
+	if err := serve(f.ctx); err != nil {
 		t.Fatalf("the repaired runner must finish the full formal re-verification: %v", err)
 	}
 	if dispatches.Load() != 2 {
@@ -432,7 +532,24 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 		mu.Unlock()
 		t.Fatal("the recovery run did not deliver the synthesized objects")
 	}
+	pollsB := append([]envPoll(nil), polls[pollsBeforeB:]...)
 	mu.Unlock()
+	// The repaired runner's fresh polls observe the same go version under
+	// the same stable Runner identity, now with the gofmt side entry proved.
+	obsB := envPollObservations(t, pollsB, runnerID)
+	if len(obsB) == 0 {
+		t.Fatalf("the repaired runner sent no fresh environment observation: %+v", pollsB)
+	}
+	lastB := obsB[len(obsB)-1]
+	if lastB.Platform.GOOS != runtime.GOOS || lastB.Platform.GOARCH != runtime.GOARCH {
+		t.Fatalf("the recovery observation must carry the runner's own platform: %+v", lastB)
+	}
+	if envToolVersion(lastB, "go") != envToolVersion(lastA, "go") {
+		t.Fatalf("the repaired runner must keep the same probed go version: %+v -> %+v", lastA, lastB)
+	}
+	if envToolVersion(lastB, "gofmt") == "" {
+		t.Fatalf("the repaired environment observation must prove gofmt: %+v", lastB)
+	}
 
 	// The recovered synthesis merged with the carried approval, on the exact
 	// parents: the queue head and the follower's reviewed candidate.
