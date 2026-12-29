@@ -122,7 +122,11 @@ func capFactsHTTP(t *testing.T, h http.Handler, claimKey string) (*httptest.Resp
 
 func capModelCaps(t *testing.T, platform string, logins ...p.ModelLoginCapability) *p.RunnerCapabilities {
 	t.Helper()
-	return &p.RunnerCapabilities{Platform: capPlatform(t, platform), ModelLogins: logins}
+	caps := &p.RunnerCapabilities{ModelLogins: logins}
+	if platform != "" {
+		caps.Platform = capPlatform(t, platform)
+	}
+	return caps
 }
 
 func capStatusJSON(t *testing.T, h http.Handler) (statusView, string) {
@@ -848,5 +852,61 @@ func TestCapabilityWaitDisplayCountsAndExpiredNext1064(t *testing.T) {
 	}
 	if !strings.Contains(expired, "事实变化") || !strings.Contains(expired, "实际领取结果") {
 		t.Fatalf("expired wait must state the fact-change path: %q", expired)
+	}
+}
+
+// With an explicit platform, a target-platform Runner that is clearly
+// unavailable plus a platform-unknown Runner must not render as either
+// "the target platform's status is unknown" (misattributing the
+// platform-unknown record to target Runners) or as a scoped absence
+// (the platform-unknown Runner cannot be excluded).
+func TestCapabilityWaitStatusTargetUnknownPlatformNotMisattributed1064(t *testing.T) {
+	t.Parallel()
+	req := p.CapabilityRequirement{Kind: p.CapabilityKindModelLogin, ID: "zhipu"}
+	entries := []onlineCapabilityEntry{
+		{ID: "target-a", Platform: "linux/amd64", Capabilities: capModelCaps(t, "linux/amd64", p.ModelLoginCapability{ID: "zhipu", State: p.CapabilityUnavailable})},
+		{ID: "unknown-plat", Platform: "", Capabilities: capModelCaps(t, "", p.ModelLoginCapability{ID: "zhipu", State: p.CapabilityUnavailable})},
+	}
+	status := capabilityWaitStatus(entries, req, "linux/amd64")
+	if strings.Contains(status, "状态未知") || strings.Contains(status, "均明确不具备所需能力，当前限定平台内流转无法解决") {
+		t.Fatalf("target unavailable plus platform-unknown misstated: %q", status)
+	}
+	if !strings.Contains(status, "均明确不具备所需能力") || !strings.Contains(status, "平台未知") || !strings.Contains(status, "不判定为缺失") {
+		t.Fatalf("target unavailable plus platform-unknown wording wrong: %q", status)
+	}
+	// Without the platform-unknown record the scoped absence stands.
+	entries = entries[:1]
+	status = capabilityWaitStatus(entries, req, "linux/amd64")
+	if !strings.Contains(status, "均明确不具备所需能力，当前限定平台内流转无法解决") {
+		t.Fatalf("pure target absence wording wrong: %q", status)
+	}
+}
+
+// The online capability facts pass the same platform fact status and
+// dispatch already use: a Runner whose capability block omits its platform
+// but whose claim recorded an effective one carries that platform in the
+// view; a Runner with no capability block at all stays untouched (its
+// block is only cloned when it exists).
+func TestCapabilityFactsCarryEffectiveClaimPlatform1064(t *testing.T) {
+	s, _, _, _, h := capTestServer(t)
+	a := nodeID("claim-plat")
+	// Capability block without a platform field.
+	capHeartbeat(t, h, a, capModelCaps(t, "", capReadyLogin("zhipu")))
+	if code, j := capClaimHTTP(t, h, "seed-plat", a, "linux/amd64"); code != http.StatusOK || j.Claim == "" {
+		t.Fatalf("claim: %d %+v", code, j)
+	}
+	facts := s.onlineCapabilityFacts()
+	if len(facts.Runners) != 1 || facts.Runners[0].ID != a {
+		t.Fatalf("facts runners: %+v", facts.Runners)
+	}
+	caps := facts.Runners[0].Capabilities
+	if caps == nil || caps.Platform == nil || caps.Platform.String() != "linux/amd64" {
+		t.Fatalf("effective claim platform missing from the facts: %+v", caps)
+	}
+	// The filled platform is a clone: mutating it must not touch the
+	// registry's stored snapshot.
+	caps.Platform = capPlatform(t, "darwin/arm64")
+	if again := s.onlineCapabilityFacts(); again.Runners[0].Capabilities.Platform.String() != "linux/amd64" {
+		t.Fatalf("facts platform fill mutated the stored snapshot: %+v", again.Runners[0].Capabilities)
 	}
 }

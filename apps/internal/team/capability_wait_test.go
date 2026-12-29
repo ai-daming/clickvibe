@@ -40,6 +40,16 @@ func loginRunner(id, provider, state, reason string) p.OnlineRunnerCapabilities 
 		ModelLogins: []p.ModelLoginCapability{{ID: provider, State: state, Reason: reason}}}}
 }
 
+// loginRunnerOn is loginRunner with an explicitly reported platform: the
+// shape the Server's online view carries once the effective claim platform
+// is passed through with the capability block.
+func loginRunnerOn(id, provider, state, reason, platform string) p.OnlineRunnerCapabilities {
+	r := loginRunner(id, provider, state, reason)
+	pp, _ := p.ParseRunnerPlatform(platform)
+	r.Capabilities.Platform = &pp
+	return r
+}
+
 func curPlatform() string { return runtime.GOOS + "/" + runtime.GOARCH }
 
 func capabilityOperation(kind, id string) operation {
@@ -132,8 +142,8 @@ func TestCapabilityWaitVerifiedAbsenceScoping(t *testing.T) {
 	tm.base = tm.pvHead
 	tm.sink = &capabilitySink{memSink: &memSink{}, self: "rqself",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("rqself", "zhipu", p.CapabilityUnavailable, ""),
-			loginRunner("rqone", "zhipu", p.CapabilityUnavailable, ""),
+			loginRunnerOn("rqself", "zhipu", p.CapabilityUnavailable, "", curPlatform()),
+			loginRunnerOn("rqone", "zhipu", p.CapabilityUnavailable, "", curPlatform()),
 		}}}
 	op := capabilityOperation(p.CapabilityKindModelLogin, "zhipu")
 	op.Platform = curPlatform()
@@ -157,6 +167,82 @@ func TestCapabilityWaitVerifiedAbsenceScoping(t *testing.T) {
 	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "no verified matching Runner") || strings.Contains(got.Wait.Reason, "cannot resolve") || strings.Contains(got.Wait.Reason, "no Runner is currently online") {
 		t.Fatalf("empty view without the current Runner misstated: %q", got.Wait.Reason)
 	}
+}
+
+// With an explicit platform filter, only a Runner whose platform is known
+// to match informs the target platform's conclusion. A ready Runner whose
+// platform was never reported is unknown — never counted as satisfying
+// the filter — and another platform's unavailable state is excluded from
+// the target platform's absence judgment instead of being merged into it.
+func TestCapabilityWaitPlatformFilterKeepsUnknownPlatformAndOtherPlatformsOutOfTarget(t *testing.T) {
+	tm, _, _ := pvFixture(t)
+	tm.base = tm.pvHead
+	target := curPlatform()
+	other := "linux/amd64"
+	if target == other {
+		other = "darwin/arm64"
+	}
+	t.Run("unreported platform is not counted as matching the filter", func(t *testing.T) {
+		tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
+			facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+				loginRunnerOn("cur", "zhipu", p.CapabilityUnavailable, "", target),
+				loginRunner("noplat", "zhipu", p.CapabilityReady, ""), // platform unreported
+			}}}
+		op := capabilityOperation(p.CapabilityKindModelLogin, "zhipu")
+		op.Platform = target
+		got, _ := tm.capabilityWait(t.Context(), op)
+		if got.Wait == nil || !strings.Contains(got.Wait.Reason, "no verified matching Runner") {
+			t.Fatalf("unreported-platform ready Runner counted as matching the filter: %+v", got.Wait)
+		}
+		if strings.Contains(got.Wait.Reason, "cannot resolve") || strings.Contains(got.Wait.Reason, "currently report this capability ready") {
+			t.Fatalf("unreported platform misstated: %q", got.Wait.Reason)
+		}
+	})
+	t.Run("another platform's unavailable state stays out of the target judgment", func(t *testing.T) {
+		tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
+			facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+				loginRunnerOn("cur", "zhipu", p.CapabilityUnavailable, "", target),
+				loginRunnerOn("elsewhere", "zhipu", p.CapabilityUnavailable, "", other),
+			}}}
+		op := capabilityOperation(p.CapabilityKindModelLogin, "zhipu")
+		op.Platform = target
+		got, _ := tm.capabilityWait(t.Context(), op)
+		if got.Wait == nil || !strings.Contains(got.Wait.Reason, "all 1 known Runner(s)") || !strings.Contains(got.Wait.Reason, target) {
+			t.Fatalf("other-platform unavailability merged into the target absence: %q", got.Wait.Reason)
+		}
+		if strings.Contains(got.Wait.Reason, "all 2") {
+			t.Fatalf("other-platform Runner counted into the filtered absence: %q", got.Wait.Reason)
+		}
+	})
+	t.Run("unknown-platform unavailable keeps the conclusion unknown", func(t *testing.T) {
+		tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
+			facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+				loginRunnerOn("cur", "zhipu", p.CapabilityUnavailable, "", target),
+				loginRunnerOn("known", "zhipu", p.CapabilityUnavailable, "", target),
+				loginRunner("noplat", "zhipu", p.CapabilityUnavailable, ""), // platform unknown
+			}}}
+		op := capabilityOperation(p.CapabilityKindModelLogin, "zhipu")
+		op.Platform = target
+		got, _ := tm.capabilityWait(t.Context(), op)
+		if got.Wait == nil || !strings.Contains(got.Wait.Reason, "no verified matching Runner") || !strings.Contains(got.Wait.Reason, "2 report unavailable, 1 unknown") {
+			t.Fatalf("platform-unknown unavailability treated as target absence: %q", got.Wait.Reason)
+		}
+		if strings.Contains(got.Wait.Reason, "cannot resolve") {
+			t.Fatalf("platform-unknown Runner allowed a scoped absence claim: %q", got.Wait.Reason)
+		}
+	})
+	t.Run("this Runner's unavailability on another platform stays unknown", func(t *testing.T) {
+		tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
+			facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+				loginRunnerOn("cur", "zhipu", p.CapabilityUnavailable, "", curPlatform()),
+			}}}
+		op := capabilityOperation(p.CapabilityKindModelLogin, "zhipu")
+		op.Platform = other
+		got, _ := tm.capabilityWait(t.Context(), op)
+		if got.Wait == nil || !strings.Contains(got.Wait.Reason, "no verified matching Runner") || strings.Contains(got.Wait.Reason, "cannot resolve") {
+			t.Fatalf("own other-platform unavailability merged into the filtered absence: %q", got.Wait.Reason)
+		}
+	})
 }
 
 // An unqualified no-match with any unknown status says only that no
@@ -448,5 +534,102 @@ func TestCapabilityWaitEndToEndThroughRun(t *testing.T) {
 	// wait's own view.
 	if sink.queries != 2 {
 		t.Fatalf("live queries: %d", sink.queries)
+	}
+}
+
+// The end-to-end no-match siblings: each scenario runs the Lead's real
+// cv_wait exactly once through the real Run entry and ends the run with
+// the concrete, bounded gap in the wait reason — no idle-loop abort and no
+// plain-text spin — while the requirement and platform stay on the durable
+// wait for the Server's queue.
+func TestCapabilityWaitEndToEndNoMatchThroughRun(t *testing.T) {
+	other := "linux/amd64"
+	cur := curPlatform()
+	if cur == other {
+		other = "darwin/arm64"
+	}
+	scenarios := []struct {
+		name string
+		// The runners reported in the live view; "cur" is always present.
+		runners []p.OnlineRunnerCapabilities
+		// Optional explicit platform filter for the cv_wait call.
+		platform string
+		wantIn   []string // substrings required in the wait reason
+		wantOut  []string // substrings that must not appear
+	}{
+		{
+			name: "scoped-absence-same-platform",
+			runners: []p.OnlineRunnerCapabilities{
+				loginRunnerOn("cur", "zhipu", p.CapabilityUnavailable, "", cur),
+				loginRunnerOn("alt", "zhipu", p.CapabilityUnavailable, "", cur),
+			},
+			platform: cur,
+			wantIn:   []string{"no Runner for platform " + cur, "all 2 known Runner(s)", "unavailable"},
+			wantOut:  []string{"currently report this capability ready", "unknown"},
+		},
+		{
+			name: "explicit-platform-excludes-ready-elsewhere",
+			runners: []p.OnlineRunnerCapabilities{
+				loginRunnerOn("cur", "zhipu", p.CapabilityUnavailable, "", cur),
+				loginRunnerOn("alt", "zhipu", p.CapabilityReady, "", other),
+			},
+			platform: cur,
+			wantIn:   []string{"ready on other platforms", "the platform filter " + cur + " currently excludes them"},
+			wantOut:  []string{"cannot resolve", "no Runner for platform " + cur},
+		},
+		{
+			name: "unknown-field-boundary-stays-unknown",
+			runners: []p.OnlineRunnerCapabilities{
+				loginRunnerOn("cur", "zhipu", p.CapabilityUnavailable, "", cur),
+				{ID: "quiet"}, // unreported capability block: unknown
+			},
+			wantIn:  []string{"no verified matching Runner", "1 unknown"},
+			wantOut: []string{"cannot resolve", "currently report this capability ready"},
+		},
+	}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			repo, bin, dir := teamBehaviorFixture(t)
+			j := baseJob(repo)
+			j.Base = headSHA(t, repo)
+			j.Branch = "clickvibe/capability-" + sc.name
+			j.Platforms = []string{cur}
+			j.PriorPR.ID = "48"
+			sink := &capabilitySink{memSink: &memSink{repo: repo}, self: "cur",
+				facts: p.OnlineCapabilityFacts{Runners: sc.runners}}
+			call := `{"name":"cv_wait","arguments":{"capability":{"kind":"model-login","id":"zhipu"},"summary":"needs the zhipu model login for acceptance"`
+			if sc.platform != "" {
+				call += `,"platform":"` + sc.platform + `"`
+			}
+			call += `}}`
+			lead := fakeModelIn(t, bin, "lead", "", []string{call})
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			got, err := Run(ctx, j, p.Models{Lead: lead, TimeoutSeconds: 15}, dir, sink)
+			if err != nil || got.Status != "wait" || got.Wait == nil {
+				t.Fatalf("result %+v %v", got, err)
+			}
+			if got.Wait.Capability == nil || got.Wait.Capability.Kind != "model-login" || got.Wait.Capability.ID != "zhipu" {
+				t.Fatalf("capability not carried: %+v", got.Wait)
+			}
+			if got.Wait.Stage != p.WaitStagePlatform || got.Wait.Platform != sc.platform {
+				t.Fatalf("wait platform mismatch: %+v", got.Wait)
+			}
+			for _, want := range sc.wantIn {
+				if !strings.Contains(got.Wait.Reason, want) {
+					t.Errorf("reason misses %q: %s", want, got.Wait.Reason)
+				}
+			}
+			for _, banned := range sc.wantOut {
+				if strings.Contains(got.Wait.Reason, banned) {
+					t.Errorf("reason must not contain %q: %s", banned, got.Wait.Reason)
+				}
+			}
+			// One live query for the work-start note plus one for the
+			// wait's own view: the run ended after a single cv_wait.
+			if sink.queries != 2 {
+				t.Errorf("live queries: %d", sink.queries)
+			}
+		})
 	}
 }

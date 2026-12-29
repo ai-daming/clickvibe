@@ -166,30 +166,55 @@ func (t *team) capabilityView(ctx context.Context, req *p.CapabilityRequirement,
 	if facts.Runners == nil {
 		return "The Server did not report online capabilities (older Server or Runner versions). " + capabilityViewUnknownTail, ""
 	}
+	// Platform scoping mirrors the Server's capabilityWaitStatus: with an
+	// explicit filter, only a Runner whose (effective) platform is known
+	// to equal the filter informs the target platform's conclusion. A
+	// ready Runner whose platform is unreported is unknown — it is never
+	// counted as satisfying the filter — and another platform's
+	// unavailable or unknown state is excluded from the target platform's
+	// absence judgment instead of being merged into it.
 	current := src.CurrentRunnerID()
 	currentPlatform := runtime.GOOS + "/" + runtime.GOARCH
 	currentState := ""
 	ready, elsewhere, unavailable, unknown := 0, 0, 0, 0
 	for _, r := range facts.Runners {
 		state := runnerCapabilityState(r.Capabilities, req)
+		rplat := ""
+		if r.Capabilities != nil && r.Capabilities.Platform != nil {
+			rplat = r.Capabilities.Platform.String()
+		}
 		if r.ID == current {
 			currentState = state
-			if r.Capabilities != nil && r.Capabilities.Platform != nil {
-				currentPlatform = r.Capabilities.Platform.String()
+			if rplat != "" {
+				currentPlatform = rplat
 			}
 			continue // never a handoff target
 		}
-		switch state {
-		case p.CapabilityReady:
-			if platform != "" && r.Capabilities.Platform != nil && r.Capabilities.Platform.String() != platform {
-				elsewhere++
-			} else {
-				ready++
-			}
-		case p.CapabilityUnavailable:
-			unavailable++
-		default:
+		switch {
+		case state == p.CapabilityReady && platform == "":
+			ready++
+		case state == p.CapabilityReady && rplat == platform:
+			ready++
+		case state == p.CapabilityReady && rplat == "":
+			// Ready, but its platform is unreported: it cannot be counted
+			// as satisfying an explicit platform filter.
 			unknown++
+		case state == p.CapabilityReady:
+			elsewhere++
+		case platform == "" || rplat == platform:
+			if state == p.CapabilityUnavailable {
+				unavailable++
+			} else {
+				unknown++
+			}
+		case rplat == "":
+			// Non-ready with an unknown platform under an explicit filter:
+			// it may or may not sit on the filtered platform, so it keeps
+			// the conclusion unknown instead of joining an absence claim.
+			unknown++
+		default:
+			// Another platform's non-ready state says nothing about the
+			// filtered platform; it is excluded, never absence evidence.
 		}
 	}
 	// Fold the caller's own Runner into the absence judgment. A missing
@@ -201,7 +226,14 @@ func (t *team) capabilityView(ctx context.Context, req *p.CapabilityRequirement,
 		}
 		elsewhere++
 	case p.CapabilityUnavailable:
-		unavailable++
+		// Its own unavailability counts toward the target only when the
+		// filter matches this Runner's platform (or there is no filter);
+		// otherwise it is about another platform and stays unknown there.
+		if platform == "" || platform == currentPlatform {
+			unavailable++
+		} else {
+			unknown++
+		}
 	default:
 		unknown++
 	}

@@ -228,3 +228,65 @@ func TestCapabilityContextFinalProtocolEntries(t *testing.T) {
 		t.Errorf("intake must stay unknown via the shared matcher: %q", got)
 	}
 }
+
+// Intake follows the same verified-fact rule as every other capability:
+// an explicit ready folds into the ready-entry lists, an explicit
+// unavailable is stated as such, and unreported or probed-unknown stays
+// unknown — for this Runner and for the fleet view. The default Runner
+// does not observe Intake, so its own state remains unknown unless it
+// actually reported one.
+func TestCapabilityContextIntakeFollowsVerifiedFacts(t *testing.T) {
+	cur := curPlatform()
+	intakeCap := func(state string) *p.RunnerCapabilities {
+		pp, _ := p.ParseRunnerPlatform(cur)
+		cap := &p.RunnerCapabilities{Platform: &pp}
+		if state != "" {
+			cap.Intake = &p.IntakeCapability{State: state}
+		}
+		return cap
+	}
+	// This Runner reports Intake ready; another Runner reports it ready too.
+	facts := p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+		{ID: "self", Capabilities: intakeCap(p.CapabilityReady)},
+		{ID: "alt", Capabilities: intakeCap(p.CapabilityReady)},
+	}}
+	got := capabilityContextText(facts, "self", cur)
+	if !strings.Contains(got, "ready entry(ies): intake") || !strings.Contains(got, "Entry(ies) reported ready elsewhere: intake") {
+		t.Errorf("reported ready intake missing from the note:\n%s", got)
+	}
+	if strings.Contains(got, "entry intake: unknown") {
+		t.Errorf("explicit ready intake rendered unknown:\n%s", got)
+	}
+	// This Runner reports Intake unavailable; another reports unavailable too.
+	facts = p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+		{ID: "self", Capabilities: intakeCap(p.CapabilityUnavailable)},
+		{ID: "alt", Capabilities: intakeCap(p.CapabilityUnavailable)},
+	}}
+	got = capabilityContextText(facts, "self", cur)
+	if !strings.Contains(got, "entry intake: unavailable") || !strings.Contains(got, "Entry intake reported unavailable elsewhere: 1 Runner(s)") {
+		t.Errorf("explicit unavailable intake misstated:\n%s", got)
+	}
+	if strings.Contains(got, "ready elsewhere: intake") {
+		t.Errorf("unavailable intake rendered ready:\n%s", got)
+	}
+	// Unreported stays unknown on both sides — never absence, never a
+	// reported unavailable count.
+	facts = p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+		{ID: "self", Capabilities: intakeCap("")},
+		{ID: "alt", Capabilities: intakeCap("")},
+	}}
+	got = capabilityContextText(facts, "self", cur)
+	if !strings.Contains(got, "entry intake: unknown") || strings.Contains(got, "unavailable elsewhere") {
+		t.Errorf("unreported intake must stay unknown:\n%s", got)
+	}
+	// A probed-unknown Intake (the probe ran but could not conclude) stays
+	// unknown, on both sides.
+	facts = p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+		{ID: "self", Capabilities: &p.RunnerCapabilities{Intake: &p.IntakeCapability{State: p.CapabilityUnknown, Reason: p.CapabilityReasonProbeFailed}}},
+		{ID: "alt", Capabilities: &p.RunnerCapabilities{Intake: &p.IntakeCapability{State: p.CapabilityUnknown, Reason: p.CapabilityReasonProbeUnsupported}}},
+	}}
+	got = capabilityContextText(facts, "self", cur)
+	if !strings.Contains(got, "entry intake: unknown") || strings.Contains(got, "unavailable") {
+		t.Errorf("probed-unknown intake misstated:\n%s", got)
+	}
+}

@@ -16,8 +16,11 @@ package team
 // capability requirement still re-queries live facts at handoff time, so
 // freshness stays with the wait. A client without the capability
 // interface (older Runner builds) injects nothing and keeps the ordinary
-// behavior. The Intake entry stays unknown here: this Runner never
-// verifies it, and the note says so rather than guessing.
+// behavior. The Intake entry follows the same verified-fact rule as every
+// other capability: an explicit report (ready or unavailable) is shown,
+// while an unreported or unknown state stays unknown — the default Runner
+// does not observe Intake, so its own state remains unknown unless it
+// actually reported one.
 
 import (
 	"context"
@@ -93,6 +96,9 @@ func capabilityContextText(facts p.OnlineCapabilityFacts, currentID, currentPlat
 	readyLogins := map[string]bool{}
 	readyEntries := map[string]bool{}
 	unreported := 0
+	intakeReq := p.CapabilityRequirement{Kind: p.CapabilityKindEntry, ID: "intake"}
+	currentIntakeUnavailable := false
+	elsewhereIntakeUnavailable := 0
 	currentPlatformKnown := false
 	currentLogins := map[string]bool{}
 	currentEntries := map[string]bool{}
@@ -128,6 +134,24 @@ func capabilityContextText(facts p.OnlineCapabilityFacts, currentID, currentPlat
 				readyEntries[e] = true
 			}
 		}
+		// The dedicated Intake entry follows the same verified-fact rule:
+		// an explicit ready folds into the ready-entry lists, an explicit
+		// unavailable is stated as such, and unknown or unreported stays
+		// unknown — never absence.
+		switch p.CapabilityState(r.Capabilities, &intakeReq) {
+		case p.CapabilityReady:
+			if isCurrent {
+				currentEntries["intake"] = true
+			} else {
+				readyEntries["intake"] = true
+			}
+		case p.CapabilityUnavailable:
+			if isCurrent {
+				currentIntakeUnavailable = true
+			} else {
+				elsewhereIntakeUnavailable++
+			}
+		}
 	}
 	if !currentPlatformKnown {
 		currentPlatform = runtime.GOOS + "/" + runtime.GOARCH
@@ -141,7 +165,11 @@ func capabilityContextText(facts p.OnlineCapabilityFacts, currentID, currentPlat
 	if ids := mapKeys(currentEntries); len(ids) > 0 {
 		b.WriteString("; ready entry(ies): " + boundedList(ids, capabilityContextMaxIDs))
 	}
-	b.WriteString("; entry intake: unknown (not verified by this Runner)")
+	if currentIntakeUnavailable {
+		b.WriteString("; entry intake: unavailable")
+	} else if !currentEntries["intake"] {
+		b.WriteString("; entry intake: unknown (not verified by this Runner)")
+	}
 	if ids := mapKeys(otherPlatforms); len(ids) > 0 {
 		b.WriteString(". Other online platform(s): " + boundedList(ids, capabilityContextMaxPlatforms))
 	}
@@ -150,6 +178,9 @@ func capabilityContextText(facts p.OnlineCapabilityFacts, currentID, currentPlat
 	}
 	if ids := mapKeys(readyEntries); len(ids) > 0 {
 		b.WriteString(". Entry(ies) reported ready elsewhere: " + boundedList(ids, capabilityContextMaxIDs))
+	}
+	if elsewhereIntakeUnavailable > 0 {
+		fmt.Fprintf(&b, ". Entry intake reported unavailable elsewhere: %d Runner(s)", elsewhereIntakeUnavailable)
 	}
 	if unreported > 0 {
 		fmt.Fprintf(&b, ". %d online Runner(s) did not report capabilities (unknown)", unreported)
@@ -171,15 +202,16 @@ func mapKeys(set map[string]bool) []string {
 // entryCapabilities returns the ids of the ready general entry
 // observations of one Runner's capability block, matched by exact id from
 // the final protocol's Entries list ("platform-verify" today). The
-// dedicated Intake field is handled separately: this Runner never
-// verifies it, so intake stays unknown and never appears ready.
+// dedicated Intake field is handled separately by the caller through the
+// shared protocol matcher: it uses the Runner's own report when one
+// exists and keeps intake unknown when it does not.
 func entryCapabilities(cap *p.RunnerCapabilities) []string {
 	if cap == nil {
 		return nil
 	}
 	var ids []string
 	for _, e := range cap.Entries {
-		if e.State == p.CapabilityReady {
+		if e.State == p.CapabilityReady && e.ID != "intake" {
 			ids = append(ids, e.ID)
 		}
 	}

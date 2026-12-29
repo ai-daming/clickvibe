@@ -91,7 +91,18 @@ func (s *Server) onlineCapabilityFacts() p.OnlineCapabilityFacts {
 	entries := s.onlineCapabilityEntries()
 	runners := make([]p.OnlineRunnerCapabilities, 0, len(entries))
 	for _, e := range entries {
-		runners = append(runners, p.OnlineRunnerCapabilities{ID: e.ID, Capabilities: e.Capabilities})
+		caps := e.Capabilities
+		// Pass the same platform fact status and dispatch already use: when
+		// the Runner's capability block omits its platform but the claim
+		// recorded an effective one, fill it in. No protocol field is added;
+		// a Runner with no capability block at all stays unknown.
+		if caps != nil && caps.Platform == nil && e.Platform != "" {
+			if plat, ok := p.ParseRunnerPlatform(e.Platform); ok {
+				caps = cloneRunnerCapabilities(caps)
+				caps.Platform = &plat
+			}
+		}
+		runners = append(runners, p.OnlineRunnerCapabilities{ID: e.ID, Capabilities: caps})
 	}
 	return p.OnlineCapabilityFacts{Runners: runners}
 }
@@ -224,7 +235,11 @@ func capabilityJoin(items []string) string {
 // platform-limited view only names the explicit platform filter and any
 // capable Runner excluded by it.
 func capabilityWaitStatus(entries []onlineCapabilityEntry, req p.CapabilityRequirement, platform string) string {
-	var ready, otherReady, unknownReasons []string
+	// Target-platform unknowns and platform-unknown Runners are kept in
+	// separate lists: a Runner whose platform is unknown never informs the
+	// target platform's conclusion, and its reason must not be attributed
+	// to target-platform Runners.
+	var ready, otherReady, unknownReasons, platformUnknownReasons []string
 	targetOnline := 0
 	unknownPlatform := 0
 	for _, e := range entries {
@@ -253,9 +268,9 @@ func capabilityWaitStatus(entries []onlineCapabilityEntry, req p.CapabilityRequi
 		case e.Platform == "":
 			unknownPlatform++
 			if state == p.CapabilityReady || state == p.CapabilityUnavailable {
-				unknownReasons = append(unknownReasons, "平台未知")
+				platformUnknownReasons = append(platformUnknownReasons, "平台未知")
 			} else {
-				unknownReasons = append(unknownReasons, "平台未知且"+why)
+				platformUnknownReasons = append(platformUnknownReasons, "平台未知且"+why)
 			}
 		default:
 			if state == p.CapabilityReady {
@@ -281,6 +296,9 @@ func capabilityWaitStatus(entries []onlineCapabilityEntry, req p.CapabilityRequi
 	if targetOnline > 0 {
 		if len(unknownReasons) > 0 {
 			return "目标平台 " + platform + " 的在线 Runner 能力状态未知（" + capabilityReasonsText(unknownReasons) + "），无法确认是否具备所需能力；不判定为缺失，等待在线事实变化"
+		}
+		if unknownPlatform > 0 {
+			return fmt.Sprintf("目标平台 %s 的在线 Runner 均明确不具备所需能力；另有 %d 台平台未知的在线 Runner（%s）无法排除，不判定为缺失，等待在线事实变化", platform, unknownPlatform, capabilityReasonsText(platformUnknownReasons))
 		}
 		return "目标平台 " + platform + " 的在线 Runner 均明确不具备所需能力，当前限定平台内流转无法解决；等待目标平台在线 Runner 能力变化"
 	}
