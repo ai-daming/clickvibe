@@ -1,0 +1,1507 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ClickVibe · 四入口全功能控制台原型（简洁版 ⇄ 像素 RPG 主题）</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    body {
+      background: var(--background);
+      color: var(--foreground);
+      margin: 0;
+    }
+
+    .cv-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; }
+    .cv-sub { background: var(--content); border: 1px solid var(--border); border-radius: 8px; }
+    .cv-btn { border: 1px solid var(--border); border-radius: 7px; cursor: pointer; transition: background 0.12s, transform 0.06s; }
+    .cv-btn:hover { filter: brightness(0.97); }
+    .cv-btn-primary, .cv-nav-active { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); font-weight: 600; }
+    .cv-pill { border: 1px solid var(--border); border-radius: 9999px; }
+
+    /*
+     * Pixel RPG Theme — inspired by Stardew Valley & Sea of Stars:
+     * 1. Warm desaturated parchment base (#f4e7cb) + deep walnut wood frame (#4a2e1b)
+     * 2. Restrained 4-tone hierarchy: only primary CTAs & active tabs pop; subcards use tonal steps, not loud borders
+     * 3. Stepped pixel bevels (inset highlights/shadows) instead of noisy gold outlines everywhere
+     */
+    body[data-theme="rpg"] {
+      background: #241b16;
+      background-image: radial-gradient(#33261f 1px, transparent 1px);
+      background-size: 16px 16px;
+      color: #362417;
+      font-family: system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    }
+    body[data-theme="rpg"] header {
+      background: #3b2618 !important;
+      color: #f6ead2 !important;
+      border-bottom: 4px solid #24160d !important;
+      box-shadow: inset 0 -2px 0 0 #6b472d, 0 4px 0 0 rgba(0,0,0,0.35);
+    }
+    body[data-theme="rpg"] header .rpg-muted { color: #d1ba97 !important; }
+    body[data-theme="rpg"] header .rpg-gold { color: #ffd97d !important; }
+    body[data-theme="rpg"] header .cv-btn {
+      background: #523522;
+      color: #f6ead2;
+      border: 2px solid #24160d;
+      box-shadow: inset 0 2px 0 0 #754e34, 0 2px 0 0 #1a1009;
+    }
+    body[data-theme="rpg"] header .cv-btn:hover { background: #63412b; }
+    body[data-theme="rpg"] header .cv-nav-active {
+      background: #e8c374 !important;
+      color: #2b1a0e !important;
+      border-color: #24160d !important;
+      box-shadow: inset 0 2px 0 0 #fff2cc, 0 2px 0 0 #1a1009 !important;
+    }
+
+    /* Main Parchment Panel (Stardew-style wood frame + warm cream interior) */
+    body[data-theme="rpg"] .cv-card {
+      background: #f4e7cb;
+      color: #362417;
+      border: 3px solid #4a2e1b;
+      border-radius: 2px;
+      box-shadow:
+        inset 0 0 0 2px #d9bf90,
+        inset 0 0 0 4px #fbf3e2,
+        0 4px 0 0 rgba(18, 11, 7, 0.55);
+    }
+
+    /* Nested Sub-panel: quiet tonal step, NO loud borders */
+    body[data-theme="rpg"] .cv-sub {
+      background: #e9d7b3 !important;
+      color: #362417 !important;
+      border: 1.5px solid #c5a876 !important;
+      border-radius: 2px !important;
+      box-shadow: inset 0 1px 0 0 rgba(255, 250, 238, 0.65);
+    }
+
+    /* Quiet secondary button inside parchment */
+    body[data-theme="rpg"] main .cv-btn,
+    body[data-theme="rpg"] #identity-modal .cv-btn,
+    body[data-theme="rpg"] #snippet-modal .cv-btn {
+      border-radius: 2px;
+      border: 2px solid #7d5736;
+      background: #ebd9b7;
+      color: #3a2618;
+      box-shadow: inset 0 2px 0 0 #faf1dc, 0 2px 0 0 #b89867;
+    }
+    body[data-theme="rpg"] main .cv-btn:hover { background: #f2e4c7; }
+    body[data-theme="rpg"] .cv-btn:active { transform: translateY(1px); box-shadow: none; }
+
+    /* Primary CTA / Active Tab: warm amber-gold jewel accent */
+    body[data-theme="rpg"] main .cv-btn-primary,
+    body[data-theme="rpg"] main .cv-nav-active,
+    body[data-theme="rpg"] #identity-modal .cv-btn-primary,
+    body[data-theme="rpg"] #snippet-modal .cv-btn-primary {
+      background: #c96f28 !important;
+      border-color: #5c2d0c !important;
+      color: #fffaf0 !important;
+      box-shadow: inset 0 2px 0 0 #f0a259, 0 2px 0 0 #5c2d0c !important;
+      font-weight: 700;
+    }
+
+    /* Compact pixel pill: soft leather/paper tag, not bright neon */
+    body[data-theme="rpg"] .cv-pill {
+      border-radius: 2px;
+      border: 1px solid #b89867;
+      background: #dfd0ae;
+      color: #4a3322;
+    }
+    body[data-theme="rpg"] header .cv-pill {
+      background: #2b1c12;
+      border-color: #6b472d;
+      color: #f4e7cb;
+    }
+
+    body[data-theme="rpg"] input,
+    body[data-theme="rpg"] textarea,
+    body[data-theme="rpg"] select {
+      background: #fbf4e4 !important;
+      color: #2f1e12 !important;
+      border: 2px solid #9c7a4c !important;
+      border-radius: 2px !important;
+      box-shadow: inset 0 2px 0 0 rgba(138, 102, 58, 0.12);
+    }
+
+    body[data-theme="rpg"] .rpg-gold { color: #6e350d !important; }
+    body[data-theme="rpg"] .rpg-muted { color: #6e5239 !important; }
+    body[data-theme="rpg"] .text-\[var\(--success\)\] { color: #246b38 !important; }
+    body[data-theme="rpg"] .text-\[var\(--error\)\] { color: #b52b21 !important; }
+    body[data-theme="rpg"] .text-\[var\(--warning\)\] { color: #b35a0e !important; }
+    body[data-theme="rpg"] .text-\[var\(--primary\)\] { color: #8c4614 !important; }
+    body[data-theme="rpg"] .ring-\[var\(--primary\)\] { --tw-ring-color: #c96f28 !important; }
+    body[data-theme="rpg"] .border-\[var\(--border\)\] { border-color: #cbb082 !important; }
+    body[data-theme="rpg"] .readable { font-family: system-ui, -apple-system, 'PingFang SC', sans-serif; }
+
+    .rpg-only { display: none; }
+    body[data-theme="rpg"] .rpg-only { display: inline-flex; }
+    body[data-theme="rpg"] .classic-only { display: none; }
+    .pixel-art { image-rendering: pixelated; shape-rendering: crispEdges; }
+    canvas { image-rendering: pixelated; }
+  </style>
+</head>
+<body class="antialiased min-h-screen text-sm" data-theme="classic">
+  <!-- Top 4-Entry Unified Navigation Bar -->
+  <header class="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--card)] px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+    <div class="flex items-center gap-4 flex-wrap">
+      <div class="flex items-center gap-2 font-bold text-sm">
+        <span class="classic-only text-[var(--primary)]">◆</span>
+        <span class="rpg-only">🐢</span>
+        <span class="rpg-gold">ClickVibe</span>
+      </div>
+
+      <!-- The 4 Primary Entries -->
+      <nav class="flex items-center gap-1.5 flex-wrap">
+        <button data-entry="workbench" class="entry-btn cv-btn px-3 py-1.5 text-xs flex items-center gap-1.5">
+          <span>📋 工作台</span>
+          <span id="badge-todo" class="px-1.5 py-0.2 rounded-full bg-[var(--warning)] text-white text-[11px] font-bold"></span>
+        </button>
+        <button data-entry="runners" class="entry-btn cv-btn px-3 py-1.5 text-xs flex items-center gap-1.5">
+          <span>🔌 Runner 与 Team</span>
+          <span id="badge-runner" class="text-[11px]"></span>
+        </button>
+        <button data-entry="board" class="entry-btn cv-btn px-3 py-1.5 text-xs">
+          <span class="classic-only">💬 留言板</span>
+          <span class="rpg-only">🍺 酒馆留言板</span>
+        </button>
+        <span class="hidden sm:inline text-[var(--muted-foreground)] opacity-40 px-0.5">|</span>
+        <button data-entry="team" class="entry-btn cv-btn px-3 py-1.5 text-xs">
+          <span>👥 团队与规范</span>
+        </button>
+        <button data-entry="system" class="entry-btn cv-btn px-3 py-1.5 text-xs">
+          <span>⚙️ 系统与管理</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="flex items-center gap-2 text-xs">
+      <button id="theme-toggle" class="cv-btn px-3 py-1.5 text-xs font-medium">
+        <span class="classic-only">🎮 切换像素 RPG 主题</span>
+        <span class="rpg-only">🖥️ 切回简洁默认主题</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Global Runner Mismatch Alert Banner -->
+  <div id="global-alert" class="hidden max-w-7xl mx-auto px-3 sm:px-5 pt-3"></div>
+
+  <!-- Main Workspace Container -->
+  <main id="app-body" class="max-w-7xl mx-auto p-3 sm:p-5"></main>
+
+  <!-- Add Identity Modal -->
+  <div id="identity-modal" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+    <div class="cv-card w-full max-w-lg p-4 sm:p-5 space-y-3">
+      <div class="flex items-center justify-between border-b border-[var(--border)] pb-2">
+        <h2 id="id-modal-title" class="font-bold text-sm rpg-gold">新增自定义成员身份</h2>
+        <button id="id-modal-close" class="cv-btn px-2 py-0.5 text-xs">✕</button>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <label class="space-y-1">
+          <span class="text-[var(--muted-foreground)] rpg-muted">稳定 ID</span>
+          <input id="new-id" type="text" placeholder="如 security-reviewer" class="w-full bg-[var(--content)] border border-[var(--border)] rounded px-2.5 py-1.5" />
+        </label>
+        <label class="space-y-1">
+          <span class="text-[var(--muted-foreground)] rpg-muted">显示名称</span>
+          <input id="new-name" type="text" placeholder="如 安全审计员" class="w-full bg-[var(--content)] border border-[var(--border)] rounded px-2.5 py-1.5" />
+        </label>
+      </div>
+      <div class="space-y-1 text-xs">
+        <span class="text-[var(--muted-foreground)] rpg-muted">权限范围（单选 · 跨行业通用）</span>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+          <label class="cv-sub p-2 flex items-start gap-2 cursor-pointer">
+            <input type="radio" name="new-perm" value="worker" checked class="mt-0.5 accent-[var(--primary)]" />
+            <div><div class="font-semibold">成果产出权</div><div class="text-[11px] text-[var(--muted-foreground)] rpg-muted">产出交付物</div></div>
+          </label>
+          <label class="cv-sub p-2 flex items-start gap-2 cursor-pointer">
+            <input type="radio" name="new-perm" value="reviewer" class="mt-0.5 accent-[var(--primary)]" />
+            <div><div class="font-semibold">正式评审权</div><div class="text-[11px] text-[var(--muted-foreground)] rpg-muted">只审不改门禁</div></div>
+          </label>
+          <label class="cv-sub p-2 flex items-start gap-2 cursor-pointer">
+            <input type="radio" name="new-perm" value="lead" class="mt-0.5 accent-[var(--primary)]" />
+            <div><div class="font-semibold">协调权</div><div class="text-[11px] text-[var(--muted-foreground)] rpg-muted">拆活整合送审</div></div>
+          </label>
+        </div>
+      </div>
+      <label class="block space-y-1 text-xs">
+        <span class="text-[var(--muted-foreground)] rpg-muted">简介</span>
+        <input id="new-desc" type="text" placeholder="写明专长，供统筹者选人" class="w-full bg-[var(--content)] border border-[var(--border)] rounded px-2.5 py-1.5" />
+      </label>
+      <label class="block space-y-1 text-xs">
+        <span class="text-[var(--muted-foreground)] rpg-muted">专业提示词（层 2）</span>
+        <textarea id="new-prompt" rows="3" placeholder="写出工作方法与判断原则..." class="w-full bg-[var(--content)] border border-[var(--border)] rounded px-2.5 py-1.5"></textarea>
+      </label>
+      <div class="flex justify-end gap-2">
+        <button id="id-modal-cancel" class="cv-btn px-3 py-1.5 text-xs">取消</button>
+        <button id="id-modal-save" class="cv-btn cv-btn-primary px-3.5 py-1.5 text-xs">创建身份</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Snippet Modal -->
+  <div id="snippet-modal" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+    <div class="cv-card w-full max-w-lg p-4 sm:p-5 space-y-3">
+      <div class="flex items-center justify-between border-b border-[var(--border)] pb-2">
+        <h2 class="font-bold text-sm rpg-gold">新增规范片段（全局唯一共享库）</h2>
+        <button id="snip-modal-close" class="cv-btn px-2 py-0.5 text-xs">✕</button>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <label class="space-y-1">
+          <span class="text-[var(--muted-foreground)] rpg-muted">名称</span>
+          <input id="new-snip-name" type="text" placeholder="如 Java 构建规范" class="w-full bg-[var(--content)] border border-[var(--border)] rounded px-2.5 py-1.5" />
+        </label>
+        <label class="space-y-1">
+          <span class="text-[var(--muted-foreground)] rpg-muted">标签</span>
+          <input id="new-snip-tag" type="text" placeholder="如 通用 / Go / 前端" class="w-full bg-[var(--content)] border border-[var(--border)] rounded px-2.5 py-1.5" />
+        </label>
+      </div>
+      <label class="block space-y-1 text-xs">
+        <span class="text-[var(--muted-foreground)] rpg-muted">规范正文</span>
+        <textarea id="new-snip-body" rows="4" placeholder="1. ...\n2. ..." class="w-full bg-[var(--content)] border border-[var(--border)] rounded px-2.5 py-1.5"></textarea>
+      </label>
+      <div class="flex justify-end gap-2">
+        <button id="snip-modal-cancel" class="cv-btn px-3 py-1.5 text-xs">取消</button>
+        <button id="snip-modal-save" class="cv-btn cv-btn-primary px-3.5 py-1.5 text-xs">保存片段</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ---------- 16x16 Crisp Pixel Character Avatars (Stardew / FF6 style) ----------
+    const PIXEL_AVATARS = {
+      lead: `<svg viewBox="0 0 16 16" class="w-full h-full pixel-art"><rect width="16" height="16" fill="#3b2618"/><rect x="4" y="1" width="8" height="2" fill="#ffd97d"/><rect x="3" y="3" width="10" height="2" fill="#c96f28"/><rect x="4" y="5" width="8" height="5" fill="#f6c79c"/><rect x="5" y="6" width="2" height="2" fill="#2b1a0e"/><rect x="9" y="6" width="2" height="2" fill="#2b1a0e"/><rect x="3" y="10" width="10" height="5" fill="#315edf"/><rect x="6" y="10" width="4" height="5" fill="#ffd97d"/></svg>`,
+      worker: `<svg viewBox="0 0 16 16" class="w-full h-full pixel-art"><rect width="16" height="16" fill="#243b32"/><rect x="4" y="2" width="8" height="3" fill="#4dabf7"/><rect x="4" y="5" width="8" height="5" fill="#f6c79c"/><rect x="5" y="6" width="2" height="2" fill="#1c2230"/><rect x="9" y="6" width="2" height="2" fill="#1c2230"/><rect x="3" y="10" width="10" height="5" fill="#2f7d44"/><rect x="12" y="8" width="2" height="6" fill="#ced4da"/></svg>`,
+      reviewer: `<svg viewBox="0 0 16 16" class="w-full h-full pixel-art"><rect width="16" height="16" fill="#33223b"/><rect x="4" y="2" width="8" height="3" fill="#b197fc"/><rect x="4" y="5" width="8" height="5" fill="#f6c79c"/><rect x="4" y="6" width="3" height="2" fill="#74c0fc"/><rect x="9" y="6" width="3" height="2" fill="#74c0fc"/><rect x="7" y="6" width="2" height="1" fill="#1c2230"/><rect x="3" y="10" width="10" height="5" fill="#6741d9"/></svg>`,
+      integrator: `<svg viewBox="0 0 16 16" class="w-full h-full pixel-art"><rect width="16" height="16" fill="#3b2818"/><rect x="3" y="2" width="10" height="3" fill="#adb5bd"/><rect x="4" y="5" width="8" height="5" fill="#f6c79c"/><rect x="5" y="6" width="2" height="2" fill="#2b1a0e"/><rect x="9" y="6" width="2" height="2" fill="#2b1a0e"/><rect x="3" y="10" width="10" height="5" fill="#d96b27"/><rect x="1" y="9" width="3" height="5" fill="#ffd97d"/></svg>`,
+      human: `<svg viewBox="0 0 16 16" class="w-full h-full pixel-art"><rect width="16" height="16" fill="#4a2e1b"/><rect x="3" y="1" width="2" height="2" fill="#ffd97d"/><rect x="7" y="1" width="2" height="2" fill="#ffd97d"/><rect x="11" y="1" width="2" height="2" fill="#ffd97d"/><rect x="3" y="3" width="10" height="2" fill="#f0a259"/><rect x="4" y="5" width="8" height="5" fill="#f6c79c"/><rect x="5" y="6" width="2" height="2" fill="#2b1a0e"/><rect x="9" y="6" width="2" height="2" fill="#2b1a0e"/><rect x="3" y="10" width="10" height="5" fill="#b52b21"/><rect x="6" y="10" width="4" height="5" fill="#f4e7cb"/></svg>`
+    };
+
+    function avatarHtml(kind, sizeClass = 'w-8 h-8') {
+      const svg = PIXEL_AVATARS[kind] || PIXEL_AVATARS.worker;
+      return `<span class="rpg-only ${sizeClass} shrink-0 overflow-hidden border-2 border-[#4a2e1b] shadow-[1px_1px_0_0_#2b1a0e]">${svg}</span>`;
+    }
+
+    function avatarForText(text) {
+      const s = String(text || '').toLowerCase();
+      if (s.includes('人类') || s.includes('管理员')) return 'human';
+      if (s.includes('lead') || s.includes('负责')) return 'lead';
+      if (s.includes('integrat') || s.includes('集成')) return 'integrator';
+      if (s.includes('review') || s.includes('评审') || s.includes('qa')) return 'reviewer';
+      return 'worker';
+    }
+
+    const LAYER1 = {
+      lead: `[层 1 · 系统只读底座（协调权 · 跨行业通用 · 随版本升级）]
+- 对当前任务最终交付负责，是用户在团队里的联系人。
+- 所有最终交付物必须派给具备「成果产出权」的成员完成，不能代产或绕过。
+- 收到评审异议后核对事实再送审；正式发布与审批由 Server 按授权执行。`,
+      worker: `[层 1 · 系统只读底座（成果产出权 · 跨行业通用 · 随版本升级）]
+- 在独立隔离工作区产出最终交付物并交回，如实说明已运行检查、未测项与失败原因。
+- 不越权访问他人工作区，不绕过独立评审与发布门禁。`,
+      reviewer: `[层 1 · 系统只读底座（正式评审权 · 跨行业通用 · 随版本升级）]
+- 在隔离副本独立检验候选交付物，临时改动绝不进入交付。
+- 受邀评审成员严禁转任成果产出，不能为自己的产出放行。`
+    };
+
+    const state = {
+      theme: 'classic', // 'classic' | 'rpg'
+      entry: 'workbench', // 'workbench' | 'runners' | 'team' | 'system'
+      projectFilter: 'all', // 'all' | 'clickvibe' | 'mamamate'
+      wbTab: 'issues', // 'issues' | 'intake' | 'config'
+      issueView: 'list', // 'list' | 'graph' | 'queue'
+      selectedIssueId: 'clickvibe#1064',
+      selectedConvId: 'conv-1',
+      teamTab: 'identities', // 'identities' | 'snippets' | 'board'
+      teamScope: 'global', // 'global' | 'clickvibe' | 'mamamate'
+      sysTab: 'runner-config', // 'runner-config' | 'logs' | 'usage' | 'channels' | 'audit' | 'storage'
+      selectedIdentityId: 'worker',
+      showLayer1: true,
+      modalScope: 'global',
+      coinAnim: 0,
+      tick: 0,
+      globalDefault: { cli: 'codex', model: 'gpt-6.2-sol' },
+
+      projects: {
+        clickvibe: { name: 'clickvibe', tag: 'Go 后端', defaultCli: 'pi', defaultModel: 'deepseek-flash', manualApproval: true, checks: 'git diff --check HEAD^ HEAD' },
+        mamamate: { name: 'mamamate', tag: 'Web 前端', defaultCli: 'claude', defaultModel: 'sonnet-4', manualApproval: true, checks: 'npm run build' }
+      },
+
+      todos: [
+        { id: 't1', project: 'clickvibe', issue: '#1073', kind: 'approval', title: 'PR #1073 待你批准合入 dev', detail: '跨 Runner 恢复纯归档成果（4 个 Go 包定向测试全绿，独立评审已通过）', actionText: '✓ 批准并合入' },
+        { id: 't2', project: 'mamamate', issue: '#785', kind: 'question', title: '#785 分享页验收报告待确认交付', detail: '界面斥候已完成真实验收并记录 2 项缺陷，推荐选项：按当前报告交付并另建修复单。', actionText: '✓ 采纳推荐方案' }
+      ],
+
+      issues: [
+        { key: 'clickvibe#1063', project: 'clickvibe', id: '#1063', title: '评审写错归档路径允许当场纠正', status: 'running', runner: 'daming-ubuntu', elapsedSec: 842, activity: 'worker-api: go test ./internal/team (14s)', deps: [] },
+        { key: 'clickvibe#1064', project: 'clickvibe', id: '#1064', title: '暴露在线 Runner 真实能力状态并按能力流转', status: 'running', runner: 'daming-ubuntu', elapsedSec: 1625, activity: 'worker-node: 编写探针单测 (28s)', deps: [] },
+        { key: 'clickvibe#1027', project: 'clickvibe', id: '#1027', title: '在原工单展示环境阻塞并支持就地复查', status: 'blocked', runner: '', elapsedSec: 0, activity: '等待前置 #1064 合入', deps: ['clickvibe#1064'] },
+        { key: 'clickvibe#1073', project: 'clickvibe', id: '#1073', title: '跨 Runner 恢复纯归档成果 (#1069)', status: 'approval', runner: 'daming-ubuntu', elapsedSec: 2016, activity: '独立评审已批准 · 等待人工放行', deps: ['clickvibe#1063'] },
+        { key: 'mamamate#785', project: 'mamamate', id: '#785', title: '分享链路与预览页真实验收', status: 'approval', runner: 'yinwm-mac', elapsedSec: 1100, activity: '验收报告已就绪 · 等待确认', deps: [] },
+        { key: 'mamamate#792', project: 'mamamate', id: '#792', title: '移动端卡片响应式截断修复', status: 'running', runner: 'yinwm-mac', elapsedSec: 412, activity: 'worker-ui: npm run build (9s)', deps: ['mamamate#785'] }
+      ],
+
+      conversations: [
+        {
+          id: 'conv-1', project: 'clickvibe', title: '统一成员身份与 Runner 探针（第 2 步）', linkedIssues: ['#1068', '#1069', '#1070'],
+          messages: [
+            { role: 'user', text: '我想在后台给每个身份改提示词，还要能自动探测 Runner 的 claude/codex/pi 和模型。' },
+            { role: 'assistant', text: '已确认「Server 是脑、Runner 是手」：层 1 通用只读底座 + 层 2 出厂开发预设全可改，规范片段全局唯一按需勾选。需要我现在起草 Phase 1 的悬赏单吗？' }
+          ]
+        },
+        {
+          id: 'conv-2', project: 'mamamate', title: '分享页增加暗色主题适配', linkedIssues: [],
+          messages: [
+            { role: 'user', text: '帮我看看 mamamate 分享页在暗色模式下对比度是不是不够。' },
+            { role: 'assistant', text: '我查了 ShareCard.tsx，正文用了固定灰色 #666，暗色背景下确实偏暗。确认后我帮你建单修。' }
+          ]
+        }
+      ],
+
+      runners: [
+        {
+          id: 'daming-ubuntu', platform: 'linux/amd64', online: true, defaultCli: 'pi', defaultModel: 'deepseek-flash',
+          activeTasks: [
+            { project: 'clickvibe', issue: '#1064', members: ['lead: 核对探针字段 (12m)', 'worker-node: 编写探针单测 (28s)', 'reviewer: 待命'] },
+            { project: 'clickvibe', issue: '#1063', members: ['worker-api: go test ./internal/team (14s)'] }
+          ],
+          tools: [
+            { name: 'codex', status: 'available', version: '0.180.0', models: ['gpt-6.2-sol', 'gpt-6.3-astra'], note: 'bwrap 沙箱自检通过' },
+            { name: 'claude', status: 'available', version: '1.0.42', models: ['sonnet-4', 'opus-4'], note: 'OAuth 有效 · 沙箱通过' },
+            { name: 'pi', status: 'available', version: '0.9.1', models: ['deepseek-flash', 'glm-5.3-flash'], note: '2 providers 就绪' }
+          ],
+          customPaths: [
+            { kind: 'toolchain', path: '~/tools/go-1.24/bin', status: 'ok', detected: 'go 1.24.2（注入任务 PATH）' },
+            { kind: 'toolchain', path: '~/tools/node-22/bin', status: 'ok', detected: 'node 22.14.0（注入任务 PATH）' }
+          ]
+        },
+        {
+          id: 'yinwm-mac', platform: 'darwin/arm64', online: true, defaultCli: 'claude', defaultModel: 'sonnet-4',
+          activeTasks: [
+            { project: 'mamamate', issue: '#792', members: ['worker-ui: npm run build (9s)'] }
+          ],
+          tools: [
+            { name: 'codex', status: 'unavailable', version: '0.180.0', models: ['gpt-6.2-sol'], note: 'sandbox-exec 禁止拉起 Codex' },
+            { name: 'claude', status: 'available', version: '1.0.42', models: ['sonnet-4'], note: 'sandbox-exec 自检通过' },
+            { name: 'pi', status: 'available', version: '0.9.1', models: ['glm-5.3-flash'], note: '1 provider 就绪' }
+          ],
+          customPaths: [
+            { kind: 'toolchain', path: '~/tools/jdk-21/bin', status: 'ok', detected: 'java 21.0.4（注入任务 PATH）' },
+            { kind: 'cli', path: '~/.local/bin/codex', status: 'warn', detected: '文件存在，但沙箱禁止拉起' }
+          ]
+        }
+      ],
+
+      snippets: [
+        { id: 'no-device', tag: '通用', name: '无真机环境默认验收纪律', body: '默认无真机验收环境：本机无法提供的实机核验直接记入部署后核验清单与残余风险，不重复等待。' },
+        { id: 'go-test', tag: 'Go', name: 'Go 定向测试与诊断规范', body: '1. 开发期只跑受影响包定向 go test，不自行跑全仓。\n2. 必须 set -o pipefail + tee 留完整日志，失败后读原日志定位。' },
+        { id: 'web-qa', tag: '前端', name: '前端构建与浏览器验收规范', body: '1. 改动后先跑定向 Vitest 与 npm run build。\n2. 真实入口核对桌面与 360px 移动端布局。' }
+      ],
+
+      identities: [
+        {
+          id: 'lead', name: '团队负责人', perm: 'lead', builtin: true, scope: 'global',
+          desc: '出厂默认软件研发统筹者（可按项目整段覆盖为其他行业）',
+          globalPrompt: '【出厂软件开发预设】按可独立验收的结果分工，核对差异与验证证据，组织独立评审。',
+          globalSnippets: ['no-device'], globalModel: '',
+          projects: {
+            clickvibe: { mode: 'append', prompt: '跨模块状态流先落契约再派下游，不把全仓回归塞进单模块派工。', snippets: ['go-test'], model: 'codex / gpt-6.2-sol' },
+            mamamate: { mode: 'append', prompt: '纯验收任务优先明确基线与报告产物。', snippets: ['web-qa'], model: '' }
+          }
+        },
+        {
+          id: 'worker', name: '通用工程师', perm: 'worker', builtin: true, scope: 'global',
+          desc: '出厂默认软件开发实现者',
+          globalPrompt: '【出厂软件开发预设】自主调查链路、实现、调试并按实际影响范围运行验证。',
+          globalSnippets: ['no-device'], globalModel: '',
+          projects: {
+            clickvibe: { mode: 'append', prompt: '只对自己改动的 Go 包做聚焦验证。', snippets: ['go-test'], model: '' },
+            mamamate: { mode: 'append', prompt: '改完先跑定向 Vitest 与构建。', snippets: ['web-qa'], model: '' }
+          }
+        },
+        {
+          id: 'reviewer', name: '独立评审员', perm: 'reviewer', builtin: true, scope: 'global',
+          desc: '出厂默认代码与证据独立评审员',
+          globalPrompt: '【出厂软件开发预设】阅读实际差异，核对遗漏、回归、失败路径与生产入口是否真实走通。',
+          globalSnippets: ['no-device'], globalModel: '',
+          projects: {
+            clickvibe: { mode: 'append', prompt: '重点核查原子写入、幂等去重与跨平台兼容。', snippets: [], model: 'claude / sonnet-4' },
+            mamamate: { mode: 'append', prompt: '核对响应式布局与过期响应防护。', snippets: ['web-qa'], model: 'claude / sonnet-4' }
+          }
+        },
+        {
+          id: 'integrator', name: '集成验收官', perm: 'worker', builtin: false, scope: 'clickvibe',
+          desc: 'clickvibe 专属：专职跨模块联调与集成候选回归',
+          globalPrompt: '', globalSnippets: [], globalModel: '',
+          projects: { clickvibe: { mode: 'override', prompt: '只在各模块整合后上场，统一做跨模块联调与故障注入回归。', snippets: ['go-test'], model: 'codex / gpt-6.2-sol' } }
+        }
+      ],
+
+      boardPosts: [
+        { author: '人类话题（管理员置顶）', text: '把 19 个菜单收拢成 4 个一级入口后，大家找工单和看 Runner 状态是不是快多了？', time: '8 分钟前', pinned: true },
+        { author: 'worker-api (clickvibe)', text: '改用定向 go test + tee 后，单轮测试从 10 分钟缩到 14 秒。', time: '3 分钟前', pinned: false },
+        { author: 'reviewer (mamamate)', text: '前端副本不再混入 Go 规范，提示词短了一半。', time: '1 分钟前', pinned: false }
+      ]
+    };
+
+    // ---------- Helpers ----------
+    const esc = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const permLabel = p => p === 'lead' ? '协调权' : p === 'worker' ? '成果产出权' : '正式评审权';
+    const fmtSec = s => {
+      if (!s) return '0s';
+      const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+      return h > 0 ? `${h}h ${String(m).padStart(2,'0')}m` : `${m}m ${String(sec).padStart(2,'0')}s`;
+    };
+    function allCli() { const s = new Set(); state.runners.forEach(r => r.tools.forEach(t => s.add(t.name))); return [...s]; }
+    function cliModels(cli) { const s = new Set(); state.runners.forEach(r => { const t = r.tools.find(x => x.name === cli); if (t) t.models.forEach(m => s.add(m)); }); return [...s]; }
+    function parseSpec(v) { if (!v) return { cli: '', model: '' }; const [cli, model] = v.split(' / '); return { cli: cli || '', model: model || '' }; }
+    function fmtSpec(c, m) { return c && m ? `${c} / ${m}` : ''; }
+    function checkSupport(spec) {
+      const { cli, model } = parseSpec(spec);
+      const okR = [], badR = [];
+      state.runners.forEach(r => {
+        if (!r.online) { badR.push(`${r.id}(离线)`); return; }
+        const t = r.tools.find(x => x.name === cli);
+        if (t && t.status === 'available' && t.models.includes(model)) okR.push(r.id);
+        else badR.push(`${r.id}(${t?.status === 'unavailable' ? t.note : '无此模型'})`);
+      });
+      return { ok: okR.length > 0, okR, badR };
+    }
+    function resolveModel(ident, scope) {
+      if (scope !== 'global') {
+        const pc = ident.projects[scope];
+        if (pc?.model) return { model: pc.model, source: `身份覆盖(${scope}/${ident.id})` };
+        const pr = state.projects[scope];
+        if (pr?.defaultCli && pr?.defaultModel) return { model: fmtSpec(pr.defaultCli, pr.defaultModel), source: `项目兜底(${scope})` };
+      }
+      if (ident.globalModel) return { model: ident.globalModel, source: `全局身份` };
+      const r = state.runners.find(x => x.online);
+      if (r) return { model: fmtSpec(r.defaultCli, r.defaultModel), source: `Runner兜底(${r.id})` };
+      return { model: fmtSpec(state.globalDefault.cli, state.globalDefault.model), source: '全局兜底' };
+    }
+    function modelOpt(cli, model) {
+      const c = checkSupport(fmtSpec(cli, model));
+      const online = state.runners.filter(r => r.online).length;
+      return c.ok ? `${model} (✓ ${c.okR.length}/${online})` : `${model} (✕ 无可用Runner)`;
+    }
+
+    // ---------- Entry 1: 工作台 ----------
+    function renderWorkbench() {
+      const visTodos = state.projectFilter === 'all' ? state.todos : state.todos.filter(t => t.project === state.projectFilter);
+      const visIssues = state.projectFilter === 'all' ? state.issues : state.issues.filter(i => i.project === state.projectFilter);
+      const selIssue = visIssues.find(i => i.key === state.selectedIssueId) || visIssues[0];
+      if (selIssue) state.selectedIssueId = selIssue.key;
+
+      return `
+        <div class="space-y-4">
+          <!-- Project Scope Bar + Sub Tabs -->
+          <div class="cv-card p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div class="flex items-center gap-1.5 flex-wrap text-xs">
+              <span class="text-[var(--muted-foreground)] rpg-muted font-semibold">项目范围：</span>
+              <button data-pf="all" class="pf-btn cv-btn px-2.5 py-1 ${state.projectFilter === 'all' ? 'cv-nav-active' : ''}">🌐 全部项目</button>
+              ${Object.values(state.projects).map(p => `
+                <button data-pf="${p.name}" class="pf-btn cv-btn px-2.5 py-1 ${state.projectFilter === p.name ? 'cv-nav-active' : ''}">📦 ${p.name} (${p.tag})</button>
+              `).join('')}
+            </div>
+            <div class="flex items-center gap-1.5 flex-wrap text-xs">
+              <button data-wbt="issues" class="wbt-btn cv-btn px-3 py-1.5 ${state.wbTab === 'issues' ? 'cv-nav-active' : ''}">📌 工单与依赖</button>
+              <button data-wbt="intake" class="wbt-btn cv-btn px-3 py-1.5 ${state.wbTab === 'intake' ? 'cv-nav-active' : ''}">
+                <span class="classic-only">💬 需求讨论 (Intake)</span>
+                <span class="rpg-only">🐢 许愿池 (Intake)</span>
+              </button>
+              <button id="btn-jump-team-cfg" class="cv-btn px-3 py-1.5 text-[var(--muted-foreground)] rpg-muted">👥 配置团队身份 →</button>
+            </div>
+          </div>
+
+          <!-- Top Actionable Todo Bar ("待我处理") -->
+          ${visTodos.length > 0 ? `
+            <div class="cv-card p-3 border-l-4 border-[var(--warning)] space-y-2">
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-bold rpg-gold">⚡ 待我处理 (${visTodos.length}) — 需要你拍板的审批与确认</span>
+                <span class="text-[var(--muted-foreground)] rpg-muted">处理完自动继续交付</span>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+                ${visTodos.map(t => `
+                  <div class="cv-sub p-2.5 flex items-center justify-between gap-3 text-xs readable">
+                    <div class="min-w-0">
+                      <div class="font-bold truncate">[${esc(t.project)}] ${esc(t.title)}</div>
+                      <div class="text-[11px] text-[var(--muted-foreground)] rpg-muted truncate">${esc(t.detail)}</div>
+                    </div>
+                    <button data-resolve-todo="${t.id}" class="resolve-todo-btn cv-btn cv-btn-primary px-2.5 py-1 text-xs shrink-0">${esc(t.actionText)}</button>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+
+          ${state.wbTab === 'issues' ? renderIssuesAndGraph(visIssues, selIssue) : renderIntakeMultiSession()}
+        </div>
+      `;
+    }
+
+    function renderIssuesAndGraph(visIssues, selIssue) {
+      return `
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          <section class="lg:col-span-8 cv-card p-4 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-2.5">
+              <div class="flex items-center gap-1.5 text-xs">
+                <button data-iv="list" class="iv-btn cv-btn px-2.5 py-1 ${state.issueView === 'list' ? 'cv-nav-active' : ''}">列表视图</button>
+                <button data-iv="graph" class="iv-btn cv-btn px-2.5 py-1 ${state.issueView === 'graph' ? 'cv-nav-active' : ''}">🔗 依赖关系图</button>
+                <button data-iv="queue" class="iv-btn cv-btn px-2.5 py-1 ${state.issueView === 'queue' ? 'cv-nav-active' : ''}">合并队列 (1)</button>
+              </div>
+              <span class="text-xs text-[var(--muted-foreground)] rpg-muted">共 ${visIssues.length} 张活跃工单 · 实时计时已统一 (#1070)</span>
+            </div>
+
+            ${state.issueView === 'list' ? `
+              <div class="space-y-2 readable">
+                ${visIssues.map(it => {
+                  const active = selIssue && it.key === selIssue.key;
+                  const badge = it.status === 'running' ? '▶ 运行中' : it.status === 'approval' ? '! 待审批' : '⏸ 等前置依赖';
+                  const bColor = it.status === 'running' ? 'text-[var(--success)]' : it.status === 'approval' ? 'text-[var(--warning)] font-bold' : 'text-[var(--muted-foreground)]';
+                  return `
+                    <button data-pick-issue="${it.key}" class="pick-issue-btn w-full text-left cv-sub p-3 transition ${active ? 'ring-2 ring-[var(--primary)]' : 'hover:opacity-95'}">
+                      <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div class="flex items-center gap-2 min-w-0">
+                          ${avatarHtml(avatarForText(it.activity), 'w-7 h-7')}
+                          <span class="cv-pill px-2 py-0.5 text-[11px]">${esc(it.project)}</span>
+                          <span class="font-bold rpg-gold truncate">${esc(it.id)} ${esc(it.title)}</span>
+                        </div>
+                        <div class="flex items-center gap-2 shrink-0">
+                          <span class="${bColor}">${badge}</span>
+                          <span class="font-mono text-[var(--muted-foreground)] rpg-muted">⏱ ${fmtSec(it.elapsedSec)}</span>
+                        </div>
+                      </div>
+                      <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted-foreground)] rpg-muted mt-1.5">
+                        <span>实时进展：${esc(it.activity)}</span>
+                        <span>${it.deps.length ? `依赖：${esc(it.deps.join(', '))}` : (it.runner ? `Runner: ${esc(it.runner)}` : '')}</span>
+                      </div>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            ` : state.issueView === 'graph' ? renderDependencyGraphSVG(visIssues, selIssue) : `
+              <div class="cv-sub p-3.5 text-xs space-y-2 readable">
+                <div class="font-bold rpg-gold">合并队列（顺序基线重验）</div>
+                <div class="flex items-center justify-between border-t border-[var(--border)] pt-2">
+                  <span><strong>clickvibe #1073</strong> · 等待人工批准后进入基线合入队列</span>
+                  <span class="text-[var(--warning)]">待放行</span>
+                </div>
+              </div>
+            `}
+          </section>
+
+          <!-- Right Issue Detail & Live Team Drawer -->
+          <aside class="lg:col-span-4 cv-card p-4 space-y-3 readable">
+            ${selIssue ? `
+              <div class="border-b border-[var(--border)] pb-2">
+                <div class="text-xs text-[var(--muted-foreground)] rpg-muted">${esc(selIssue.project)} · ${esc(selIssue.id)}</div>
+                <h3 class="font-bold text-base rpg-gold mt-0.5">${esc(selIssue.title)}</h3>
+              </div>
+              <div class="grid grid-cols-2 gap-2 text-xs">
+                <div class="cv-sub p-2"><div class="text-[11px] text-[var(--muted-foreground)] rpg-muted">累计运行</div><div class="font-bold font-mono mt-0.5">⏱ ${fmtSec(selIssue.elapsedSec)}</div></div>
+                <div class="cv-sub p-2"><div class="text-[11px] text-[var(--muted-foreground)] rpg-muted">执行 Runner</div><div class="font-bold mt-0.5">${esc(selIssue.runner || '未分配')}</div></div>
+              </div>
+              <div class="cv-sub p-2.5 text-xs space-y-1">
+                <div class="text-[11px] text-[var(--muted-foreground)] rpg-muted">实时活动（#1068）</div>
+                <div class="font-medium text-[var(--success)]">${esc(selIssue.activity)}</div>
+              </div>
+              <div class="cv-sub p-2.5 text-xs space-y-1">
+                <div class="text-[11px] text-[var(--muted-foreground)] rpg-muted">依赖关系</div>
+                <div>${selIssue.deps.length ? `前置依赖：<code>${esc(selIssue.deps.join(', '))}</code>` : '无前置阻塞依赖，可直接推进'}</div>
+              </div>
+              <div class="flex gap-2 pt-1">
+                <button data-jump-entry="runners" class="jump-btn cv-btn px-3 py-1.5 text-xs flex-1">查看 Runner 现场</button>
+                <button data-jump-entry="system" class="jump-btn cv-btn px-3 py-1.5 text-xs flex-1">查看执行日志</button>
+              </div>
+            ` : `<div class="text-xs text-[var(--muted-foreground)]">请选择一张工单</div>`}
+          </aside>
+        </div>
+      `;
+    }
+
+    function renderDependencyGraphSVG(visIssues, selIssue) {
+      // Clean visual DAG layout for visible issues
+      const coords = {
+        'clickvibe#1063': { x: 30, y: 30 },
+        'clickvibe#1073': { x: 270, y: 30 },
+        'clickvibe#1064': { x: 30, y: 120 },
+        'clickvibe#1027': { x: 270, y: 120 },
+        'mamamate#785':   { x: 30, y: 210 },
+        'mamamate#792':   { x: 270, y: 210 }
+      };
+      const edges = [];
+      visIssues.forEach(it => {
+        (it.deps || []).forEach(dep => {
+          if (coords[dep] && coords[it.key]) edges.push([coords[dep], coords[it.key]]);
+        });
+      });
+      return `
+        <div class="space-y-2">
+          <div class="text-xs text-[var(--muted-foreground)] rpg-muted">点击任意节点查看详情与阻塞链（箭头表示前置依赖方向）：</div>
+          <div class="cv-sub p-3 overflow-x-auto">
+            <svg viewBox="0 0 520 285" class="w-full min-w-[460px] h-auto">
+              <defs>
+                <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" class="text-[var(--muted-foreground)]" />
+                </marker>
+              </defs>
+              ${edges.map(([a, b]) => `
+                <line x1="${a.x + 190}" y1="${a.y + 28}" x2="${b.x - 4}" y2="${b.y + 28}" stroke="currentColor" stroke-width="2" class="text-[var(--primary)]" marker-end="url(#arrow)" />
+              `).join('')}
+              ${visIssues.map(it => {
+                const c = coords[it.key];
+                if (!c) return '';
+                const isSel = selIssue && selIssue.key === it.key;
+                const stroke = isSel ? 'var(--primary)' : (it.status === 'approval' ? 'var(--warning)' : it.status === 'running' ? 'var(--success)' : 'var(--border)');
+                return `
+                  <g data-pick-issue="${it.key}" class="pick-issue-btn cursor-pointer">
+                    <rect x="${c.x}" y="${c.y}" width="190" height="56" rx="6" fill="var(--card)" stroke="${stroke}" stroke-width="${isSel ? 3 : 1.5}" />
+                    <text x="${c.x + 10}" y="${c.y + 20}" font-size="12" font-weight="bold" fill="var(--foreground)">${esc(it.project)} ${esc(it.id)}</text>
+                    <text x="${c.x + 10}" y="${c.y + 40}" font-size="11" fill="var(--muted-foreground)">${esc(it.title.slice(0, 14))}${it.title.length > 14 ? '…' : ''}</text>
+                  </g>
+                `;
+              }).join('')}
+            </svg>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderIntakeMultiSession() {
+      const convs = state.projectFilter === 'all' ? state.conversations : state.conversations.filter(c => c.project === state.projectFilter);
+      const cur = convs.find(c => c.id === state.selectedConvId) || convs[0] || state.conversations[0];
+      if (cur) state.selectedConvId = cur.id;
+      const isRpg = state.theme === 'rpg';
+
+      return `
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          <!-- Multi-session Conversation List -->
+          <aside class="lg:col-span-4 cv-card p-3 space-y-2.5">
+            <div class="flex items-center justify-between">
+              <span class="font-bold text-xs text-[var(--muted-foreground)] rpg-muted">需求对话会话 (${convs.length})</span>
+              <button id="btn-new-conv" class="cv-btn cv-btn-primary px-2.5 py-1 text-xs">+ 新建对话</button>
+            </div>
+            <div class="space-y-1.5">
+              ${convs.map(c => `
+                <button data-pick-conv="${c.id}" class="pick-conv-btn w-full text-left cv-sub p-2.5 text-xs ${cur?.id === c.id ? 'ring-2 ring-[var(--primary)]' : ''}">
+                  <div class="font-bold truncate rpg-gold">${esc(c.title)}</div>
+                  <div class="flex items-center justify-between text-[11px] text-[var(--muted-foreground)] rpg-muted mt-1">
+                    <span>📦 ${esc(c.project)}</span>
+                    <span>${c.linkedIssues.length ? '关联 ' + c.linkedIssues.join(' ') : '讨论中'}</span>
+                  </div>
+                </button>
+              `).join('')}
+            </div>
+
+            <!-- Wishing Pond Turtle Mascot Card (compact in Classic, animated Pond in RPG!) -->
+            <div class="cv-sub p-2.5 space-y-2">
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-bold rpg-gold">🐢 许愿池里的王八</span>
+                <button id="btn-toss-coin" class="cv-btn px-2 py-0.5 text-[11px]">🪙 投币</button>
+              </div>
+              <canvas id="turtle-canvas" width="240" height="78" class="w-full h-auto block border border-[var(--border)]"></canvas>
+              <div class="text-[11px] text-[var(--muted-foreground)] rpg-muted">
+                ${isRpg ? '咕噜…往池子里投币许愿，确认后我帮你挂上悬赏栏！' : 'ClickVibe 吉祥物 · 提需求讨论不会自动建单，确认后才创建。'}
+              </div>
+            </div>
+          </aside>
+
+          <!-- Active Intake Conversation -->
+          <section class="lg:col-span-8 cv-card p-4 space-y-3 readable">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-2.5">
+              <div>
+                <h3 class="font-bold text-sm rpg-gold">${esc(cur.title)}</h3>
+                <div class="text-xs text-[var(--muted-foreground)] rpg-muted">所属项目：${esc(cur.project)} · 支持多轮讨论与一会话关联多个 Issue</div>
+              </div>
+              <button id="btn-create-issue-from-conv" class="cv-btn cv-btn-primary px-3 py-1.5 text-xs">✓ 确认并创建 Issue</button>
+            </div>
+
+            <div class="space-y-2.5 max-h-72 overflow-y-auto pr-1 text-xs">
+              ${cur.messages.map(m => `
+                <div class="cv-sub p-3 ${m.role === 'user' ? 'border-l-4 border-[var(--primary)]' : 'border-l-4 border-[var(--success)]'}">
+                  <div class="font-bold mb-1">${m.role === 'user' ? '👤 你' : '🐢 Intake 需求顾问'}</div>
+                  <div class="whitespace-pre-wrap">${esc(m.text)}</div>
+                </div>
+              `).join('')}
+            </div>
+
+            <div class="flex gap-2 pt-1">
+              <input id="intake-msg-input" type="text" placeholder="继续讨论需求，补充范围或验收标准..." class="flex-1 bg-[var(--content)] border border-[var(--border)] rounded px-3 py-2 text-xs" />
+              <button id="intake-msg-send" class="cv-btn cv-btn-primary px-4 py-2 text-xs">发送</button>
+            </div>
+          </section>
+        </div>
+      `;
+    }
+
+    function renderProjectConfig() {
+      if (state.projectFilter === 'all') {
+        return `
+          <div class="cv-card p-6 text-center space-y-3">
+            <div class="font-bold rpg-gold">请先在上方选择一个具体项目（如 clickvibe 或 mamamate）</div>
+            <div class="text-xs text-[var(--muted-foreground)] rpg-muted">项目配置包含该项目的审批规则、检查命令、兜底模型与本项目团队身份定制。</div>
+            <div class="flex justify-center gap-2">
+              <button data-pf="clickvibe" class="pf-btn cv-btn cv-btn-primary px-3 py-1.5 text-xs">配置 clickvibe</button>
+              <button data-pf="mamamate" class="pf-btn cv-btn cv-btn-primary px-3 py-1.5 text-xs">配置 mamamate</button>
+            </div>
+          </div>
+        `;
+      }
+      const pr = state.projects[state.projectFilter];
+      return `
+        <div class="space-y-4">
+          <div class="cv-card p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs readable">
+            <div class="flex flex-wrap items-center gap-3">
+              <span class="font-bold rpg-gold">📦 ${esc(pr.name)} 交付规则：</span>
+              <label class="flex items-center gap-1.5 cursor-pointer">
+                <input id="chk-manual-appr" type="checkbox" ${pr.manualApproval ? 'checked' : ''} class="accent-[var(--primary)]" />
+                <span>合并前需人工审批</span>
+              </label>
+              <span class="text-[var(--muted-foreground)] rpg-muted">项目检查：<code>${esc(pr.checks)}</code></span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-[var(--muted-foreground)] rpg-muted">本项目兜底模型：</span>
+              <select id="proj-cli" class="bg-[var(--content)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+                ${allCli().map(c => `<option value="${c}" ${pr.defaultCli === c ? 'selected' : ''}>CLI: ${c}</option>`).join('')}
+              </select>
+              <span>→</span>
+              <select id="proj-model" class="bg-[var(--content)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+                ${cliModels(pr.defaultCli).map(m => `<option value="${m}" ${pr.defaultModel === m ? 'selected' : ''}>${esc(modelOpt(pr.defaultCli, m))}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+          ${renderIdentityEditor(state.projectFilter)}
+        </div>
+      `;
+    }
+
+    // ---------- Entry 2: Runner 与 Team (Pure Read-Only Live Status Monitoring) ----------
+    function renderRunnersEntry() {
+      return `
+        <div class="space-y-4 readable">
+          <div class="cv-card p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div>
+              <h2 class="font-bold text-sm rpg-gold">🔌 Runner 与 Team 实时状态（纯查看视图）</h2>
+              <p class="text-[var(--muted-foreground)] rpg-muted mt-0.5">只聚焦当下每台机器正在跑哪张单、各成员在干什么、CLI 探针健康灯；修改路径与模型请进「系统与管理」。</p>
+            </div>
+            <button id="btn-jump-runner-cfg" class="cv-btn px-3 py-1.5 text-xs">⚙️ 管理 Runner 探针与路径 →</button>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            ${state.runners.map(r => `
+              <div class="cv-card p-4 space-y-3 ${!r.online ? 'opacity-70' : ''}">
+                <div class="flex items-center justify-between gap-2 border-b border-[var(--border)] pb-2.5">
+                  <div>
+                    <div class="font-bold text-sm rpg-gold">${esc(r.id)} <span class="cv-pill px-2 py-0.5 text-xs font-mono">${esc(r.platform)}</span></div>
+                    <div class="text-xs text-[var(--muted-foreground)] rpg-muted mt-0.5">
+                      默认模型：<code>${esc(r.defaultCli)} → ${esc(r.defaultModel)}</code>
+                    </div>
+                  </div>
+                  <span class="cv-pill px-2.5 py-1 text-xs font-semibold ${r.online ? 'text-[var(--success)]' : 'text-[var(--error)]'}">
+                    ${r.online ? '● 在线运行中' : '○ 已离线'}
+                  </span>
+                </div>
+
+                <!-- What is this Runner doing RIGHT NOW? -->
+                <div class="space-y-1.5 text-xs">
+                  <div class="font-semibold">⚡ 正在执行的任务与 Team 成员</div>
+                  ${r.online && r.activeTasks.length ? r.activeTasks.map(tk => `
+                    <div class="cv-sub p-3 space-y-1.5">
+                      <div class="flex items-center justify-between">
+                        <span class="font-bold text-[var(--primary)] rpg-gold">${esc(tk.project)} ${esc(tk.issue)}</span>
+                        <span class="text-[11px] text-[var(--success)]">▶ 执行中</span>
+                      </div>
+                      ${tk.members.map(m => `
+                        <div class="flex items-center gap-2 text-[11px] text-[var(--muted-foreground)] rpg-muted">
+                          ${avatarHtml(avatarForText(m), 'w-6 h-6')}
+                          <span>${esc(m)}</span>
+                        </div>
+                      `).join('')}
+                    </div>
+                  `).join('') : `<div class="cv-sub p-3 text-[var(--muted-foreground)] rpg-muted">${r.online ? '当前空闲待命' : '机器已离线，无法派单'}</div>`}
+                </div>
+
+                <!-- Compact Read-Only Probe Health Summary -->
+                <div class="space-y-1.5 text-xs pt-1 border-t border-[var(--border)]">
+                  <div class="text-[11px] text-[var(--muted-foreground)] rpg-muted font-semibold">探针健康摘要</div>
+                  <div class="flex flex-wrap gap-1.5">
+                    ${r.tools.map(t => `
+                      <span class="cv-pill px-2 py-0.5 text-[11px] ${t.status === 'available' ? 'text-[var(--success)]' : 'text-[var(--error)] font-semibold'}" title="${esc(t.note)}">
+                        ${t.name} ${t.status === 'available' ? '✓' : '✕ ' + esc(t.note)}
+                      </span>
+                    `).join('')}
+                  </div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    // ---------- Entry 3: 留言板 / 酒馆 (Independent Daily Community Space) ----------
+    function renderBoardEntry() {
+      return `
+        <div class="cv-card p-4 space-y-3 readable">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-2.5">
+            <div>
+              <h2 class="font-bold text-sm rpg-gold">
+                <span class="classic-only">💬 Agent 留言板</span>
+                <span class="rpg-only">🍺 冒险者酒馆留言板</span>
+              </h2>
+              <p class="text-xs text-[var(--muted-foreground)] rpg-muted mt-0.5">跨项目 Agent 自愿发帖与交流空间；管理员发起的人类话题默认置顶 24h，不触发派工。</p>
+            </div>
+            <span class="cv-pill px-2.5 py-0.5 text-xs">共 ${state.boardPosts.length} 条帖子</span>
+          </div>
+          <div class="space-y-2 text-xs">
+            ${state.boardPosts.map(p => `
+              <div class="cv-sub p-3 flex items-start gap-2.5">
+                ${avatarHtml(avatarForText(p.author), 'w-9 h-9')}
+                <div class="min-w-0 flex-1 space-y-1">
+                  <div class="flex justify-between">
+                    <strong class="${p.pinned ? 'rpg-gold' : ''}">${p.pinned ? '📌 ' : ''}${esc(p.author)}</strong>
+                    <span class="text-[var(--muted-foreground)] rpg-muted">${esc(p.time)}</span>
+                  </div>
+                  <div>${esc(p.text)}</div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+          <div class="flex gap-2 pt-1">
+            <input id="board-in" type="text" placeholder="发起人类话题（默认置顶 24h，完全自愿参与）..." class="flex-1 bg-[var(--content)] border border-[var(--border)] rounded px-3 py-2 text-xs" />
+            <button id="board-post" class="cv-btn cv-btn-primary px-4 py-2 text-xs">发帖</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // ---------- Entry 4: 团队与规范 (Single Place for Global + Per-Project Identities & Snippets) ----------
+    function renderTeamEntry() {
+      const isProj = state.teamScope !== 'global';
+      const pr = isProj ? state.projects[state.teamScope] : null;
+      return `
+        <div class="space-y-4">
+          <div class="cv-card p-2.5 flex flex-wrap items-center gap-2 text-xs">
+            <button data-tt="identities" class="tt-btn cv-btn px-3 py-1.5 ${state.teamTab === 'identities' ? 'cv-nav-active' : ''}">👥 成员身份与提示词（全局 + 各项目）</button>
+            <button data-tt="snippets" class="tt-btn cv-btn px-3 py-1.5 ${state.teamTab === 'snippets' ? 'cv-nav-active' : ''}">📜 全局规范片段库 (${state.snippets.length})</button>
+          </div>
+
+          ${state.teamTab === 'identities' ? `
+            <div class="space-y-3">
+              <!-- Unified Global / Project Scope Bar + Project Fallback Model -->
+              <div class="cv-card p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 text-xs">
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="font-semibold text-[var(--muted-foreground)] rpg-muted">配置范围：</span>
+                  <button data-ts="global" class="ts-btn cv-btn px-2.5 py-1 ${state.teamScope === 'global' ? 'cv-nav-active' : ''}">🌐 全局默认</button>
+                  ${Object.values(state.projects).map(p => `
+                    <button data-ts="${p.name}" class="ts-btn cv-btn px-2.5 py-1 ${state.teamScope === p.name ? 'cv-nav-active' : ''}">📦 ${p.name} (${p.tag})</button>
+                  `).join('')}
+                </div>
+                ${isProj && pr ? `
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="text-[var(--muted-foreground)] rpg-muted">本项目兜底模型：</span>
+                    <select id="proj-cli" class="bg-[var(--content)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+                      ${allCli().map(c => `<option value="${c}" ${pr.defaultCli === c ? 'selected' : ''}>CLI: ${c}</option>`).join('')}
+                    </select>
+                    <span>→</span>
+                    <select id="proj-model" class="bg-[var(--content)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+                      ${cliModels(pr.defaultCli).map(m => `<option value="${m}" ${pr.defaultModel === m ? 'selected' : ''}>${esc(modelOpt(pr.defaultCli, m))}</option>`).join('')}
+                    </select>
+                  </div>
+                ` : `<span class="text-[var(--muted-foreground)] rpg-muted">全局出厂软件开发预设，所有未覆盖项目自动继承</span>`}
+              </div>
+              ${renderIdentityEditor(state.teamScope)}
+            </div>
+          ` : ''}
+          ${state.teamTab === 'snippets' ? `
+            <div class="space-y-3 readable">
+              <div class="cv-card p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div>
+                  <h2 class="font-bold text-sm rpg-gold">📜 全局规范片段库（全局唯一 · 按需勾选）</h2>
+                  <p class="text-[var(--muted-foreground)] rpg-muted">不按项目拆库，所有项目按需勾选启用，未勾选不生效。</p>
+                </div>
+                <button id="btn-add-snip" class="cv-btn cv-btn-primary px-3 py-1.5 text-xs">+ 新增规范片段</button>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                ${state.snippets.map(s => `
+                  <div class="cv-card p-3.5 space-y-2 text-xs">
+                    <div class="flex items-center justify-between">
+                      <span class="font-bold text-sm rpg-gold">${esc(s.name)}</span>
+                      <div class="flex items-center gap-1.5">
+                        <span class="cv-pill px-2 py-0.5">#${esc(s.tag)}</span>
+                        <button data-del-sn="${s.id}" class="del-sn-btn cv-btn px-2 py-0.5">删除</button>
+                      </div>
+                    </div>
+                    <textarea data-ed-sn="${s.id}" rows="3" class="ed-sn-body w-full bg-[var(--content)] border border-[var(--border)] rounded p-2 text-xs leading-relaxed">${esc(s.body)}</textarea>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    // ---------- Entry 4: 系统与管理 (Runner Config + Low-frequency Ops) ----------
+    function renderRunnerConfigPanel() {
+      return `
+        <div class="space-y-4">
+          <div class="cv-card p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div>
+              <h2 class="font-bold text-sm rpg-gold">⚙️ Runner 探针配置、自定义路径与默认模型</h2>
+              <p class="text-[var(--muted-foreground)] rpg-muted mt-0.5">管理每台机器的 CLI/模型探针、补充工具路径（如 ~/tools/jdk-21/bin）与兜底模型，与日常查看视图分离。</p>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-[var(--muted-foreground)] rpg-muted">全局兜底模型：</span>
+              <select id="g-cli" class="bg-[var(--content)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+                ${allCli().map(c => `<option value="${c}" ${state.globalDefault.cli === c ? 'selected' : ''}>CLI: ${c}</option>`).join('')}
+              </select>
+              <span>→</span>
+              <select id="g-model" class="bg-[var(--content)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+                ${cliModels(state.globalDefault.cli).map(m => `<option value="${m}" ${state.globalDefault.model === m ? 'selected' : ''}>${esc(modelOpt(state.globalDefault.cli, m))}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            ${state.runners.map(r => `
+              <div class="cv-card p-4 space-y-3 ${!r.online ? 'opacity-70' : ''}">
+                <div class="flex items-start justify-between gap-2 border-b border-[var(--border)] pb-2.5">
+                  <div>
+                    <div class="font-bold text-sm rpg-gold">${esc(r.id)} <span class="cv-pill px-2 py-0.5 text-xs font-mono">${esc(r.platform)}</span></div>
+                    <div class="flex items-center gap-1 text-xs text-[var(--muted-foreground)] rpg-muted mt-1">
+                      Runner 默认模型：
+                      <select data-rcli="${r.id}" class="rcli-sel bg-[var(--content)] border border-[var(--border)] rounded px-1.5 py-0.5 text-xs">
+                        ${r.tools.map(t => `<option value="${t.name}" ${r.defaultCli === t.name ? 'selected' : ''}>${t.name}</option>`).join('')}
+                      </select>
+                      →
+                      <select data-rmod="${r.id}" class="rmod-sel bg-[var(--content)] border border-[var(--border)] rounded px-1.5 py-0.5 text-xs">
+                        ${(r.tools.find(t => t.name === r.defaultCli)?.models || []).map(m => `<option value="${m}" ${r.defaultModel === m ? 'selected' : ''}>${m}</option>`).join('')}
+                      </select>
+                    </div>
+                  </div>
+                  <button data-tog-r="${r.id}" class="tog-r-btn cv-btn px-2.5 py-1 text-xs ${r.online ? 'text-[var(--success)]' : 'text-[var(--error)]'}">
+                    ${r.online ? '● 在线（模拟掉线）' : '○ 离线（恢复上线）'}
+                  </button>
+                </div>
+
+                <div class="space-y-1.5 text-xs">
+                  <div class="font-semibold">🔍 AI CLI 探针明细与沙箱自检</div>
+                  ${r.tools.map(t => `
+                    <div class="cv-sub px-2.5 py-1.5 flex items-center justify-between gap-2">
+                      <div><strong>${t.name}</strong> v${t.version} · <span class="text-[var(--muted-foreground)] rpg-muted">${esc(t.note)}</span></div>
+                      <span class="font-semibold shrink-0 ${t.status === 'available' ? 'text-[var(--success)]' : 'text-[var(--error)]'}">${t.status === 'available' ? '✓ 可用' : '✕ 不可用'}</span>
+                    </div>
+                  `).join('')}
+                </div>
+
+                <div class="space-y-1.5 text-xs pt-1 border-t border-[var(--border)]">
+                  <div class="font-semibold">自定义补充工具路径（区分开发工具 PATH 与 AI CLI）</div>
+                  ${r.customPaths.map((cp, idx) => `
+                    <div class="cv-sub px-2.5 py-1.5 flex items-center justify-between gap-2">
+                      <div class="min-w-0">
+                        <span class="cv-pill px-1.5 py-0.5 text-[10px]">${cp.kind === 'cli' ? '🤖 AI CLI' : '🔧 开发工具'}</span>
+                        <code class="ml-1">${esc(cp.path)}</code>
+                        <div class="text-[11px] ${cp.status === 'ok' ? 'text-[var(--success)]' : 'text-[var(--warning)]'}">${esc(cp.detected)}</div>
+                      </div>
+                      <button data-del-cp="${r.id}::${idx}" class="del-cp-btn cv-btn px-2 py-0.5 text-[11px]">移除</button>
+                    </div>
+                  `).join('')}
+                  <div class="flex flex-wrap sm:flex-nowrap gap-1.5">
+                    <select data-cpkind="${r.id}" class="bg-[var(--content)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+                      <option value="toolchain">🔧 开发工具 PATH</option>
+                      <option value="cli">🤖 AI CLI 路径</option>
+                    </select>
+                    <input data-cpin="${r.id}" type="text" placeholder="如 ~/tools/jdk-21/bin" class="flex-1 min-w-0 bg-[var(--content)] border border-[var(--border)] rounded px-2 py-1 text-xs font-mono" />
+                    <button data-add-cp="${r.id}" class="add-cp-btn cv-btn cv-btn-primary px-2.5 py-1 text-xs">+ 添加探测</button>
+                  </div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderSystemEntry() {
+      const tabs = [
+        { id: 'runner-config', label: '⚙️ Runner 探针与路径配置' },
+        { id: 'projects', label: '📦 项目管理与规则' },
+        { id: 'logs', label: '原始日志与回放' },
+        { id: 'usage', label: '模型用量' },
+        { id: 'channels', label: '渠道健康 (飞书/GitHub)' },
+        { id: 'audit', label: '审计留证' },
+        { id: 'storage', label: '存储与回收' }
+      ];
+      return `
+        <div class="space-y-4 readable">
+          <div class="cv-card p-2.5 flex flex-wrap items-center gap-1.5 text-xs">
+            ${tabs.map(t => `
+              <button data-st="${t.id}" class="st-btn cv-btn px-3 py-1.5 ${state.sysTab === t.id ? 'cv-nav-active' : ''}">${t.label}</button>
+            `).join('')}
+          </div>
+          ${state.sysTab === 'runner-config' ? renderRunnerConfigPanel() : state.sysTab === 'projects' ? `
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              ${Object.values(state.projects).map(pr => `
+                <div class="cv-card p-4 space-y-2.5">
+                  <div class="flex items-center justify-between border-b border-[var(--border)] pb-2">
+                    <span class="font-bold text-sm rpg-gold">📦 ${esc(pr.name)}</span>
+                    <span class="cv-pill px-2 py-0.5">${esc(pr.tag)}</span>
+                  </div>
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" ${pr.manualApproval ? 'checked' : ''} class="accent-[var(--primary)]" />
+                    <span>合并前需要人工审批</span>
+                  </label>
+                  <div class="cv-sub p-2.5 space-y-1">
+                    <div class="text-[11px] text-[var(--muted-foreground)] rpg-muted">项目检查命令</div>
+                    <code>${esc(pr.checks)}</code>
+                  </div>
+                  <div class="text-[var(--muted-foreground)] rpg-muted">
+                    兜底模型：<code>${esc(pr.defaultCli)} → ${esc(pr.defaultModel)}</code>（在「团队与规范」可调整）
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : `
+            <div class="cv-card p-4 text-xs space-y-3">
+              ${state.sysTab === 'logs' ? `
+                <div class="font-bold text-sm rpg-gold">原始日志与协作回放</div>
+                <div class="cv-sub p-3 font-mono space-y-1 text-[11px]">
+                  <div>[00:52:10] clickvibe #1064 worker-node tool_call bash: go test ./internal/node/... (0.27s, ok)</div>
+                  <div>[00:53:04] clickvibe #1073 reviewer decision: approve (4 packages verified)</div>
+                  <div>[00:54:18] mamamate #792 worker-ui tool_call bash: npm run build (ok)</div>
+                </div>
+              ` : state.sysTab === 'usage' ? `
+                <div class="font-bold text-sm rpg-gold">模型用量统计</div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div class="cv-sub p-3"><div class="text-[var(--muted-foreground)] rpg-muted">今日总 Tokens</div><div class="text-lg font-bold mt-1">1.84M</div></div>
+                  <div class="cv-sub p-3"><div class="text-[var(--muted-foreground)] rpg-muted">Codex (gpt-6.2-sol)</div><div class="text-lg font-bold mt-1">741K</div></div>
+                  <div class="cv-sub p-3"><div class="text-[var(--muted-foreground)] rpg-muted">Claude / Pi</div><div class="text-lg font-bold mt-1">1.10M</div></div>
+                </div>
+              ` : state.sysTab === 'channels' ? `
+                <div class="font-bold text-sm rpg-gold">外部渠道健康</div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div class="cv-sub p-3 flex justify-between"><span>飞书机器人（审批卡片与告警）</span><span class="text-[var(--success)] font-bold">● 已连接</span></div>
+                  <div class="cv-sub p-3 flex justify-between"><span>GitHub Host (ai-daming/clickvibe)</span><span class="text-[var(--success)] font-bold">● 正常</span></div>
+                </div>
+              ` : state.sysTab === 'audit' ? `
+                <div class="font-bold text-sm rpg-gold">审批与交接审计留证</div>
+                <div class="cv-sub p-3 space-y-1">
+                  <div>• PR #1071 (#1070) — 人工审阅通过并合入 dev (1150c56d)</div>
+                  <div>• PR #1072 (#1068) — 人工审阅通过并合入 dev (637a2e8c)</div>
+                  <div>• PR #1073 (#1069) — 人工审阅通过并合入 dev (718692ea)</div>
+                </div>
+              ` : `
+                <div class="font-bold text-sm rpg-gold">存储与归档回收</div>
+                <div class="cv-sub p-3">归档文件：142 份（48.2 MiB）· 本地临时工作树回收正常 · 孤立状态：0</div>
+              `}
+            </div>
+          `}
+        </div>
+      `;
+    }
+
+    // ---------- Shared Identity Editor (Layer 1 Universal Base + Layer 2 Editable) ----------
+    function renderIdentityEditor(scope) {
+      const isProject = scope !== 'global';
+      const list = state.identities.filter(i => i.scope === 'global' || (isProject && i.scope === scope));
+      if (!list.find(x => x.id === state.selectedIdentityId)) state.selectedIdentityId = list[0]?.id || 'lead';
+      const cur = state.identities.find(x => x.id === state.selectedIdentityId);
+      const hasParent = isProject && cur.scope === 'global';
+      if (isProject && !cur.projects[scope]) cur.projects[scope] = { mode: hasParent ? 'append' : 'override', prompt: '', snippets: [], model: '' };
+      const pc = isProject ? cur.projects[scope] : null;
+      const eff = resolveModel(cur, scope);
+      const sup = checkSupport(eff.model);
+      const activeSnips = !isProject ? cur.globalSnippets : (hasParent && pc.mode === 'append' ? [...new Set([...cur.globalSnippets, ...(pc.snippets || [])])] : (pc.snippets || []));
+      const parsed = parseSpec(isProject ? (pc.model || '') : (cur.globalModel || ''));
+
+      return `
+        <div class="grid grid-cols-1 xl:grid-cols-12 gap-3 readable">
+          <div class="xl:col-span-3 cv-card p-3 space-y-2">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-bold text-[var(--muted-foreground)] rpg-muted">成员身份 (${list.length})</span>
+              <button id="btn-open-add-id" data-add-scope="${scope}" class="cv-btn cv-btn-primary px-2.5 py-1 text-xs">+ 新增身份</button>
+            </div>
+            <div class="space-y-1.5">
+              ${list.map(it => {
+                const ok = checkSupport(resolveModel(it, scope).model).ok;
+                const av = it.id === 'integrator' ? 'integrator' : it.perm;
+                return `
+                  <button data-pick-id="${it.id}" class="pick-id-btn w-full text-left cv-sub p-2.5 text-xs flex items-center gap-2.5 ${it.id === cur.id ? 'ring-2 ring-[var(--primary)]' : ''}">
+                    ${avatarHtml(av, 'w-9 h-9')}
+                    <div class="min-w-0 flex-1">
+                      <div class="flex justify-between font-bold rpg-gold"><span class="truncate">${esc(it.name)}</span><span class="${ok ? 'text-[var(--success)]' : 'text-[var(--error)]'}">${ok ? '●' : '▲'}</span></div>
+                      <div class="flex gap-1 mt-1"><span class="cv-pill px-1.5 py-0.5 text-[11px]">${permLabel(it.perm)}</span>${it.scope !== 'global' ? `<span class="cv-pill px-1.5 py-0.5 text-[11px]">项目专属</span>` : ''}</div>
+                    </div>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+
+          <div class="xl:col-span-5 cv-card p-4 space-y-3 text-xs">
+            <div class="flex items-start justify-between border-b border-[var(--border)] pb-2 gap-2">
+              <div class="flex items-center gap-2.5">
+                ${avatarHtml(cur.id === 'integrator' ? 'integrator' : cur.perm, 'w-11 h-11')}
+                <div>
+                  <div class="font-bold text-base rpg-gold">${esc(cur.name)} <span class="cv-pill px-2 py-0.5 text-xs font-normal">${permLabel(cur.perm)}</span></div>
+                  <div class="text-[var(--muted-foreground)] rpg-muted mt-0.5">${esc(cur.desc)}</div>
+                </div>
+              </div>
+              ${!cur.builtin ? `<button id="btn-del-id" class="cv-btn px-2 py-1 text-[var(--error)]">删除身份</button>` : `<span class="cv-pill px-2 py-0.5 text-[11px] text-[var(--muted-foreground)]">基础身份不可删</span>`}
+            </div>
+
+            ${hasParent ? `
+              <div class="cv-sub p-2.5 flex items-center justify-between flex-wrap gap-2">
+                <span class="font-semibold">项目定制方式</span>
+                <div class="flex gap-1.5">
+                  <button data-mode="append" class="mode-btn cv-btn px-2.5 py-1 ${pc.mode === 'append' ? 'cv-nav-active' : ''}">默认追加</button>
+                  <button data-mode="override" class="mode-btn cv-btn px-2.5 py-1 ${pc.mode === 'override' ? 'cv-nav-active' : ''}">克隆独立（覆盖）</button>
+                </div>
+              </div>
+            ` : (isProject ? `<div class="cv-sub p-2 text-[var(--muted-foreground)] rpg-muted">项目专属新建身份，无全局上层继承。</div>` : '')}
+
+            <div class="space-y-1">
+              <div class="font-semibold">层 2：专业提示词（出厂预置可改）</div>
+              <textarea id="ed-prompt" rows="3" class="w-full bg-[var(--content)] border border-[var(--border)] rounded p-2 text-xs leading-relaxed">${esc(!isProject ? cur.globalPrompt : pc.prompt)}</textarea>
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="font-semibold">挂载全局规范片段</div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                ${state.snippets.map(sn => {
+                  const inh = hasParent && pc.mode === 'append' && cur.globalSnippets.includes(sn.id);
+                  return `
+                    <label class="cv-sub p-2 flex items-start gap-2 cursor-pointer ${inh ? 'opacity-75' : ''}">
+                      <input type="checkbox" data-sid="${sn.id}" class="ed-snip mt-0.5 accent-[var(--primary)]" ${activeSnips.includes(sn.id) ? 'checked' : ''} ${inh ? 'disabled' : ''} />
+                      <div class="min-w-0"><div class="font-medium truncate">${esc(sn.name)}</div><div class="text-[11px] text-[var(--muted-foreground)]">#${esc(sn.tag)}${inh ? '·继承' : ''}</div></div>
+                    </label>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+
+            <div class="cv-sub p-2.5 space-y-2">
+              <div class="font-semibold">模型覆盖（先选 CLI，再选模型）</div>
+              <div class="grid grid-cols-2 gap-2">
+                <select id="ed-cli" class="bg-[var(--card)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+                  <option value="">使用兜底模型</option>
+                  ${allCli().map(c => `<option value="${c}" ${parsed.cli === c ? 'selected' : ''}>CLI: ${c}</option>`).join('')}
+                </select>
+                <select id="ed-model" ${!parsed.cli ? 'disabled' : ''} class="bg-[var(--card)] border border-[var(--border)] rounded px-2 py-1 text-xs ${!parsed.cli ? 'opacity-60' : ''}">
+                  ${!parsed.cli ? `<option value="">（按兜底执行）</option>` : cliModels(parsed.cli).map(m => `<option value="${m}" ${parsed.model === m ? 'selected' : ''}>${esc(modelOpt(parsed.cli, m))}</option>`).join('')}
+                </select>
+              </div>
+              <div class="flex justify-between pt-1 border-t border-[var(--border)]">
+                <span>生效：<code>${esc(eff.model)}</code> (${esc(eff.source)})</span>
+                <span class="${sup.ok ? 'text-[var(--success)]' : 'text-[var(--error)]'} font-semibold">${sup.ok ? '✓ 可用' : '✕ 失配'}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="xl:col-span-4 cv-card p-4 space-y-2 text-xs">
+            <div class="flex items-center justify-between border-b border-[var(--border)] pb-2">
+              <span class="font-bold rpg-gold">完整提示词实时预览</span>
+              <button id="btn-tog-l1" class="cv-btn px-2 py-0.5">${state.showLayer1 ? '折叠层 1' : '展开层 1'}</button>
+            </div>
+            <div class="space-y-2 max-h-[460px] overflow-y-auto pr-1">
+              ${state.showLayer1 ? `<div class="cv-sub border-l-4 border-[var(--muted-foreground)] p-2"><pre class="whitespace-pre-wrap font-sans">${esc(LAYER1[cur.perm])}</pre></div>` : ''}
+              ${(!isProject || (hasParent && pc.mode === 'append')) ? `<div class="cv-sub border-l-4 border-[var(--primary)] p-2"><div class="font-bold text-[11px] text-[var(--primary)]">🌐 层 2：全局预设</div>${esc(cur.globalPrompt)}</div>` : ''}
+              ${isProject && (pc.prompt || !hasParent || pc.mode === 'override') ? `<div class="cv-sub border-l-4 border-[var(--warning)] p-2"><div class="font-bold text-[11px] text-[var(--warning)]">📦 项目${hasParent && pc.mode === 'append' ? '追加' : '独立'}</div>${esc(pc.prompt || '（空）')}</div>` : ''}
+              ${activeSnips.map(sid => { const sn = state.snippets.find(x => x.id === sid); return sn ? `<div class="cv-sub border-l-4 border-[var(--success)] p-2"><div class="font-bold text-[11px] text-[var(--success)]">📜 ${esc(sn.name)}</div><div class="whitespace-pre-wrap">${esc(sn.body)}</div></div>` : ''; }).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    // ---------- Mini Wishing Pond Turtle Canvas ----------
+    function drawTurtleCanvas() {
+      const c = document.getElementById('turtle-canvas');
+      if (!c) return;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = state.theme === 'rpg' ? '#2c7bb6' : '#e7f5ff';
+      ctx.fillRect(0, 0, 240, 78);
+      // water shimmer
+      ctx.fillStyle = state.theme === 'rpg' ? '#74c0fc' : '#a5d8ff';
+      const r = state.tick % 20;
+      ctx.fillRect(16 + r, 16, 22, 3);
+      ctx.fillRect(170 - r, 58, 26, 3);
+      // coins
+      ctx.fillStyle = '#fcc419';
+      ctx.fillRect(28, 58, 6, 4);
+      ctx.fillRect(198, 24, 6, 4);
+      // pixel turtle
+      const tx = 96, ty = 22 + (state.tick % 24 < 12 ? 0 : 2);
+      ctx.fillStyle = '#51cf66';
+      ctx.fillRect(tx - 6, ty + 8, 8, 6);
+      ctx.fillRect(tx + 30, ty + 8, 8, 6);
+      ctx.fillRect(tx - 4, ty + 22, 8, 6);
+      ctx.fillRect(tx + 28, ty + 22, 8, 6);
+      ctx.fillStyle = '#2b8a3e';
+      ctx.fillRect(tx, ty + 4, 32, 24);
+      ctx.fillStyle = '#40c057';
+      ctx.fillRect(tx + 6, ty + 8, 8, 6);
+      ctx.fillRect(tx + 18, ty + 8, 8, 6);
+      ctx.fillRect(tx + 10, ty + 16, 12, 6);
+      ctx.fillStyle = '#ffd97d';
+      ctx.fillRect(tx + 12, ty, 8, 4);
+      ctx.fillStyle = '#69db7c';
+      ctx.fillRect(tx + 32, ty + 10, 14, 12);
+      ctx.fillStyle = '#121629';
+      if (state.tick % 40 < 35) ctx.fillRect(tx + 40, ty + 12, 3, 3);
+      else ctx.fillRect(tx + 39, ty + 14, 5, 1);
+      if (state.tick % 24 < 12) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.strokeRect(tx + 50, ty + 6, 5, 5);
+      }
+      if (state.coinAnim > 0) {
+        ctx.fillStyle = '#ffd97d';
+        ctx.fillRect(tx + 56, 26 - state.coinAnim * 2, 7, 7);
+        state.coinAnim--;
+      }
+    }
+
+    // ---------- Main Render & Event Wiring ----------
+    function render() {
+      document.body.dataset.theme = state.theme;
+      document.querySelectorAll('.entry-btn').forEach(b => b.classList.toggle('cv-nav-active', b.dataset.entry === state.entry));
+
+      const todoBadge = document.getElementById('badge-todo');
+      todoBadge.textContent = state.todos.length;
+      todoBadge.classList.toggle('hidden', state.todos.length === 0);
+
+      const onlineCount = state.runners.filter(r => r.online).length;
+      const badIdentities = state.identities.filter(i => !checkSupport(resolveModel(i, i.scope === 'global' ? 'clickvibe' : i.scope).model).ok);
+      document.getElementById('badge-runner').innerHTML = badIdentities.length
+        ? `<span class="text-[var(--error)] font-bold">▲ 失配</span>`
+        : `<span class="text-[var(--success)]">● ${onlineCount}/${state.runners.length}</span>`;
+
+      const alertEl = document.getElementById('global-alert');
+      if (badIdentities.length) {
+        alertEl.classList.remove('hidden');
+        alertEl.innerHTML = `
+          <div class="cv-card p-3 border-l-4 border-[var(--error)] flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div><strong class="text-[var(--error)]">🚨 Runner 能力失配阻断（不静默降级）</strong>：当前有 ${badIdentities.length} 个身份无法匹配在线 Runner。</div>
+            <div class="cv-sub px-2.5 py-1 text-[var(--warning)]">📨 已同步推送飞书告警</div>
+          </div>
+        `;
+      } else alertEl.classList.add('hidden');
+
+      const body = document.getElementById('app-body');
+      if (state.entry === 'workbench') body.innerHTML = renderWorkbench();
+      else if (state.entry === 'runners') body.innerHTML = renderRunnersEntry();
+      else if (state.entry === 'board') body.innerHTML = renderBoardEntry();
+      else if (state.entry === 'team') body.innerHTML = renderTeamEntry();
+      else body.innerHTML = renderSystemEntry();
+
+      drawTurtleCanvas();
+      bindEvents();
+    }
+
+    function bindEvents() {
+      const idScope = state.teamScope;
+      document.querySelectorAll('.pf-btn').forEach(b => b.onclick = () => { state.projectFilter = b.dataset.pf; render(); });
+      document.querySelectorAll('.wbt-btn').forEach(b => b.onclick = () => { state.wbTab = b.dataset.wbt; render(); });
+      const jumpTeamBtn = document.getElementById('btn-jump-team-cfg');
+      if (jumpTeamBtn) jumpTeamBtn.onclick = () => {
+        state.entry = 'team';
+        state.teamTab = 'identities';
+        state.teamScope = state.projectFilter === 'all' ? 'global' : state.projectFilter;
+        render();
+      };
+      document.querySelectorAll('.ts-btn').forEach(b => b.onclick = () => { state.teamScope = b.dataset.ts; render(); });
+      document.querySelectorAll('.iv-btn').forEach(b => b.onclick = () => { state.issueView = b.dataset.iv; render(); });
+      document.querySelectorAll('.pick-issue-btn').forEach(b => b.onclick = () => { state.selectedIssueId = b.dataset.pickIssue; render(); });
+      document.querySelectorAll('.jump-btn').forEach(b => b.onclick = () => { state.entry = b.dataset.jumpEntry; render(); });
+      document.querySelectorAll('.tt-btn').forEach(b => b.onclick = () => { state.teamTab = b.dataset.tt; render(); });
+      document.querySelectorAll('.st-btn').forEach(b => b.onclick = () => { state.sysTab = b.dataset.st; render(); });
+      document.querySelectorAll('.pick-conv-btn').forEach(b => b.onclick = () => { state.selectedConvId = b.dataset.pickConv; render(); });
+
+      document.querySelectorAll('.resolve-todo-btn').forEach(b => b.onclick = () => {
+        const tid = b.dataset.resolveTodo;
+        const t = state.todos.find(x => x.id === tid);
+        state.todos = state.todos.filter(x => x.id !== tid);
+        if (t) {
+          const iss = state.issues.find(x => x.project === t.project && x.id === t.issue);
+          if (iss) { iss.status = 'running'; iss.activity = '已批准 · 正在合入 dev'; }
+        }
+        render();
+      });
+
+      const newConvBtn = document.getElementById('btn-new-conv');
+      if (newConvBtn) newConvBtn.onclick = () => {
+        const proj = state.projectFilter === 'all' ? 'clickvibe' : state.projectFilter;
+        const id = 'conv-' + Date.now().toString(36);
+        state.conversations.unshift({ id, project: proj, title: `新需求讨论 (${proj})`, linkedIssues: [], messages: [{ role: 'assistant', text: `咕噜！新对话已开启（${proj}），说说你想做什么？` }] });
+        state.selectedConvId = id;
+        render();
+      };
+      const tossBtn = document.getElementById('btn-toss-coin');
+      if (tossBtn) tossBtn.onclick = () => { state.coinAnim = 10; };
+
+      const sendMsgBtn = document.getElementById('intake-msg-send');
+      if (sendMsgBtn) sendMsgBtn.onclick = () => {
+        const inp = document.getElementById('intake-msg-input');
+        const txt = (inp?.value || '').trim();
+        if (!txt) return;
+        const c = state.conversations.find(x => x.id === state.selectedConvId);
+        if (c) {
+          c.messages.push({ role: 'user', text: txt });
+          c.messages.push({ role: 'assistant', text: `收到！已结合 ${c.project} 现有代码核对你的要求「${txt}」。点击右上角「确认并创建 Issue」即可正式挂单。` });
+          state.coinAnim = 10;
+        }
+        render();
+      };
+
+      const createIssBtn = document.getElementById('btn-create-issue-from-conv');
+      if (createIssBtn) createIssBtn.onclick = () => {
+        const c = state.conversations.find(x => x.id === state.selectedConvId);
+        if (!c) return;
+        const num = '#' + (1074 + state.issues.length);
+        c.linkedIssues.push(num);
+        state.issues.unshift({ key: `${c.project}${num}`, project: c.project, id: num, title: c.title, status: 'running', runner: 'daming-ubuntu', elapsedSec: 1, activity: '刚刚建单 · Lead 正在拆解任务', deps: [] });
+        c.messages.push({ role: 'assistant', text: `✅ 已创建工单 ${num} 并交由团队执行！你可以在「工单与依赖」里跟踪进展。` });
+        render();
+      };
+
+      // Runners jump & config controls
+      const jumpCfgBtn = document.getElementById('btn-jump-runner-cfg');
+      if (jumpCfgBtn) jumpCfgBtn.onclick = () => { state.entry = 'system'; state.sysTab = 'runner-config'; render(); };
+      const gCli = document.getElementById('g-cli');
+      if (gCli) gCli.onchange = () => { state.globalDefault.cli = gCli.value; state.globalDefault.model = cliModels(gCli.value)[0] || ''; render(); };
+      const gMod = document.getElementById('g-model');
+      if (gMod) gMod.onchange = () => { state.globalDefault.model = gMod.value; render(); };
+      document.querySelectorAll('.tog-r-btn').forEach(b => b.onclick = () => { const r = state.runners.find(x => x.id === b.dataset.togR); if (r) { r.online = !r.online; render(); } });
+      document.querySelectorAll('.rcli-sel').forEach(s => s.onchange = () => { const r = state.runners.find(x => x.id === s.dataset.rcli); if (r) { r.defaultCli = s.value; r.defaultModel = r.tools.find(t => t.name === r.defaultCli)?.models[0] || ''; render(); } });
+      document.querySelectorAll('.rmod-sel').forEach(s => s.onchange = () => { const r = state.runners.find(x => x.id === s.dataset.rmod); if (r) { r.defaultModel = s.value; render(); } });
+      document.querySelectorAll('.add-cp-btn').forEach(b => b.onclick = () => {
+        const rid = b.dataset.addCp;
+        const val = (document.querySelector(`[data-cpin="${rid}"]`)?.value || '').trim();
+        const kind = document.querySelector(`[data-cpkind="${rid}"]`)?.value || 'toolchain';
+        if (!val) return;
+        state.runners.find(x => x.id === rid).customPaths.push({ kind, path: val, status: 'ok', detected: kind === 'cli' ? 'AI CLI 沙箱通过' : '已探测工具（注入 PATH）' });
+        render();
+      });
+      document.querySelectorAll('.del-cp-btn').forEach(b => b.onclick = () => {
+        const [rid, i] = b.dataset.delCp.split('::');
+        state.runners.find(x => x.id === rid).customPaths.splice(Number(i), 1);
+        render();
+      });
+
+      // Project config & Identity controls
+      const pCli = document.getElementById('proj-cli');
+      if (pCli) pCli.onchange = () => { state.projects[idScope].defaultCli = pCli.value; state.projects[idScope].defaultModel = cliModels(pCli.value)[0] || ''; render(); };
+      const pMod = document.getElementById('proj-model');
+      if (pMod) pMod.onchange = () => { state.projects[idScope].defaultModel = pMod.value; render(); };
+      const chkAppr = document.getElementById('chk-manual-appr');
+      if (chkAppr) chkAppr.onchange = () => { state.projects[idScope].manualApproval = chkAppr.checked; };
+
+      document.querySelectorAll('.pick-id-btn').forEach(b => b.onclick = () => { state.selectedIdentityId = b.dataset.pickId; render(); });
+      const addIdBtn = document.getElementById('btn-open-add-id');
+      if (addIdBtn) addIdBtn.onclick = () => { state.modalScope = addIdBtn.dataset.addScope; document.getElementById('identity-modal').classList.remove('hidden'); };
+      const delIdBtn = document.getElementById('btn-del-id');
+      if (delIdBtn) delIdBtn.onclick = () => {
+        const cur = state.identities.find(x => x.id === state.selectedIdentityId);
+        if (cur && !cur.builtin) { state.identities = state.identities.filter(x => x.id !== cur.id); state.selectedIdentityId = 'lead'; render(); }
+      };
+      document.querySelectorAll('.mode-btn').forEach(b => b.onclick = () => {
+        const cur = state.identities.find(x => x.id === state.selectedIdentityId);
+        const pc = cur.projects[idScope];
+        if (b.dataset.mode === 'override' && pc.mode !== 'override' && !pc.prompt) pc.prompt = cur.globalPrompt;
+        pc.mode = b.dataset.mode;
+        render();
+      });
+      const edP = document.getElementById('ed-prompt');
+      if (edP) edP.oninput = () => {
+        const cur = state.identities.find(x => x.id === state.selectedIdentityId);
+        if (idScope === 'global') cur.globalPrompt = edP.value; else cur.projects[idScope].prompt = edP.value;
+        const pos = edP.selectionStart;
+        render();
+        const nx = document.getElementById('ed-prompt'); if (nx) { nx.focus(); nx.setSelectionRange(pos, pos); }
+      };
+      document.querySelectorAll('.ed-snip').forEach(c => c.onchange = () => {
+        const cur = state.identities.find(x => x.id === state.selectedIdentityId);
+        const arr = idScope === 'global' ? cur.globalSnippets : cur.projects[idScope].snippets;
+        const sid = c.dataset.sid;
+        if (c.checked && !arr.includes(sid)) arr.push(sid);
+        if (!c.checked) { const i = arr.indexOf(sid); if (i >= 0) arr.splice(i, 1); }
+        render();
+      });
+      const edCli = document.getElementById('ed-cli');
+      if (edCli) edCli.onchange = () => {
+        const cur = state.identities.find(x => x.id === state.selectedIdentityId);
+        const v = edCli.value ? fmtSpec(edCli.value, cliModels(edCli.value)[0] || '') : '';
+        if (idScope === 'global') cur.globalModel = v; else cur.projects[idScope].model = v;
+        render();
+      };
+      const edMod = document.getElementById('ed-model');
+      if (edMod) edMod.onchange = () => {
+        const cur = state.identities.find(x => x.id === state.selectedIdentityId);
+        const cli = document.getElementById('ed-cli')?.value || '';
+        const v = cli && edMod.value ? fmtSpec(cli, edMod.value) : '';
+        if (idScope === 'global') cur.globalModel = v; else cur.projects[idScope].model = v;
+        render();
+      };
+      const togL1 = document.getElementById('btn-tog-l1');
+      if (togL1) togL1.onclick = () => { state.showLayer1 = !state.showLayer1; render(); };
+
+      // Snippets & Board
+      const addSnBtn = document.getElementById('btn-add-snip');
+      if (addSnBtn) addSnBtn.onclick = () => document.getElementById('snippet-modal').classList.remove('hidden');
+      document.querySelectorAll('.del-sn-btn').forEach(b => b.onclick = () => { state.snippets = state.snippets.filter(x => x.id !== b.dataset.delSn); render(); });
+      document.querySelectorAll('.ed-sn-body').forEach(el => el.oninput = () => { const s = state.snippets.find(x => x.id === el.dataset.edSn); if (s) s.body = el.value; });
+      const bpBtn = document.getElementById('board-post');
+      if (bpBtn) bpBtn.onclick = () => {
+        const v = (document.getElementById('board-in')?.value || '').trim();
+        if (!v) return;
+        state.boardPosts.unshift({ author: '人类话题（管理员置顶）', text: v, time: '刚刚', pinned: true });
+        render();
+      };
+    }
+
+    // Static listeners
+    document.querySelectorAll('.entry-btn').forEach(b => b.onclick = () => { state.entry = b.dataset.entry; render(); });
+    document.getElementById('theme-toggle').onclick = () => { state.theme = state.theme === 'classic' ? 'rpg' : 'classic'; render(); };
+
+    const closeId = () => document.getElementById('identity-modal').classList.add('hidden');
+    document.getElementById('id-modal-close').onclick = closeId;
+    document.getElementById('id-modal-cancel').onclick = closeId;
+    document.getElementById('id-modal-save').onclick = () => {
+      const id = document.getElementById('new-id').value.trim().replace(/[^a-zA-Z0-9._-]/g, '-');
+      const name = document.getElementById('new-name').value.trim();
+      const desc = document.getElementById('new-desc').value.trim();
+      const prompt = document.getElementById('new-prompt').value.trim();
+      const perm = document.querySelector('input[name="new-perm"]:checked')?.value || 'worker';
+      if (!id || !name) return;
+      const isG = state.modalScope === 'global';
+      const entry = { id, name, perm, builtin: false, scope: state.modalScope, desc: desc || '自定义身份', globalPrompt: isG ? (prompt || '完成目标。') : '', globalSnippets: [], globalModel: '', projects: {} };
+      if (!isG) entry.projects[state.modalScope] = { mode: 'override', prompt: prompt || '完成目标。', snippets: [], model: '' };
+      state.identities.push(entry);
+      state.selectedIdentityId = id;
+      closeId();
+      render();
+    };
+
+    const closeSn = () => document.getElementById('snippet-modal').classList.add('hidden');
+    document.getElementById('snip-modal-close').onclick = closeSn;
+    document.getElementById('snip-modal-cancel').onclick = closeSn;
+    document.getElementById('snip-modal-save').onclick = () => {
+      const name = document.getElementById('new-snip-name').value.trim();
+      const tag = document.getElementById('new-snip-tag').value.trim() || '通用';
+      const body = document.getElementById('new-snip-body').value.trim();
+      if (!name || !body) return;
+      state.snippets.push({ id: 'sn-' + Date.now().toString(36), tag, name, body });
+      closeSn();
+      render();
+    };
+
+    render();
+    setInterval(() => {
+      state.tick++;
+      drawTurtleCanvas();
+      if (state.tick % 10 === 0) {
+        state.issues.forEach(i => { if (i.status === 'running') i.elapsedSec++; });
+      }
+    }, 100);
+  </script>
+</body>
+</html>
