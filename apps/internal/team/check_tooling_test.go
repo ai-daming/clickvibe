@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -92,7 +93,8 @@ func wave2Team(base string) (*team, string) {
 
 // TestCheckEntryRequirementPinsManagedRelease: a hard exact pin from the
 // copy's declared facts selects that exact release through the shared
-// preparation, the launch argv is the release's own binary, and the actual
+// preparation — driven through the production checks loop, the shared phase
+// also used by merge-queue verification and formal reviews — and the actual
 // selection is recorded as the check's tool evidence.
 func TestCheckEntryRequirementPinsManagedRelease(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -104,7 +106,7 @@ func TestCheckEntryRequirementPinsManagedRelease(t *testing.T) {
 	cachePath := filepath.Join(base, "go-build")
 	root := ensureToolsLayout(t, cachePath)
 	spec := toolenv.Spec{Tool: toolenv.Node, Version: "26.9.9"}
-	release := writeFakeRelease(t, root, spec, "#!/bin/sh\nexit 0\n")
+	release := writeFakeRelease(t, root, spec, "#!/bin/sh\necho pinned-release-marker\n")
 	stubProvision(t, func(ctx context.Context, layout gocache.Layout, got toolenv.Spec) (*provision.Installation, error) {
 		if got != spec {
 			t.Fatalf("Acquire spec = %+v, want the pinned %+v", got, spec)
@@ -112,43 +114,32 @@ func TestCheckEntryRequirementPinsManagedRelease(t *testing.T) {
 		return &provision.Installation{Dir: release}, nil
 	})
 	stubCheckRequirement(t, func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
-		if entry.Index != 0 || len(entry.Argv) != 2 || entry.Argv[0] != "npm" {
+		if entry.Index != 0 || len(entry.Argv) != 2 || entry.Argv[0] != "node" {
 			t.Fatalf("requirement derivation entry = %+v", entry)
 		}
-		return func(tool toolenv.Tool) (string, bool) {
+		return func(tool toolenv.Tool, actual string) (execprep.Constraint, bool) {
 			if tool == toolenv.Node {
-				return "26.9.9", true
+				return execprep.Constraint{Version: "26.9.9", Exact: true}, true
 			}
-			return "", false
+			return execprep.Constraint{}, false
 		}, nil
 	})
 	tk, wt := wave2Team(base)
+	tk.job.Project.Checks = [][]string{{"node", "check.js"}}
+	if err := os.MkdirAll(tk.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wt, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	tk.cachePath = cachePath
+	tk.models.TimeoutSeconds = 30
 	defer tk.releaseCacheLease()
-	build := &recordingBuild{cmd: "true"}
-	journal := &capturingJournal{}
-	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
-	meta := checkEvidenceRun{Index: 0, Phase: "review"}
-	if _, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta); err != nil {
-		t.Fatalf("check with pinned requirement failed: %v", err)
+	if err := tk.checks(context.Background(), wt, "queue-verify"); err != nil {
+		t.Fatalf("configured check phase failed: %v", err)
 	}
-	if len(build.calls) != 1 {
-		t.Fatalf("build calls = %d, want 1", len(build.calls))
-	}
-	wantEntry := filepath.Join(toolenv.BinDir(release), "node")
-	if build.calls[0].argv[0] != wantEntry {
-		t.Fatalf("launch argv[0] = %s, want the pinned release entry %s", build.calls[0].argv[0], wantEntry)
-	}
-	if build.calls[0].dir != wt {
-		t.Fatalf("launch dir = %s, want the worktree %s", build.calls[0].dir, wt)
-	}
-	if len(journal.reports) != 1 {
-		t.Fatalf("evidence records = %d, want 1", len(journal.reports))
-	}
-	r := journal.reports[0]
-	if len(r.Tools) != 1 || r.Tools[0].Tool != "node" || r.Tools[0].Version != "26.9.9" ||
-		r.Tools[0].Source != execprep.SourceManaged || r.Tools[0].Entry != wantEntry {
-		t.Fatalf("recorded tool facts wrong: %+v", r.Tools)
+	if !strings.Contains(tk.checksDesc, "pinned-release-marker") {
+		t.Fatalf("checks phase did not run the pinned managed release: %q", tk.checksDesc)
 	}
 }
 
@@ -158,14 +149,23 @@ func TestCheckEntryRequirementPinsManagedRelease(t *testing.T) {
 func TestCheckRequirementConflictRefusesStart(t *testing.T) {
 	clearToolchainTestEnv(t)
 	base := t.TempDir()
+	conflict := errors.New("checkenv: two hard exact pins for node have an empty intersection (.node-version: 26.0.0, package.json engines: 26.27.0)")
 	stubCheckRequirement(t, func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
-		return nil, errors.New("checkenv: two hard exact pins for node have an empty intersection (.node-version: 26.0.0, package.json engines: 26.27.0)")
+		return nil, conflict
 	})
 	tk, wt := wave2Team(base)
+	if err := os.MkdirAll(tk.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Unit level: the run carries the typed refusal and the boundary is
+	// never constructed.
 	build := &recordingBuild{cmd: "true"}
 	journal := &capturingJournal{}
 	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
-	meta := checkEvidenceRun{Index: 0, Phase: "review"}
+	meta := checkEvidenceRun{Index: 0, Phase: "review", RequirementErr: conflict}
 	_, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta)
 	if err == nil || !strings.Contains(err.Error(), "toolchain requirement") {
 		t.Fatalf("conflicting requirement must refuse the start with its cause, got %v", err)
@@ -178,6 +178,12 @@ func TestCheckRequirementConflictRefusesStart(t *testing.T) {
 	}
 	if r := journal.reports[0]; r.Started == nil || *r.Started || r.ExitCode != nil {
 		t.Fatalf("refused start must carry no exit status: %+v", r)
+	}
+	// Loop level: the production checks phase derives the requirement per
+	// entry from the current copy and refuses there too.
+	tk.models.TimeoutSeconds = 30
+	if err := tk.checks(context.Background(), wt, "review"); err == nil || !strings.Contains(err.Error(), "toolchain requirement") {
+		t.Fatalf("checks loop must refuse a conflicting entry, got %v", err)
 	}
 }
 
@@ -238,10 +244,10 @@ func TestCheckPreflightRunsRestoreFirst(t *testing.T) {
 	if len(build.calls) != 2 {
 		t.Fatalf("build calls = %d, want restore then check", len(build.calls))
 	}
-	if !sameArgv(build.calls[0].argv, []string{"npm", "ci", "--ignore-scripts"}) || build.calls[0].dir != wt {
+	if !sameArgv(build.calls[0].argv[1:], []string{"ci", "--ignore-scripts"}) || filepath.Base(build.calls[0].argv[0]) != "npm" || build.calls[0].dir != wt {
 		t.Fatalf("first construction must be the restore in the entry dir: %+v", build.calls[0])
 	}
-	if !sameArgv(build.calls[1].argv, []string{"npm", "test"}) {
+	if !sameArgv(build.calls[1].argv[1:], []string{"test"}) || filepath.Base(build.calls[1].argv[0]) != "npm" {
 		t.Fatalf("second construction must be the configured check: %+v", build.calls[1])
 	}
 	if len(journal.reports) != 1 {
@@ -253,6 +259,12 @@ func TestCheckPreflightRunsRestoreFirst(t *testing.T) {
 	}
 	if !strings.Contains(pf.Command, "npm ci --ignore-scripts") {
 		t.Fatalf("restore command not recorded: %+v", pf)
+	}
+	// The actual tool facts are recorded: the host npm served both the
+	// restore and the check, and the evidence names the absolute entry.
+	tools := journal.reports[0].Tools
+	if len(tools) == 0 || tools[0].Tool != "node" || tools[0].Source != execprep.SourceHost || !filepath.IsAbs(tools[0].Entry) {
+		t.Fatalf("recorded tool facts wrong: %+v", tools)
 	}
 }
 

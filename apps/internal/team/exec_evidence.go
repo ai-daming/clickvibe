@@ -176,7 +176,32 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	// authorized argv, workspace and filtered environment — one-shot, no
 	// endpoint, no duplex input. A construction failure is reported as the
 	// boundary built it, and the command is never run unwrapped.
-	cmd, waitStarted, err := sandboxCommand(ctx, argv, wt, writableDirs(env), append(procBaseEnv(), env...), false)
+	// Managed toolchain entry (#1021): the member shell command resolves its
+	// own managed Go/Node family entry through the shared preparation before
+	// anything starts, so an empty or incompatible host PATH cannot run a
+	// different binary than the prepared one; the member's own TMPDIR (the
+	// private environment tree memberEnv composed) hosts a provisioned
+	// run's private config, and the default releases apply — a member shell
+	// command has no per-entry declared requirement. A typed missing
+	// prerequisite fails before exec and nothing is started.
+	toolTmp := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "TMPDIR="); ok && v != "" {
+			toolTmp = v
+			break
+		}
+	}
+	toolResult, terr := t.prepareToolchain(ctx, argv, wt, toolTmp, env, nil, nil)
+	if terr != nil {
+		startFailure(terr)
+		return "", final(), gaps.snapshot(), terr
+	}
+	defer toolResult.Close()
+	for _, sel := range toolResult.Selections {
+		report.Tools = append(report.Tools, checkToolFact{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Entry: sel.Entry})
+	}
+	launchArgv, toolEnv := toolResult.Launch, toolResult.Additions
+	cmd, waitStarted, err := sandboxCommand(ctx, launchArgv, wt, writableDirs(env), append(overrideEnv(procBaseEnv(), toolEnv), append(overrideEnv(env, toolEnv), toolEnv...)...), false)
 	if err != nil {
 		startFailure(err)
 		return "", final(), gaps.snapshot(), err
