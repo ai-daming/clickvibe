@@ -672,7 +672,7 @@ func (s *Server) liveItemWithLease(ctx context.Context, n string, i p.Issue, d d
 	}
 	refs, err := s.openBlockers(ctx, s.projects[n], i)
 	if err != nil {
-		it.Detail = waitUnknownEligibilityLine(d.Wait)
+		it.Detail = s.waitUnknownEligibilityLine(d.Wait)
 		it.WaitKind, it.WaitNext, it.WaitText = "", nil, ""
 	} else if len(refs) != 0 {
 		i.OpenBlockers = refs
@@ -728,7 +728,7 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// The schedule is stored, while the explanation reflects findings
 		// from the current admission read.
 		x.Status = "blocked"
-		x.Detail = waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
+		x.Detail = s.waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
 		// re-scheduled — reads as an automatic wait with its absolute next
@@ -749,8 +749,13 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 			next := d.Wait.Next.UTC()
 			x.WaitNext = &next
 		}
-		x.Detail = waitLine(d.Wait)
-		x.WaitText = renderWaitLine(d.Wait, true)
+		if d.Wait.Capability != nil {
+			x.Detail = s.capabilityWaitDetail(d.Wait)
+			x.WaitText = s.capabilityWaitText(d.Wait)
+		} else {
+			x.Detail = waitLine(d.Wait)
+			x.WaitText = renderWaitLine(d.Wait, true)
+		}
 	case reconcilingDelivery(&d, i):
 		// The receipt scan still owns the next action, even between a
 		// failed write and its first read-back after a restart.
@@ -1723,7 +1728,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Wait = nil
 			d.EnvGap = nil
 		} else if d.Wait != nil {
-			d.Detail = manualWaitPauseLine(d.Wait, a.Text)
+			d.Detail = s.manualWaitPauseLine(d.Wait, a.Text)
 		}
 		d.resetQueueFailures()
 		d.CIFixes = 0

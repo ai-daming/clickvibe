@@ -30,13 +30,11 @@ func (s *Server) observePlatform(ctx context.Context) {
 }
 
 func (s *Server) onlinePlatforms() []string {
-	now := s.now()
-	s.runnersMu.Lock()
-	defer s.runnersMu.Unlock()
+	entries := s.onlineCapabilityEntries()
 	var out []string
-	for _, r := range s.runners {
-		if r.platform != "" && now.Before(r.lastSeen.Add(runnerOfflineAfter)) {
-			out = append(out, r.platform)
+	for _, e := range entries {
+		if e.Platform != "" {
+			out = append(out, e.Platform)
 		}
 	}
 	slices.Sort(out)
@@ -45,8 +43,18 @@ func (s *Server) onlinePlatforms() []string {
 
 // Preference only. Don't strand an issue when a runner is busy, disappears,
 // or the baseline excludes it. Reapply ordinary platform gates to every claim.
+// A capability wait is stricter: only an online Runner whose live capability
+// fact is ready (and whose platform matches when explicitly narrowed) may
+// claim; unknown/offline/mismatched Runners never satisfy it, and it never
+// falls back to a non-matching Runner after a preference window.
 func (s *Server) preferNative(ctx context.Context, w *extWait) bool {
-	if w == nil || w.Stage != p.WaitStagePlatform || w.Platform == "" || !s.now().Before(w.Next.Add(2*time.Minute)) {
+	if w == nil || w.Stage != p.WaitStagePlatform {
+		return false
+	}
+	if w.Capability != nil {
+		return !s.claimerMeetsCapability(ctx, *w.Capability, w.Platform)
+	}
+	if w.Platform == "" || !s.now().Before(w.Next.Add(2*time.Minute)) {
 		return false
 	}
 	current, _ := claimPlatformOf(ctx)

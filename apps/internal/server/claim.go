@@ -417,6 +417,19 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	s.clearWait(pr.Name, i.ID)
 	if err != nil {
 		if p.IsTransient(err) {
+			if d.Wait != nil && d.Wait.Capability != nil {
+				// A pending capability requirement is not a transient project
+				// read failure: keep it across the retry schedule so an
+				// incompatible Runner can never take over later.
+				cp := *d.Wait.Capability
+				failure := p.WaitFailure{Stage: p.WaitStagePlatform, Platform: d.Wait.Platform, Capability: &cp, Reason: d.Wait.Reason}
+				if e := s.armWaitUntil(ctx, pr, i, &d, "claim", failure, proofUnknown, time.Time{}, false, false); e != nil {
+					unlock()
+					return p.Job{}, e
+				}
+				unlock()
+				return p.Job{}, nil
+			}
 			if e := s.armWait(ctx, pr, i, &d, "claim", Safe(err), proofUnknown); e != nil {
 				unlock()
 				return p.Job{}, e
@@ -430,7 +443,7 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 			refs = blocked.refs
 		}
 		s.setBlockedWait(pr, i.ID, Safe(err), refs)
-		if d.Wait != nil {
+		if d.Wait != nil && d.Wait.Capability == nil {
 			d.Wait = nil
 			if e := d.save(ctx, pr, i.ID); e != nil {
 				unlock()
@@ -555,6 +568,13 @@ func (s *Server) admitPrepared(ctx context.Context, j p.Job, rev, expiredKey, ba
 	// admission while its pacing wait is live. Any other waiting state
 	// loses the claim exactly as before.
 	if d.revision != rev || d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") || (waiting(&d, s.now()) && !s.taskEnvGapFrees(ctx, j.Project, j.Issue.ID, &d, base)) {
+		return errClaimLost
+	}
+	// Repeat the capability handoff predicate after the slow baseline,
+	// progress and host reads, immediately before the lease write: a
+	// Runner that went offline or whose live capability changed while the
+	// claim was being prepared must not receive the lease.
+	if d.Wait != nil && d.Wait.Capability != nil && !s.claimerMeetsCapability(ctx, *d.Wait.Capability, d.Wait.Platform) {
 		return errClaimLost
 	}
 	if expiredKey == "" {

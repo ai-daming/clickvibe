@@ -1,0 +1,377 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sort"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// Issue #1064: the Server-side real-time capability registry, handoff
+// predicate and current user-facing wait explanation. All facts come from
+// the same existing Runner heartbeat registry behind GET /api/status; no
+// second capability table exists. Missing fields are unknown, never absent
+// and never ready, so only an explicit ready fact satisfies a requirement
+// and only an explicit unavailable fact counts as missing.
+
+type onlineCapabilityEntry struct {
+	ID           string
+	Capabilities *p.RunnerCapabilities
+	Platform     string // effective platform: reported capability platform, else observed claim platform
+}
+
+func cloneRunnerCapabilities(c *p.RunnerCapabilities) *p.RunnerCapabilities {
+	if c == nil {
+		return nil
+	}
+	out := &p.RunnerCapabilities{}
+	if c.Platform != nil {
+		plat := *c.Platform
+		out.Platform = &plat
+	}
+	if c.ModelLogins != nil {
+		out.ModelLogins = make([]p.ModelLoginCapability, len(c.ModelLogins))
+		copy(out.ModelLogins, c.ModelLogins)
+	}
+	if c.Intake != nil {
+		intake := *c.Intake
+		out.Intake = &intake
+	}
+	if c.Entries != nil {
+		out.Entries = make([]p.EntryCapability, len(c.Entries))
+		copy(out.Entries, c.Entries)
+	}
+	return out
+}
+
+func isRunnerOnline(rec runnerRecord, now time.Time) bool {
+	return now.Before(rec.lastSeen.Add(runnerOfflineAfter))
+}
+
+func effectiveRunnerPlatform(rec runnerRecord, caps *p.RunnerCapabilities) string {
+	if caps != nil && caps.Platform != nil {
+		if plat, ok := p.ParseRunnerPlatform(caps.Platform.String()); ok {
+			return plat.String()
+		}
+	}
+	return rec.platform
+}
+
+// onlineCapabilityEntries snapshots every online Runner and its live
+// capability block. The snapshot is read from the one heartbeat registry
+// under its lock, so GET /api/status, POST /exec/runner-capabilities and
+// dispatch preference all see the same records at the same instant.
+func (s *Server) onlineCapabilityEntriesAt(now time.Time) []onlineCapabilityEntry {
+	s.runnersMu.Lock()
+	out := make([]onlineCapabilityEntry, 0, len(s.runners))
+	for id, rec := range s.runners {
+		if !isRunnerOnline(rec, now) {
+			continue
+		}
+		caps := cloneRunnerCapabilities(rec.snap.Capabilities)
+		out = append(out, onlineCapabilityEntry{
+			ID:           id,
+			Capabilities: caps,
+			Platform:     effectiveRunnerPlatform(rec, caps),
+		})
+	}
+	s.runnersMu.Unlock()
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out
+}
+
+func (s *Server) onlineCapabilityEntries() []onlineCapabilityEntry {
+	return s.onlineCapabilityEntriesAt(s.now())
+}
+
+func (s *Server) onlineCapabilityFacts() p.OnlineCapabilityFacts {
+	entries := s.onlineCapabilityEntries()
+	runners := make([]p.OnlineRunnerCapabilities, 0, len(entries))
+	for _, e := range entries {
+		runners = append(runners, p.OnlineRunnerCapabilities{ID: e.ID, Capabilities: e.Capabilities})
+	}
+	return p.OnlineCapabilityFacts{Runners: runners}
+}
+
+func capabilityUnknownReason(reason string) string {
+	switch reason {
+	case p.CapabilityReasonProbeFailed:
+		return "探测失败(probe-failed)"
+	case p.CapabilityReasonProbeUnsupported:
+		return "探测不支持(probe-unsupported)"
+	default:
+		return "能力状态未知"
+	}
+}
+
+// capabilityObservation uses the shared protocol matcher for the state and
+// only inspects the observed entry to name a bounded unknown reason. A
+// missing block, missing field or untrusted/missing requirement is unknown.
+func capabilityObservation(c *p.RunnerCapabilities, req p.CapabilityRequirement) (state, reason string) {
+	state = p.CapabilityState(c, &req)
+	if state != p.CapabilityUnknown {
+		return state, ""
+	}
+	if c == nil {
+		return state, "未上报能力"
+	}
+	switch req.Kind {
+	case p.CapabilityKindModelLogin:
+		for _, m := range c.ModelLogins {
+			if m.ID == req.ID {
+				return state, capabilityUnknownReason(m.Reason)
+			}
+		}
+		return state, "缺少所需能力字段"
+	case p.CapabilityKindEntry:
+		if req.ID == "intake" {
+			if c.Intake != nil {
+				return state, capabilityUnknownReason(c.Intake.Reason)
+			}
+			return state, "缺少所需能力字段"
+		}
+		for _, e := range c.Entries {
+			if e.ID == req.ID {
+				return state, capabilityUnknownReason(e.Reason)
+			}
+		}
+		return state, "缺少所需能力字段"
+	default:
+		return state, "能力要求未知"
+	}
+}
+
+func capabilityRequirementState(c *p.RunnerCapabilities, req p.CapabilityRequirement) string {
+	state, _ := capabilityObservation(c, req)
+	return state
+}
+
+// claimerMeetsCapability decides whether the Runner issuing this claim is
+// itself an online record with a ready capability and, when the wait names
+// a platform, an actually matching platform. Same-platform Runners are
+// distinguished only by their existing Runner ID; a missing/offline/unknown
+// record never satisfies the requirement.
+func (s *Server) claimerMeetsCapability(ctx context.Context, req p.CapabilityRequirement, platform string) bool {
+	r, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity)
+	if r.id == "" {
+		return false
+	}
+	now := s.now()
+	s.runnersMu.Lock()
+	rec, ok := s.runners[r.id]
+	online := ok && isRunnerOnline(rec, now)
+	var caps *p.RunnerCapabilities
+	var eff string
+	if online {
+		caps = rec.snap.Capabilities
+		eff = effectiveRunnerPlatform(rec, caps)
+	}
+	s.runnersMu.Unlock()
+	if !online {
+		return false
+	}
+	if platform != "" {
+		if claimPlat, declared := claimPlatformOf(ctx); declared && claimPlat.String() != platform {
+			return false
+		}
+		if eff != "" {
+			if eff != platform {
+				return false
+			}
+		} else if claimPlat, declared := claimPlatformOf(ctx); !declared || claimPlat.String() != platform {
+			return false
+		}
+	}
+	return capabilityRequirementState(caps, req) == p.CapabilityReady
+}
+
+func capabilityRequirementText(req p.CapabilityRequirement) string {
+	switch req.Kind {
+	case p.CapabilityKindModelLogin:
+		return "模型登录 " + req.ID
+	case p.CapabilityKindEntry:
+		return "入口 " + req.ID
+	default:
+		return "能力 " + req.Kind + "/" + req.ID
+	}
+}
+
+func capabilityIDsText(ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	sort.Strings(ids)
+	ids = slices.Compact(ids)
+	shown := ids
+	suffix := ""
+	if len(shown) > 3 {
+		shown = shown[:3]
+		suffix = fmt.Sprintf(" 等 %d 台", len(ids))
+	}
+	out := shown[0]
+	for _, id := range shown[1:] {
+		out += "、" + id
+	}
+	return out + suffix
+}
+
+func capabilityReasonsText(reasons []string) string {
+	if len(reasons) == 0 {
+		return "能力状态未知"
+	}
+	sort.Strings(reasons)
+	reasons = slices.Compact(reasons)
+	return capabilityJoin(reasons)
+}
+
+func capabilityJoin(items []string) string {
+	out := ""
+	for i, item := range items {
+		if i > 0 {
+			out += "、"
+		}
+		out += item
+	}
+	return out
+}
+
+// capabilityWaitStatus renders the current fact set for one requirement.
+// It never turns unknown or missing fields into an absent claim, and a
+// platform-limited view only names the explicit platform filter and any
+// capable Runner excluded by it.
+func capabilityWaitStatus(entries []onlineCapabilityEntry, req p.CapabilityRequirement, platform string) string {
+	var ready, otherReady, unknownReasons []string
+	targetOnline := 0
+	unknownPlatform := 0
+	for _, e := range entries {
+		state, why := capabilityObservation(e.Capabilities, req)
+		if platform == "" {
+			targetOnline++
+			switch state {
+			case p.CapabilityReady:
+				ready = append(ready, e.ID)
+			case p.CapabilityUnavailable:
+			default:
+				unknownReasons = append(unknownReasons, why)
+			}
+			continue
+		}
+		switch {
+		case e.Platform == platform:
+			targetOnline++
+			switch state {
+			case p.CapabilityReady:
+				ready = append(ready, e.ID)
+			case p.CapabilityUnavailable:
+			default:
+				unknownReasons = append(unknownReasons, why)
+			}
+		case e.Platform == "":
+			unknownPlatform++
+			if state == p.CapabilityReady || state == p.CapabilityUnavailable {
+				unknownReasons = append(unknownReasons, "平台未知")
+			} else {
+				unknownReasons = append(unknownReasons, "平台未知且"+why)
+			}
+		default:
+			if state == p.CapabilityReady {
+				otherReady = append(otherReady, e.ID)
+			}
+		}
+	}
+	if len(ready) > 0 {
+		return "在线 Runner " + capabilityIDsText(ready) + " 已就绪所需能力，等待由其领取（其他 Runner 不会接手）"
+	}
+	if platform != "" && len(otherReady) > 0 {
+		return "在线 Runner " + capabilityIDsText(otherReady) + " 已具备所需能力，但不在指定平台 " + platform + "；当前限定该平台，等待目标平台具备所需能力的在线 Runner"
+	}
+	if platform == "" {
+		if targetOnline == 0 {
+			return "当前没有在线 Runner，无法确认所需能力是否可用；等待在线 Runner 上线并上报能力"
+		}
+		if len(unknownReasons) > 0 {
+			return "当前在线 Runner 的能力状态未知（" + capabilityReasonsText(unknownReasons) + "），无法确认是否具备所需能力；不判定为全网缺失，等待在线事实变化"
+		}
+		return "当前所有在线 Runner 均明确不具备所需能力，流转无法解决；等待在线 Runner 能力变化"
+	}
+	if targetOnline > 0 {
+		if len(unknownReasons) > 0 {
+			return "目标平台 " + platform + " 的在线 Runner 能力状态未知（" + capabilityReasonsText(unknownReasons) + "），无法确认是否具备所需能力；不判定为缺失，等待在线事实变化"
+		}
+		return "目标平台 " + platform + " 的在线 Runner 均明确不具备所需能力，当前限定平台内流转无法解决；等待目标平台在线 Runner 能力变化"
+	}
+	if unknownPlatform > 0 {
+		return "存在平台未知的在线 Runner（" + capabilityReasonsText(unknownReasons) + "），无法确认目标平台 " + platform + " 是否在线或具备所需能力；不判定为缺失，等待在线事实变化"
+	}
+	return "目标平台 " + platform + " 当前没有在线 Runner；等待该平台具备所需能力的 Runner 上线"
+}
+
+func composeCapabilityWaitWithStatus(w *extWait, status string, showNext bool) string {
+	head := "等待具备所需能力的在线 Runner 接手，已保留已保存的工作进度："
+	if w.Count > 0 {
+		head = fmt.Sprintf("等待具备所需能力的在线 Runner 接手，已保留已保存的工作进度（第 %d 次）：", w.Count)
+	}
+	req := "所需能力：" + capabilityRequirementText(*w.Capability)
+	if w.Platform != "" {
+		req += "；限定平台 " + w.Platform
+	} else {
+		req += "；平台不限"
+	}
+	line := tailWithin(head+req+"；"+status, waitBudget)
+	if showNext && !w.Next.IsZero() {
+		line += "\n将于 " + w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重新核对在线能力并流转。"
+	}
+	return line
+}
+
+func staticCapabilityWaitLine(w *extWait, showNext bool) string {
+	status := "当前在线 Runner 能力状态未知，无法确认是否具备所需能力；不判定为缺失，等待在线事实变化"
+	return composeCapabilityWaitWithStatus(w, status, showNext)
+}
+
+func (s *Server) capabilityWaitDetail(w *extWait) string {
+	if w == nil || w.Capability == nil {
+		return ""
+	}
+	status := capabilityWaitStatus(s.onlineCapabilityEntries(), *w.Capability, w.Platform)
+	return composeCapabilityWaitWithStatus(w, status, false)
+}
+
+func (s *Server) capabilityWaitText(w *extWait) string {
+	if w == nil || w.Capability == nil {
+		return ""
+	}
+	status := capabilityWaitStatus(s.onlineCapabilityEntries(), *w.Capability, w.Platform)
+	return composeCapabilityWaitWithStatus(w, status, true)
+}
+
+func (s *Server) capabilityWaitSummary(w *extWait) string {
+	if w == nil || w.Capability == nil {
+		return ""
+	}
+	req := "所需能力：" + capabilityRequirementText(*w.Capability)
+	if w.Platform != "" {
+		req += "；限定平台 " + w.Platform
+	} else {
+		req += "；平台不限"
+	}
+	status := capabilityWaitStatus(s.onlineCapabilityEntries(), *w.Capability, w.Platform)
+	return req + "；" + status
+}
+
+func (s *Server) waitDetailFor(w *extWait) string {
+	if w != nil && w.Capability != nil {
+		return s.capabilityWaitDetail(w)
+	}
+	return waitLine(w)
+}
+
+func (s *Server) waitAuditCauseFor(w *extWait, reason string) string {
+	if w != nil && w.Capability != nil {
+		return s.capabilityWaitSummary(w)
+	}
+	return reason
+}
