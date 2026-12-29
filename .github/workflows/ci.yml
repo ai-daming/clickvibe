@@ -74,6 +74,22 @@ jobs:
           go-version-file: apps/go.mod
           cache: true
           cache-dependency-path: apps/go.sum
+      - name: Prepare Runner filesystem isolation
+        run: |
+          if [ ! -x /usr/bin/bwrap ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          # GitHub ubuntu 24.04+ defaults kernel.apparmor_restrict_unprivileged_userns=1:
+          # Ubuntu's stock bwrap profile allows a single userns layer but strips
+          # sandboxed children, so the fsbox nested-isolation entry (#1017) cannot
+          # create the second user namespace (clone(CLONE_NEWUSER) EPERM).
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
+          # Nested probe: the environment must support real nesting; regressions
+          # fail here instead of inside the fsbox live tests.
+          /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- \
+            /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
       - name: Test core packages with race detector
         shell: bash
         run: |
