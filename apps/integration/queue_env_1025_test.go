@@ -24,12 +24,13 @@ package integration
 //     configured formal checks, and every job runs through the real
 //     dispatch entry.
 //
-// The Server-side settlement (queue-head retention, suppression and
-// repair-observation) and the Runner-side claim-poll environment
-// observation (ClaimPoll.EnvObservation) are integrated by their own
-// waves; until they land the settlement assertions and the observation
-// assertions below are expected to fail, while the Runner-side receipt
-// already exercises the real producer.
+// Every layer is real and integrated: the Runner-side EnvMissing
+// receipt and claim-poll observation (ClaimPoll.EnvObservation), the
+// Server-side settlement (queue-head retention, suppression and
+// repair-observation), and the formal checks' start-failed record,
+// which reads `check 0 (gofmt -l .) at <sha> in <label> failed: ...` —
+// matchers below never expect adjacency between the check name and the
+// outcome.
 
 import (
 	"context"
@@ -184,6 +185,18 @@ func envToolVersion(o *p.EnvObservation, tool string) string {
 	for _, f := range o.Tools {
 		if f.Tool == tool {
 			return f.Version
+		}
+	}
+	return ""
+}
+
+// envToolSibling returns one family's sibling digest token in an
+// observation (empty when the family is absent or no sibling set was
+// proved).
+func envToolSibling(o *p.EnvObservation, tool string) string {
+	for _, f := range o.Tools {
+		if f.Tool == tool {
+			return f.Sibling
 		}
 	}
 	return ""
@@ -494,15 +507,20 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 	lines := envCheckLines(t, f, second.ID)
 	var failedLine string
 	for _, l := range lines {
-		if strings.Contains(l, "check 0 (gofmt -l .) failed") {
+		// The production record is `check 0 (gofmt -l .) at <sha> in <label>
+		// failed: <typed cause>` — the location sits between the check name
+		// and the outcome, so the matcher never expects adjacency.
+		if strings.Contains(l, "check 0 (gofmt -l .)") && strings.Contains(l, " failed:") {
 			failedLine = l
 		}
 		if strings.Contains(l, "check 1") {
 			t.Fatalf("check 1 must not run past the start-failed check 0: %q", l)
 		}
 	}
-	if failedLine == "" || !strings.Contains(failedLine, "host-entry") || !strings.Contains(failedLine, m.Synth) {
-		t.Fatalf("the start-failed record must name the typed stage and the observed synthesized commit: %q", failedLine)
+	if failedLine == "" || !strings.Contains(failedLine, "host-entry") ||
+		!strings.Contains(failedLine, " at "+m.Synth+" in ") ||
+		!strings.Contains(failedLine, "failed: ") {
+		t.Fatalf("the start-failed record must name the exact check, its observed synthesized commit, the typed host-entry stage and the failure outcome: %q", failedLine)
 	}
 
 	// Suppression: the same RunnerID polling again must not be re-dispatched
@@ -547,8 +565,11 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 	if envToolVersion(lastB, "go") != envToolVersion(lastA, "go") {
 		t.Fatalf("the repaired runner must keep the same probed go version: %+v -> %+v", lastA, lastB)
 	}
-	if envToolVersion(lastB, "gofmt") == "" {
-		t.Fatalf("the repaired environment observation must prove gofmt: %+v", lastB)
+	// The wire never carries raw sibling names: the gofmt proof is the go
+	// family's sibling digest token changing now that gofmt stands beside
+	// the unchanged probed go (env_observe.go siblingToken).
+	if envToolSibling(lastB, "go") == "" || envToolSibling(lastB, "go") == envToolSibling(lastA, "go") {
+		t.Fatalf("the repaired environment observation must prove the changed go sibling set: %+v -> %+v", lastA, lastB)
 	}
 
 	// The recovered synthesis merged with the carried approval, on the exact
