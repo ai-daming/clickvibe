@@ -16,14 +16,7 @@ import (
 // verification delivered without Git commits — records "commits none", so
 // its adoption stays queryable like any code result.
 func adoptedLine(r workResult) string {
-	var shas []string
-	for _, c := range r.commits {
-		shas = append(shas, short(c))
-	}
-	commits := strings.Join(shas, " ")
-	if commits == "" {
-		commits = "none"
-	}
+	commits := workerCommitList(r.commits)
 	if r.source != (protocol.WorkerSource{}) {
 		return fmt.Sprintf("worker %s (recovered contribution %s, commits %s, based on %s)", r.id, r.selector(), commits, short(r.base))
 	}
@@ -35,19 +28,54 @@ func adoptedLine(r workResult) string {
 		r.id, commits, short(r.base), r.summary)
 }
 
-// workerEvidence returns the evidence lines for worker contributions the Lead
+func workerCommitList(commits []string) string {
+	if len(commits) == 0 {
+		return "none"
+	}
+	shas := make([]string, 0, len(commits))
+	for _, c := range commits {
+		shas = append(shas, short(c))
+	}
+	return strings.Join(shas, " ")
+}
+
+func (t *team) workerEvidence(cand string) []string {
+	var lines []string
+	for _, r := range t.integratedResults(cand) {
+		if len(r.commits) == 0 {
+			lines = append(lines, fmt.Sprintf(
+				"worker %s (self-reported verification only, no commits, based on %s): %s",
+				r.id, short(r.base), r.summary))
+		} else {
+			lines = append(lines, adoptedLine(r))
+		}
+	}
+	return lines
+}
+
+// integratedRevisions gives Workers the facts they need to identify adopted
+// changes without replaying other members' self-reported verification.
+func (t *team) integratedRevisions(cand string) []string {
+	var lines []string
+	for _, r := range t.integratedResults(cand) {
+		lines = append(lines, fmt.Sprintf("worker %s (commits %s, based on %s)", r.id, workerCommitList(r.commits), short(r.base)))
+	}
+	return lines
+}
+
+// integratedResults returns the worker contributions the Lead
 // integrated (via cv_integrate or an explicit cv_review integrate list) and
 // that are part of the exact candidate cand: each entry is a value copy of the
 // result captured from a completed worker run at cv_done time, and every
 // commit is verified to be an ancestor of cand. Withdrawn or never-selected
 // results never appear, and each integrated result is listed once.
-func (t *team) workerEvidence(cand string) []string {
+func (t *team) integratedResults(cand string) []workResult {
 	t.mu.Lock()
 	adopted := append([]workResult(nil), t.adopted...)
 	t.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	var lines []string
+	var results []workResult
 	for _, a := range adopted {
 		if len(a.commits) == 0 {
 			if a.source != (protocol.WorkerSource{}) {
@@ -56,12 +84,9 @@ func (t *team) workerEvidence(cand string) []string {
 			// A pure verification result carries no commits: it is current
 			// evidence only when it ran on the exact candidate itself, never
 			// when its base predates the reviewed version.
-			if a.base != cand {
-				continue
+			if a.base == cand {
+				results = append(results, a)
 			}
-			lines = append(lines, fmt.Sprintf(
-				"worker %s (self-reported verification only, no commits, based on %s): %s",
-				a.id, short(a.base), a.summary))
 			continue
 		}
 		ok := true
@@ -73,8 +98,8 @@ func (t *team) workerEvidence(cand string) []string {
 			}
 		}
 		if ok {
-			lines = append(lines, adoptedLine(a))
+			results = append(results, a)
 		}
 	}
-	return lines
+	return results
 }

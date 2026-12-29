@@ -10,6 +10,25 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+func TestNativeOptionsMissingPlatformGuidance(t *testing.T) {
+	for _, platforms := range [][]string{nil, {runtime.GOOS + "/" + runtime.GOARCH}} {
+		got := nativeOptions(platforms)
+		for _, want := range []string{
+			"When no matching authorized environment is available",
+			"untested items, post-deployment checks and residual risks",
+			"continue with required checks available on this Runner, in authorized environments and in hosted CI",
+			"explicitly required pre-merge on-device testing and provided a usable environment",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("nativeOptions(%v) missing %q: %s", platforms, want, got)
+			}
+		}
+		if strings.Contains(got, "automatic retry") {
+			t.Errorf("nativeOptions(%v) still directs automatic retry: %s", platforms, got)
+		}
+	}
+}
+
 func TestEnvironmentRecheck(t *testing.T) {
 	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
@@ -77,6 +96,7 @@ func (s *inventorySink) RunnerPlatforms(context.Context) ([]string, error) {
 	return []string{s.target}, nil
 }
 
+// Explicit platform waits retain their protocol behavior for older prompts.
 func TestEnvironmentRecheckNoMatchingRunner(t *testing.T) {
 	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)

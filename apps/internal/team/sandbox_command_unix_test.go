@@ -27,7 +27,7 @@ func TestWindowsMXCUnixSandboxCommandKeepsContract(t *testing.T) {
 	env := []string{"TEAM_WINDOWS_MXC_UNIX_MARKER=keep-me"}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd, waitStarted, err := sandboxCommand(ctx, []string{"echo", "hello"}, work, []string{tmp}, env, false)
+	cmd, waitStarted, err := sandboxCommand(ctx, []string{"/bin/echo", "hello"}, work, []string{tmp}, env, false)
 	if err != nil {
 		t.Fatalf("sandboxCommand: %v", err)
 	}
@@ -37,7 +37,7 @@ func TestWindowsMXCUnixSandboxCommandKeepsContract(t *testing.T) {
 	if cmd.Dir != work {
 		t.Errorf("cmd.Dir = %q, want the request directory %q", cmd.Dir, work)
 	}
-	if tail := cmd.Args[len(cmd.Args)-2:]; tail[0] != "echo" || tail[1] != "hello" {
+	if tail := cmd.Args[len(cmd.Args)-2:]; tail[0] != "/bin/echo" || tail[1] != "hello" {
 		t.Errorf("the authorized argv must stay the command tail, got %v", cmd.Args)
 	}
 	var marker bool

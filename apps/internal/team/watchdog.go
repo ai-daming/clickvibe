@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,11 @@ type progressTracker struct {
 	last     time.Time
 	inflight int
 	pgid     int
+	activity []activeTool
+}
+
+type activeTool struct {
+	id, label string
 }
 
 func newProgressTracker() *progressTracker {
@@ -60,6 +66,26 @@ func (p *progressTracker) touch() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.last = time.Now()
+}
+
+// setActiveTool records only display labels, in start order. The ID pairs
+// concurrent reports so finishing one tool leaves any others visible.
+func (p *progressTracker) setActiveTool(id, label string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.activity = slices.DeleteFunc(p.activity, func(a activeTool) bool { return a.id == id })
+	if label != "" {
+		p.activity = append(p.activity, activeTool{id, label})
+	}
+}
+
+func (p *progressTracker) activeTool() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n := len(p.activity); n > 0 {
+		return p.activity[n-1].label
+	}
+	return ""
 }
 
 func (p *progressTracker) setPGID(pgid int) {
