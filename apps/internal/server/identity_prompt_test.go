@@ -795,6 +795,49 @@ func identityScopeLabel(role p.IdentityRole) string {
 	return ""
 }
 
+func TestIdentityPreviewOverlayModelAndToolsResolution(t *testing.T) {
+	idn := p.TeamIdentity{ID: "worker", Name: "Worker", Role: p.IdentityRoleWorker, Prompt: "x",
+		Model: &p.IdentityModel{CLI: p.IdentityCLIPi, Model: "global-model"}, Tools: []string{"read", "write"}}
+	// nil overlay: the identity's own declarations pass through.
+	resp, err := assembleIdentityPreview(idn, nil, false, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Model == nil || resp.Model.Model != "global-model" || len(resp.Tools) != 2 {
+		t.Fatalf("nil overlay: model/tools = %v/%v", resp.Model, resp.Tools)
+	}
+	// nil overlay fields inherit the identity's; set fields replace wholesale.
+	overlay := &p.IdentityOverlay{Mode: p.IdentityOverlayAppend, PromptAppend: "extra"}
+	resp, err = assembleIdentityPreview(idn, overlay, false, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Model == nil || resp.Model.Model != "global-model" || !ipEqual(resp.Tools, []string{"read", "write"}) {
+		t.Fatalf("nil overlay fields must inherit: model=%v tools=%v", resp.Model, resp.Tools)
+	}
+	overlay.Model = &p.IdentityModel{CLI: p.IdentityCLICodex, Model: "project-model"}
+	overlay.Tools = []string{"read"}
+	resp, err = assembleIdentityPreview(idn, overlay, false, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Model == nil || resp.Model.CLI != p.IdentityCLICodex || resp.Model.Model != "project-model" {
+		t.Fatalf("non-nil overlay model must replace: %v", resp.Model)
+	}
+	if !ipEqual(resp.Tools, []string{"read"}) {
+		t.Fatalf("non-nil overlay tools must narrow: %v", resp.Tools)
+	}
+	// An explicit empty overlay tool list stays a deliberate narrowing.
+	overlay.Tools = []string{}
+	resp, err = assembleIdentityPreview(idn, overlay, false, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Tools == nil || len(resp.Tools) != 0 {
+		t.Fatalf("explicit empty overlay tools must stay empty non-nil: %#v", resp.Tools)
+	}
+}
+
 func TestIdentityScopeLabelCoversEveryRole(t *testing.T) {
 	for _, role := range []p.IdentityRole{p.IdentityRoleLead, p.IdentityRoleWorker, p.IdentityRoleReviewer} {
 		label := identityScopeLabel(role)
