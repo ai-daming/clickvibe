@@ -32,6 +32,9 @@ func (s *Server) Claim(ctx context.Context) (p.Job, error) {
 }
 
 func (s *Server) claim(ctx context.Context, op string) (job p.Job, err error) {
+	if op != p.ClaimQueue {
+		s.observePlatform(ctx)
+	}
 	// Cancellation can race the disk write, including a queue dispatch.
 	defer func() {
 		if cause := ctx.Err(); cause != nil {
@@ -355,7 +358,7 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey || waiting(&d, s.now()) {
+	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey || waiting(&d, s.now()) || s.preferNative(ctx, d.Wait) {
 		unlock()
 		return p.Job{}, nil
 	}

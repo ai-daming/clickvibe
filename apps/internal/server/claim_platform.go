@@ -8,11 +8,10 @@ import (
 
 // The claim entry stores the Runner's optional platform declaration in the
 // request context after the ordinary bearer authorization, so the dispatch
-// paths read a request-local fact instead of stored state. A claim that
+// gates read a request-local fact. Live inventory is advisory only. A claim that
 // enters through Server.Claim directly — or a request without a usable
 // ClaimPlatformHeader — reads as unknown. Unknown is never a satisfied
-// mandatory condition; this wave only establishes the declaration, the
-// ordinary and queue dispatch judgments are unchanged until #1022 wave 2.
+// mandatory condition.
 type claimPlatformKey struct{}
 
 // claimContext attaches the request's optional platform declaration to the

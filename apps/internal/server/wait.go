@@ -49,6 +49,7 @@ const (
 // record carries no claim, no credential and no candidate-secret — only
 // what a query about "why is this waiting" needs.
 type extWait struct {
+	Platform      string      `json:"platform,omitempty"`
 	Kind          string      `json:"kind"`            // checks, merge, publish, review, remote, claim, queue, model
 	Stage         p.WaitStage `json:"stage,omitempty"` // Failure stage, independent of the retry schedule
 	Reason        string      `json:"reason,omitempty"`
@@ -104,6 +105,12 @@ func resultWaitFailure(r p.Result) p.WaitFailure {
 		return p.WaitFailure{Reason: r.Summary}
 	}
 	failure := *r.Wait
+	if failure.Stage == p.WaitStagePlatform {
+		if _, ok := p.ParseRunnerPlatform(failure.Platform); ok {
+			return failure
+		}
+	}
+	failure.Platform = ""
 	switch failure.Stage {
 	case p.WaitStageModelService, p.WaitStageProjectStateRead:
 	default:
@@ -159,7 +166,9 @@ func renderWaitLine(w *extWait, showNext bool) string {
 	}
 	if !w.isCI() {
 		head := fmt.Sprintf("外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 %d 次）：", w.Count)
-		if w.Stage == interruptedChecks {
+		if w.Stage == p.WaitStagePlatform {
+			head = "已进入自动重试，优先由 " + w.Platform + " 环境接手，未匹配时重新检查可用环境。"
+		} else if w.Stage == interruptedChecks {
 			head = fmt.Sprintf("托管 CI 未完成，系统会自动查询新的检查结果（第 %d 次）：", w.Count)
 		}
 		line := composeWaitLine(w, head, waitCause(w), "")
@@ -190,7 +199,7 @@ func waitStageLabel(stage p.WaitStage) string {
 		return "模型调用阶段"
 	case p.WaitStageProjectStateRead:
 		return "项目状态读取阶段"
-	case "", interruptedChecks:
+	case "", interruptedChecks, p.WaitStagePlatform:
 		return ""
 	default:
 		return "执行中断阶段"
@@ -358,7 +367,7 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		w.Approval = true
 	}
 	w.Progress = false
-	w.Kind, w.Stage = kind, failure.Stage
+	w.Kind, w.Stage, w.Platform = kind, failure.Stage, failure.Platform
 	reason := failure.Reason
 	if isLegacyRunnerWait(w) {
 		reason = fitLegacyWaitDiagnostic(reason, waitBudget)
