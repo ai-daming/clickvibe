@@ -70,8 +70,8 @@ var (
 
 // identityCatalog is the on-disk form.
 type identityCatalog struct {
-	Initialized bool                          `json:"initialized"`
-	Global      map[string]p.TeamIdentity     `json:"global"`
+	Initialized bool                           `json:"initialized"`
+	Global      map[string]p.TeamIdentity      `json:"global"`
 	Projects    map[string]p.ProjectIdentities `json:"projects"`
 }
 
@@ -196,7 +196,7 @@ func (s *Server) seedIdentityCatalog() (identityCatalog, error) {
 	return cat, nil
 }
 
-func (s *Server) identitiesLock() { s.identities.mu.Lock() }
+func (s *Server) identitiesLock()   { s.identities.mu.Lock() }
 func (s *Server) identitiesUnlock() { s.identities.mu.Unlock() }
 
 func cloneIdentity(in p.TeamIdentity) p.TeamIdentity {
@@ -488,8 +488,8 @@ func (s *Server) DeleteGlobalIdentity(id string) error {
 // project-exclusive local identities. Overlays are echoed so a console can
 // edit them.
 type ProjectIdentitiesView struct {
-	Identities []p.TeamIdentity         `json:"identities"`
-	Local      []p.TeamIdentity         `json:"local"`
+	Identities []p.TeamIdentity             `json:"identities"`
+	Local      []p.TeamIdentity             `json:"local"`
 	Overlays   map[string]p.IdentityOverlay `json:"overlays,omitempty"`
 }
 
@@ -557,21 +557,46 @@ func resolvedGlobalIdentity(g p.TeamIdentity, o p.IdentityOverlay) p.TeamIdentit
 		f := false
 		out.Enabled = &f
 	}
-	if o.Model != nil {
-		m := p.IdentityModel{}
-		base := p.IdentityModel{}
-		if g.Model != nil {
-			base = *g.Model
-		}
-		m.CLI = firstNonEmpty(o.Model.CLI, base.CLI)
-		m.Model = firstNonEmpty(o.Model.Model, base.Model)
-		m.Effort = firstNonEmpty(o.Model.Effort, base.Effort)
-		out.Model = &m
-	}
-	if o.Tools != nil {
-		out.Tools = narrowIdentityTools(g.Tools, o.Tools)
-	}
+	out.Model = resolveEffectiveModel(g.Model, o.Model)
+	out.Tools = narrowIdentityTools(g.Tools, o.Tools)
 	return out
+}
+
+// resolveEffectiveModel resolves the project's model preference over the
+// global one per field: a set overlay field wins and an absent one inherits
+// the global value. An explicit CLI switch starts from the new CLI: its model
+// and effort are not inherited from the old CLI (the model names belong to
+// the old CLI). effort-only or model-only overlays keep the global CLI and
+// the other fields.
+func resolveEffectiveModel(base, over *p.IdentityModel) *p.IdentityModel {
+	if over == nil {
+		if base == nil {
+			return nil
+		}
+		cp := *base
+		return &cp
+	}
+	out := p.IdentityModel{}
+	if over.CLI != "" && (base == nil || over.CLI != base.CLI) {
+		// Explicit CLI switch: no model/effort inheritance from the old CLI.
+		out.CLI = over.CLI
+		out.Model = over.Model
+		out.Effort = over.Effort
+		return &out
+	}
+	if base != nil {
+		out = *base
+	}
+	if over.CLI != "" {
+		out.CLI = over.CLI
+	}
+	if over.Model != "" {
+		out.Model = over.Model
+	}
+	if over.Effort != "" {
+		out.Effort = over.Effort
+	}
+	return &out
 }
 
 func firstNonEmpty(a, b string) string {
@@ -764,11 +789,27 @@ func (s *Server) SetProjectOverlay(project, id string, o p.IdentityOverlay) (p.I
 	if err != nil {
 		return p.IdentityOverlay{}, err
 	}
-	if _, ok := cat.Global[id]; !ok {
+	g, ok := cat.Global[id]
+	if !ok {
 		if projectLocalIdentityExists(cat, id) {
 			return p.IdentityOverlay{}, fmt.Errorf("%w: %q", ErrIdentityReadOnly, id)
 		}
 		return p.IdentityOverlay{}, fmt.Errorf("%w: %q", ErrIdentityNotFound, id)
+	}
+	// The project narrowing must stay inside the role ceiling and may only
+	// subtract from the global whitelist: a list naming a tool the role is
+	// never offered, or a tool the global allowlist excluded, is refused.
+	if norm.Tools != nil {
+		if err := validateIdentityTools(g.Role, norm.Tools); err != nil {
+			return p.IdentityOverlay{}, err
+		}
+		if g.Tools != nil {
+			for _, name := range norm.Tools {
+				if !slices.Contains(g.Tools, name) {
+					return p.IdentityOverlay{}, fmt.Errorf("%w: project narrowing may not add %s outside the global allowlist", p.ErrIdentityInvalid, name)
+				}
+			}
+		}
 	}
 	if err := s.validateIdentitySnippetRefs(norm.SnippetIDs, norm.SnippetIDsAppend); err != nil {
 		return p.IdentityOverlay{}, err
