@@ -338,7 +338,7 @@ func TestRecommendedOptionStaleQuestionRefusedWithClearNotice1065(t *testing.T) 
 		t.Fatalf("stale choice click toast: %+v", resp)
 	}
 	patched := fake.waitPatch(t, "om_old")
-	for _, want := range []string{"答复未发送", "当前等待的问题已变更，请刷新后对当前问题答复", "本次答复未写入", "自由输入", "Web Console"} {
+	for _, want := range []string{"答复未发送", "当前等待的问题已变更，请刷新后对当前问题答复", "本次所选答复未写入", "自由输入", "Web Console"} {
 		if !strings.Contains(patched, want) {
 			t.Fatalf("refusal card missing %q: %s", want, patched)
 		}
@@ -365,7 +365,7 @@ func TestRecommendedOptionStaleQuestionRefusedWithClearNotice1065(t *testing.T) 
 		t.Fatalf("expired choice click toast: %+v", resp)
 	}
 	patched = fake.waitPatch(t, "om_exp")
-	for _, want := range []string{"答复未发送", "原问题已不在等待答复", "本次答复未写入"} {
+	for _, want := range []string{"答复未发送", "原问题已不在等待答复", "本次所选答复未写入"} {
 		if !strings.Contains(patched, want) {
 			t.Fatalf("expired card missing %q: %s", want, patched)
 		}
@@ -502,7 +502,18 @@ func TestPersistedChoicesNotAppliedToOrdinaryHolds1065(t *testing.T) {
 	for _, tc := range cases {
 		it := tc.it
 		it.Project, it.Issue = "demo", protocol.Issue{ID: "d1"}
-		raw, ok := h.cardQuestionPayload(it, "om_root1", h.resolveCardChoices(context.Background(), it, questionChoices{}))
+		ch := h.resolveCardChoices(context.Background(), it, questionChoices{})
+		raw, ok := h.cardQuestionPayload(it, "om_root1", ch)
+		if tc.name == "automatic wait" {
+			// A persisted automatic wait never renders as a card that asks the
+			// user anything (cardQuestionPayload suppresses WaitKind items);
+			// its progress travels the status/notice channel — no options.
+			if ok {
+				buf, _ := json.Marshal(raw)
+				t.Fatalf("automatic wait must not render a card: %s", buf)
+			}
+			continue
+		}
 		if !ok {
 			t.Fatalf("%s: no card rendered", tc.name)
 		}
