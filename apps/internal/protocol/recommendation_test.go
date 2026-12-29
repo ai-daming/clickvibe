@@ -86,12 +86,26 @@ func TestCommentRecommendedOptionJSONCompatibility(t *testing.T) {
 		t.Fatalf("recommended_option JSON = %s, want \"方案 B\"", got)
 	}
 
+	// NeedsInput is a live Team signal (json:"-") and must never travel on
+	// the wire, even when set in memory.
+	if _, exists := fields["needs_input"]; exists {
+		t.Fatalf("needs_input encoded despite json:-: %s", fields["needs_input"])
+	}
+
 	var decoded Comment
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(decoded, full) {
-		t.Fatalf("comment changed after round trip: %+v", decoded)
+	// Compare against the expected stored shape: NeedsInput stays false
+	// because it is never encoded; every recommended-option question field
+	// survives the round trip.
+	stored := full
+	stored.NeedsInput = false
+	if !reflect.DeepEqual(decoded, stored) {
+		t.Fatalf("stored comment changed after round trip: got %+v, want %+v", decoded, stored)
+	}
+	if decoded.RecommendedOption != "方案 B" || !reflect.DeepEqual(decoded.Options, full.Options) || decoded.QuestionID != full.QuestionID || decoded.RequestID != full.RequestID {
+		t.Fatalf("recommended-question fields lost in round trip: %+v", decoded)
 	}
 
 	// A reader built for the old shape ignores the new field and keeps the
