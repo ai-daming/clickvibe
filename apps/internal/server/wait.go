@@ -100,6 +100,18 @@ func (w *extWait) isCI() bool {
 	return w.Kind == "checks" && !w.Fault
 }
 
+// renderEnvWaitLine renders the proved environment gap's wait (#1024):
+// the gap is verified, nothing failed, and the line names what changes
+// the issue to move again.
+func renderEnvWaitLine(w *extWait, next string) string {
+	head := "已核实的执行环境缺项，等待环境恢复、其他机器领取或配置变化（第 " + strconv.Itoa(w.Count) + " 次）："
+	line := composeWaitLine(w, head, waitCause(w), "")
+	if next != "" {
+		line += "\n将于 " + next + " 自动重试。"
+	}
+	return line
+}
+
 func resultWaitFailure(r p.Result) p.WaitFailure {
 	if r.Wait == nil {
 		return p.WaitFailure{Reason: r.Summary}
@@ -165,6 +177,9 @@ func renderWaitLine(w *extWait, showNext bool) string {
 		next = w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")
 	}
 	if !w.isCI() {
+		if w.Kind == "env" {
+			return renderEnvWaitLine(w, next)
+		}
 		head := fmt.Sprintf("外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 %d 次）：", w.Count)
 		if w.Stage == p.WaitStagePlatform {
 			head = "已进入自动重试，优先由 " + w.Platform + " 环境接手，未匹配时重新检查可用环境。"
@@ -346,12 +361,16 @@ func (s *Server) releaseItem(n string, i p.Issue, d *decision) p.Item {
 	return it
 }
 
-func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool) error {
-	now := s.now().UTC()
-	// Arming a wait ends the executing round: fold the live/expired lease's
-	// elapsed time into the same persisted wait transition.
-	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), now)
-	w := d.Wait
+// computedWait derives the next wait record without saving it. It is the
+// single chain/count/backoff calculation shared by armWaitUntil and the
+// one-save unconfirmed pause. It returns the prepared record, whether the
+// explicit retry branch applies, and whether the budget is spent (pause).
+func computedWait(d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool, now time.Time) (*extWait, bool, bool) {
+	var w *extWait
+	if d.Wait != nil {
+		cp := *d.Wait
+		w = &cp
+	}
 	switch {
 	case w == nil, w.Progress:
 		// A first failure, or the first failure after a completed stage:
@@ -362,7 +381,12 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	case proof == proofWritten:
 		w.Rewrite = false
 	}
+	// A proved environment gap (#1024) opens its own backoff chain: the
+	// env kind never inherits the ordinary failure count it interrupts,
+	// and a later ordinary failure never inherits the env chain's count —
+	// entering or leaving the env kind restarts the count at zero.
 	wasCI := w.isCI()
+	wasEnv := !wasCI && w.Kind == "env"
 	if approval {
 		w.Approval = true
 	}
@@ -386,28 +410,43 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		}
 	} else if wasCI {
 		w.CIPolls, w.Count = w.Count, 0
+	} else if !wasCI && wasEnv != (kind == "env") {
+		w.Count = 0
 	}
 	w.Count++
 	if w.Count > limit {
-		return s.pauseWait(ctx, pr, i, d, w)
+		return w, false, true
 	}
 	if !retryAt.IsZero() && retryAt.After(now) && retryAt.Sub(now) <= maxExplicitWaitWindow {
 		next := retryAt.Add(retryAtBuffer).UTC()
 		if next.Sub(w.First) > maxExplicitWaitWindow+time.Minute {
-			return s.pauseWait(ctx, pr, i, d, w)
+			return w, false, true
 		}
 		w.Next = next
 		w.ExplicitUntil = next
-		d.Wait = w
-		d.Detail = waitLine(w)
-		head := "第 " + strconv.Itoa(w.Count) + " 次等待，将于 " + next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
-		s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, reason, ""))
-		return d.save(ctx, pr, i.ID)
+		return w, true, false
 	}
 	w.ExplicitUntil = time.Time{}
 	w.Next = now.Add(waitBackoff(w.Count, kind))
+	return w, false, false
+}
+
+func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool) error {
+	now := s.now().UTC()
+	// Arming a wait ends the executing round: fold the live/expired lease's
+	// elapsed time into the same persisted wait transition.
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), now)
+	w, explicit, pause := computedWait(d, kind, failure, proof, retryAt, fault, approval, now)
+	if pause {
+		return s.pauseWait(ctx, pr, i, d, w)
+	}
 	d.Wait = w
 	d.Detail = waitLine(w)
+	if explicit {
+		head := "第 " + strconv.Itoa(w.Count) + " 次等待，将于 " + w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
+		s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, w.Reason, ""))
+		return d.save(ctx, pr, i.ID)
+	}
 	head := "第 " + strconv.Itoa(w.Count) + " 次自动退避，将于 " + w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
 	switch proof {
 	case proofPreWrite:
@@ -415,7 +454,7 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	case proofWritten:
 		head += "写入已发出，回执未确认："
 	}
-	s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, reason, ""))
+	s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, w.Reason, ""))
 	return d.save(ctx, pr, i.ID)
 }
 

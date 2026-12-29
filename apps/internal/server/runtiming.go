@@ -226,7 +226,11 @@ func (s *Server) leaseSnapshot(key string) (lease, bool) {
 
 // applyLeaseRunToDecision folds an active lease's elapsed time into a
 // decision transition the caller is about to save, keeping one atomic
-// decision write for the transition.
+// decision write for the transition. The same save records that this
+// ordinary task lease's round ended here (#1024 F2): a crash before the
+// lease file is removed must not let the same claim settle again, while a
+// timing-only settleRunDecision (no ended transition) never sets the
+// marker and keeps lease renewal recovery intact.
 func (s *Server) applyLeaseRunToDecision(d *decision, key string, end time.Time) {
 	if d == nil || key == "" {
 		return
@@ -236,6 +240,46 @@ func (s *Server) applyLeaseRunToDecision(d *decision, key string, end time.Time)
 		return
 	}
 	applyLeaseRun(d, &l, end)
+	if l.Job.Queue == nil {
+		d.LeaseSettled = leaseSettledMarker(key)
+	}
+}
+
+// leaseSettledMarker is the opaque decision marker for one ended ordinary
+// task lease: a hash, never the claim credential itself.
+func leaseSettledMarker(key string) string {
+	return hash("lease-settled", key)
+}
+
+// leaseRoundEnded reports whether decision d already records an ended
+// round for this ordinary task lease, so no replayed finish or late
+// renewal may act for it again (#1024 F2). The explicit marker is
+// authoritative. Older records saved before it existed carry only
+// RunSettled: it counts only together with a terminal decision state, so
+// a timing-only settlement of a still-running lease remains recoverable
+// through the existing run-token rotation.
+func taskLeaseSettled(d decision, l lease) bool {
+	return d.Hold != "" || leaseRoundEnded(d, l)
+}
+
+func leaseRoundEnded(d decision, l lease) bool {
+	if l.Job.Claim == "" || l.Job.Queue != nil {
+		return false
+	}
+	if d.LeaseSettled != "" && d.LeaseSettled == leaseSettledMarker(l.Job.Claim) {
+		return true
+	}
+	if d.EnvGap != nil && d.EnvGap.Unconfirmed && d.Wait != nil && d.Wait.Kind == "env" {
+		// Older live unconfirmed-handoff records are already conservatively
+		// blocked from every automatic claim; an old lease residue for one
+		// must not replay finish or revive through expiry either.
+		return true
+	}
+	if d.RunSettled != l.runToken() {
+		return false
+	}
+	return d.Wait != nil || d.Hold != "" || d.Handoff != nil || d.Lane != nil ||
+		(d.Delivery != nil && (d.Delivery.Pending != "" || d.Delivery.PR.Head != ""))
 }
 
 // revokeLeaseTombstone keeps a lease that could not be settled or removed
