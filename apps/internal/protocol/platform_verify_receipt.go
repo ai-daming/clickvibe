@@ -58,6 +58,14 @@ func (c PlatformVerifyCommandResult) Validate() error {
 	return nil
 }
 
+// PlatformVerifyPreparationCause is the bounded cause prefix a Runner sets
+// on an unexecuted command result when a preparation step (for example the
+// dependency restore) actually ran before the requested command and failed.
+// The original command still never started, so the result stays untested,
+// but the attempt may have had effects: a replay must not treat it as a
+// no-side-effect absence.
+const PlatformVerifyPreparationCause = "preparation failed before start: "
+
 // PlatformVerifyOutcome derives the overall result from its command results:
 // any failed command makes the execution failed; otherwise any untested
 // command makes it untested; only every command passed makes it passed.

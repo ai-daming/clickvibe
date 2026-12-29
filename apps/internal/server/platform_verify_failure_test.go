@@ -260,6 +260,133 @@ func TestPlatformVerifyUntestedReceiptAllowsFreshAttempt(t *testing.T) {
 	}
 }
 
+// A partial untested receipt (some requested commands passed, another never
+// launched) is not reopened by exact replay: the passed evidence stays
+// intact, and completing the missing item uses the existing supplementary
+// request mechanism with only that argv, bound to the same candidate,
+// platform and commands.
+func TestPlatformVerifyPartialUntestedReceiptIsNotReplayed(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, binding := verifyFixture(t)
+	key := s.owner(binding.Project, binding.Issue)
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH})
+	req.Commands = []p.PlatformVerifyCommand{
+		{Name: "smoke", Argv: []string{"go", "test", "./..."}},
+		{Name: "extra", Argv: []string{"node", "probe.js"}},
+	}
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	_, c := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "0123456789abcdef")
+	if c.Lease == "" {
+		t.Fatal("no claim")
+	}
+	now := time.Now()
+	zero := 0
+	partial := p.PlatformVerifyReceipt{
+		RequestID: req.RequestID,
+		Binding:   req.Binding,
+		Attempt:   c.Attempt,
+		Actual:    p.PlatformTarget{HostOS: req.Target.HostOS, HostArch: req.Target.HostArch},
+		Entry:     p.PlatformVerifyEntry,
+		Scope:     req.Scope,
+		Outcome:   p.PlatformVerifyUntested,
+		StartedAt: now.Add(-time.Second),
+		EndedAt:   now,
+		Commands: []p.PlatformVerifyCommandResult{
+			{Name: "smoke", Argv: req.Commands[0].Argv, Outcome: p.PlatformVerifyPassed, StartedAt: now.Add(-time.Second), EndedAt: now, ExitCode: &zero},
+			{Name: "extra", Argv: req.Commands[1].Argv, Outcome: p.PlatformVerifyUntested, Cause: "pre-start missing prerequisite: node 22.14.0 (provision stage, command \"node\"): unavailable"},
+		},
+		Cause: "not every requested command completed on this platform",
+		Gaps:  []string{"missing prerequisite before start: extra: node 22.14.0"},
+	}
+	w, dec := verifyPost(t, s, p.PlatformVerifyReceiptPath, partial, p.PlatformVerifyLeaseHeader, c.Lease)
+	var ack p.PlatformVerifyReceiptAck
+	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("partial untested receipt: %d %+v %v %s", w.Code, ack, err, w.Body.String())
+	}
+	// Replaying the identical request keeps the recorded partial result and
+	// its passed command evidence; it does not reopen or erase it.
+	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
+	var st p.PlatformVerifyStatus
+	if err := dec(&st); err != nil || st.State != p.PlatformVerifyUntested || st.Receipt == nil ||
+		st.Receipt.Commands[0].Outcome != p.PlatformVerifyPassed || st.Receipt.Commands[1].Outcome != p.PlatformVerifyUntested {
+		t.Fatalf("partial receipt must stay final under replay: %d %+v %v %s", w.Code, st, err, w.Body.String())
+	}
+	if w, c2 := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "fedcba9876543210"); w.Code != http.StatusNoContent || c2.Lease != "" {
+		t.Fatalf("partial receipt must not reopen the same request for claim: %d %+v", w.Code, c2)
+	}
+	// The existing supplementary mechanism: a new request carrying only the
+	// missing argv keeps the same candidate/baseline/requirement/target.
+	extraReq := req
+	extraReq.RequestID = "pv-extra"
+	extraReq.Commands = []p.PlatformVerifyCommand{req.Commands[1]}
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, extraReq, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatalf("supplementary missing-argv request: %d %s", w.Code, w.Body.String())
+	}
+	_, c2 := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "fedcba9876543210")
+	if c2.Lease == "" || c2.Request.RequestID != extraReq.RequestID || c2.Request.Binding != req.Binding {
+		t.Fatalf("supplementary claim binding: %+v", c2)
+	}
+	w, dec = verifyPost(t, s, p.PlatformVerifyReceiptPath, verifyReceiptResult(extraReq, c2.Attempt, p.PlatformVerifyPassed), p.PlatformVerifyLeaseHeader, c2.Lease)
+	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("supplementary receipt: %d %+v %v %s", w.Code, ack, err, w.Body.String())
+	}
+	// The original partial result remains intact beside the supplementary one.
+	w, dec = verifyPost(t, s, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
+	if err := dec(&st); err != nil || st.State != p.PlatformVerifyUntested || st.Receipt == nil {
+		t.Fatalf("original partial evidence changed: %+v %v", st, err)
+	}
+}
+
+// An all-untested receipt whose preparation step actually ran (dependency
+// restore failed) is not auto-reopened by exact replay: the preparation may
+// have had effects, so the Lead decides through an explicit new request
+// instead of blindly re-running it.
+func TestPlatformVerifyPreparationFailureReceiptIsNotReplayed(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, binding := verifyFixture(t)
+	key := s.owner(binding.Project, binding.Issue)
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH})
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	_, c := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "0123456789abcdef")
+	if c.Lease == "" {
+		t.Fatal("no claim")
+	}
+	receipt := p.PlatformVerifyReceipt{
+		RequestID: req.RequestID,
+		Binding:   req.Binding,
+		Attempt:   c.Attempt,
+		Actual:    p.PlatformTarget{HostOS: req.Target.HostOS, HostArch: req.Target.HostArch},
+		Entry:     p.PlatformVerifyEntry,
+		Scope:     req.Scope,
+		Outcome:   p.PlatformVerifyUntested,
+		Commands: []p.PlatformVerifyCommandResult{{
+			Name:    req.Commands[0].Name,
+			Argv:    req.Commands[0].Argv,
+			Outcome: p.PlatformVerifyUntested,
+			Cause:   p.PlatformVerifyPreparationCause + "dependency restore npm ci --ignore-scripts (exit 1): source unavailable; original command did not run",
+		}},
+		Cause: "not every requested command completed on this platform",
+		Gaps:  []string{"preparation failed before start: smoke: dependency restore npm ci --ignore-scripts failed"},
+	}
+	w, dec := verifyPost(t, s, p.PlatformVerifyReceiptPath, receipt, p.PlatformVerifyLeaseHeader, c.Lease)
+	var ack p.PlatformVerifyReceiptAck
+	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("preparation failure receipt: %d %+v %v %s", w.Code, ack, err, w.Body.String())
+	}
+	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
+	var st p.PlatformVerifyStatus
+	if err := dec(&st); err != nil || st.State != p.PlatformVerifyUntested || st.Receipt == nil || st.Receipt.Cause != receipt.Cause {
+		t.Fatalf("preparation failure receipt must stay final under replay: %d %+v %v %s", w.Code, st, err, w.Body.String())
+	}
+	if w, c2 := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "fedcba9876543210"); w.Code != http.StatusNoContent || c2.Lease != "" {
+		t.Fatalf("preparation failure must not auto-reopen for claim: %d %+v", w.Code, c2)
+	}
+}
+
 // A receipt with a genuine executed failure stays final under an exact
 // request replay: a real test failure is never reopened as untested or
 // replaced by a later attempt.

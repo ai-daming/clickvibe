@@ -180,7 +180,7 @@ var verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd 
 const (
 	verifyMissingPrefix    = "pre-start missing prerequisite: "
 	verifyConstraintPrefix = "pre-start constraint conflict: "
-	verifyPrepPrefix       = "preparation failed before start: "
+	verifyPrepPrefix       = p.PlatformVerifyPreparationCause
 )
 
 // verifyPreStartGap splits one typed pre-start cause into its gap label and

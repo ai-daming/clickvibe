@@ -55,6 +55,28 @@ type verifyRecord struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// platformVerifyNeverLaunched reports whether an accepted receipt verifiably
+// launched none of the requested commands, so an explicit exact replay may
+// open a fresh attempt without replaying any command that already ran or
+// wrote as a side effect. Every command must be untested, and no command may
+// carry the preparation-ran marker: a failed dependency restore started a
+// process that could have had effects even though the requested command
+// itself did not start.
+func platformVerifyNeverLaunched(r *p.PlatformVerifyReceipt) bool {
+	if r == nil || r.Outcome != p.PlatformVerifyUntested || len(r.Commands) == 0 {
+		return false
+	}
+	for _, c := range r.Commands {
+		if c.Outcome != p.PlatformVerifyUntested {
+			return false
+		}
+		if strings.HasPrefix(c.Cause, p.PlatformVerifyPreparationCause) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) verifyPath(project, requestID string) string {
 	return filepath.Join(s.root, verifyDirName, project, requestID+".json")
 }
@@ -294,8 +316,16 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 		untestedWaitMiss := existing.State == p.PlatformVerifyUntested && existing.Receipt == nil &&
 			(existing.Reason == p.PlatformVerifyReasonNoMatchingRunner || existing.Reason == p.PlatformVerifyReasonNoResult)
 		untestedReceipt := existing.State == p.PlatformVerifyUntested &&
-			existing.Receipt != nil && existing.Receipt.Outcome == p.PlatformVerifyUntested
+			platformVerifyNeverLaunched(existing.Receipt)
 		if untestedWaitMiss || untestedReceipt {
+			// Preserve the prior absence cause in the audit trail before the
+			// fresh attempt replaces it; the accepted receipt itself stays
+			// archived wherever the non-passing result was recorded.
+			prior := existing.Reason
+			if existing.Receipt != nil {
+				prior = existing.Receipt.Cause
+			}
+			verifyReopenNote(existing, prior)
 			before := verifySnapshot(existing)
 			now := s.now()
 			existing.State = p.PlatformVerifyPending
