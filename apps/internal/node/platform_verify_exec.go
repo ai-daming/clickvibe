@@ -278,9 +278,64 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	// attempt's own managed scratch root (carrying its HOME and TMPDIR);
 	// the ambient TMPDIR — which on a managed worker hosts every sibling
 	// attempt's workspace — stays out of reach.
-	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, cmdEnv, verifyReadGrants(accepted))
+	readable := verifyReadGrants(accepted)
+	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, cmdEnv, readable)
 	if err != nil {
 		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+err.Error())
+	}
+	// A provably authorized npm consumer entry whose current lockfile is
+	// not installed in this fresh candidate plans one locked restore. It
+	// runs through the same prepared toolchain, environment and sandbox
+	// identity as the requested command; on success the original command
+	// runs directly once, and on failure the original command does not run
+	// and the preparation failure is reported separately (no retry loop).
+	restoreArgv, restoreDir, planErr := execprep.LockedNPMInstall(ctx, work, entry)
+	if planErr != nil {
+		return failedBeforeStartVerifyCommand(cmd, "dependency preparation plan: "+planErr.Error())
+	}
+	if !slices.Equal(restoreArgv, cmd.Argv) {
+		if len(restoreArgv) == 0 {
+			return preStartVerifyCommand(cmd, verifyPrepPrefix, "dependency restore planner returned no argv; original command did not run")
+		}
+		if filepath.Clean(restoreDir) != filepath.Clean(work) {
+			return preStartVerifyCommand(cmd, verifyPrepPrefix,
+				fmt.Sprintf("dependency restore directory %s differs from the requested command working directory %s; original command did not run", restoreDir, work))
+		}
+		restoreLaunch := append([]string(nil), restoreArgv...)
+		if len(accepted.Selections) > 0 {
+			restoreLaunch[0] = accepted.Launch[0]
+		} else {
+			exe0, lookupErr := lookupVerifyExecutable(restoreLaunch[0], work, toolPath)
+			if lookupErr != nil {
+				return preStartVerifyCommand(cmd, verifyPrepPrefix,
+					"dependency restore tool lookup "+restoreLaunch[0]+": "+lookupErr.Error()+"; original command did not run")
+			}
+			restoreLaunch[0] = exe0
+		}
+		restoreBoxed, rerr := verifySandboxArgv(restoreLaunch, work, []string{scratch}, cmdEnv, readable)
+		if rerr != nil {
+			return preStartVerifyCommand(cmd, verifyPrepPrefix,
+				"dependency restore filesystem isolation unavailable: "+rerr.Error()+"; original command did not run")
+		}
+		overallDeadline := time.Now().Add(bound)
+		restoreCmd := p.PlatformVerifyCommand{Name: "npm-restore", Argv: restoreArgv}
+		restoreRes := runVerifyPrepared(ctx, work, restoreBoxed, cmdEnv, restoreCmd, overallDeadline, bound)
+		if restoreRes.Outcome != p.PlatformVerifyPassed {
+			detail := fmt.Sprintf("dependency restore %s", strings.Join(restoreArgv, " "))
+			if restoreRes.ExitCode != nil {
+				detail += fmt.Sprintf(" (exit %d)", *restoreRes.ExitCode)
+			}
+			if restoreRes.Cause != "" {
+				detail += ": " + restoreRes.Cause
+			}
+			detail += "; original command did not run"
+			return preStartVerifyCommand(cmd, verifyPrepPrefix, detail)
+		}
+		if !time.Now().Before(overallDeadline) || ctx.Err() != nil {
+			return preStartVerifyCommand(cmd, verifyPrepPrefix,
+				"verification bound elapsed during dependency restore "+strings.Join(restoreArgv, " ")+" before the command started; original command did not run")
+		}
+		return runVerifyPrepared(ctx, work, boxed, cmdEnv, cmd, overallDeadline, bound)
 	}
 	deadline := time.Now().Add(bound)
 	return runVerifyPrepared(ctx, work, boxed, cmdEnv, cmd, deadline, bound)

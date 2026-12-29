@@ -300,17 +300,17 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 		if err := s.verifyStep(existing); err != nil {
 			return p.PlatformVerifyStatus{}, err
 		}
-		// An untested conclusion — the bounded wait produced no receipt
-		// (no matching Runner, or a claimed Runner that never delivered),
-		// or a Runner returned an explicit all-untested receipt because a
-		// prerequisite was missing or dependency preparation failed — is
-		// a lack of verified results, not a pass or a failed test. An
-		// explicit replay of the exact same request (the same unchanged
-		// candidate, baseline, requirement, target, scope and commands)
-		// may start a fresh bounded attempt so a fixed environment or
-		// another suitable machine can complete it, instead of replaying
-		// the old terminal record forever. A passed or failed receipt
-		// stays final and keeps its real execution evidence; late,
+		// An untested conclusion with no receipt (no matching Runner, or a
+		// claimed Runner that never delivered) is a lack of evidence. An
+		// accepted receipt may also reopen only when every requested
+		// command verifiably never launched and no preparation step ran:
+		// a partial receipt keeps its passed command evidence for the
+		// supplementary missing-argv request, a preparation that ran may
+		// have had effects, and a passed or failed receipt keeps its real
+		// execution evidence. An explicit replay of the exact same request
+		// (same unchanged candidate, baseline, requirement, target, scope
+		// and commands) may then start a fresh bounded attempt so a fixed
+		// environment or another suitable machine can complete it; late,
 		// duplicate or conflicting receipts still cannot replace the
 		// current attempt's conclusion.
 		untestedWaitMiss := existing.State == p.PlatformVerifyUntested && existing.Receipt == nil &&
