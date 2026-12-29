@@ -43,6 +43,21 @@ type Config struct {
 	GoCacheRetainDays int      `json:"go_build_cache_retain_days,omitempty"`
 	Models            p.Models `json:"models"`
 
+	// ToolchainPaths declares local custom development-tool PATH
+	// supplements for the capability probe (#1079), e.g. a private JDK
+	// under ~/tools/jdk-21/bin. CLIPaths declares local custom AI CLI
+	// binaries, e.g. a codex under ~/.local/bin. Each entry is an absolute
+	// path or a home-anchored ~/ path, resolved locally by
+	// ResolveDeclaredPath (probe_paths.go). Both are merged with any
+	// Server-side declarations by later probe waves; their zero-based
+	// order within each slice is the correlation key the probe reports
+	// back (PathObservation.Kind + Index), so reordering the declared
+	// list changes report correlation. The paths themselves stay local:
+	// they are never sent to the Server and never appear in any report.
+	// Wave 1 declares and validates them only; no probing runs yet.
+	ToolchainPaths []string `json:"toolchain_paths,omitempty"`
+	CLIPaths       []string `json:"cli_paths,omitempty"`
+
 	// These test hooks exercise
 	// the storage collector's I/O and session-failure paths and for the
 	// sweep's journal-recovery delivery, so the failures are exercised
@@ -106,6 +121,12 @@ func (c *Config) Validate() error {
 		if p2 := filepath.Clean(c.GoBuildCache); !filepath.IsAbs(p2) {
 			return errors.New("go_build_cache must be an absolute path")
 		}
+	}
+	if err := validateProbePaths(p.PathKindToolchain, c.ToolchainPaths); err != nil {
+		return err
+	}
+	if err := validateProbePaths(p.PathKindCLI, c.CLIPaths); err != nil {
+		return err
 	}
 	// A role needs a runnable command: its own configured one, or the model
 	// of the specialist bound to it. Both resolve through Models.Command.
