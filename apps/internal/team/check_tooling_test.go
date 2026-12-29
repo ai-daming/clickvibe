@@ -8,9 +8,17 @@ package team
 // never as a check result or an exemption.
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -459,5 +467,156 @@ func TestExecShellRequirementSeesFreshDeclaration(t *testing.T) {
 	data, err = os.ReadFile(marker)
 	if err != nil || strings.Count(string(data), "run\n") != 2 {
 		t.Fatalf("marker must record exactly the two real executions: %q %v", data, err)
+	}
+}
+
+// TestChecksPhaseFreshCopyZeroDepRunsCheck drives the production checks
+// loop (the shared phase of reviewer and queue synthesized copies) on a
+// fresh copy with no node_modules: a dependency-free lockfile is trivially
+// proven, so the planner returns the entry unchanged, no restore runs, and
+// the configured npm test runs directly.
+func TestChecksPhaseFreshCopyZeroDepRunsCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("this fixture drives the Unix sandbox boundary helpers")
+	}
+	npm, err := exec.LookPath("npm")
+	if err != nil {
+		t.Skip("no host npm for the real restore run")
+	}
+	_ = npm
+	base := t.TempDir()
+	tk := &team{dir: filepath.Join(base, "claim"), sink: &memSink{}}
+	wt := filepath.Join(base, "work")
+	if err := os.MkdirAll(wt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(wt, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A dependency-free lockfile v3 project: the planner proves the state
+	// trivially and returns the entry unchanged, so the check runs without
+	// any automatic restore.
+	write("package.json", `{"name":"cv-restore-fixture","version":"1.0.0","lockfileVersion":3,"scripts":{"test":"echo restored-check-marker"},"dependencies":{}}`)
+	write("package-lock.json", `{"name":"cv-restore-fixture","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"cv-restore-fixture","version":"1.0.0","dependencies":{}}}}`)
+	tk.job.Project.Checks = [][]string{{"npm", "test"}}
+	tk.models.TimeoutSeconds = 120
+	defer tk.releaseCacheLease()
+	if err := tk.checks(context.Background(), wt, "queue-verify"); err != nil {
+		t.Fatalf("fresh-copy checks phase failed: %v", err)
+	}
+	if !strings.Contains(tk.checksDesc, "restored-check-marker") {
+		t.Fatalf("configured check did not run after the restore: %q", tk.checksDesc)
+	}
+	// No automatic restore ran for the trivially proven copy.
+	if _, err := os.Stat(filepath.Join(wt, "node_modules")); !os.IsNotExist(err) {
+		t.Fatalf("a trivially proven copy must not gain an automatic install: %v", err)
+	}
+	// Running the phase again keeps running the check unchanged.
+	if err := tk.checks(context.Background(), wt, "queue-verify"); err != nil {
+		t.Fatalf("second checks phase failed: %v", err)
+	}
+	if !strings.Contains(tk.checksDesc, "restored-check-marker") {
+		t.Fatalf("second run lost the check: %q", tk.checksDesc)
+	}
+}
+
+// Controlled local npm registry for the real team-side restore end-to-end
+// (mirrors the execprep planner fixture: no live registry access).
+func writeFakeNPMPackage(t *testing.T, name, version string) ([]byte, string) {
+	t.Helper()
+	manifest := []byte(fmt.Sprintf(`{"name":%q,"version":%q,"main":"index.js"}`, name, version))
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	add := func(name string, data []byte) {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(data))}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = tw.Write(data)
+	}
+	add("package/package.json", manifest)
+	add("package/index.js", []byte("module.exports = 1;\n"))
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha512.Sum512(buf.Bytes())
+	return buf.Bytes(), "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
+}
+
+// TestChecksPhaseFreshCopyLockedRestoreRealRegistry drives the production
+// checks loop on a fresh synthesized copy with one locked registry package:
+// the real planner plans the restore, real npm ci --ignore-scripts runs as
+// the preflight of the same check identity against the controlled local
+// registry, and the configured npm test then runs against the restored tree.
+func TestChecksPhaseFreshCopyLockedRestoreRealRegistry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("this fixture drives the Unix sandbox boundary helpers")
+	}
+	if _, err := exec.LookPath("npm"); err != nil {
+		t.Skip("no host npm: real restore path unverified here")
+	}
+	files := map[string][]byte{}
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	tgz, integrity := writeFakeNPMPackage(t, "cv-fixture-dep", "1.2.3")
+	files["/registry/cv-fixture-dep/-/cv-fixture-dep-1.2.3.tgz"] = tgz
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		data, ok := files[req.URL.Path]
+		if !ok {
+			http.NotFound(w, req)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(data)
+	})
+	base := t.TempDir()
+	tk := &team{dir: filepath.Join(base, "claim"), sink: &memSink{}}
+	wt := filepath.Join(base, "work")
+	if err := os.MkdirAll(wt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	depMeta := map[string]any{
+		"version":   "1.2.3",
+		"resolved":  srv.URL + "/registry/cv-fixture-dep/-/cv-fixture-dep-1.2.3.tgz",
+		"integrity": integrity,
+	}
+	lock := map[string]any{
+		"name": "cv-restore-real", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+		"packages": map[string]any{
+			"":                            map[string]any{"name": "cv-restore-real", "version": "1.0.0", "dependencies": map[string]any{"cv-fixture-dep": "1.2.3"}},
+			"node_modules/cv-fixture-dep": depMeta,
+		},
+	}
+	pkg := map[string]any{
+		"name": "cv-restore-real", "version": "1.0.0",
+		"dependencies": map[string]any{"cv-fixture-dep": "1.2.3"},
+		"scripts":      map[string]any{"test": "node -e \"require('cv-fixture-dep'); console.log('restored-real-marker')\""},
+	}
+	for name, content := range map[string]any{"package.json": pkg, "package-lock.json": lock} {
+		b, err := json.Marshal(content)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tk.job.Project.Checks = [][]string{{"npm", "test"}}
+	tk.models.TimeoutSeconds = 300
+	defer tk.releaseCacheLease()
+	if err := tk.checks(context.Background(), wt, "queue-verify"); err != nil {
+		t.Fatalf("fresh-copy checks phase failed: %v", err)
+	}
+	if !strings.Contains(tk.checksDesc, "restored-real-marker") {
+		t.Fatalf("check did not run against the restored tree: %q", tk.checksDesc)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "node_modules", ".package-lock.json")); err != nil {
+		t.Fatalf("restore did not materialize the install record: %v", err)
 	}
 }
