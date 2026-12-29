@@ -217,7 +217,7 @@ func gitTest(t *testing.T, d string, args ...string) string {
 	c.Stdout = &out
 	c.Stderr = &errb
 	if e := c.Run(); e != nil {
-		t.Fatal(errb.String(), e)
+		t.Fatal("stdout:", out.String(), "stderr:", errb.String(), e)
 	}
 	return strings.TrimSpace(out.String())
 }
