@@ -1,0 +1,32 @@
+$ (cd v137-download && sha256sum -c SHA256SUMS)
+clickvibe-backup-v1.37.0-linux-amd64: OK
+clickvibe-intake-v1.37.0-linux-amd64: OK
+clickvibe-runner-v1.37.0-linux-amd64: OK
+clickvibe-server-v1.37.0-linux-amd64: OK
+REVISION: OK
+CONSOLE: OK
+exit=0
+$ cat REVISION CONSOLE
+b5ef6e785e8648dea313e97fff14a838e9cfc3ec
+1e1ff951e1b2ce512346897928522d38ede11268548eb1b0909f191899f552c8
+$ curl -fsSL https://api.github.com/repos/ai-daming/clickvibe/releases/tags/v1.37.0 | python3 -c ...
+tag: v1.37.0
+published: 2026-12-29T03:04:50Z
+assets:
+  CONSOLE 65
+  REVISION 41
+  SHA256SUMS 561
+  SHA256SUMS-darwin-arm64 416
+  SHA256SUMS-windows-amd64 436
+  clickvibe-backup-v1.37.0-darwin-arm64 3379826
+  clickvibe-backup-v1.37.0-linux-amd64 3584160
+  clickvibe-backup-v1.37.0-windows-amd64.exe 3763200
+  clickvibe-intake-v1.37.0-darwin-arm64 9391266
+  clickvibe-intake-v1.37.0-linux-amd64 9887904
+  clickvibe-intake-v1.37.0-windows-amd64.exe 10258944
+  clickvibe-runner-v1.37.0-darwin-arm64 10674946
+  clickvibe-runner-v1.37.0-linux-amd64 11436192
+  clickvibe-runner-v1.37.0-windows-amd64.exe 11740160
+  clickvibe-server-v1.37.0-darwin-arm64 21984658
+  clickvibe-server-v1.37.0-linux-amd64 23404704
+  clickvibe-server-v1.37.0-windows-amd64.exe 23906304
