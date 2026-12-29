@@ -1084,11 +1084,10 @@ type Item struct {
 
 	// RunSeconds is the issue's accumulated actually-executing time across
 	// all runs (running and merge-queue verification), excluding waits,
-	// pauses, approvals and unanswered questions, in settled whole seconds.
-	// Optional and additive: records persisted before the field existed
-	// deserialize as 0, which readers render as no accumulated time. The
-	// decision record's atomic state transitions — never heartbeats — are
-	// the only writers.
+	// pauses, approvals and unanswered questions. It includes settled
+	// seconds and any closed lease segments. The current open segment is
+	// represented separately by RunStartedAt and RunUntil. Records persisted
+	// before the field existed deserialize as 0.
 	RunSeconds int `json:"run_seconds,omitempty"`
 	// RunStartedAt is the current execution round's start instant (RFC3339
 	// in JSON). Set only while the issue is actively executing; nil (or
@@ -1096,6 +1095,8 @@ type Item struct {
 	// existed — so readers fall back to RunSeconds alone and never
 	// extrapolate a running clock without an authoritative start.
 	RunStartedAt *time.Time `json:"run_started_at,omitempty"`
+	// RunUntil caps extrapolation of the current segment at lease expiry.
+	RunUntil *time.Time `json:"run_until,omitempty"`
 
 	// FirstStart and StartMissing are the optional shared runtime display
 	// facts (#832): the issue's first execution start, proven only by a

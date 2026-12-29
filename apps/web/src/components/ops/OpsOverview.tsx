@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { hasOpenRun } from '../../lib/issueRunClock'
+import { useRunClock } from '../../lib/useRunClock'
 import { apiGet } from '../../api/client'
 import type { Item, ItemsResponse } from '../../api/types'
 import type { OpsViewProps } from './contracts'
@@ -6,7 +8,7 @@ import OpsItemCard from './OpsItemCard'
 import DependencyGraph from './DependencyGraph'
 import TeamDialog from '../team/TeamDialog'
 import { useTeamDetail } from '../team/useTeamDetail'
-import { downstreamCounts, hasRunClock, itemKey, sortOpenItems } from './overviewModel'
+import { downstreamCounts, itemKey, sortOpenItems } from './overviewModel'
 import { itemKeyOf, openItems } from './dependencyGraphModel'
 
 // 工单总览 (issues #628, #677): reads GET /api/items behind the shared
@@ -30,7 +32,6 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
   // word the alert as "上次结果"; a failed initial read has nothing to keep.
   // A ref on purpose: the loader must not refire when the flag flips.
   const hadResult = useRef(false)
-  const [now, setNow] = useState(() => Date.now())
   // Issue #844: the overview toggles between the card list and the shared
   // dependency graph over the same open-item scope and data.
   const [view, setView] = useState<'list' | 'graph'>('list')
@@ -39,7 +40,9 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
   // The hook stays mounted with an empty scope while no dialog is open, so
   // no request runs and no previous team data can leak between scopes.
   const team = useTeamDetail(
-    teamDialog ?? { project: '', issue: '' },
+    teamDialog
+      ? { ...teamDialog, item: items.find((it) => it.project === teamDialog.project && it.issue.id === teamDialog.issue) }
+      : { project: '', issue: '' },
   )
 
   const path = project ? `/api/items?project=${encodeURIComponent(project)}` : '/api/items'
@@ -71,7 +74,6 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
           return
         }
         setItems(d.items)
-        setNow(Date.now())
         setError(null)
         setStale(false)
         hadResult.current = true
@@ -142,20 +144,16 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
   // than scanning the whole list from every card on every render.
   const downstreamByKey = useMemo(() => downstreamCounts(visible), [visible])
 
-  // Only run the shared wall-clock tick while at least one visible card
-  // actually shows a run clock; the server's run_seconds/run_started_at
-  // stay authoritative.
-  const liveClock = useMemo(
-    () => visible.some((it) => it.status === 'running' && hasRunClock(it)),
-    [visible],
-  )
-
+  const now = useRunClock(visible.some(hasOpenRun))
+  // A lease-bounded clock needs fresh expiry information when it is renewed.
+  const leaseClock = visible.some((it) => it.run_until && hasOpenRun(it))
   useEffect(() => {
-    if (!liveClock) return
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    if (!leaseClock || loading) return
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load(false)
+    }, 30_000)
     return () => window.clearInterval(timer)
-  }, [liveClock])
+  }, [leaseClock, load, loading])
 
   return (
     <section aria-label="工单总览" className="space-y-4">

@@ -139,6 +139,9 @@ export interface TeamDetailData extends TeamSurfaceScope {
   runSeconds?: number
   /** Current execution segment start instant, when actively executing. */
   runStartedAt?: string
+  /** Expiry of the current execution segment, when known. */
+  runUntil?: string
+  runHistoryIncomplete?: boolean
   /** Compact issue-level reported usage total (Item.usage). */
   usage?: UsageSummary
   /** Per-request usage details for descending to call time/model/source. */

@@ -84,6 +84,11 @@ type EnvReverifyOffer struct {
 	Action         string `json:"action"` // always ActionEnvReverify
 	ExpectedStatus string `json:"expected_status,omitempty"`
 	ExpectedWaitID string `json:"expected_wait_id,omitempty"`
+	// VerifyRequestID is the stable scope identifier for the verify stage:
+	// the platform-verify record the offer was projected from, so the click
+	// settles that exact record and never a newer or older one. Empty on
+	// the claim/queue stages.
+	VerifyRequestID string `json:"verify_request_id,omitempty"`
 }
 
 // EnvVerifyBlock carries the platform-verify-specific projection (issue
@@ -135,6 +140,10 @@ type EnvReverifyRequest struct {
 	Issue          string `json:"issue"`
 	ExpectedStatus string `json:"expected_status,omitempty"`
 	ExpectedWaitID string `json:"expected_wait_id,omitempty"`
+	// VerifyRequestID scopes a verify-stage re-verify to the exact
+	// platform-verify record (envblock_verify.go). Empty means the request
+	// targets the claim/queue stages.
+	VerifyRequestID string `json:"verify_request_id,omitempty"`
 	// RequestID keeps the existing action idempotency: a repeated click
 	// with the same ID never dispatches twice.
 	RequestID string `json:"request_id,omitempty"`
