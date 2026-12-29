@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -212,11 +213,13 @@ func TestMain(m *testing.M) {
 func gitTest(t *testing.T, d string, args ...string) string {
 	t.Helper()
 	c := exec.Command("git", append([]string{"-C", d, "-c", "user.name=Test", "-c", "user.email=dev@example.org", "-c", "commit.gpgsign=false"}, args...)...)
-	b, e := c.CombinedOutput()
-	if e != nil {
-		t.Fatal(string(b), e)
+	var out, errb bytes.Buffer
+	c.Stdout = &out
+	c.Stderr = &errb
+	if e := c.Run(); e != nil {
+		t.Fatal(errb.String(), e)
 	}
-	return strings.TrimSpace(string(b))
+	return strings.TrimSpace(out.String())
 }
 
 // Build real Git objects once. Materialize private refs, index and objects
