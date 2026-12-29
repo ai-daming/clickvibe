@@ -165,6 +165,11 @@ func validLogicalToken(s string, max int) bool {
 	return validLogicalRunes(s)
 }
 
+// ValidModelName is the exported form of validModelName, so the Runner's
+// metadata probe can vet a discovered model ID against exactly the same
+// wire contract before it ever enters a report.
+func ValidModelName(s string) bool { return validModelName(s, 128) }
+
 // validModelName reports whether s is a logical model identifier safe for
 // the wire: one or more '/'-separated segments (a namespaced model ID such
 // as "anthropic/claude-sonnet-4", as Pi's configured providers use), each
