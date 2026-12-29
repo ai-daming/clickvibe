@@ -1279,3 +1279,42 @@ describe('Markdown XSS safety', () => {
     expect(document.querySelector('a[href^="javascript:"]')).toBeNull()
   })
 })
+
+describe('#1100 publish receipt pause and recovery', () => {
+  const conv = makeConv({ issue_id: '42' })
+  const compare = 'https://github.com/ai-daming/clickvibe/compare/dev...clickvibe/ab12?expand=1'
+
+  it('offers the resume entry and direct manual-open link for a paused publish receipt', () => {
+    renderChat(conv, makeItem({
+      status: 'paused',
+      detail: `自动等待 6 次后仍未恢复，已暂停等待人工处理：publish receipt unconfirmed: lookup found no PR。可通过恢复入口继续（系统会先核对实际远端状态再继续交付链，不重复已完成的写入），或取消任务。若确认远端没有该 PR，请从分支 clickvibe/ab12 手动发起 PR（描述含 Refs #42）：${compare}；完成后点击恢复，系统只读核对，不会重复发布`,
+    }))
+    const card = screen.getByTestId('decision-result')
+    expect(card).toHaveTextContent('恢复入口')
+    expect(card).toHaveTextContent('手动发起 PR')
+    expect(card).toHaveTextContent('Refs #42')
+    const link = within(card).getByRole('link', { name: compare })
+    expect(link).toHaveAttribute('href', compare)
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(screen.queryByText('无需人工介入')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '恢复工单' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+    expect(screen.getByRole('menuitem', { name: '恢复' })).toBeEnabled()
+  })
+
+  it('keeps the bounded publish verification an automatic wait with no resume entry', () => {
+    renderChat(conv, makeItem({
+      status: 'blocked',
+      detail: '第 1 次自动退避，将于 2026-12-24 05:00:00 +08:00 重试：发布回执未确认：publish receipt unconfirmed: lookup found no PR。',
+      wait_kind: 'publish',
+      wait_next: '2026-12-23T21:00:00Z',
+    }))
+    const card = screen.getByTestId('decision-result')
+    expect(card).toHaveTextContent('系统会在条件满足后继续')
+    expect(card).toHaveTextContent('publish receipt unconfirmed')
+    expect(within(card).queryByRole('link')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '恢复工单' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+    expect(screen.queryByRole('menuitem', { name: '恢复' })).not.toBeInTheDocument()
+  })
+})
