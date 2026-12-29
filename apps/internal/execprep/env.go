@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
@@ -89,19 +90,46 @@ func privateHome(tmp string) string {
 	return home
 }
 
-// envPath reports the PATH the additions prepend to: an explicit PATH
-// already composed for this run, otherwise the host PATH. An empty host
-// PATH falls back to fixed system entries after the release bin, so a
-// minimal Go build still finds shell/system tools while the managed bin
-// always leads.
-func envPath(env []string) string {
+// envValue returns the first value of key in env (OS first-occurrence
+// semantics).
+func envValue(env []string, key string) (string, bool) {
 	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, "PATH="); ok && v != "" {
-			return v
+		if k, v, ok := strings.Cut(kv, "="); ok && k == key {
+			return v, true
 		}
 	}
-	if p := os.Getenv("PATH"); p != "" {
+	return "", false
+}
+
+// controlledPathDirs is the authorized directory list for host tool
+// selection: an explicit PATH already composed in Request.Env, otherwise
+// the host PATH, filtered through procenv.ControlledPath so relative,
+// empty and working-directory entries can never shadow or smuggle a host
+// tool into the sandbox.
+func controlledPathDirs(worktree string, env []string) []string {
+	raw, ok := envValue(env, "PATH")
+	if !ok {
+		raw = os.Getenv("PATH")
+	}
+	if raw == "" {
+		return nil
+	}
+	return procenv.ControlledPath(worktree, nil, filepath.SplitList(raw))
+}
+
+// managedEnvPath reports the PATH a provisioned release bin prepends to:
+// the already-accumulated PATH from earlier selected families (so multiple
+// families never overwrite each other's selected distribution), otherwise
+// the authorized controlled dirs derived from Request.Env / host PATH. An
+// empty controlled PATH falls back to fixed system entries on Unix after
+// the release bin, so a minimal Go build still finds shell/system tools
+// while the selected bin always leads.
+func managedEnvPath(req Request, priorAdditions []string) string {
+	if p, ok := envValue(priorAdditions, "PATH"); ok {
 		return p
+	}
+	if dirs := controlledPathDirs(req.Worktree, req.Env); len(dirs) > 0 {
+		return strings.Join(dirs, string(os.PathListSeparator))
 	}
 	if runtime.GOOS == "windows" {
 		return ""
