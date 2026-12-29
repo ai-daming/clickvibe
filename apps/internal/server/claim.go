@@ -359,6 +359,13 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
+	// A proved environment gap (#1024) may hold this issue back from the
+	// one machine whose unchanged environment the record affirms; every
+	// other machine and every changed environment passes normally.
+	if taskEnvGapBlock(pr, &d, claimRunnerOf(ctx), claimObservationOf(ctx)) != "" {
+		unlock()
+		return p.Job{}, nil
+	}
 	if explicitWaitSpent(&d, s.now()) {
 		// Fold the expired lease's round into this pause transition so the
 		// pause save and the timing settle together.

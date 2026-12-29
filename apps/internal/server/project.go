@@ -120,6 +120,14 @@ type decision struct {
 	// external failure. It carries no claim and no credential; a restarted
 	// Server resumes the same schedule from this record alone.
 	Wait *extWait `json:"wait,omitempty"`
+	// EnvGap is the last proved, settled task-scope environment gap
+	// (#1024), bound to the lease's authenticated RunnerID and its own
+	// admitted observation. It only ever strengthens a live "env" wait:
+	// the dispatch gate skips one unchanged incompatible machine while the
+	// backoff is the issue's live state, and every other state leaves the
+	// record inert. A restarted Server keeps the same gate from this
+	// record alone.
+	EnvGap *taskEnvGap `json:"env_gap,omitempty"`
 	// Rounds is the issue's formal review history, oldest first: every
 	// conclusion recorded while a run was live plus every delivered round's
 	// review. Each entry binds its program-assigned round, reviewer identity,

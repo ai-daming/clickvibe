@@ -99,6 +99,18 @@ func (w *extWait) isCI() bool {
 	return w.Kind == "checks" && !w.Fault
 }
 
+// renderEnvWaitLine renders the proved environment gap's wait (#1024):
+// the gap is verified, nothing failed, and the line names what changes
+// the issue to move again.
+func renderEnvWaitLine(w *extWait, next string) string {
+	head := "已核实的执行环境缺项，等待环境恢复、其他机器领取或配置变化（第 " + strconv.Itoa(w.Count) + " 次）："
+	line := composeWaitLine(w, head, waitCause(w), "")
+	if next != "" {
+		line += "\n将于 " + next + " 自动重试。"
+	}
+	return line
+}
+
 func resultWaitFailure(r p.Result) p.WaitFailure {
 	if r.Wait == nil {
 		return p.WaitFailure{Reason: r.Summary}
@@ -158,6 +170,9 @@ func renderWaitLine(w *extWait, showNext bool) string {
 		next = w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")
 	}
 	if !w.isCI() {
+		if w.Kind == "env" {
+			return renderEnvWaitLine(w, next)
+		}
 		head := fmt.Sprintf("外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 %d 次）：", w.Count)
 		if w.Stage == interruptedChecks {
 			head = fmt.Sprintf("托管 CI 未完成，系统会自动查询新的检查结果（第 %d 次）：", w.Count)

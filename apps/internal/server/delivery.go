@@ -144,10 +144,17 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// the non-ready branch below stores its own verified outcome.
 	d.clearResult()
 	if r.Status == "wait" {
+		// A proved task-scope environment gap (#1024) settles on its own
+		// path: it never counts as a failure of the work and never enters
+		// the model-failure backoff below.
+		if m := s.provedTaskEnvGap(ctx, pr, j, r); m != nil {
+			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m)
+		}
 		// A stable resumed run ends the previous failure streak. A lease
 		// written before ClaimedAt existed cannot prove a stable run.
 		if !l.ClaimedAt.IsZero() && finishedAt.Sub(l.ClaimedAt) >= stableRunResetWindow {
 			d.Wait = nil
+			d.EnvGap = nil
 		}
 		// Both Runner failure stages use the same re-claim schedule.
 		if e := s.armWaitUntil(ctx, pr, i, &d, "model", resultWaitFailure(r), proofUnknown, r.RetryAt, false, false); e != nil {
@@ -212,6 +219,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// counting to the same bound instead of restarting at one forever.
 		if d.Wait != nil && d.Wait.Cand != cand(r) {
 			d.Wait = nil
+			d.EnvGap = nil
 			if e := d.save(ctx, pr, i.ID); e != nil {
 				return e
 			}
