@@ -897,3 +897,23 @@ func TestUpdateBody(t *testing.T) {
 		}
 	})
 }
+
+func TestCreatePRURLForCandidateBranch(t *testing.T) {
+	h := &Host{project: protocol.Project{Repo: "ai-daming/clickvibe", Base: "dev"}}
+	got := h.CreatePRURL("clickvibe/ab12")
+	want := "https://github.com/ai-daming/clickvibe/compare/dev...clickvibe/ab12?expand=1"
+	if got != want {
+		t.Fatalf("CreatePRURL = %q, want %q", got, want)
+	}
+	if got := h.CreatePRURL(""); got != "" {
+		t.Fatalf("empty branch must have no compare URL: %q", got)
+	}
+	for _, p := range []protocol.Project{{Base: "dev"}, {Repo: "ai-daming/clickvibe"}} {
+		if got := (&Host{project: p}).CreatePRURL("clickvibe/ab12"); got != "" {
+			t.Fatalf("incomplete project %+v must have no compare URL: %q", p, got)
+		}
+	}
+	if got := (&Host{project: protocol.Project{Repo: "acme/demo", Base: "release/1.0"}}).CreatePRURL("fix/a#b"); got != "https://github.com/acme/demo/compare/release/1.0...fix/a%23b?expand=1" {
+		t.Fatalf("segments must be escaped without hiding path separators: %q", got)
+	}
+}
