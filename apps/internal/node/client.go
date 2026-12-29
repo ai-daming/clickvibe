@@ -428,20 +428,6 @@ func (c *Client) RunnerPlatforms(ctx context.Context) ([]string, error) {
 	return values, err
 }
 
-// RunnerCapabilities queries the claim-scoped POST exec/runner-capabilities
-// view (#1064): all online Runners' non-sensitive capability facts. A
-// failed query returns the error as-is; the caller keeps the typed cause
-// and treats availability as unknown — never as network-wide absence.
-func (c *Client) RunnerCapabilities(ctx context.Context) (p.OnlineCapabilityFacts, error) {
-	var facts p.OnlineCapabilityFacts
-	err := c.post(ctx, "runner-capabilities", nil, &facts)
-	return facts, err
-}
-
-// CurrentRunnerID reports this client's own Runner ID, so the Team can
-// exclude itself from the online capability view.
-func (c *Client) CurrentRunnerID() string { return c.runnerID }
-
 func (c *Client) Comment(ctx context.Context, cm p.Comment) error {
 	// Older Servers strictly decode the body. During a rolling upgrade they
 	// can ignore the optional signal and still deliver the question.

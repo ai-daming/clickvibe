@@ -8,7 +8,9 @@ package team
 // carries the live online capability view: which online Runners currently
 // report the capability ready, which explicitly report it unavailable, and
 // whose state is simply unknown. Only an explicit "unavailable" from every
-// other online Runner may state a network-wide absence; a failed query, a
+// online Runner — including the caller's own Runner, which is part of the
+// fleet-wide absence judgment even though it is never a handoff target —
+// may state a network-wide absence; a failed query, a
 // malformed view, an older Server and unreported (older Runner) state all
 // stay "unknown" and never claim absence.
 //
@@ -22,6 +24,7 @@ package team
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -87,14 +90,17 @@ func (t *team) handoffGate(ctx context.Context) string {
 	return ""
 }
 
-// capabilityWait performs the capability-targeted handoff wait. The
-// platform defaults to the current Runner's own platform, so the handoff
-// also works between same-platform Runners with different capabilities.
-// The returned wait result is the ordinary platform wait with the
-// capability requirement attached; its reason names the required check and
-// the live online capability conclusion. A non-empty note is a refusal the
-// Lead must act on first; every diagnosable conclusion — match, absence or
-// unknown — returns the wait itself and never spins the idle loop.
+// capabilityWait performs the capability-targeted handoff wait. Without an
+// explicit platform it stays platform-open so the Server can flow to a
+// capable Runner on any platform that passes the normal gates, including
+// another Runner on the same platform. The returned wait result is the
+// ordinary platform wait with the capability requirement attached; its
+// reason names the required check and the live online capability
+// conclusion in bounded counts and states (never Runner IDs). A non-empty
+// note is a refusal the Lead must act on first — including when this
+// Runner already reports the capability ready for an unqualified
+// requirement; every diagnosable conclusion — match, absence or unknown —
+// returns the wait itself and never spins the idle loop.
 func (t *team) capabilityWait(ctx context.Context, op operation) (p.Result, string) {
 	if op.Capability == nil || op.Capability.Validate() != nil || strings.TrimSpace(op.Summary) == "" {
 		return p.Result{}, "Name the required capability (kind model-login or entry with its restricted id) and summarize the required check after saving work."
@@ -113,7 +119,10 @@ func (t *team) capabilityWait(ctx context.Context, op operation) (p.Result, stri
 		return p.Result{}, note
 	}
 	reason := p.DiagnosticTail(t.failureCauseText(strings.TrimSpace(op.Summary)))
-	view := t.capabilityView(ctx, op.Capability, op.Platform)
+	view, refusal := t.capabilityView(ctx, op.Capability, op.Platform)
+	if refusal != "" {
+		return p.Result{}, refusal
+	}
 	if view != "" {
 		reason += " " + view
 	}
@@ -124,44 +133,58 @@ func (t *team) capabilityWait(ctx context.Context, op operation) (p.Result, stri
 // capabilityView queries the live online capability view once, with a
 // bounded timeout, and renders the bounded, displayable conclusion for the
 // Server and the user. The conclusions are fixed wordings in three
-// categories: a measured match (named Runner IDs ready now), a confirmed
-// absence (only when every status is known and none is ready — and only
-// without a platform narrowing is this a fleet-wide absence), and
-// otherwise "no verified matching Runner" with the unknowns stated. When a
-// platform is explicitly narrowed, matching Runners online on other
-// platforms are reported as currently online but excluded by the filter.
-// The caller's own Runner is excluded: its lack of the capability is what
-// triggered the wait.
-func (t *team) capabilityView(ctx context.Context, req *p.CapabilityRequirement, platform string) string {
+// categories: a measured match (a count of online Runners ready now), a
+// confirmed absence (only when every online Runner's status is known and
+// none is ready — and only without a platform narrowing is this a
+// fleet-wide absence), and otherwise "no verified matching Runner" with
+// the unknowns stated. When a platform is explicitly narrowed, matching
+// Runners online on other platforms are reported as currently online but
+// excluded by the filter. Ready Runner IDs stay out of the public-facing
+// reason; counts and states carry the conclusion.
+//
+// The caller's own Runner is never a handoff target, but its state is part
+// of the absence judgment: if it already reports the capability ready for
+// an unqualified requirement (or for its own platform), the wait refuses
+// with a concrete reply to use this Runner or narrow to another platform
+// instead of recording a false no-fleet-match wait. If its state is
+// unknown — including when it is missing from the view — whole-fleet
+// absence may not be claimed.
+func (t *team) capabilityView(ctx context.Context, req *p.CapabilityRequirement, platform string) (view, refusal string) {
 	src, ok := t.sink.(capabilitySource)
 	if !ok {
-		return capabilityViewUnknownClient
+		return capabilityViewUnknownClient, ""
 	}
 	qctx, cancel := context.WithTimeout(ctx, capabilityQueryTimeout)
 	defer cancel()
 	facts, err := src.RunnerCapabilities(qctx)
 	if err != nil {
-		return "Online capability query failed (" + p.DiagnosticTail(t.failureCauseText(err.Error())) + "). " + capabilityViewUnknownTail
+		return "Online capability query failed (" + p.DiagnosticTail(t.failureCauseText(err.Error())) + "). " + capabilityViewUnknownTail, ""
 	}
 	if err := facts.Validate(); err != nil {
-		return "The online capability view was malformed (" + p.DiagnosticTail(t.failureCauseText(err.Error())) + "); " + capabilityViewUnknownTail
+		return "The online capability view was malformed (" + p.DiagnosticTail(t.failureCauseText(err.Error())) + "); " + capabilityViewUnknownTail, ""
 	}
 	if facts.Runners == nil {
-		return "The Server did not report online capabilities (older Server or Runner versions). " + capabilityViewUnknownTail
+		return "The Server did not report online capabilities (older Server or Runner versions). " + capabilityViewUnknownTail, ""
 	}
 	current := src.CurrentRunnerID()
-	var ready, elsewhere []string
-	unavailable, unknown := 0, 0
+	currentPlatform := runtime.GOOS + "/" + runtime.GOARCH
+	currentState := ""
+	ready, elsewhere, unavailable, unknown := 0, 0, 0, 0
 	for _, r := range facts.Runners {
+		state := runnerCapabilityState(r.Capabilities, req)
 		if r.ID == current {
-			continue
+			currentState = state
+			if r.Capabilities != nil && r.Capabilities.Platform != nil {
+				currentPlatform = r.Capabilities.Platform.String()
+			}
+			continue // never a handoff target
 		}
-		switch runnerCapabilityState(r.Capabilities, req) {
+		switch state {
 		case p.CapabilityReady:
 			if platform != "" && r.Capabilities.Platform != nil && r.Capabilities.Platform.String() != platform {
-				elsewhere = append(elsewhere, r.ID)
+				elsewhere++
 			} else {
-				ready = append(ready, r.ID)
+				ready++
 			}
 		case p.CapabilityUnavailable:
 			unavailable++
@@ -169,25 +192,44 @@ func (t *team) capabilityView(ctx context.Context, req *p.CapabilityRequirement,
 			unknown++
 		}
 	}
+	// Fold the caller's own Runner into the absence judgment. A missing
+	// entry means its state is unknown, which prevents claiming absence.
+	switch currentState {
+	case p.CapabilityReady:
+		if platform == "" || platform == currentPlatform {
+			return "", fmt.Sprintf("This Runner already reports %s ready; use this Runner for the check, or specify an additional platform filter to hand off to a Runner on another platform.", capabilityRequirementLabel(req))
+		}
+		elsewhere++
+	case p.CapabilityUnavailable:
+		unavailable++
+	default:
+		unknown++
+	}
 	switch {
-	case len(ready) > 0:
-		return fmt.Sprintf("Online capability view: Runner(s) %s currently report this capability ready; the handoff can flow to them.", strings.Join(ready, ", "))
-	case len(elsewhere) > 0:
-		return fmt.Sprintf("Online capability view: Runner(s) %s currently report this capability ready on other platforms; the platform filter %s currently excludes them. Availability for %s is unknown right now.", strings.Join(elsewhere, ", "), platform, platform)
-	case len(facts.Runners) == 0 || (unavailable > 0 && unknown == 0 && len(elsewhere) == 0):
+	case ready > 0:
+		return fmt.Sprintf("Online capability view: %d online Runner(s) currently report this capability ready; the handoff can flow to them.", ready), ""
+	case elsewhere > 0:
+		return fmt.Sprintf("Online capability view: %d online Runner(s) currently report this capability ready on other platforms; the platform filter %s currently excludes them.", elsewhere, platform), ""
+	case unavailable > 0 && unknown == 0:
 		// Every online Runner's state is known and none matches: the only
 		// case that may state a verified absence. Without a platform
 		// narrowing this is the fleet-wide gap; with one, it is scoped.
 		if platform != "" {
-			return fmt.Sprintf("Online capability view: no Runner for platform %s currently reports this capability ready and all %d known Runner(s) report it unavailable.", platform, unavailable)
+			return fmt.Sprintf("Online capability view: no Runner for platform %s currently reports this capability ready and all %d known Runner(s) report it unavailable.", platform, unavailable), ""
 		}
-		if len(facts.Runners) == 0 {
-			return "Online capability view: no Runner is currently online; the whole network verifiably lacks a matching Runner right now."
-		}
-		return fmt.Sprintf("Online capability view: all %d other online Runner(s) report this capability unavailable; reassignment cannot resolve this gap.", unavailable)
+		return fmt.Sprintf("Online capability view: all %d online Runner(s) (including this one) report this capability unavailable; reassignment cannot resolve this gap.", unavailable), ""
 	default:
-		return fmt.Sprintf("Online capability view: no verified matching Runner is currently online (%d report unavailable, %d unknown). "+capabilityViewUnknownTail, unavailable, unknown)
+		return fmt.Sprintf("Online capability view: no verified matching Runner is currently online (%d report unavailable, %d unknown). "+capabilityViewUnknownTail, unavailable, unknown), ""
 	}
+}
+
+// capabilityRequirementLabel is the bounded human wording for one accepted
+// requirement; its id is already restricted by protocol validation.
+func capabilityRequirementLabel(req *p.CapabilityRequirement) string {
+	if req.Kind == p.CapabilityKindEntry {
+		return "entry " + req.ID
+	}
+	return "model login " + req.ID
 }
 
 // Fixed, bounded tails shared by every unknown conclusion: a failed,

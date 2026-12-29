@@ -55,11 +55,11 @@ func TestCapabilityWaitFlowsToReadySamePlatformRunner(t *testing.T) {
 	tm.base = tm.pvHead
 	cur := curPlatform()
 	tm.job.Platforms = []string{cur}
-	sink := &capabilitySink{memSink: &memSink{}, self: "cur",
+	sink := &capabilitySink{memSink: &memSink{}, self: "rqself",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("cur", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
-			loginRunner("alt", "zhipu", p.CapabilityReady, ""),
-			{ID: "other"}, // capabilities unreported: unknown, but the match stands
+			loginRunner("rqself", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("rqalt", "zhipu", p.CapabilityReady, ""),
+			{ID: "rqother"}, // capabilities unreported: unknown, but the match stands
 		}}}
 	tm.sink = sink
 	got, note := tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
@@ -75,8 +75,11 @@ func TestCapabilityWaitFlowsToReadySamePlatformRunner(t *testing.T) {
 	if got.Wait.Capability == nil || got.Wait.Capability.Kind != p.CapabilityKindModelLogin || got.Wait.Capability.ID != "zhipu" {
 		t.Fatalf("capability requirement lost: %+v", got.Wait.Capability)
 	}
-	if !strings.Contains(got.Wait.Reason, "alt") || !strings.Contains(got.Wait.Reason, "ready") {
-		t.Fatalf("reason does not name the ready Runner: %q", got.Wait.Reason)
+	if !strings.Contains(got.Wait.Reason, "1 online Runner(s) currently report this capability ready") || !strings.Contains(got.Wait.Reason, "ready") {
+		t.Fatalf("reason does not report the measured ready Runner: %q", got.Wait.Reason)
+	}
+	if strings.Contains(got.Wait.Reason, "rq") {
+		t.Fatalf("ready Runner IDs leaked into the public reason: %q", got.Wait.Reason)
 	}
 	if sink.queries != 1 {
 		t.Fatalf("queries: %d", sink.queries)
@@ -96,10 +99,10 @@ func TestCapabilityWaitPlatformNarrowingReportsOnlineElsewhere(t *testing.T) {
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
 		other = "darwin/arm64"
 	}
-	far := loginRunner("far", "zhipu", p.CapabilityReady, "")
+	far := loginRunner("rqfar", "zhipu", p.CapabilityReady, "")
 	plat, _ := p.ParseRunnerPlatform(other)
 	far.Capabilities.Platform = &plat
-	tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
+	tm.sink = &capabilitySink{memSink: &memSink{}, self: "rqself",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{far}}}
 	op := capabilityOperation(p.CapabilityKindModelLogin, "zhipu")
 	op.Platform = curPlatform()
@@ -116,36 +119,43 @@ func TestCapabilityWaitPlatformNarrowingReportsOnlineElsewhere(t *testing.T) {
 	// The same facts without the narrowing are a measured match.
 	op.Platform = ""
 	got, _ = tm.capabilityWait(t.Context(), op)
-	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "far") || !strings.Contains(got.Wait.Reason, "ready") {
-		t.Fatalf("platform-open match missed the ready Runner: %q", got.Wait.Reason)
+	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "1 online Runner(s) currently report this capability ready") || strings.Contains(got.Wait.Reason, "rqfar") {
+		t.Fatalf("platform-open match missed the ready Runner or leaked its ID: %q", got.Wait.Reason)
 	}
 }
 
 // A verified absence is scoped by an explicit platform narrowing; only the
-// unqualified wait may state the fleet-wide gap (including the verified
-// empty online list).
+// unqualified wait may state the fleet-wide gap, and only when the caller's
+// own Runner is also known unavailable.
 func TestCapabilityWaitVerifiedAbsenceScoping(t *testing.T) {
 	tm, _, _ := pvFixture(t)
 	tm.base = tm.pvHead
-	tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
+	tm.sink = &capabilitySink{memSink: &memSink{}, self: "rqself",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("a", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("rqself", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("rqone", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
 		}}}
 	op := capabilityOperation(p.CapabilityKindModelLogin, "zhipu")
 	op.Platform = curPlatform()
 	got, _ := tm.capabilityWait(t.Context(), op)
-	if got.Wait == nil || !strings.Contains(got.Wait.Reason, curPlatform()) || strings.Contains(got.Wait.Reason, "whole network") {
+	if got.Wait == nil || !strings.Contains(got.Wait.Reason, curPlatform()) || strings.Contains(got.Wait.Reason, "whole network") || strings.Contains(got.Wait.Reason, "including this one") {
 		t.Fatalf("narrowed absence misstated: %q", got.Wait.Reason)
+	}
+	if !strings.Contains(got.Wait.Reason, "all 2 known Runner(s)") {
+		t.Fatalf("narrowed absence does not count the current Runner: %q", got.Wait.Reason)
 	}
 	op.Platform = ""
 	got, _ = tm.capabilityWait(t.Context(), op)
-	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "reassignment cannot resolve") {
+	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "all 2 online Runner(s) (including this one) report this capability unavailable") || !strings.Contains(got.Wait.Reason, "reassignment cannot resolve") {
 		t.Fatalf("unqualified confirmed absence misstated: %q", got.Wait.Reason)
 	}
-	tm.sink = &capabilitySink{memSink: &memSink{}, facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{}}}
+	// A verified empty online list does not include the caller's own
+	// Runner, so its state is unknown and whole-fleet absence cannot be
+	// claimed.
+	tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur", facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{}}}
 	got, _ = tm.capabilityWait(t.Context(), op)
-	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "no Runner is currently online") {
-		t.Fatalf("verified empty list misstated: %q", got.Wait.Reason)
+	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "no verified matching Runner") || strings.Contains(got.Wait.Reason, "cannot resolve") || strings.Contains(got.Wait.Reason, "no Runner is currently online") {
+		t.Fatalf("empty view without the current Runner misstated: %q", got.Wait.Reason)
 	}
 }
 
@@ -168,24 +178,29 @@ func TestCapabilityWaitUnqualifiedNoMatchStaysUnverified(t *testing.T) {
 	}
 }
 
-// Only an explicit unavailable from every other online Runner may state a
-// network-wide absence — and even then the result is the wait itself, so
-// the run releases with the named gap instead of spinning the idle loop.
+// Only an explicit unavailable from every online Runner — including the
+// caller's own — may state a network-wide absence, and even then the result
+// is the wait itself, so the run releases with the named gap instead of
+// spinning the idle loop.
 func TestCapabilityWaitStatesVerifiedNetworkWideAbsence(t *testing.T) {
 	tm, _, _ := pvFixture(t)
 	tm.base = tm.pvHead
-	sink := &capabilitySink{memSink: &memSink{}, self: "cur",
+	sink := &capabilitySink{memSink: &memSink{}, self: "rqself",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("a", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
-			loginRunner("b", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeFailed),
+			loginRunner("rqself", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("rqone", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("rqtwo", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeFailed),
 		}}}
 	tm.sink = sink
 	got, note := tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
 	if note != "" || got.Status != "wait" || got.Wait == nil {
 		t.Fatalf("got %+v, note %q", got, note)
 	}
-	if !strings.Contains(got.Wait.Reason, "unavailable") || !strings.Contains(got.Wait.Reason, "cannot resolve") {
+	if !strings.Contains(got.Wait.Reason, "all 3 online Runner(s) (including this one) report this capability unavailable") || !strings.Contains(got.Wait.Reason, "cannot resolve") {
 		t.Fatalf("reason does not state the verified absence: %q", got.Wait.Reason)
+	}
+	if strings.Contains(got.Wait.Reason, "rq") {
+		t.Fatalf("Runner IDs leaked into the public reason: %q", got.Wait.Reason)
 	}
 }
 
@@ -240,10 +255,10 @@ func TestCapabilityWaitOldServerAndView(t *testing.T) {
 	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "older Server") {
 		t.Fatalf("old-server view misread: %+v", got.Wait)
 	}
-	empty := &capabilitySink{memSink: &memSink{}, facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{}}}
+	empty := &capabilitySink{memSink: &memSink{}, self: "cur", facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{}}}
 	tm.sink = empty
 	got, _ = tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
-	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "no Runner is currently online") || strings.Contains(got.Wait.Reason, "older Server") {
+	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "no verified matching Runner") || strings.Contains(got.Wait.Reason, "older Server") || strings.Contains(got.Wait.Reason, "cannot resolve") {
 		t.Fatalf("empty view misread: %+v", got.Wait)
 	}
 }
@@ -275,18 +290,85 @@ func TestCapabilityWaitUnknownRunnerBlocksAbsenceClaim(t *testing.T) {
 	}
 }
 
-// The caller's own Runner is excluded from the view: its own readiness
-// never counts as a handoff target.
-func TestCapabilityWaitExcludesCurrentRunner(t *testing.T) {
+// The caller's own Runner is never a handoff target. When it already
+// reports the required capability ready for an unqualified requirement,
+// the wait refuses with a concrete reply to use this Runner (or narrow to
+// another platform) instead of recording a false no-fleet-match wait.
+func TestCapabilityWaitCurrentRunnerReadyRefusesUnqualifiedWait(t *testing.T) {
 	tm, _, _ := pvFixture(t)
 	tm.base = tm.pvHead
 	tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
 			loginRunner("cur", "zhipu", p.CapabilityReady, ""),
+			loginRunner("a", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
 		}}}
-	got, _ := tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
-	if got.Wait == nil || strings.Contains(got.Wait.Reason, "Runner(s) cur") {
-		t.Fatalf("current runner counted as target: %q", got.Wait.Reason)
+	got, note := tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
+	if note == "" || !strings.Contains(note, "use this Runner") || !strings.Contains(note, "additional platform") {
+		t.Fatalf("current-runner readiness did not give a concrete reply: result %+v note %q", got, note)
+	}
+	if got.Status != "" || got.Wait != nil {
+		t.Fatalf("refusal recorded a wait: %+v", got)
+	}
+	// The same refusal applies when an explicit filter names this Runner's
+	// own platform.
+	op := capabilityOperation(p.CapabilityKindModelLogin, "zhipu")
+	op.Platform = curPlatform()
+	if _, note := tm.capabilityWait(t.Context(), op); note == "" || !strings.Contains(note, "use this Runner") {
+		t.Fatalf("current-platform filter did not refuse: %q", note)
+	}
+}
+
+// Under an explicit filter that excludes this Runner's platform, its own
+// readiness is reported with the other-platform view rather than as a
+// handoff target or as a verified absence.
+func TestCapabilityWaitCurrentRunnerReadyOnOtherPlatform(t *testing.T) {
+	tm, _, _ := pvFixture(t)
+	tm.base = tm.pvHead
+	other := "linux/amd64"
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		other = "darwin/arm64"
+	}
+	tm.sink = &capabilitySink{memSink: &memSink{}, self: "rqself",
+		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+			loginRunner("rqself", "zhipu", p.CapabilityReady, ""),
+		}}}
+	op := capabilityOperation(p.CapabilityKindModelLogin, "zhipu")
+	op.Platform = other
+	got, note := tm.capabilityWait(t.Context(), op)
+	if note != "" || got.Wait == nil {
+		t.Fatalf("got %+v note %q", got, note)
+	}
+	if !strings.Contains(got.Wait.Reason, "other platforms") || strings.Contains(got.Wait.Reason, "cannot resolve") || strings.Contains(got.Wait.Reason, "rqself") {
+		t.Fatalf("current runner's other-platform readiness misstated: %q", got.Wait.Reason)
+	}
+}
+
+// The current Runner is part of the fleet-wide absence judgment: when its
+// state is unknown (unreported or missing from the view) it prevents
+// claiming whole-fleet absence.
+func TestCapabilityWaitCurrentRunnerUnknownBlocksAbsence(t *testing.T) {
+	tm, _, _ := pvFixture(t)
+	tm.base = tm.pvHead
+	tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
+		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+			loginRunner("a", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			{ID: "cur"}, // current Runner reports no capability block: unknown
+		}}}
+	got, note := tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
+	if note != "" || got.Wait == nil {
+		t.Fatalf("got %+v note %q", got, note)
+	}
+	if !strings.Contains(got.Wait.Reason, "no verified matching Runner") || !strings.Contains(got.Wait.Reason, "1 unknown") || strings.Contains(got.Wait.Reason, "cannot resolve") {
+		t.Fatalf("unknown current Runner allowed an absence claim: %q", got.Wait.Reason)
+	}
+	// Missing from the view altogether is equally unknown.
+	tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
+		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+			loginRunner("a", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+		}}}
+	got, _ = tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
+	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "no verified matching Runner") || !strings.Contains(got.Wait.Reason, "1 unknown") || strings.Contains(got.Wait.Reason, "cannot resolve") {
+		t.Fatalf("missing current Runner allowed an absence claim: %q", got.Wait.Reason)
 	}
 }
 
@@ -345,6 +427,7 @@ func TestCapabilityWaitEndToEndThroughRun(t *testing.T) {
 	j.PriorPR.ID = "47"
 	sink := &capabilitySink{memSink: &memSink{repo: repo}, self: "cur",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+			loginRunner("cur", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
 			loginRunner("alt", "zhipu", p.CapabilityReady, ""),
 		}}}
 	lead := fakeModelIn(t, bin, "lead", "", []string{
