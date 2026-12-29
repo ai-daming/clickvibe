@@ -1,0 +1,359 @@
+package team
+
+// Wave-2 wiring tests (issue #1021): the configured-check entry derives a
+// per-entry toolchain requirement through the shared contract, refuses a
+// provably unsatisfiable entry before anything starts, records the actual
+// selected tool facts in the evidence report, and runs the shared planner's
+// locked-dependency restore as a preflight of the same check identity —
+// never as a check result or an exemption.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
+)
+
+// stubCheckRequirement replaces the shared requirement derivation seam.
+func stubCheckRequirement(t *testing.T, fn func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error)) {
+	t.Helper()
+	saved := checkEntryRequirement
+	checkEntryRequirement = fn
+	t.Cleanup(func() { checkEntryRequirement = saved })
+}
+
+// stubNPMPlanner replaces the shared locked-dependency planner seam.
+func stubNPMPlanner(t *testing.T, fn func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error)) {
+	t.Helper()
+	saved := lockedNPMInstallPlanner
+	lockedNPMInstallPlanner = fn
+	t.Cleanup(func() { lockedNPMInstallPlanner = saved })
+}
+
+// recordingBuild records every argv/dir a check run constructs and always
+// "runs" the given command name, so preparation wiring is observable without
+// any real sandbox boundary.
+type recordingBuild struct {
+	calls []builtCall
+	cmd   string
+}
+
+type builtCall struct {
+	argv []string
+	dir  string
+}
+
+func (b *recordingBuild) isolated(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
+	// Version-snapshot bookkeeping also travels through the boundary; it is
+	// not a construction of the check or its preflight, so it runs for real
+	// and stays out of the recorded calls.
+	if len(argv) > 0 && argv[0] == "git" {
+		return exec.CommandContext(ctx, argv[0], argv[1:]...), func() error { return nil }, nil
+	}
+	b.calls = append(b.calls, builtCall{argv: append([]string(nil), argv...), dir: dir})
+	return exec.CommandContext(ctx, b.cmd), func() error { return nil }, nil
+}
+
+// capturingJournal keeps the final report body of each evidence record so a
+// test can assert the recorded tool and preflight facts.
+type capturingJournal struct {
+	EvidenceJournal
+	reports []checkReport
+}
+
+func (capturingJournal) EvidenceBegin(EvidenceIdent) error                    { return nil }
+func (capturingJournal) EvidenceDir(EvidenceIdent) string                     { return "" }
+func (capturingJournal) EvidenceFragment(EvidenceIdent, string, []byte) error { return nil }
+
+func (j *capturingJournal) EvidenceRecord(rec EvidenceRecord) {
+	if b, ok := rec.Bodies["bodies/report.json"]; ok {
+		var r checkReport
+		if json.Unmarshal([]byte(b), &r) == nil {
+			j.reports = append(j.reports, r)
+		}
+	}
+}
+
+func wave2Team(base string) (*team, string) {
+	tk := &team{dir: filepath.Join(base, "claim"), cachePath: "", sink: &memSink{}}
+	tk.job.Project.Checks = [][]string{{"npm", "test"}}
+	return tk, filepath.Join(base, "work")
+}
+
+// TestCheckEntryRequirementPinsManagedRelease: a hard exact pin from the
+// copy's declared facts selects that exact release through the shared
+// preparation, the launch argv is the release's own binary, and the actual
+// selection is recorded as the check's tool evidence.
+func TestCheckEntryRequirementPinsManagedRelease(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("this fixture drives the Unix sandbox boundary helpers")
+	}
+	clearToolchainTestEnv(t)
+	t.Setenv("PATH", "")
+	base := t.TempDir()
+	cachePath := filepath.Join(base, "go-build")
+	root := ensureToolsLayout(t, cachePath)
+	spec := toolenv.Spec{Tool: toolenv.Node, Version: "26.9.9"}
+	release := writeFakeRelease(t, root, spec, "#!/bin/sh\nexit 0\n")
+	stubProvision(t, func(ctx context.Context, layout gocache.Layout, got toolenv.Spec) (*provision.Installation, error) {
+		if got != spec {
+			t.Fatalf("Acquire spec = %+v, want the pinned %+v", got, spec)
+		}
+		return &provision.Installation{Dir: release}, nil
+	})
+	stubCheckRequirement(t, func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
+		if entry.Index != 0 || len(entry.Argv) != 2 || entry.Argv[0] != "npm" {
+			t.Fatalf("requirement derivation entry = %+v", entry)
+		}
+		return func(tool toolenv.Tool) (string, bool) {
+			if tool == toolenv.Node {
+				return "26.9.9", true
+			}
+			return "", false
+		}, nil
+	})
+	tk, wt := wave2Team(base)
+	tk.cachePath = cachePath
+	defer tk.releaseCacheLease()
+	build := &recordingBuild{cmd: "true"}
+	journal := &capturingJournal{}
+	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
+	meta := checkEvidenceRun{Index: 0, Phase: "review"}
+	if _, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta); err != nil {
+		t.Fatalf("check with pinned requirement failed: %v", err)
+	}
+	if len(build.calls) != 1 {
+		t.Fatalf("build calls = %d, want 1", len(build.calls))
+	}
+	wantEntry := filepath.Join(toolenv.BinDir(release), "node")
+	if build.calls[0].argv[0] != wantEntry {
+		t.Fatalf("launch argv[0] = %s, want the pinned release entry %s", build.calls[0].argv[0], wantEntry)
+	}
+	if build.calls[0].dir != wt {
+		t.Fatalf("launch dir = %s, want the worktree %s", build.calls[0].dir, wt)
+	}
+	if len(journal.reports) != 1 {
+		t.Fatalf("evidence records = %d, want 1", len(journal.reports))
+	}
+	r := journal.reports[0]
+	if len(r.Tools) != 1 || r.Tools[0].Tool != "node" || r.Tools[0].Version != "26.9.9" ||
+		r.Tools[0].Source != execprep.SourceManaged || r.Tools[0].Entry != wantEntry {
+		t.Fatalf("recorded tool facts wrong: %+v", r.Tools)
+	}
+}
+
+// TestCheckRequirementConflictRefusesStart: a provably unsatisfiable entry
+// (typed derivation error) fails before anything starts — the boundary is
+// never constructed and the record is a pre-start failure, never an exit.
+func TestCheckRequirementConflictRefusesStart(t *testing.T) {
+	clearToolchainTestEnv(t)
+	base := t.TempDir()
+	stubCheckRequirement(t, func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
+		return nil, errors.New("checkenv: two hard exact pins for node have an empty intersection (.node-version: 26.0.0, package.json engines: 26.27.0)")
+	})
+	tk, wt := wave2Team(base)
+	build := &recordingBuild{cmd: "true"}
+	journal := &capturingJournal{}
+	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
+	meta := checkEvidenceRun{Index: 0, Phase: "review"}
+	_, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta)
+	if err == nil || !strings.Contains(err.Error(), "toolchain requirement") {
+		t.Fatalf("conflicting requirement must refuse the start with its cause, got %v", err)
+	}
+	if len(build.calls) != 0 {
+		t.Fatalf("the boundary must never be constructed for a refused entry: %+v", build.calls)
+	}
+	if len(journal.reports) != 1 || journal.reports[0].Outcome != CheckStartFailed {
+		t.Fatalf("refused start must be a start_failed record: %+v", journal.reports)
+	}
+	if r := journal.reports[0]; r.Started == nil || *r.Started || r.ExitCode != nil {
+		t.Fatalf("refused start must carry no exit status: %+v", r)
+	}
+}
+
+// TestCheckMissingToolchainIsStartFailure: with no host binary and no
+// managed cache the missing prerequisite is a typed pre-start failure —
+// distinct from any real command exit and never an environment pass.
+func TestCheckMissingToolchainIsStartFailure(t *testing.T) {
+	clearToolchainTestEnv(t)
+	t.Setenv("PATH", "")
+	base := t.TempDir()
+	tk, wt := wave2Team(base)
+	build := &recordingBuild{cmd: "true"}
+	journal := &capturingJournal{}
+	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
+	meta := checkEvidenceRun{Index: 0, Phase: "review"}
+	_, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta)
+	if err == nil {
+		t.Fatalf("missing toolchain must fail the check start")
+	}
+	var missing *execprep.MissingError
+	if !errors.As(err, &missing) {
+		t.Fatalf("missing prerequisite must stay typed, got %T: %v", err, err)
+	}
+	if missing.Stage != execprep.StageCache {
+		t.Fatalf("missing stage = %s, want %s", missing.Stage, execprep.StageCache)
+	}
+	if len(build.calls) != 0 {
+		t.Fatalf("nothing may start for a missing prerequisite: %+v", build.calls)
+	}
+	if len(journal.reports) != 1 || journal.reports[0].Outcome != CheckStartFailed {
+		t.Fatalf("missing prerequisite must be a start_failed record: %+v", journal.reports)
+	}
+}
+
+// TestCheckPreflightRunsRestoreFirst: the planner's locked restore runs as
+// the first boundary construction of the same check identity, in the entry's
+// directory, and its real outcome is recorded before the configured check
+// itself runs.
+func TestCheckPreflightRunsRestoreFirst(t *testing.T) {
+	clearToolchainTestEnv(t)
+	base := t.TempDir()
+	tk, wt := wave2Team(base)
+	tk.cachePath = ""
+	defer tk.releaseCacheLease()
+	stubNPMPlanner(t, func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error) {
+		if entry.Index != 0 || entry.Dir != "." {
+			t.Fatalf("planner entry = %+v", entry)
+		}
+		return []string{"npm", "ci", "--ignore-scripts"}, wt, nil
+	})
+	build := &recordingBuild{cmd: "true"}
+	journal := &capturingJournal{}
+	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
+	meta := checkEvidenceRun{Index: 0, Phase: "review"}
+	if _, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta); err != nil {
+		t.Fatalf("check after restore failed: %v", err)
+	}
+	if len(build.calls) != 2 {
+		t.Fatalf("build calls = %d, want restore then check", len(build.calls))
+	}
+	if !sameArgv(build.calls[0].argv, []string{"npm", "ci", "--ignore-scripts"}) || build.calls[0].dir != wt {
+		t.Fatalf("first construction must be the restore in the entry dir: %+v", build.calls[0])
+	}
+	if !sameArgv(build.calls[1].argv, []string{"npm", "test"}) {
+		t.Fatalf("second construction must be the configured check: %+v", build.calls[1])
+	}
+	if len(journal.reports) != 1 {
+		t.Fatalf("evidence records = %d, want 1", len(journal.reports))
+	}
+	pf := journal.reports[0].Preflight
+	if pf == nil || pf.Outcome != CheckPassed || pf.ExitCode == nil || *pf.ExitCode != 0 {
+		t.Fatalf("restore outcome not recorded as passed: %+v", pf)
+	}
+	if !strings.Contains(pf.Command, "npm ci --ignore-scripts") {
+		t.Fatalf("restore command not recorded: %+v", pf)
+	}
+}
+
+// TestCheckPreflightPlannedEntrySkipsRestore: when the planner proves the
+// current lock installed it returns the entry unchanged, and no extra
+// construction happens.
+func TestCheckPreflightPlannedEntrySkipsRestore(t *testing.T) {
+	clearToolchainTestEnv(t)
+	base := t.TempDir()
+	tk, wt := wave2Team(base)
+	defer tk.releaseCacheLease()
+	stubNPMPlanner(t, func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error) {
+		return append([]string(nil), entry.Argv...), "", nil
+	})
+	build := &recordingBuild{cmd: "true"}
+	journal := &capturingJournal{}
+	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
+	meta := checkEvidenceRun{Index: 0, Phase: "review"}
+	if _, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta); err != nil {
+		t.Fatalf("check failed: %v", err)
+	}
+	if len(build.calls) != 1 || journal.reports[0].Preflight != nil {
+		t.Fatalf("a proved copy must not run a restore: calls=%+v report=%+v", build.calls, journal.reports[0].Preflight)
+	}
+}
+
+// TestCheckPreflightFailureFailsCheck: a real restore exit failure fails the
+// check before it starts, is recorded with its real exit code and command,
+// and never masks into an environment success or a check pass.
+func TestCheckPreflightFailureFailsCheck(t *testing.T) {
+	clearToolchainTestEnv(t)
+	base := t.TempDir()
+	tk, wt := wave2Team(base)
+	defer tk.releaseCacheLease()
+	stubNPMPlanner(t, func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error) {
+		return []string{"npm", "ci", "--ignore-scripts"}, wt, nil
+	})
+	build := &recordingBuild{cmd: "false"}
+	journal := &capturingJournal{}
+	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
+	meta := checkEvidenceRun{Index: 0, Phase: "review"}
+	_, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta)
+	if err == nil || !strings.Contains(err.Error(), "preflight") {
+		t.Fatalf("restore failure must fail the check naming the preflight, got %v", err)
+	}
+	if len(build.calls) != 1 {
+		t.Fatalf("the configured check must not start after a failed restore: %+v", build.calls)
+	}
+	pf := journal.reports[0].Preflight
+	if pf == nil || pf.Outcome != CheckFailed || pf.ExitCode == nil || *pf.ExitCode != 1 {
+		t.Fatalf("restore failure not recorded with its real exit: %+v", pf)
+	}
+	if journal.reports[0].Outcome != CheckFailed {
+		t.Fatalf("run outcome must stay failed: %+v", journal.reports[0])
+	}
+}
+
+// TestCheckPreflightUnexpectedCommandRefused: the planner's automatic
+// preflight may only be the locked npm restore form; anything else is a
+// bounded refusal before anything starts.
+func TestCheckPreflightUnexpectedCommandRefused(t *testing.T) {
+	clearToolchainTestEnv(t)
+	base := t.TempDir()
+	tk, wt := wave2Team(base)
+	defer tk.releaseCacheLease()
+	stubNPMPlanner(t, func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error) {
+		return []string{"curl", "http://example.invalid/setup.sh"}, wt, nil
+	})
+	build := &recordingBuild{cmd: "true"}
+	journal := &capturingJournal{}
+	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
+	meta := checkEvidenceRun{Index: 0, Phase: "review"}
+	_, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta)
+	if err == nil || !strings.Contains(err.Error(), "unexpected command") {
+		t.Fatalf("a non-restore preflight must be refused, got %v", err)
+	}
+	if len(build.calls) != 0 {
+		t.Fatalf("nothing may start for a refused preflight: %+v", build.calls)
+	}
+}
+
+// TestCheckPreflightDirOutsideCheckoutRefused: a planner directory outside
+// the copy never widens the sandbox boundary.
+func TestCheckPreflightDirOutsideCheckoutRefused(t *testing.T) {
+	clearToolchainTestEnv(t)
+	base := t.TempDir()
+	tk, wt := wave2Team(base)
+	defer tk.releaseCacheLease()
+	outside := filepath.Join(base, "elsewhere")
+	stubNPMPlanner(t, func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error) {
+		return []string{"npm", "ci", "--ignore-scripts"}, outside, nil
+	})
+	build := &recordingBuild{cmd: "true"}
+	journal := &capturingJournal{}
+	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
+	meta := checkEvidenceRun{Index: 0, Phase: "review"}
+	_, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta)
+	if err == nil || !strings.Contains(err.Error(), "outside the checkout") {
+		t.Fatalf("a preflight outside the copy must be refused, got %v", err)
+	}
+	if len(build.calls) != 0 {
+		t.Fatalf("nothing may start for a refused preflight: %+v", build.calls)
+	}
+}

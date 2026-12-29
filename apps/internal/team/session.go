@@ -169,6 +169,26 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		}()
 		env = append(env, key+"="+state)
 	}
+	// Managed toolchain entry (#1021): the model CLI launch resolves its own
+	// managed Go/Node family entry through the shared preparation before
+	// anything starts — an empty or incompatible host PATH can never make
+	// the launch run a different binary than the one prepared, and a
+	// provably missing prerequisite fails the launch before exec. Active
+	// processes are never touched: resolution happens per launch, before it,
+	// and the member's report argv stays the configured one.
+	launchTmp := filepath.Join(s.team.dir, "tmp", s.me.id)
+	if s.idleBoard {
+		launchTmp = filepath.Join(s.team.dir, "board", s.me.id)
+	}
+	launchArgv, toolAdd, closeTools, terr := s.team.toolchainEnv(s.ctx, args, dir, launchTmp, env, nil)
+	if terr != nil {
+		cause := oneLine(redactSecrets(terr.Error()))
+		s.team.finishLaunch(span, LaunchError, cause, "", false)
+		return operation{}, "", fmt.Errorf("model toolchain: %s", cause)
+	}
+	defer closeTools()
+	args = launchArgv
+	env = append(overrideEnv(env, toolAdd), toolAdd...)
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in

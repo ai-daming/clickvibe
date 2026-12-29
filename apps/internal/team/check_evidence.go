@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -42,6 +43,15 @@ type checkEvidenceRun struct {
 	Tests    *protocol.CheckTestEvidence
 	StageEnv []string
 	StageDir string
+
+	// Requirement is the shared execution-preparation requirement derived for
+	// this entry from the current copy's hard checkenv facts (issue #1021);
+	// nil keeps the built-in default releases. RequirementErr is the typed
+	// provably-unsatisfiable-facts refusal from the same derivation: the
+	// record then closes as a pre-start failure naming the conflict, never a
+	// real command exit.
+	Requirement    execprep.Requirement
+	RequirementErr error
 
 	// The human-facing event uses the same pre-exec commit as the report.
 	ObservedCommit *string
@@ -85,7 +95,28 @@ type checkReport struct {
 	StderrBytes  int64    `json:"stderr_bytes"`
 	Gaps         []string `json:"gaps,omitempty"`
 
+	// Tools records the actual toolchain facts this run selected per managed
+	// family (issue #1021): the target version, whether the host binary or a
+	// provisioned managed release served it, and the absolute entry binary
+	// that actually launched. Empty when the command names no managed family.
+	Tools []checkToolFact `json:"tools,omitempty"`
+	// Preflight records the locked-dependency restore this run executed
+	// before the check itself (issue #1021), when the shared planner named
+	// one for this entry. Absent when no preflight ran.
+	Preflight *checkPreflight `json:"preflight,omitempty"`
+
 	TestEvidence *protocol.CheckTestEvidence `json:"test_evidence,omitempty"`
+}
+
+// checkToolFact is one selected toolchain fact of a check run (issue #1021).
+// Source is "host" (compatible host binary reused) or "managed" (provisioned
+// release); Entry is the exact absolute binary the command launched, so the
+// evidence names the file that actually executed, not the PATH guess.
+type checkToolFact struct {
+	Tool    string `json:"tool"`
+	Version string `json:"version"`
+	Source  string `json:"source"`
+	Entry   string `json:"entry"`
 }
 
 // Check outcome words recorded in the evidence summary and report.
@@ -609,20 +640,36 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		startFailure(err)
 		return "", err
 	}
-	// Explicit Go/Node toolchain entry (#1019): resolve only when the
+	// Typed provably-unsatisfiable requirement (#1021): the entry's hard
+	// facts cannot be met by any toolchain, so nothing may start and no
+	// default release silently substitutes for them. This is a pre-start
+	// gap in the record, never a real command exit.
+	if meta.RequirementErr != nil {
+		err := fmt.Errorf("toolchain requirement: %s", t.checkDiagnostic(meta.RequirementErr.Error()))
+		startFailure(err)
+		return "", err
+	}
+	// Explicit Go/Node toolchain entry (#1019, #1021): resolve only when the
 	// command names a managed family; every other command runs untouched.
-	// The stage dir is part of the final writable set, so the release
-	// guard sees it too; the launch argv pins the resolved entry binary.
+	// The requirement derived from the current copy's checkenv facts for this
+	// exact entry pins the selected version; the result's selections carry
+	// the actual tool facts into the record. The stage dir is part of the
+	// final writable set, so the release guard sees it too; the launch argv
+	// pins the resolved entry binary.
 	var stageWritable []string
 	if stageDir != "" {
 		stageWritable = []string{stageDir}
 	}
-	launchArgv, toolEnv, closeTools, terr := t.toolchainEnv(ctx, argv, wt, filepath.Join(t.dir, "tmp", "@checks"), env, stageWritable)
+	toolResult, terr := t.prepareToolchain(ctx, argv, wt, filepath.Join(t.dir, "tmp", "@checks"), env, stageWritable, meta.Requirement)
 	if terr != nil {
 		startFailure(terr)
 		return "", terr
 	}
-	defer closeTools()
+	defer toolResult.Close()
+	launchArgv, toolEnv := toolResult.Launch, toolResult.Additions
+	for _, sel := range toolResult.Selections {
+		report.Tools = append(report.Tools, checkToolFact{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Entry: sel.Entry})
+	}
 	// The additions override ambient keys (PATH, HOME, config, TMPDIR): the
 	// base environment and memberEnv may already carry them, and the command
 	// must see exactly one value. The writable set stays the member/task
@@ -631,6 +678,20 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	writable := writableDirs(env)
 	if stageDir != "" {
 		writable = append(writable, stageDir)
+	}
+	// Locked-dependency preflight (#1021): when the shared planner names an
+	// authorized locked restore for this dependent entry, it runs first under
+	// the same check identity, worktree and sandbox boundary, and its real
+	// outcome — command, exit status, tool facts — is recorded in this run's
+	// evidence. A failed preflight fails the check before it starts; the
+	// install's own exit failure is never reported as an environment success.
+	if err := t.runLockedInstallPreflight(build, ctx, checkenvEntry(meta.Index, argv), wt, filepath.Join(t.dir, "tmp", "@checks"), env, stageWritable, writable, stageEnv, meta.Requirement, &report); err != nil {
+		if meta.Tests != nil {
+			meta.Tests.Gaps = append(meta.Tests.Gaps, "check did not start: "+t.checkDiagnostic(err.Error()))
+		}
+		gaps.add("no exit status: the check did not start: " + t.checkDiagnostic(err.Error()))
+		finish(CheckFailed, t.checkDiagnostic("locked dependency preflight failed before the check started: "+err.Error()), false, nil, "", nil)
+		return "", errors.New(t.checkDiagnostic("locked dependency preflight failed: " + err.Error()))
 	}
 	cmd, waitStarted, err := build(ctx, launchArgv, wt, writable, append(overrideEnv(checkBaseEnv(), toolEnv), append(env, stageEnv...)...), false)
 	if err != nil {
