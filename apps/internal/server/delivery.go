@@ -1860,13 +1860,24 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	if actual.ID == "" && x.Pending == "publish" {
 		// The publish marker predates the write, so the outcome is unknown
 		// and one empty lookup proves nothing — the host's list may omit
-		// items. The receipt is never replayed: the pass holds for the
-		// human's reconciliation with the bounded cause, and a later read
-		// that finds the PR completes the chain instead.
+		// items. The receipt is never replayed: the pass re-reads on the
+		// persisted backoff (#1100), and the budget spent it pauses for the
+		// human with a visible recovery entry — never a silent forever
+		// "no action needed" hold. The human's resume of that pause binds
+		// to this exact wait chain: the recovery re-reads the remote first,
+		// an appeared PR confirms the receipt without a second write, and
+		// only a still-absent PR may be re-driven once through the
+		// dedup-safe publish path, bound to the current candidate.
 		if waiting(d, s.now()) {
 			return nil
 		}
-		return s.uncertain(pr, i, d, errors.New("publish receipt unconfirmed: lookup found no PR"))
+		if w := d.Wait; w != nil && w.Resumed {
+			w.Resumed = false
+			return s.republish(ctx, pr, i, d, actual)
+		}
+		cause := "publish receipt unconfirmed: lookup found no PR"
+		s.auditWriteUnconfirmed(pr, i, d, "publish", cause)
+		return s.armWait(ctx, pr, i, d, "publish", cause, proofWritten)
 	}
 	if actual.ID == "" || actual.Head != x.PR.Head || (x.PR.ID != "" && x.PR.ID != actual.ID) {
 		return s.changedCandidate(ctx, pr, i, d, actual)

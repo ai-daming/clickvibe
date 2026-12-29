@@ -30,15 +30,20 @@ func (c *countingPublish) Publish(ctx context.Context, i p.Issue, b, h, a, s str
 
 // A record whose publish marker predates the write keeps that marker when
 // the read-back cannot confirm the write: one empty lookup proves nothing
-// (the list may omit items), so the pass holds for human reconciliation and
-// never replays the publish blind.
-func TestPublishPendingWithEmptyLookupNeverReplays(t *testing.T) {
+// (the list may omit items), so the pass never replays the publish blind.
+// It re-reads on the persisted backoff instead (#1100): a legacy record —
+// a needs_input hold without a wait — opens its own bounded chain on the
+// first pass, and the budget spent it pauses for the human with a visible
+// recovery entry, never a silent forever "no action needed" loop.
+func TestPublishPendingWithEmptyLookupWaitsThenPauses(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	f.pr = p.PR{} // the lookup finds no PR at all
 	w := &countingPublish{fixture: f}
 	s.hosts[pr.Name] = w
 	ctx := t.Context()
+	now := time.Now()
+	s.now = func() time.Time { return now }
 	d := decision{Hold: "needs_input", Detail: "Checking PR publication",
 		Delivery: &delivery{Pending: "publish", PR: p.PR{ID: "pr", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"}}}
 	if err := d.save(ctx, pr, "opaque"); err != nil {
@@ -48,18 +53,52 @@ func TestPublishPendingWithEmptyLookupNeverReplays(t *testing.T) {
 	if job.Claim != "" {
 		t.Fatal("no job while the receipt is unconfirmed", job)
 	}
-	if err != nil && !strings.Contains(err.Error(), "publish receipt unconfirmed") {
-		t.Fatalf("the bounded cause surfaces: %v", err)
+	if err != nil {
+		t.Fatalf("the bounded re-read chain arms without failing the pass: %v", err)
 	}
 	if w.publishes != 0 {
 		t.Fatalf("an unconfirmed publish receipt is never replayed: %d", w.publishes)
 	}
 	d = readDecisionOr(t, ctx, pr, "opaque")
-	if d.Hold != "needs_input" {
-		t.Fatalf("the unconfirmed receipt holds for reconciliation: %+v", d)
+	if d.Wait == nil || d.Wait.Kind != "publish" || d.Wait.Count != 1 || d.Wait.Rewrite {
+		t.Fatalf("the first empty lookup arms a bounded publish chain that proves the write may have landed: %+v", d.Wait)
 	}
-	if !strings.Contains(d.Detail, "publish") {
-		t.Fatalf("the bounded cause names the interrupted step: %q", d.Detail)
+	if d.Delivery == nil || d.Delivery.Pending != "publish" {
+		t.Fatalf("the unknown receipt keeps its pending marker on the chain: %+v", d.Delivery)
+	}
+	it, err := s.Item(ctx, pr.Name, "opaque")
+	if err != nil || it.Status != "blocked" || it.WaitKind != "publish" {
+		t.Fatalf("the bounded verification reads as an automatic wait: %+v %v", it, err)
+	}
+	// The chain re-reads on its schedule and never replays the write.
+	for n := 2; n <= maxWaitCount; n++ {
+		now = d.Wait.Next
+		if _, err := s.Claim(ctx); err != nil {
+			t.Fatal(err)
+		}
+		d = readDecisionOr(t, ctx, pr, "opaque")
+		if d.Wait == nil || d.Wait.Count != n || (d.Hold == "paused") != (n > maxWaitCount) {
+			t.Fatalf("reconciliation retry %d: hold=%q wait=%+v", n, d.Hold, d.Wait)
+		}
+		if w.publishes != 0 {
+			t.Fatalf("retry %d replayed the write: %d", n, w.publishes)
+		}
+	}
+	// The budget spent: the pause names the human recovery entry and the
+	// item offers it — never a silent "no action needed" hold.
+	now = d.Wait.Next
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d = readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "paused" || !strings.Contains(d.Detail, "恢复入口") {
+		t.Fatalf("the spent chain pauses with a visible recovery entry: hold=%q detail=%q", d.Hold, d.Detail)
+	}
+	if w.publishes != 0 {
+		t.Fatalf("the pause never replays the write: %d", w.publishes)
+	}
+	if it, err = s.Item(ctx, pr.Name, "opaque"); err != nil || it.Status != "paused" {
+		t.Fatalf("the paused receipt shows the human hold: %+v %v", it, err)
 	}
 }
 
@@ -338,5 +377,95 @@ func TestClaimLaneHeadGetGatedByWait(t *testing.T) {
 	d = readDecisionOr(t, ctx, pr, "opaque")
 	if d.Wait == nil || !s.now().Before(d.Wait.Next) {
 		t.Fatalf("the due head's transient read armed the next backoff: %+v", d.Wait)
+	}
+}
+
+// pausedPublishReceipt builds the persisted state a spent publish chain
+// leaves behind: the human pause with the receipt kept and the pending
+// marker preserved.
+func pausedPublishReceipt(t *testing.T, ctx context.Context, pr p.Project, hold string) {
+	t.Helper()
+	d := decision{Hold: hold, Detail: "自动等待 6 次后仍未恢复，已暂停等待人工处理",
+		Wait: &extWait{Kind: "publish", Count: maxWaitCount + 1, First: time.Now().Add(-time.Hour), Next: time.Now().Add(-time.Minute)},
+		Delivery: &delivery{Pending: "publish", Policy: policy(pr),
+			PR:     p.PR{ID: "pr", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"},
+			Review: p.Review{Decision: "approve", Digest: digest(p.Issue{ID: "opaque", Title: "work", Body: "goal"}), Head: seed.head, Base: seed.base, Message: "ok"}}}
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// resumeSeedBranch materializes the candidate branch the receipt is bound
+// to, so the resume's revalidation finds the local branch unchanged.
+func resumeSeedBranch(t *testing.T, pr p.Project) {
+	t.Helper()
+	gitTest(t, pr.Path, "update-ref", "refs/heads/clickvibe/opaque", seed.head)
+}
+
+// The human resume of a paused publish receipt whose fresh lookup still
+// finds no PR re-drives the publish once, bound to the exact wait chain
+// and candidate (#1100): the read-first publish creates the missing PR —
+// never a second one beside a standing PR — and the flag clears, so no
+// later automatic failure inherits the human's authorization.
+func TestPausedPublishResumeRepublishesStillAbsentReceipt(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	f.pr = p.PR{} // the fresh lookup still finds no PR
+	w := &countingPublish{fixture: f}
+	s.hosts[pr.Name] = w
+	ctx := t.Context()
+	resumeSeedBranch(t, pr)
+	pausedPublishReceipt(t, ctx, pr, "paused")
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: "opaque", Action: "resume", RequestID: "resume-pub"}); err != nil {
+		t.Fatal(err)
+	}
+	if w.publishes != 1 {
+		t.Fatalf("the human resume re-drives the missing publish exactly once: %d", w.publishes)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Wait != nil && d.Wait.Resumed {
+		t.Fatalf("the human authorization does not survive its own re-drive: %+v", d.Wait)
+	}
+	if f.records != 1 || f.pr.ID != "pr" || f.pr.Head != seed.head {
+		t.Fatalf("the re-driven publish completed its receipt and review: %+v", f)
+	}
+	// A later pass continues the chain by reading — never a second publish.
+	for range 3 {
+		if _, err := s.Claim(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if w.publishes != 1 {
+		t.Fatalf("the standing PR is never published beside: %d", w.publishes)
+	}
+	d = readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "approval" || d.Delivery.Authorized {
+		t.Fatalf("the recovered round rests at its approval hold: %+v", d)
+	}
+}
+
+// The same resume with the PR now visible (created manually, or visible
+// late) confirms the receipt by reading — no write at all — and continues
+// the chain (#1100).
+func TestPausedPublishResumeConfirmsAppearedPR(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	f.pr = p.PR{ID: "pr", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"}
+	w := &countingPublish{fixture: f}
+	s.hosts[pr.Name] = w
+	ctx := t.Context()
+	pausedPublishReceipt(t, ctx, pr, "paused")
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: "opaque", Action: "resume", RequestID: "resume-pub"}); err != nil {
+		t.Fatal(err)
+	}
+	if w.publishes != 0 {
+		t.Fatalf("a standing matching PR is confirmed by reading, never published beside: %d", w.publishes)
+	}
+	if f.records != 1 {
+		t.Fatalf("the receipt confirmed and the review recorded: %+v", f)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "approval" {
+		t.Fatalf("the recovered round rests at its approval hold: %+v", d)
 	}
 }

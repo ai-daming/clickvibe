@@ -81,6 +81,13 @@ type extWait struct {
 	// its failures keep counting in this chain; only a genuinely different
 	// candidate opens a fresh one.
 	Cand string `json:"cand,omitempty"`
+	// Resumed marks the human's pause lift of a paused publish receipt
+	// (#1100). The recovery pass it arms re-reads the remote first: an
+	// appeared PR confirms the receipt, and only a still-absent PR may be
+	// re-driven once through the dedup-safe publish path. The flag clears
+	// before that re-drive, so a later automatic failure never inherits the
+	// human's authorization.
+	Resumed bool `json:"resumed,omitempty"`
 	// Fault marks a checks-kind wait armed by a transient external read
 	// failure (the merge gate's own read was lost, a lane read failed)
 	// rather than a genuine hosted-CI pending verdict. Records persisted

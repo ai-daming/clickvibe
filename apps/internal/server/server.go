@@ -1626,8 +1626,17 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// chain instead of resuming an already spent one.
 			d.Hold = ""
 			d.clearResult()
-			d.Wait = nil
 			d.EnvGap = nil
+			if d.Delivery.Pending == "publish" && d.Wait != nil && d.Wait.Kind == "publish" {
+				// The resume of a paused publish receipt (#1100) binds to this
+				// exact wait chain: the recovery re-reads the remote first — an
+				// appeared PR confirms the receipt without a second write, a
+				// changed candidate returns to the Lead — and only a still-absent
+				// PR may be re-driven once through the dedup-safe publish path.
+				d.Wait.Resumed = true
+			} else {
+				d.Wait = nil
+			}
 			if err := d.save(ctx, pr, i.ID); err != nil {
 				return err
 			}
