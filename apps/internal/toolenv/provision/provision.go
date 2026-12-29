@@ -128,8 +128,8 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 	if !layout.Managed {
 		return nil, false, errors.New("acquire requires the managed tool cache layout (gocache.ResolveTools), an unmanaged layout has no lease or ownership marker")
 	}
-	if runtime.GOOS == "windows" {
-		return nil, false, fmt.Errorf("acquire %s %s: windows hosts are not provisioned in this wave; supported hosts are linux and darwin", spec.Tool, spec.Version)
+	if runtime.GOOS == "windows" && spec.Tool == toolenv.Go {
+		return nil, false, fmt.Errorf("acquire %s %s: Go is not provisioned on Windows in this wave; Node.js, Git and gh official Windows releases are supported", spec.Tool, spec.Version)
 	}
 	src, err := sourceFor(spec)
 	if err != nil {
@@ -208,6 +208,19 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 	return inst, true, nil
 }
 
+// releaseExtractRoot names the directory a staged archive is extracted
+// into. The official Windows Node.js zip keeps node.exe, npm.cmd and
+// node_modules/ at its root; publish them inside bin/ so the shared release
+// layout (toolenv.BinDir) and every consumer see one stable executable
+// directory on every platform. Every other official archive extracts to
+// the staged release root (wrapper directories are stripped there).
+func releaseExtractRoot(staged string, spec toolenv.Spec, goos string) string {
+	if goos == "windows" && spec.Tool == toolenv.Node {
+		return toolenv.BinDir(staged)
+	}
+	return staged
+}
+
 // prepare downloads, verifies, extracts, probes and publishes one release.
 // It runs under the per-release exclusive lock: only one preparation for
 // exactly this tool/version/os/arch is ever in flight.
@@ -247,7 +260,17 @@ func prepare(ctx context.Context, root, releaseDir string, spec toolenv.Spec, sr
 	if err := verifySum(filepath.Join(staged, "distribution.archive"), wantSum, src.checksumSource); err != nil {
 		return false, err
 	}
-	if err := extractArchive(filepath.Join(staged, "distribution.archive"), staged); err != nil {
+	flat := false
+	if src.flatArchive != nil {
+		flat = src.flatArchive(runtime.GOOS)
+	}
+	extractRoot := releaseExtractRoot(staged, spec, runtime.GOOS)
+	if extractRoot != staged {
+		if err := os.MkdirAll(extractRoot, 0o755); err != nil {
+			return false, fmt.Errorf("acquire %s %s: create release bin directory: %w", spec.Tool, spec.Version, err)
+		}
+	}
+	if err := extractArchive(filepath.Join(staged, "distribution.archive"), extractRoot, flat); err != nil {
 		return false, err
 	}
 	if err := os.Remove(filepath.Join(staged, "distribution.archive")); err != nil {

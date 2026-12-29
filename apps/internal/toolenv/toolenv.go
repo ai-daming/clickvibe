@@ -29,15 +29,19 @@ import (
 // managers are adapted in separate issues.
 type Tool string
 
-// Supported tool families.
+// Supported tool families. Go and Node are the runner toolchains; Git and
+// GH are the standalone initialization entry's managed clients, published
+// through the same verified-release contract.
 const (
 	Go   Tool = "go"
 	Node Tool = "node"
+	Git  Tool = "git"
+	GH   Tool = "gh"
 )
 
 // Valid reports whether t is a supported tool family.
 func (t Tool) Valid() bool {
-	return t == Go || t == Node
+	return t == Go || t == Node || t == Git || t == GH
 }
 
 // Spec names one toolchain a later wave may provision and a task may

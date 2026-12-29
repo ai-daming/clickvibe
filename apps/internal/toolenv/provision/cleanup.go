@@ -16,18 +16,22 @@ import (
 // forceRemoveAll removes path even when parts of the tree are read-only.
 // An interruption after tightenModes (or any failure past it) can leave a
 // staged tree at 0444/0555, which a plain RemoveAll cannot unlink:
-// directories need the write bit to unlink their entries. Directories are
-// made writable top-down first; regular files keep their modes because
-// unlinking needs only the parent directory's write bit. Symlinks inside
-// the tree are removed as entries, never followed.
+// directories need the write bit to unlink their entries, and Windows
+// also refuses to unlink files carrying the read-only attribute. Every
+// non-symlink entry is made writable first; symlinks inside the tree are
+// removed as entries, never followed.
 func forceRemoveAll(path string) error {
 	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // best effort: RemoveAll reports the real failure
 		}
-		if d.IsDir() {
-			_ = os.Chmod(p, 0o700)
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil // never follow a symlink to chmod its target
 		}
+		// Clear read-only on every non-symlink entry: Unix needs writable
+		// parent directories to unlink children, and Windows also refuses
+		// to delete files carrying the read-only attribute.
+		_ = os.Chmod(p, 0o700)
 		return nil
 	})
 	return os.RemoveAll(path)

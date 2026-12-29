@@ -40,6 +40,11 @@ func TestSpecValidRejectsUnsafeVersions(t *testing.T) {
 	if (Spec{Tool: "python", Version: "3.12"}).Valid() {
 		t.Error("unsupported tool must be invalid")
 	}
+	for _, tool := range []Tool{Git, GH} {
+		if !(Spec{Tool: tool, Version: "1.2.3"}).Valid() {
+			t.Errorf("managed client tool %q must be valid", tool)
+		}
+	}
 }
 
 func TestDirLayout(t *testing.T) {
