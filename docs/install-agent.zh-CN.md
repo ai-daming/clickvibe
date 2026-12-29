@@ -22,7 +22,7 @@
 ## 执行安装
 
 1. **先检查现状。** 在每台获准机器上确认系统、CPU、当前账号、可用空间、已安装程序、Git、模型 CLI、项目检查工具和端口。Unix 用 `uname -s -m`，Windows 用 `Get-CimInstance Win32_OperatingSystem | Select-Object Caption,OSArchitecture` 并确认登录会话。检查目标目录、已有进程和服务的归属。不要把已有实例的健康响应当成本次启动成功。只记录必要的非敏感字段。
-2. **选定版本。** 从[安装方式](install.zh-CN.md#先选安装方式)选对应架构的发布文件并校验，或对各目标使用同一源码提交。[构建入口](../apps/build.sh)负责 Web 嵌入，并产出全部五个程序。v1.37.0 的正式下载含三个平台（Linux x64、Mac arm64、Windows x64）的四程序及各平台校验文件；`clickvibe-init` 尚未随任何版本发布，需从同一 `dev` 提交构建。记录版本、来源和校验结果。已有可用版本直接复用，避免覆盖正在运行的文件。
+2. **选定版本。** 从[安装方式](install.zh-CN.md#先选安装方式)选对应架构的发布文件并校验，或对各目标使用同一源码提交。[构建入口](../apps/build.sh)负责 Web 嵌入，并产出全部五个程序。v1.37.0 的正式下载含三个平台（Linux x64、Mac arm64、Windows x64）的四程序及各平台校验文件；`clickvibe-init` 尚未随任何版本发布，需从同一 `dev` 提交构建；若发布者提供已含它的成品包，则按同一校验清单核对后直接使用，无需构建（见[获取并校验成品包](install.zh-CN.md#获取并校验成品包无需构建)）。Windows 上从已打开的桌面终端进入程序目录运行 `clickvibe-init.exe`（PowerShell 用 `.\clickvibe-init.exe`，cmd 用 `clickvibe-init.exe`），不要双击。记录版本、来源和校验结果。已有可用版本直接复用，避免覆盖正在运行的文件。
 3. **按角色补依赖。** Server 要能访问本地 Git 仓库。Runner 和 Intake 分别在运行账号下检查[模型 CLI](install.zh-CN.md#准备模型-cli)及登录状态。只给 Runner 准备下表的写隔离和项目检查工具。隔离检查失败时先排障，保持隔离开启。
 
 | Runner 平台 | 预检和处理 |
