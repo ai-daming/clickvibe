@@ -242,6 +242,9 @@ func TestAuthorizationCancellationStopsBeforeRemainingStepsAndKeepsConfig(t *tes
 	if strings.Contains(out.String(), "Start the selected services") {
 		t.Fatalf("startup commands emitted after cancellation:\n%s", out.String())
 	}
+	if strings.Contains(out.String(), "All required components are ready") || strings.Contains(out.String(), "Service authorization is ready.") {
+		t.Fatalf("interrupted authorization advertised readiness:\n%s", out.String())
+	}
 	if data, err := os.ReadFile(existing); err != nil || string(data) != `{"listen":"127.0.0.1:8787"}` {
 		t.Fatalf("existing valid config changed on cancel: data=%q err=%v", data, err)
 	}
@@ -384,5 +387,110 @@ func TestAuthorizationMissingStepIsIncompleteAndWithholdsStartup(t *testing.T) {
 	}
 	if strings.Contains(text, "Start the selected services") {
 		t.Fatalf("startup commands emitted before authorization was ready:\n%s", text)
+	}
+}
+
+// EntryAuthorization is the shipped composition point: all three steps are
+// wired so the default no-argument entry never reports a step unimplemented.
+func TestEntryAuthorizationWiresAllThreeSteps(t *testing.T) {
+	auth := EntryAuthorization()
+	if auth.PrepareConfig == nil || auth.VerifyAccess == nil || auth.VerifyRoles == nil {
+		t.Fatalf("EntryAuthorization has nil hooks: %+v", auth)
+	}
+	if !auth.configured() {
+		t.Fatal("EntryAuthorization is not configured")
+	}
+}
+
+// Paid role checks are skipped with a clear result when configuration or
+// service identity/access is not verified, while independent earlier results
+// stay reported.
+func TestAuthorizationSkipsPaidRolesUntilPrerequisitesVerified(t *testing.T) {
+	choices := Choices{Mode: ModeJoin, Services: JoinServices, ModelCLI: "codex"}
+	ready := func(context.Context, AuthRequest) AuthResult {
+		return AuthResult{Status: AuthReady, Detail: "verified"}
+	}
+	cases := []struct {
+		name   string
+		auth   Authorization
+		reason string
+	}{
+		{
+			name: "config not verified",
+			auth: Authorization{
+				PrepareConfig: func(context.Context, AuthRequest) AuthResult {
+					return AuthResult{Status: AuthNeedsAction, Detail: "credential conflict"}
+				},
+				VerifyAccess: ready,
+				VerifyRoles: func(context.Context, AuthRequest) AuthResult {
+					t.Fatal("paid role hook ran with unverified configuration")
+					return AuthResult{}
+				},
+			},
+			reason: "configuration is not verified",
+		},
+		{
+			name: "identity not verified",
+			auth: Authorization{
+				PrepareConfig: ready,
+				VerifyAccess: func(context.Context, AuthRequest) AuthResult {
+					return AuthResult{Status: AuthNeedsAction, Detail: "wrong execution token"}
+				},
+				VerifyRoles: func(context.Context, AuthRequest) AuthResult {
+					t.Fatal("paid role hook ran with unverified identity")
+					return AuthResult{}
+				},
+			},
+			reason: "service identity/access is not verified",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewContext(t.TempDir(), choices)
+			results := tc.auth.Run(context.Background(), AuthRequest{Context: ctx})
+			if len(results) != 3 {
+				t.Fatalf("results = %+v", results)
+			}
+			if results[0].Status == AuthReady && results[1].Status == AuthReady {
+				t.Fatalf("test setup must leave a prerequisite not ready: %+v", results)
+			}
+			roles := results[2]
+			if roles.Status != AuthNeedsAction {
+				t.Fatalf("roles status = %s, want needs-action: %+v", roles.Status, roles)
+			}
+			for _, want := range []string{"skipped", tc.reason, "no billable model call was started"} {
+				if !strings.Contains(roles.Detail, want) {
+					t.Fatalf("roles detail missing %q: %q", want, roles.Detail)
+				}
+			}
+			if !strings.Contains(roles.RecoveryHint, "re-run clickvibe-init") {
+				t.Fatalf("roles hint missing re-run guidance: %q", roles.RecoveryHint)
+			}
+			if got := SummarizeAuth(results); got != RecoveryNeedsAction {
+				t.Fatalf("SummarizeAuth = %s, want needs-action", got)
+			}
+		})
+	}
+}
+
+// Report wording for failure and interruption never advertises readiness.
+func TestWriteAuthReportFailureAndInterruptionNeverReady(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		results []AuthResult
+	}{
+		{"needs action", []AuthResult{{Step: AuthPrepareConfig, Status: AuthNeedsAction, Detail: "blocked"}}},
+		{"interrupted", []AuthResult{{Step: AuthVerifyAccess, Status: AuthCancelled, Detail: "interrupted"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			state := WriteAuthReport(&out, tc.results)
+			if state == RecoveryReady {
+				t.Fatalf("state = ready for %+v", tc.results)
+			}
+			if strings.Contains(out.String(), "Service authorization is ready.") || strings.Contains(out.String(), "readiness is ready") {
+				t.Fatalf("report advertised readiness:\n%s", out.String())
+			}
+		})
 	}
 }

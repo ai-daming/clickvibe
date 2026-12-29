@@ -52,12 +52,6 @@ import (
 // context deadline always wins when it is shorter.
 const accessCommandTimeout = 30 * time.Second
 
-// accessAuthorization is the composition the integration wave registers;
-// until then EntryAuthorization stays the zero value.
-func accessAuthorization() Authorization {
-	return Authorization{VerifyAccess: verifyInitAccess}
-}
-
 // verifyInitAccess verifies repository access for a new installation or the
 // existing Server connection and Runner authorization for join mode,
 // following the customer's mode selection.

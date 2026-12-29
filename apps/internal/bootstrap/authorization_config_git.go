@@ -108,14 +108,14 @@ func applyCommitIdentity(ctx context.Context, req AuthRequest, projects []p.Proj
 		if err != nil {
 			return &AuthResult{
 				Status:       AuthNeedsAction,
-				Detail:       "the selected path " + pr.Path + " is not a usable Git repository; nothing was written for it",
-				RecoveryHint: "check that " + pr.Path + " is a repository the current account can read, then re-run this entry; repositories already updated keep their identity",
+				Detail:       roleBound("the selected path " + roleSafe(pr.Path) + " is not a usable Git repository; nothing was written for it"),
+				RecoveryHint: "check that " + roleSafe(pr.Path) + " is a repository the current account can read, then re-run this entry; repositories already updated keep their identity",
 			}
 		}
 		if root != filepath.Clean(pr.Path) {
 			return &AuthResult{
 				Status:       AuthNeedsAction,
-				Detail:       "the selected path " + pr.Path + " resolves inside the repository rooted at " + root + "; the identity is written only to the repository root itself, and nothing was written",
+				Detail:       roleBound("the selected path " + roleSafe(pr.Path) + " resolves inside the repository rooted at " + roleSafe(root) + "; the identity is written only to the repository root itself, and nothing was written"),
 				RecoveryHint: "re-run this entry with the repository root as the first repository path",
 			}
 		}
@@ -126,14 +126,14 @@ func applyCommitIdentity(ctx context.Context, req AuthRequest, projects []p.Proj
 			cmd := exec.CommandContext(ctx, git, "-C", pr.Path, "config", "--local", kv[0], kv[1])
 			cmd.Env = env
 			if err := cmd.Run(); err != nil {
-				detail := "writing the repo-local commit identity for project " + pr.Name + " failed at " + kv[0] + ": " + err.Error()
+				detail := "writing the repo-local commit identity for project " + roleSafe(pr.Name) + " failed at " + kv[0] + ": " + configWriteFailure(err)
 				if kv[0] == "user.email" {
 					detail += "; user.name was already updated for this repository this run"
 				}
 				return &AuthResult{
 					Status:       AuthNeedsAction,
-					Detail:       detail,
-					RecoveryHint: "check that " + pr.Path + " is a repository the current account can write, then re-run this entry; re-running completes a partially updated repository",
+					Detail:       roleBound(detail),
+					RecoveryHint: "check that " + roleSafe(pr.Path) + " is a repository the current account can write, then re-run this entry; re-running completes a partially updated repository",
 				}
 			}
 		}

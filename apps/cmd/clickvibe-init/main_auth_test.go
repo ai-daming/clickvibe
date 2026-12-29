@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -91,8 +92,14 @@ func TestAuthorizationOutcomeMapsToExitCodes(t *testing.T) {
 	}
 }
 
-func TestDefaultEntryAuthorizationPreservesExistingReadyBehavior(t *testing.T) {
+// The default composition (EntryAuthorization) runs all three steps through
+// the no-argument entry on the initial-ready path: it prepares the new
+// zero-project server.json, verifies the first repository with the real Git,
+// reports write permission as unknown, and withholds the unusable Server
+// start command while keeping the first-import prerequisite visible.
+func TestDefaultEntryAuthorizationInitialReadyPath(t *testing.T) {
 	root := t.TempDir()
+	repo, gitDir := localGitRepo(t)
 	if err := bootstrap.SaveChoices(root, bootstrap.Choices{
 		Mode: bootstrap.ModeNew, Services: bootstrap.ServiceSet{Server: true}, Hosting: bootstrap.HostingLocal,
 	}); err != nil {
@@ -102,18 +109,89 @@ func TestDefaultEntryAuthorizationPreservesExistingReadyBehavior(t *testing.T) {
 	for _, comp := range bootstrap.OrderedComponents {
 		comp := comp
 		hooks[comp] = bootstrap.Hook{Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
-			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: string(comp)}
+			r := bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: string(comp)}
+			if comp == bootstrap.CompGit {
+				r.Resolved = gitDir
+			}
+			return r
 		}}
 	}
-	code, out, errOut := runAuthIn(t, root, "\n\n\n", hooks, bootstrap.EntryAuthorization())
+	code, out, errOut := runAuthIn(t, root, "\n\n"+repo+"\n\n", hooks, bootstrap.EntryAuthorization())
 	if code != ExitReady {
 		t.Fatalf("code = %d, want %d\nout:\n%s\nerr:\n%s", code, ExitReady, out, errOut)
 	}
-	if strings.Contains(out, "Authorization:") {
-		t.Fatalf("zero-value authorization produced new output:\n%s", out)
+	for _, want := range []string{
+		"Authorization:", "server.json scaffold prepared",
+		"import the first repository before the Server can start",
+		"read and pull verified", "write permission is intentionally not probed and stays unknown",
+		"Service authorization is ready.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("default ready output missing %q:\n%s", want, out)
+		}
 	}
-	if !strings.Contains(out, "Start the selected services") {
-		t.Fatalf("existing startup output missing:\n%s", out)
+	if strings.Contains(out, "Start the selected services") || strings.Contains(out, "exec ./bin/clickvibe-server") {
+		t.Fatalf("zero-project Server start command advertised:\n%s", out)
+	}
+	if !strings.Contains(out, "Server startup command is withheld") {
+		t.Fatalf("withheld Server command note missing:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(root, "server.json")); err != nil {
+		t.Fatalf("server.json was not prepared: %v", err)
+	}
+	for _, name := range []string{"runner.json", "intake.json"} {
+		if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			t.Fatalf("unselected %s was written", name)
+		}
+	}
+}
+
+// The default composition also runs once on the after-prepare ready path: a
+// missing component is prepared, then configuration and access are verified
+// with the real Git and the zero-project Server command stays withheld.
+func TestDefaultEntryAuthorizationPreparedPath(t *testing.T) {
+	root := t.TempDir()
+	repo, gitDir := localGitRepo(t)
+	if err := bootstrap.SaveChoices(root, bootstrap.Choices{
+		Mode: bootstrap.ModeNew, Services: bootstrap.ServiceSet{Server: true}, Hosting: bootstrap.HostingLocal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ready := func(req bootstrap.Request) bootstrap.CheckResult {
+		r := bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: string(req.Component)}
+		if req.Component == bootstrap.CompGit {
+			r.Resolved = gitDir
+		}
+		return r
+	}
+	hooks := bootstrap.Hooks{}
+	for _, comp := range bootstrap.OrderedComponents {
+		hooks[comp] = bootstrap.Hook{Check: func(_ context.Context, req bootstrap.Request) bootstrap.CheckResult { return ready(req) }}
+	}
+	prepared := false
+	hooks[bootstrap.CompGit] = bootstrap.Hook{
+		Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusMissing, Detail: "git absent", RecoveryHint: "prepare git"}
+		},
+		Prepare: func(_ context.Context, req bootstrap.Request) bootstrap.CheckResult {
+			prepared = true
+			return ready(req)
+		},
+	}
+	code, out, errOut := runAuthIn(t, root, "\n\ny\n"+repo+"\n\n", hooks, bootstrap.EntryAuthorization())
+	if code != ExitReady {
+		t.Fatalf("code = %d, want %d\nout:\n%s\nerr:\n%s", code, ExitReady, out, errOut)
+	}
+	if !prepared {
+		t.Fatalf("component was never prepared")
+	}
+	for _, want := range []string{"After prepare:", "Authorization:", "read and pull verified", "Service authorization is ready.", "All required components are ready"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("prepared path output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Start the selected services") || strings.Contains(out, "exec ./bin/clickvibe-server") {
+		t.Fatalf("zero-project Server start command advertised on prepared path:\n%s", out)
 	}
 }
 

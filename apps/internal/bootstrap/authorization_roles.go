@@ -42,10 +42,10 @@ import (
 func roleRunnerConfig(path string) (node.Config, error) {
 	cfg, err := node.LoadConfig(path)
 	if err != nil {
-		return node.Config{}, fmt.Errorf("runner configuration is not valid: %w", err)
+		return node.Config{}, fmt.Errorf("runner configuration is not valid: %s", configLoadFailure(err))
 	}
 	if err := cfg.Validate(); err != nil {
-		return node.Config{}, err
+		return node.Config{}, fmt.Errorf("runner configuration fails validation: %s", runnerValidationFailure(err))
 	}
 	return cfg, nil
 }
@@ -56,7 +56,7 @@ func roleRunnerConfig(path string) (node.Config, error) {
 func roleIntakeConfig(path string) (intake.Config, error) {
 	cfg, err := intake.LoadConfig(path)
 	if err != nil {
-		return intake.Config{}, fmt.Errorf("intake configuration is not valid: %w", err)
+		return intake.Config{}, fmt.Errorf("intake configuration is not valid: %s", configLoadFailure(err))
 	}
 	return cfg, nil
 }
@@ -115,7 +115,7 @@ func verifyInitRoleTools(ctx context.Context, req AuthRequest) AuthResult {
 		commands, err := team.ResolveRoleCommands(cfg.Models)
 		if err != nil {
 			return fail(
-				"roles/config: Runner role binding/allowlist is invalid: "+roleSafe(err.Error()),
+				"roles/config: Runner role binding/allowlist is invalid; check specialists, bindings and role tools in runner.json",
 				"fix the role commands/bindings/specialists in runner.json, then re-run clickvibe-init; no billable call was started",
 			)
 		}
@@ -178,7 +178,7 @@ func verifyInitRoleTools(ctx context.Context, req AuthRequest) AuthResult {
 	// nothing and keeps all current configuration.
 	if req.Term == nil {
 		return fail(
-			"roles/billing: cannot confirm the billable call batch without an interactive terminal; no model call was started",
+			"roles/billing: paid role tool verification skipped because the billable call batch cannot be confirmed without an interactive terminal; no model call was started",
 			"run clickvibe-init interactively to review the purpose/cost source and confirm the batch; valid configuration is kept",
 		)
 	}
@@ -186,18 +186,18 @@ func verifyInitRoleTools(ctx context.Context, req AuthRequest) AuthResult {
 		if errors.Is(err, ErrCancelled) {
 			return AuthResult{
 				Status:       AuthCancelled,
-				Detail:       "roles/billing: run was interrupted before confirming the billable call batch; no model call was started and valid configuration is kept",
+				Detail:       "roles/billing: run was interrupted before confirming the billable call batch; paid role tool verification was skipped, no model call was started and valid configuration is kept",
 				RecoveryHint: "re-run clickvibe-init to review the purpose and cost source, confirm the batch, and resume; recorded choices and valid configuration are kept",
 			}
 		}
 		if errors.Is(err, errRoleDeclined) {
 			return fail(
-				"roles/billing: billable call batch was declined; no model call was started and valid configuration is kept",
+				"roles/billing: billable call batch was declined; paid role tool verification was skipped, no model call was started and valid configuration is kept",
 				"review the listed purpose and cost source, then re-run clickvibe-init and confirm the batch to resume",
 			)
 		}
 		return fail(
-			"roles/billing: confirmation could not be read; no model call was started: "+roleSafe(err.Error()),
+			"roles/billing: paid role tool verification skipped because the confirmation could not be read; no model call was started",
 			"re-run clickvibe-init and confirm the listed purpose/cost source; valid configuration is kept",
 		)
 	}

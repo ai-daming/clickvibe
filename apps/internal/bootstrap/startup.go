@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/servercfg"
 )
 
 // startupToolOrder is the order verified tool directories are placed on the
@@ -94,7 +96,7 @@ func VerifiedToolDirsFor(results []CheckResult, goos string) ([]string, []Reject
 			rejected = append(rejected, RejectedToolDir{
 				Component: comp,
 				Dir:       p,
-				Reason: fmt.Sprintf("contains the path-list separator %q, so it would be split into two PATH entries instead of the one verified directory", string(sep)),
+				Reason:    fmt.Sprintf("contains the path-list separator %q, so it would be split into two PATH entries instead of the one verified directory", string(sep)),
 			})
 			continue
 		}
@@ -144,7 +146,7 @@ func startupCommands(root string, choices Choices, results []CheckResult) ([]ser
 			PowerShell: powerShellServiceCommand(root, dirs, program+".exe", config),
 		})
 	}
-	if choices.Services.Server {
+	if choices.Services.Server && !serverConfigHasNoProjects(root) {
 		add("server", "Server", "clickvibe-server", "server.json")
 	}
 	if choices.Services.Runner {
@@ -154,6 +156,29 @@ func startupCommands(root string, choices Choices, results []CheckResult) ([]ser
 		add("intake", "Intake", "clickvibe-intake", "intake.json")
 	}
 	return out, rejected
+}
+
+// serverConfigHasNoProjects reports whether the new installation's
+// server.json is a valid zero-project scaffold. The Server entry rejects
+// zero-project documents at startup, so its start command is withheld until
+// the first repository import (a later step) adds a project. A missing or
+// unreadable file is not this condition: the configuration step reports it
+// separately and the check-only path keeps its previous output.
+func serverConfigHasNoProjects(root string) bool {
+	cfg, err := servercfg.Load(filepath.Join(filepath.Clean(root), "server.json"))
+	return err == nil && len(cfg.Projects) == 0
+}
+
+// serverStartupWithheld reports whether the selected new Server's startup
+// command is deliberately withheld because server.json has no projects yet.
+func serverStartupWithheld(root string, choices Choices, results []CheckResult) bool {
+	return Summarize(results) == RecoveryReady &&
+		choices.Mode == ModeNew && choices.Services.Server &&
+		serverConfigHasNoProjects(root)
+}
+
+func writeServerWithheldNote(w io.Writer) {
+	fmt.Fprintln(w, "\nNote: the Server startup command is withheld because server.json has no projects yet; import the first repository (confirming its branch, checks and settings) before starting the Server.")
 }
 
 // posixServiceCommand renders the documented Bash/sh startup command with a
@@ -223,9 +248,13 @@ func StartupPathRejections(results []CheckResult) []RejectedToolDir {
 // the current process environment.
 func WriteStartupCommands(w io.Writer, root string, choices Choices, results []CheckResult) {
 	cmds, rejected := startupCommands(root, choices, results)
+	serverWithheld := len(rejected) == 0 && serverStartupWithheld(root, choices, results)
 	if len(cmds) == 0 {
 		for _, rj := range rejected {
 			fmt.Fprintf(w, "\nNote: %s's verified directory %s %s. Startup commands are withheld, because launching a service without that verified directory on its PATH would silently fall back to an unverified ambient binary. Re-prepare %s from a location without a path-list separator in its path, then re-run this entry.", rj.Component, rj.Dir, rj.Reason, rj.Component)
+		}
+		if serverWithheld {
+			writeServerWithheldNote(w)
 		}
 		return
 	}
@@ -237,5 +266,8 @@ func WriteStartupCommands(w io.Writer, root string, choices Choices, results []C
 		} else {
 			fmt.Fprintln(w, c.Shell)
 		}
+	}
+	if serverWithheld {
+		writeServerWithheldNote(w)
 	}
 }

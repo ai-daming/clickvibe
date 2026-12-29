@@ -111,7 +111,7 @@ func (t *Terminal) choose(ctx context.Context, title string, options []string, d
 type Flow struct {
 	Term      *Terminal
 	Hooks     Hooks
-	Auth      Authorization // optional post-readiness authorization phase; zero value keeps the current behavior
+	Auth      Authorization // post-readiness authorization phase; zero value keeps component-only behavior
 	CWD       string        // working directory the entry was started in (default root)
 	CheckOnly bool          // show live checks and options only, without saving or preparing
 
@@ -152,7 +152,7 @@ func (f *Flow) Run(ctx context.Context) ([]CheckResult, error) {
 
 	results := f.Hooks.Run(ctx, RunRequest{Context: fctx, Stage: StageCheck})
 	fmt.Fprintln(t.Out, "\nChecks:")
-	state := WriteReport(t.Out, fctx.Root, results)
+	state := writeReport(t.Out, fctx.Root, results, f.Auth.configured() && !f.CheckOnly)
 	if state == RecoveryReady {
 		if err := f.componentsReady(ctx, fctx, results, false); err != nil {
 			return results, err
@@ -174,7 +174,7 @@ func (f *Flow) Run(ctx context.Context) ([]CheckResult, error) {
 	}
 	prepared := f.Hooks.Run(ctx, RunRequest{Context: fctx, Stage: StagePrepare})
 	fmt.Fprintln(t.Out, "\nAfter prepare:")
-	state = WriteReport(t.Out, fctx.Root, prepared)
+	state = writeReport(t.Out, fctx.Root, prepared, f.Auth.configured() && !f.CheckOnly)
 	if state == RecoveryReady {
 		if err := f.componentsReady(ctx, fctx, prepared, true); err != nil {
 			return prepared, err

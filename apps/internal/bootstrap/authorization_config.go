@@ -101,7 +101,7 @@ func prepareInitServiceConfigInputs(ctx context.Context, req AuthRequest, in Ini
 		return AuthResult{Status: AuthCancelled, Detail: "configuration step did not run", RecoveryHint: "re-run this entry; recorded choices and valid configuration are kept"}
 	}
 	if err := c.Choices.Valid(); err != nil {
-		return AuthResult{Status: AuthNeedsAction, Detail: "recorded selections are inconsistent: " + err.Error(), RecoveryHint: "re-run this entry and confirm the service selections"}
+		return AuthResult{Status: AuthNeedsAction, Detail: "recorded selections are inconsistent; re-run this entry and confirm the service selections", RecoveryHint: "re-run this entry and confirm the service selections"}
 	}
 	if res := credentialConflictResult(); res != nil {
 		return *res
@@ -130,8 +130,8 @@ func prepareInitServiceConfigInputs(ctx context.Context, req AuthRequest, in Ini
 	// A freshly generated server.json is a scaffold pending the first
 	// repository import, not a start-ready configuration: the Server entry
 	// rejects zero-project documents at startup. The detail states this
-	// fact; the unusable startup command itself is suppressed by the
-	// startup-command attach on this result.
+	// fact; startup.go withholds the unusable Server start command while
+	// the zero-project condition holds.
 	// The Runner and Intake point at the Server endpoint this installation
 	// actually listens on; with no local server.json the documented default
 	// applies.
@@ -216,14 +216,14 @@ func recognizeServerConfig(path string) (*servercfg.Config, *AuthResult) {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	} else if err != nil {
-		return nil, &AuthResult{Status: AuthNeedsAction, Detail: "cannot read the existing server.json: " + err.Error(), RecoveryHint: "check the file's read permission, then re-run this entry"}
+		return nil, &AuthResult{Status: AuthNeedsAction, Detail: "cannot read the existing server.json: " + configReadFailure(err), RecoveryHint: "check the file's read permission, then re-run this entry"}
 	}
 	cfg, err := servercfg.Load(path)
 	if err != nil {
 		return nil, &AuthResult{
 			Status:       AuthNeedsAction,
-			Detail:       "the existing server.json is kept unchanged but is not usable as-is: " + err.Error(),
-			RecoveryHint: "fix the named server.json problem in the file, then re-run this entry; this entry never replaces an existing configuration silently",
+			Detail:       "the existing server.json is kept unchanged but is not usable as-is: " + configLoadFailure(err),
+			RecoveryHint: "fix the server.json problem described above in the file, then re-run this entry; this entry never replaces an existing configuration silently",
 		}
 	}
 	return &cfg, nil
@@ -270,11 +270,11 @@ func writeDefaultServerConfig(ctx context.Context, root string, withIntake bool)
 				return cfg, nil
 			}
 		}
-		return nil, &AuthResult{Status: AuthNeedsAction, Detail: "writing server.json failed: " + err.Error(), RecoveryHint: "check the write permission of the install root, then re-run this entry; valid configuration already written is kept"}
+		return nil, &AuthResult{Status: AuthNeedsAction, Detail: "writing server.json failed: " + configWriteFailure(err), RecoveryHint: "check the write permission of the install root, then re-run this entry; valid configuration already written is kept"}
 	}
 	cfg, err := servercfg.Load(filepath.Join(root, "server.json"))
 	if err != nil {
-		return nil, &AuthResult{Status: AuthNeedsAction, Detail: "the written server.json does not re-validate: " + err.Error(), RecoveryHint: "remove the written server.json and re-run this entry to prepare it again"}
+		return nil, &AuthResult{Status: AuthNeedsAction, Detail: "the written server.json does not re-validate: " + configLoadFailure(err), RecoveryHint: "remove the written server.json and re-run this entry to prepare it again"}
 	}
 	return &cfg, nil
 }
@@ -293,23 +293,23 @@ func prepareRunnerConfig(ctx context.Context, root string, join bool, serverURL 
 		if err != nil {
 			return &AuthResult{
 				Status:       AuthNeedsAction,
-				Detail:       "the existing runner.json is kept unchanged but is not usable as-is: " + err.Error(),
-				RecoveryHint: "fix the named runner.json problem in the file, then re-run this entry; this entry never replaces an existing configuration silently",
+				Detail:       "the existing runner.json is kept unchanged but is not usable as-is: " + configLoadFailure(err),
+				RecoveryHint: "fix the runner.json problem described above in the file, then re-run this entry; this entry never replaces an existing configuration silently",
 			}
 		}
 		if join && in.JoinServerURL != "" && cfg.Server != in.JoinServerURL {
 			return &AuthResult{
 				Status:       AuthNeedsAction,
-				Detail:       "runner.json already connects this Runner to a different Server endpoint than the confirmed address " + in.JoinServerURL + "; the existing connection is kept",
+				Detail:       "runner.json already connects this Runner to a different Server endpoint than the confirmed address " + roleSafe(safeServerHost(in.JoinServerURL)) + "; the existing connection is kept",
 				RecoveryHint: "keep the existing connection and re-run with the runner.json address, or edit runner.json server explicitly to move this Runner, then re-run this entry",
 			}
 		}
 		if err := cfg.Validate(); err != nil {
-			return &AuthResult{Status: AuthNeedsAction, Detail: "the existing runner.json fails Runner validation and is kept unchanged: " + err.Error(), RecoveryHint: "fix the named runner.json problem in the file, then re-run this entry"}
+			return &AuthResult{Status: AuthNeedsAction, Detail: "the existing runner.json fails Runner validation and is kept unchanged: " + runnerValidationFailure(err), RecoveryHint: "fix the runner.json fields named by the validation rule, then re-run this entry"}
 		}
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return &AuthResult{Status: AuthNeedsAction, Detail: "cannot read runner.json: " + err.Error(), RecoveryHint: "check the file's read permission, then re-run this entry"}
+		return &AuthResult{Status: AuthNeedsAction, Detail: "cannot read runner.json: " + configReadFailure(err), RecoveryHint: "check the file's read permission, then re-run this entry"}
 	}
 
 	// Prepare a new runner.json.
@@ -326,7 +326,7 @@ func prepareRunnerConfig(ctx context.Context, root string, join bool, serverURL 
 	if err := endpointResolvable(serverURL); err != nil {
 		return &AuthResult{
 			Status:       AuthNeedsAction,
-			Detail:       "the Server endpoint for the new runner.json cannot be resolved (" + err.Error() + "); nothing was written",
+			Detail:       "the Server endpoint for the new runner.json is not usable (" + err.Error() + "); nothing was written",
 			RecoveryHint: "check that the Server address is correct and reachable by name, then re-run this entry",
 		}
 	}
@@ -364,7 +364,7 @@ func prepareRunnerConfig(ctx context.Context, root string, join bool, serverURL 
 	}
 	// Validate before anything is written, so a failure leaves no file.
 	if err := cfg.Validate(); err != nil {
-		return &AuthResult{Status: AuthNeedsAction, Detail: "the prepared runner configuration fails Runner validation: " + err.Error(), RecoveryHint: "re-run this entry and confirm the named configuration value; nothing was written"}
+		return &AuthResult{Status: AuthNeedsAction, Detail: "the prepared runner configuration fails Runner validation: " + runnerValidationFailure(err), RecoveryHint: "re-run this entry and confirm the named configuration value; nothing was written"}
 	}
 	if err := writeConfigJSON(ctx, path, cfg); err != nil {
 		if errors.Is(err, errConfigAlreadyExists) {
@@ -374,10 +374,10 @@ func prepareRunnerConfig(ctx context.Context, root string, join bool, serverURL 
 			}
 			return nil
 		}
-		return &AuthResult{Status: AuthNeedsAction, Detail: "writing runner.json failed: " + err.Error(), RecoveryHint: "check the write permission of the install root, then re-run this entry; valid configuration already written is kept"}
+		return &AuthResult{Status: AuthNeedsAction, Detail: "writing runner.json failed: " + configWriteFailure(err), RecoveryHint: "check the write permission of the install root, then re-run this entry; valid configuration already written is kept"}
 	}
 	if _, err := node.LoadConfig(path); err != nil {
-		return &AuthResult{Status: AuthNeedsAction, Detail: "the written runner.json does not re-validate: " + err.Error(), RecoveryHint: "remove the written runner.json and re-run this entry to prepare it again"}
+		return &AuthResult{Status: AuthNeedsAction, Detail: "the written runner.json does not re-validate: " + configLoadFailure(err), RecoveryHint: "remove the written runner.json and re-run this entry to prepare it again"}
 	}
 	return nil
 }
@@ -391,13 +391,13 @@ func prepareIntakeConfig(ctx context.Context, root, serverURL string, in InitCon
 		if err := validateIntakeFile(path); err != nil {
 			return &AuthResult{
 				Status:       AuthNeedsAction,
-				Detail:       "the existing intake.json is kept unchanged but is not usable as-is: " + err.Error(),
-				RecoveryHint: "fix the named intake.json problem in the file, then re-run this entry; this entry never replaces an existing configuration silently",
+				Detail:       "the existing intake.json is kept unchanged but is not usable as-is: " + configLoadFailure(err),
+				RecoveryHint: "fix the intake.json problem described above in the file, then re-run this entry; this entry never replaces an existing configuration silently",
 			}
 		}
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return &AuthResult{Status: AuthNeedsAction, Detail: "cannot read intake.json: " + err.Error(), RecoveryHint: "check the file's read permission, then re-run this entry"}
+		return &AuthResult{Status: AuthNeedsAction, Detail: "cannot read intake.json: " + configReadFailure(err), RecoveryHint: "check the file's read permission, then re-run this entry"}
 	}
 
 	model := in.IntakeModel
@@ -415,7 +415,7 @@ func prepareIntakeConfig(ctx context.Context, root, serverURL string, in InitCon
 		ModelTimeout: 90,
 	}
 	if err := intake.ValidateConfig(cfg); err != nil {
-		return &AuthResult{Status: AuthNeedsAction, Detail: "the prepared intake configuration fails Intake validation: " + err.Error(), RecoveryHint: "re-run this entry and confirm the named configuration value; nothing was written"}
+		return &AuthResult{Status: AuthNeedsAction, Detail: "the prepared intake configuration fails Intake validation: " + configLoadFailure(err), RecoveryHint: "re-run this entry and confirm the Intake server, model command and timeout; nothing was written"}
 	}
 	if err := writeConfigJSON(ctx, path, cfg); err != nil {
 		if errors.Is(err, errConfigAlreadyExists) {
@@ -425,10 +425,10 @@ func prepareIntakeConfig(ctx context.Context, root, serverURL string, in InitCon
 			}
 			return nil
 		}
-		return &AuthResult{Status: AuthNeedsAction, Detail: "writing intake.json failed: " + err.Error(), RecoveryHint: "check the write permission of the install root, then re-run this entry; valid configuration already written is kept"}
+		return &AuthResult{Status: AuthNeedsAction, Detail: "writing intake.json failed: " + configWriteFailure(err), RecoveryHint: "check the write permission of the install root, then re-run this entry; valid configuration already written is kept"}
 	}
 	if _, err := intake.LoadConfig(path); err != nil {
-		return &AuthResult{Status: AuthNeedsAction, Detail: "the written intake.json does not re-validate: " + err.Error(), RecoveryHint: "remove the written intake.json and re-run this entry to prepare it again"}
+		return &AuthResult{Status: AuthNeedsAction, Detail: "the written intake.json does not re-validate: " + configLoadFailure(err), RecoveryHint: "remove the written intake.json and re-run this entry to prepare it again"}
 	}
 	return nil
 }
@@ -446,9 +446,12 @@ func validateIntakeFile(path string) error {
 // address that cannot be resolved would leave the prepared configuration
 // pointing at an unreachable endpoint.
 func endpointResolvable(rawURL string) error {
+	if node.ServerURLProblem(rawURL) != "" {
+		return errors.New("address is not a credential-free http(s) URL with a host")
+	}
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return errors.New("not a usable http(s) endpoint address")
+	if err != nil || u.Host == "" {
+		return errors.New("address is not a usable http(s) endpoint")
 	}
 	host := u.Hostname()
 	if net.ParseIP(host) != nil {
@@ -459,7 +462,7 @@ func endpointResolvable(rawURL string) error {
 	var r net.Resolver
 	addrs, err := r.LookupHost(ctx, host)
 	if err != nil || len(addrs) == 0 {
-		return errors.New("host " + host + " does not resolve to any address")
+		return errors.New("host name does not resolve to any address")
 	}
 	return nil
 }
@@ -478,9 +481,12 @@ func intakeListen(root string) (string, bool) {
 func authConfigDetail(c Choices, serverCfg *servercfg.Config, scaffold bool) string {
 	var parts []string
 	if serverCfg != nil {
-		if scaffold && len(serverCfg.Projects) == 0 {
-			parts = append(parts, "server.json scaffold written (no projects yet; import the first repository before the Server can start)")
-		} else {
+		switch {
+		case len(serverCfg.Projects) == 0 && scaffold:
+			parts = append(parts, "server.json scaffold prepared (no projects yet; import the first repository before the Server can start)")
+		case len(serverCfg.Projects) == 0:
+			parts = append(parts, "server.json recognized (no projects yet; import the first repository before the Server can start)")
+		default:
 			parts = append(parts, fmt.Sprintf("server.json ready (%d project(s) preserved)", len(serverCfg.Projects)))
 		}
 	}
@@ -494,4 +500,103 @@ func authConfigDetail(c Choices, serverCfg *servercfg.Config, scaffold bool) str
 		return "local service configuration recognized; nothing needed preparation"
 	}
 	return strings.Join(parts, "; ")
+}
+
+// configReadFailure reduces an OS read/stat failure to a bounded category;
+// raw filesystem text and arbitrary config values are never shown.
+func configReadFailure(err error) string {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "file is missing"
+	case errors.Is(err, os.ErrPermission):
+		return "file is not readable by this user"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "read was interrupted"
+	default:
+		return "filesystem read failed"
+	}
+}
+
+// configWriteFailure reduces a publish failure to a bounded category. The
+// target path and raw error text can carry arbitrary configuration material,
+// so only the category is reported.
+func configWriteFailure(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "the write was interrupted"
+	case errors.Is(err, os.ErrPermission):
+		return "write permission was denied"
+	case errors.Is(err, os.ErrNotExist):
+		return "the target directory is missing"
+	default:
+		msg := strings.ToLower(err.Error())
+		switch {
+		case strings.Contains(msg, "no space"):
+			return "the volume has insufficient free space"
+		case strings.Contains(msg, "read-only"):
+			return "the target is read-only"
+		default:
+			return "filesystem write failed"
+		}
+	}
+}
+
+// configLoadFailure reduces an arbitrary loader or validator error to a
+// fixed bounded category. Raw decoder/validator text may quote configured
+// values; it is classified here and never echoed to the customer.
+func configLoadFailure(err error) string {
+	if err == nil {
+		return "configuration is valid"
+	}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "file is missing"
+	case errors.Is(err, os.ErrPermission):
+		return "file is not readable by this user"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "read was interrupted"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "unknown field"):
+		return "contains an unknown or misspelled field"
+	case strings.Contains(msg, "unexpected end"), strings.Contains(msg, "unexpected eof"), strings.Contains(msg, "eof"):
+		return "is not a complete JSON document"
+	case strings.Contains(msg, "invalid character"), strings.Contains(msg, "syntax error"):
+		return "is not valid JSON"
+	case strings.Contains(msg, "cannot unmarshal"):
+		return "contains a field with the wrong type"
+	case strings.Contains(msg, "trailing"), strings.Contains(msg, "unexpected configuration content"),
+		strings.Contains(msg, "unexpected intake configuration content"):
+		return "contains extra content after the JSON document"
+	default:
+		return "does not pass configuration validation"
+	}
+}
+
+// runnerValidationFailure maps Runner validation failures to fixed bounded
+// categories without echoing configured values, paths or argv.
+func runnerValidationFailure(err error) string {
+	if err == nil {
+		return "configuration is valid"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "server url"):
+		return "the server address must be a credential-free http(s) URL with a host, no query or fragment"
+	case strings.Contains(msg, "runtime must be absolute"):
+		return "runtime must be an absolute path"
+	case strings.Contains(msg, "specialist"), strings.Contains(msg, "binding"):
+		return "models specialists or bindings are invalid"
+	case strings.Contains(msg, "fallback"):
+		return "models fallbacks are invalid"
+	case strings.Contains(msg, "configure a "), strings.Contains(msg, "command"):
+		return "each lead, worker and reviewer role needs a configured command"
+	case strings.Contains(msg, "go_build_cache"):
+		return "go_build_cache must be an absolute path"
+	case strings.Contains(msg, "negative"), strings.Contains(msg, "memory_pool_mib"):
+		return "a numeric limit is invalid"
+	default:
+		return "does not pass Runner validation"
+	}
 }

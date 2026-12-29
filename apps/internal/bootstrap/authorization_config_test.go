@@ -602,3 +602,54 @@ func TestSanitizeGitEnvRemovesContextOverrides(t *testing.T) {
 		t.Fatalf("sanitized env does not pin global/system configuration to the empty device: %s", joined)
 	}
 }
+
+// Any existing zero-project server.json (not only a fresh scaffold) reports
+// the first-import prerequisite while still counting as prepared.
+func TestPrepareConfigExistingZeroProjectServerReportsImportPrerequisite(t *testing.T) {
+	root := t.TempDir()
+	doc := `{"listen":"127.0.0.1:8787","admin":"admin","data_dir":"` + filepath.Join(root, "data") + `","board":true,"projects":[]}` + "\n"
+	if err := os.WriteFile(filepath.Join(root, "server.json"), []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := authConfigReq(t, root, newModeChoices(true, false, false))
+	res := prepareInitServiceConfigInputs(context.Background(), req, InitConfigInputs{})
+	mustReady(t, res)
+	for _, want := range []string{"no projects yet", "import the first repository"} {
+		if !strings.Contains(res.Detail, want) {
+			t.Fatalf("zero-project server.json detail missing %q: %s", want, res.Detail)
+		}
+	}
+}
+
+// Arbitrary loader errors can quote untrusted config text or token-like
+// values; the customer-facing result must reduce them to fixed categories.
+func TestPrepareConfigRawLoaderErrorsNeverEchoConfigContent(t *testing.T) {
+	t.Setenv("CV_SERVER_TOKEN", "known-env-token-secret")
+	root := t.TempDir()
+	sentinel := "sup3r-secret-token-value"
+	doc := `{"listen":"127.0.0.1:8787","` + sentinel + `":true}`
+	if err := os.WriteFile(filepath.Join(root, "server.json"), []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := authConfigReq(t, root, newModeChoices(true, false, false))
+	res := mustNeedsAction(t, prepareInitServiceConfigInputs(context.Background(), req, InitConfigInputs{}))
+	for _, secret := range []string{sentinel, "known-env-token-secret", "unknown field"} {
+		if strings.Contains(res.Detail, secret) || strings.Contains(res.RecoveryHint, secret) {
+			t.Fatalf("result leaks raw loader/config content %q: detail=%q hint=%q", secret, res.Detail, res.RecoveryHint)
+		}
+	}
+	if !strings.Contains(res.Detail, "unknown or misspelled field") {
+		t.Fatalf("fixed loader category missing: %s", res.Detail)
+	}
+
+	root2 := t.TempDir()
+	doc2 := `{"listen":` + `"` + sentinel + `"` + `,"unknown":"` + sentinel + `"}`
+	if err := os.WriteFile(filepath.Join(root2, "server.json"), []byte(doc2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req2, _ := authConfigReq(t, root2, newModeChoices(true, false, false))
+	res2 := mustNeedsAction(t, prepareInitServiceConfigInputs(context.Background(), req2, InitConfigInputs{}))
+	if strings.Contains(res2.Detail, sentinel) || strings.Contains(res2.RecoveryHint, sentinel) {
+		t.Fatalf("second raw loader error leaked content: %+v", res2)
+	}
+}

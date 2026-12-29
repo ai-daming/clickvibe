@@ -5,47 +5,38 @@
 // the entry has one additional phase: prepare or re-check the local service
 // configuration, verify repository access (new installation) or connection to
 // the existing Server (join), and verify the configured roles through the real
-// Team launch capability. This file declares the single wiring point and the
-// minimal contracts later waves implement; it performs no configuration write,
-// repository probe, connection protocol, CLI login or model call itself.
+// Team launch capability. EntryAuthorization wires the three implementations;
+// this file declares the contracts, runs them in canonical order and gates the
+// billable role checks on the earlier configuration/access results.
 //
-// Reuse facts for the later implementations (no second copy of these rules):
+// Reuse facts (no second copy of these rules):
 //   - Service configuration: server.json/runner.json/intake.json are the
 //     filenames consumed by startup.go and Recognize in root.go. Runner uses
-//     node.Config and (*node.Config).Validate() (apps/internal/node/node.go).
-//     Server's config type, serve and validateProject live in
-//     apps/cmd/clickvibe-server (main.go, config.go) and are currently
-//     unexported; Intake's config validation lives in
-//     apps/cmd/clickvibe-intake/main.go with intake.ValidateModelCommand.
-//     Credential rules are enforced at service startup: CV_SERVER_TOKEN is
-//     shared by Server and Runner, CV_INTAKE_TOKEN by Server and Intake,
-//     CV_ADMIN_PASSWORD is Server-only, and all configured values must differ.
-//     The server document schema and defaults are lifted verbatim into
-//     apps/internal/servercfg so the entry and bootstrap share one loader.
-//   - Repository/connection access: Server project validation already checks
-//     the base branch, non-empty checks and GitHub remotes through
-//     validateProject(ctx, protocol.Project); local Git must use verified
-//     component paths from Results, never the ambient environment or global
-//     Git configuration. Join-mode connection checks reuse the existing
-//     Server HTTP surface in apps/internal/server/http.go and the Runner
-//     endpoint plumbing in apps/internal/node (node.NewClient, Config.Server,
-//     RunnerID); /healthz is unauthenticated GET, while /api/v1/exec/* needs
-//     the shared CV_SERVER_TOKEN. No dedicated authenticated read-only identity
-//     endpoint exists today; never verify access with a claim, push or write.
+//     apps/internal/node.Config and (*Config).Validate; Server uses the shared
+//     apps/internal/servercfg loader (the same schema, strict decode and
+//     defaults as apps/cmd/clickvibe-server); Intake uses intake.LoadConfig and
+//     intake.ValidateConfig. Credential rules are enforced at service startup:
+//     CV_SERVER_TOKEN is shared by Server and Runner, CV_INTAKE_TOKEN by
+//     Server and Intake, CV_ADMIN_PASSWORD is Server-only, and all configured
+//     values must differ.
+//   - Repository/connection access: local Git uses verified component paths
+//     from Results, never the ambient environment or global Git configuration.
+//     Join-mode connection checks reuse the existing Server read-only
+//     /api/v1/exec/verify surface with the shared CV_SERVER_TOKEN; never
+//     verify access with a claim, push, merge or write.
 //   - Role verification: real role commands come from
 //     protocol.Models.Command(role) for lead, worker and reviewer, validated by
-//     node.Config.Validate(). The real Team entry is team.Dispatch/team.Run
-//     (role bindings freeze in team/specialist.go); private CLI state is in
-//     team/clistate.go. Nothing here starts a simulated Team or model call; a
-//     later wave implements role verification by reusing the real role launch
-//     capability and asks for explicit confirmation (purpose and cost source)
-//     through Term before any billable call.
+//     node.Config.Validate(). Role verification reuses the real Team/Intake
+//     launch capability and asks for explicit confirmation (purpose and cost
+//     source) through Term before any billable call. It never starts a
+//     simulated Team or creates task/repository side effects.
 package bootstrap
 
 import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // AuthStep identifies one step of the post-readiness authorization phase.
@@ -150,11 +141,17 @@ type Authorization struct {
 	VerifyRoles func(ctx context.Context, req AuthRequest) AuthResult
 }
 
-// EntryAuthorization returns the authorization hooks this build ships. This is
-// the one composition point where later waves register the real
-// implementations; the zero value preserves the pre-authorization behavior
-// exactly until those implementations land.
-func EntryAuthorization() Authorization { return Authorization{} }
+// EntryAuthorization returns the authorization hooks this build ships: the
+// configuration preparation step, the read-only access/connection step and
+// the confirmed role tool verification step. A zero Authorization (used only
+// by component-only tests) keeps the pre-authorization behavior unchanged.
+func EntryAuthorization() Authorization {
+	return Authorization{
+		PrepareConfig: prepareInitServiceConfig,
+		VerifyAccess:  verifyInitAccess,
+		VerifyRoles:   verifyInitRoleTools,
+	}
+}
 
 func (a Authorization) configured() bool {
 	return a.PrepareConfig != nil || a.VerifyAccess != nil || a.VerifyRoles != nil
@@ -193,6 +190,18 @@ func (a Authorization) Run(ctx context.Context, req AuthRequest) []AuthResult {
 			out = append(out, authNotImplemented(step))
 			continue
 		}
+		if step == AuthVerifyRoles {
+			if gap := rolesPrerequisiteGap(out); gap != "" {
+				out = append(out, AuthResult{
+					Step:   step,
+					Status: AuthNeedsAction,
+					Detail: "roles: paid role tool verification skipped because " + gap + "; no billable model call was started",
+					RecoveryHint: "resolve the configuration or access action named above, then re-run clickvibe-init to verify " +
+						"the selected role tools; valid configuration and existing authorization are kept",
+				})
+				continue
+			}
+		}
 		result := hook(ctx, req)
 		result.Step = step
 		if result.Status == "" {
@@ -215,6 +224,28 @@ func authCancelled(step AuthStep) AuthResult {
 		Detail:       "run was interrupted before the " + string(step) + " authorization step completed",
 		RecoveryHint: "re-run this entry; recorded choices and already valid configuration are kept",
 	}
+}
+
+// rolesPrerequisiteGap names the earlier authorization results that must be
+// verified before any billable role tool call may start. Configuration and
+// service identity/access are always applicable, so a non-ready outcome means
+// the paid role checks are skipped and reported clearly instead of spending
+// against unverified configuration or identity.
+func rolesPrerequisiteGap(prior []AuthResult) string {
+	var gaps []string
+	for _, r := range prior {
+		switch r.Step {
+		case AuthPrepareConfig:
+			if r.Status != AuthReady {
+				gaps = append(gaps, "configuration is not verified ("+string(r.Status)+")")
+			}
+		case AuthVerifyAccess:
+			if r.Status != AuthReady {
+				gaps = append(gaps, "service identity/access is not verified ("+string(r.Status)+")")
+			}
+		}
+	}
+	return strings.Join(gaps, "; ")
 }
 
 func authNotImplemented(step AuthStep) AuthResult {
@@ -265,13 +296,15 @@ func WriteAuthReport(w io.Writer, results []AuthResult) RecoveryState {
 	}
 	state := SummarizeAuth(results)
 	fmt.Fprintln(w)
-	switch state {
-	case RecoveryReady:
+	switch {
+	case state == RecoveryReady:
 		fmt.Fprintln(w, "Service authorization is ready.")
-	case RecoveryNeedsAction:
+	case authCancelledAny(results):
+		fmt.Fprintln(w, "Authorization was interrupted before completion; valid configuration is kept. Re-run clickvibe-init to resume.")
+	case state == RecoveryNeedsAction:
 		fmt.Fprintln(w, "Service authorization needs action (see → action above). Valid configuration is kept; fix what is named, then re-run clickvibe-init to resume.")
 	default:
-		fmt.Fprintln(w, "Some authorization steps are not implemented or were interrupted; authorization readiness is unknown. Re-run clickvibe-init to resume.")
+		fmt.Fprintln(w, "Some authorization steps are not implemented; authorization readiness is unknown. Re-run clickvibe-init to resume.")
 	}
 	return state
 }
@@ -280,11 +313,12 @@ func WriteAuthReport(w io.Writer, results []AuthResult) RecoveryState {
 // the initial check being ready (AfterPrepare=false, an existing installation)
 // and readiness reached after preparing missing components
 // (AfterPrepare=true). CheckOnly skips the authorization phase and keeps the
-// existing startup-command-only behavior. With no authorization hooks
+// component-only startup-command behavior. With no authorization hooks
 // configured the output and behavior are unchanged. When hooks are configured,
-// startup commands are emitted only after authorization is ready; cancellation
-// stops the phase with ErrCancelled while recorded choices and valid
-// configuration remain on disk.
+// startup commands are emitted only after authorization is ready; a failure or
+// interruption never advertises overall readiness or starts commands, and
+// cancellation stops the phase with ErrCancelled while recorded choices and
+// valid configuration remain on disk.
 func (f *Flow) componentsReady(ctx context.Context, fctx *Context, results []CheckResult, afterPrepare bool) error {
 	if f.CheckOnly || !f.Auth.configured() {
 		WriteStartupCommands(f.Term.Out, fctx.Root, fctx.Choices, results)
@@ -310,6 +344,7 @@ func (f *Flow) componentsReady(ctx context.Context, fctx *Context, results []Che
 	if state != RecoveryReady {
 		return nil
 	}
+	fmt.Fprintf(f.Term.Out, "All required components are ready under %s.\n", fctx.Root)
 	WriteStartupCommands(f.Term.Out, fctx.Root, fctx.Choices, results)
 	return nil
 }

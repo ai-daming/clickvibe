@@ -112,7 +112,7 @@ func (f *Flow) collectInitInputs(ctx context.Context, c *Context) (InitConfigInp
 			}
 			// A passing URL cannot carry credentials, a query or a fragment,
 			// so scheme://host is safe to show; the raw value never is.
-			choice, err := t.choose(ctx, fmt.Sprintf("An existing runner.json already connects this machine to %s.", safeServerHost(runnerCfg.Server)),
+			choice, err := t.choose(ctx, fmt.Sprintf("An existing runner.json already connects this machine to %s.", roleSafe(safeServerHost(runnerCfg.Server))),
 				[]string{"keep the existing runner.json connection (recommended)", "cancel this run and use a different install root"}, 0, "")
 			if err != nil {
 				return in, err

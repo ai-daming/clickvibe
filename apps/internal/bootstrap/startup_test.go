@@ -348,3 +348,42 @@ func TestFlowPrintsStartupCommandsOnlyWhenReadyAndWritesNoExtraFiles(t *testing.
 		t.Fatalf("ready run wrote extra files: %v", names)
 	}
 }
+
+// A valid zero-project server.json is a prepared scaffold, not a startable
+// Server: its start command is withheld with the first-import note while
+// other selected services keep their commands.
+func TestStartupCommandsWithholdServerForZeroProjectConfig(t *testing.T) {
+	root := t.TempDir()
+	doc := `{"listen":"127.0.0.1:8787","admin":"admin","data_dir":"` + filepath.Join(root, "data") + `","board":true,"projects":[]}` + "\n"
+	if err := os.WriteFile(filepath.Join(root, "server.json"), []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	choices := Choices{Mode: ModeNew, Services: ServiceSet{Server: true, Runner: true}, Hosting: HostingLocal, ModelCLI: "codex"}
+	results := allReadyWithResolved(t, root)
+	cmds, rejected := startupCommands(root, choices, results)
+	if len(rejected) != 0 || len(cmds) != 1 || cmds[0].Service != "runner" {
+		t.Fatalf("zero-project startup commands = %+v, rejected=%+v, want Runner only", cmds, rejected)
+	}
+	var buf bytes.Buffer
+	WriteStartupCommands(&buf, root, choices, results)
+	text := buf.String()
+	if strings.Contains(text, "exec ./bin/clickvibe-server") || strings.Contains(text, "Server:") {
+		t.Fatalf("unusable Server command emitted:\n%s", text)
+	}
+	if !strings.Contains(text, "Server startup command is withheld") || !strings.Contains(text, "no projects yet") || !strings.Contains(text, "import the first repository") {
+		t.Fatalf("withheld Server note missing:\n%s", text)
+	}
+
+	// Server-only selection with zero projects emits no startup heading, only
+	// the prerequisite note.
+	serverOnly := Choices{Mode: ModeNew, Services: ServiceSet{Server: true}, Hosting: HostingLocal}
+	buf.Reset()
+	WriteStartupCommands(&buf, root, serverOnly, results)
+	text = buf.String()
+	if strings.Contains(text, "Start the selected services") || strings.Contains(text, "exec ./bin/clickvibe-server") {
+		t.Fatalf("server-only zero-project emitted a command:\n%s", text)
+	}
+	if !strings.Contains(text, "Server startup command is withheld") {
+		t.Fatalf("server-only withheld note missing:\n%s", text)
+	}
+}
