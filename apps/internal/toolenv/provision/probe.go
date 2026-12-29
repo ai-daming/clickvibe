@@ -27,6 +27,12 @@ func probeRelease(ctx context.Context, staged string, spec toolenv.Spec, goos, g
 		return probeGo(pctx, staged, spec, goos, goarch)
 	case toolenv.Node:
 		return probeNode(pctx, staged, spec, goos, goarch)
+	case toolenv.JDK:
+		return probeJDK(pctx, staged, spec, goos, goarch)
+	case toolenv.Python:
+		return probePython(pctx, staged, spec, goos, goarch)
+	case toolenv.Pnpm:
+		return probePnpm(pctx, staged, spec, goos, goarch)
 	default:
 		return fmt.Errorf("probe: tool %q has no verifier", spec.Tool)
 	}
@@ -78,20 +84,43 @@ func probeNode(ctx context.Context, staged string, spec toolenv.Spec, goos, goar
 // inherited tool cache variables can steer the probe) and a concrete
 // timeout.
 func runProbe(ctx context.Context, bin string, args ...string) (string, error) {
+	env := []string{"PATH=" + filepath.Dir(bin) + ":/usr/bin:/bin", "HOME=" + filepath.Dir(filepath.Dir(bin))}
+	return runProbeCommand(ctx, bin, "", env, args...)
+}
+
+// runProbeCommand executes one probe process with an explicit clean
+// environment and working directory. It keeps the concrete host reason
+// (exec error and launcher stderr) and this host's platform in the
+// failure.
+func runProbeCommand(ctx context.Context, bin, dir string, env []string, args ...string) (string, error) {
+	return runProbeExec(ctx, bin, dir, env, false, args...)
+}
+
+// runProbeCombined is runProbeCommand for tools such as javac -version
+// whose version banner may be written to either standard stream.
+func runProbeCombined(ctx context.Context, bin, dir string, env []string, args ...string) (string, error) {
+	return runProbeExec(ctx, bin, dir, env, true, args...)
+}
+
+func runProbeExec(ctx context.Context, bin, dir string, env []string, combined bool, args ...string) (string, error) {
 	if _, err := os.Stat(bin); err != nil {
 		return "", fmt.Errorf("probe launcher %s: %w", bin, err)
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = []string{"PATH=" + filepath.Dir(bin) + ":/usr/bin:/bin", "HOME=" + filepath.Dir(filepath.Dir(bin))}
+	cmd.Dir = dir
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	if combined {
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stdout
+	}
 	if err := cmd.Run(); err != nil {
-		// Keep the concrete host reason: the underlying exec error (e.g.
-		// ENOENT, EACCES or "exec format error" for a binary of another
-		// architecture) plus the launcher's own stderr survive in the
-		// message, with this host's platform for context.
-		return "", fmt.Errorf("probe %s %s on %s/%s: %w (stderr: %s)", bin, strings.Join(args, " "), runtime.GOOS, runtime.GOARCH, err, truncate(stderr.String(), 200))
+		return "", fmt.Errorf("probe %s %s on %s/%s: %w (stderr: %s)", bin, strings.Join(args, " "), runtime.GOOS, runtime.GOARCH, err, truncate(stderr.String(), 400))
+	}
+	if combined {
+		return stdout.String(), nil
 	}
 	return stdout.String(), nil
 }

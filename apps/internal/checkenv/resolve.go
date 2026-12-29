@@ -17,62 +17,68 @@ import (
 //   - nearest ancestor .node-version / .python-version constrains the
 //     matching interpreter family;
 //   - nearest ancestor go.mod's go directive constrains `go`;
+//   - nearest ancestor .java-version and literal build.gradle Java
+//     compatibility declarations constrain the JDK for java/javac and
+//     Gradle Wrapper entries; a literal Gradle Exec task invoking Python
+//     that processResources depends on constrains Python for the wrapper
+//     task graph entry that reaches processResources;
 //   - nearest ancestor package.json's engines (node, npm, os, cpu) and
 //     packageManager constrain the matching tool/package-manager entry. A
-//     packageManager for one manager never applies to another manager's
-//     entry (root pnpm does not override an npm entry);
-//   - the lock file matching the entry's package manager, in the entry's
-//     directory or an ancestor, is recorded; a missing one is an unknown,
-//     not a failed constraint;
-//   - a script named by the argv (shell, Python, .mjs/.js) is traced
-//     statically and bounded: known tool invocations on its top-level
-//     lines derive facts with the script's file origin. A shell script
-//     inherits the caller's working directory; its own directory is
-//     selected only by a recognized `cd` (a literal path, the
-//     `cd "$(dirname "$0")"` script-dir idiom, or an absolute literal
-//     path). A subshell `( ... )` scopes its cd changes: at `)` the
-//     outer directory is restored, so a subshell's cd never leaks into
-//     later commands. Anything dynamic leaves the cwd unknown. A .mjs/.js
-//     script named by a node entry is branch-aware: a simple `identifier
-//     === "literal"` guard selects a branch only when the identifier is
-//     provably argv-bound (a top-level `const/let/var ident =
-//     process.argv[N]`) and the entry's token at that argv position equals
-//     the literal; guards on other variables, and bodies of functions the
-//     entry does not provably call, are never treated as entry control
-//     flow. An if/else-if chain executes exactly one branch: a chain
-//     member after an already matched member is dead, so its body —
-//     including any platform guard inside it — yields no fact. A braceless
-//     guard scopes its single next significant statement, not itself.
-//     A process.platform / process.arch guard on that proven path is
-//     a hard platform constraint only when a mismatch provably terminates
-//     — the guard's own consequence statement (same-line remainder, or a
-//     braceless guard's next significant line) throws or exits, and the
-//     throw is not recovered by a local catch clause (a guard inside a
-//     try with catch does not provably terminate) — and only
-//     when the comparisons are joined by `||` (an `&&` guard proves no
-//     single dimension hard); a non-terminating comparison stays an
-//     explicit unknown; unmatched or absent selections stay unknown.
-//     Argv bindings are scope-respecting: a binding declared inside a
-//     function body selects guards only within that function, never
-//     across same-named identifiers in other scopes. A terminating
-//     statement (`process.exit(...)`, an unrecovered `throw`, a bare
-//     `return`) reached on the proven path makes every later line
-//     unreachable — no fact or unknown is derived from them.
-//     Comments (line and block) and template-literal text are never code:
-//     comment stripping happens before any recognition, so a pseudo
-//     statement inside a comment or template text yields nothing. A
-//     constant condition is decided statically (`if (false)` is provably
-//     dead — its body is skipped without an unknown; `if (true)` is
-//     provably on the path); any other single-line conditional whose
-//     condition is neither a provable selector nor a platform guard opens
-//     an unproven branch — its body is skipped, not negated, and the
-//     branch stays an explicit unknown. An argv binding survives only
-//     while no provable reassignment (`id = ...`, compound assignment,
-//     `id++`, or a fresh declaration) of the identifier occurs earlier on
-//     a control-reachable path; a guard on a reassigned identifier is
-//     unprovable and never selects a branch. The resolver never executes
-//     repository code and never interprets beyond these conservative
-//     patterns.
+
+//	  packageManager for one manager never applies to another manager's
+//	  entry (root pnpm does not override an npm entry);
+//	- the lock file matching the entry's package manager, in the entry's
+//	  directory or an ancestor, is recorded; a missing one is an unknown,
+//	  not a failed constraint;
+//	- a script named by the argv (shell, Python, .mjs/.js) is traced
+//	  statically and bounded: known tool invocations on its top-level
+//	  lines derive facts with the script's file origin. A shell script
+//	  inherits the caller's working directory; its own directory is
+//	  selected only by a recognized `cd` (a literal path, the
+//	  `cd "$(dirname "$0")"` script-dir idiom, or an absolute literal
+//	  path). A subshell `( ... )` scopes its cd changes: at `)` the
+//	  outer directory is restored, so a subshell's cd never leaks into
+//	  later commands. Anything dynamic leaves the cwd unknown. A .mjs/.js
+//	  script named by a node entry is branch-aware: a simple `identifier
+//	  === "literal"` guard selects a branch only when the identifier is
+//	  provably argv-bound (a top-level `const/let/var ident =
+//	  process.argv[N]`) and the entry's token at that argv position equals
+//	  the literal; guards on other variables, and bodies of functions the
+//	  entry does not provably call, are never treated as entry control
+//	  flow. An if/else-if chain executes exactly one branch: a chain
+//	  member after an already matched member is dead, so its body —
+//	  including any platform guard inside it — yields no fact. A braceless
+//	  guard scopes its single next significant statement, not itself.
+//	  A process.platform / process.arch guard on that proven path is
+//	  a hard platform constraint only when a mismatch provably terminates
+//	  — the guard's own consequence statement (same-line remainder, or a
+//	  braceless guard's next significant line) throws or exits, and the
+//	  throw is not recovered by a local catch clause (a guard inside a
+//	  try with catch does not provably terminate) — and only
+//	  when the comparisons are joined by `||` (an `&&` guard proves no
+//	  single dimension hard); a non-terminating comparison stays an
+//	  explicit unknown; unmatched or absent selections stay unknown.
+//	  Argv bindings are scope-respecting: a binding declared inside a
+//	  function body selects guards only within that function, never
+//	  across same-named identifiers in other scopes. A terminating
+//	  statement (`process.exit(...)`, an unrecovered `throw`, a bare
+//	  `return`) reached on the proven path makes every later line
+//	  unreachable — no fact or unknown is derived from them.
+//	  Comments (line and block) and template-literal text are never code:
+//	  comment stripping happens before any recognition, so a pseudo
+//	  statement inside a comment or template text yields nothing. A
+//	  constant condition is decided statically (`if (false)` is provably
+//	  dead — its body is skipped without an unknown; `if (true)` is
+//	  provably on the path); any other single-line conditional whose
+//	  condition is neither a provable selector nor a platform guard opens
+//	  an unproven branch — its body is skipped, not negated, and the
+//	  branch stays an explicit unknown. An argv binding survives only
+//	  while no provable reassignment (`id = ...`, compound assignment,
+//	  `id++`, or a fresh declaration) of the identifier occurs earlier on
+//	  a control-reachable path; a guard on a reassigned identifier is
+//	  unprovable and never selects a branch. The resolver never executes
+//	  repository code and never interprets beyond these conservative
+//	  patterns.
 //
 // Conflict detection compares only same-dimension constraints (a version,
 // an os or a cpu pin) and only when it can prove the intersection empty
@@ -228,6 +234,10 @@ func (r *resolver) resolveArgv(e Entry, argv []string, dir string) {
 		r.goEntry(e, dir)
 	case "python", "python3":
 		r.pythonEntry(e, prog, dir)
+	case "java", "javac":
+		r.javaEntry(e, dir)
+	case "gradle", "gradlew":
+		r.gradleEntry(e, argv, dir)
 	case "bash", "sh":
 		switch {
 		case len(argv) > 2 && argv[1] == "-c":
@@ -240,18 +250,18 @@ func (r *resolver) resolveArgv(e Entry, argv []string, dir string) {
 	}
 }
 
-// shDashC resolves a `sh -c '<command>'` entry when the command is the
-// common deterministic form `cd <literal-path> && <tool ...>`: the
-// sub-directory is unambiguous, so the remaining argv is resolved in it.
-// Anything else (variables, pipes, multiple statements) is dynamic cwd —
-// an explicit unknown, never a guess.
+// shDashC resolves a `sh -c '<command>'` entry only when the command is
+// one of the conservative static forms parsed by ParseSimpleCommand: a
+// single bare command, or `cd <literal-path> && <single command>`. Anything
+// else (variables, pipes, command substitution, compound statements) is
+// dynamic cwd — an explicit unknown, never a guess.
 func (r *resolver) shDashC(e Entry, cmd, dir string) {
-	tokens := strings.Fields(cmd)
-	if len(tokens) >= 4 && tokens[0] == "cd" && tokens[2] == "&&" && simplePath(tokens[1]) {
-		r.resolveArgv(e, tokens[3:], path.Join(dir, tokens[1]))
+	tokens, workdir, ok := ParseSimpleCommand(cmd, dir)
+	if !ok {
+		r.addUnknown(e, "-c", UnknownUnparsed, "")
 		return
 	}
-	r.addUnknown(e, "-c", UnknownUnparsed, "")
+	r.resolveArgv(e, tokens, workdir)
 }
 
 // simplePath reports whether p is a plain literal path: alphanumerics and
@@ -1794,10 +1804,24 @@ func plainToken(s string) bool {
 
 // provableEmpty reports whether a dimension's hard facts provably have an
 // empty intersection, and returns every source file either way. Version
-// dimensions use the shared stable-version range parser: distinct exact
-// pins, an exact pin outside a range, or disjoint ranges conflict. Platform
-// dimensions: disjoint inclusion sets conflict; exclusion lists and
-// unrecognized values keep the uncertainty instead of guessing a verdict.
+// dimensions: distinct version pins conflict only when neither refines
+// the other (a shorter pin is a compatibility line of a longer one); an
+// exact pin outside a range, or disjoint ranges, conflicts. Version
+// dimensions use the shared stable-version range parser (version.go), so
+// conflict detection and execution-preparation selection apply exactly
+// the same supported range syntax. Platform dimensions: disjoint
+// inclusion sets conflict; exclusion lists and unrecognized values keep
+// the uncertainty instead of guessing a verdict.
+
+// versionDimRange parses one version-dimension hard constraint through
+// the shared stable-version parser. A bare short pin ("22", "1.27", an
+// optional leading "v") is a compatibility line, not the exact padded
+// release: it spans [line.min, next line up), so a distinct spelling of
+// one release beside its line ("22.14.0" beside "22.14") never conflicts.
+func versionDimRange(raw string) (VersionRange, bool) {
+	return VersionDimensionRange(raw)
+}
+
 func provableEmpty(dim string, fs []Fact) ([]string, bool) {
 	var files []string
 	for _, f := range fs {
@@ -1806,7 +1830,7 @@ func provableEmpty(dim string, fs []Fact) ([]string, bool) {
 	if dim == "version" {
 		var ranges []VersionRange
 		for _, f := range fs {
-			r, ok := ParseVersionConstraint(f.Constraint)
+			r, ok := versionDimRange(f.Constraint)
 			if !ok {
 				return files, false
 			}
@@ -1847,4 +1871,18 @@ func provableEmpty(dim string, fs []Fact) ([]string, bool) {
 		acc = inter
 	}
 	return files, len(acc) == 0
+}
+
+// numericVersion parses a bare dotted numeric version ("26.13.0",
+// "1.27") through the shared stable-version parser; nil when s is not
+// one — ranges, wildcards and pre-release tags stay unprovable rather
+// than guessed.
+func numericVersion(s string) []int {
+	p, ok := parsePartial(s)
+	if !ok || p.wildcard {
+		return nil
+	}
+	out := make([]int, p.precision)
+	copy(out, p.v[:p.precision])
+	return out
 }

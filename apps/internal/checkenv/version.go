@@ -305,6 +305,55 @@ func parsePartial(raw string) (partialVersion, bool) {
 	return out, true
 }
 
+// VersionLine reports whether raw is a bare one- or two-part numeric
+// compatibility line (an optional leading "v" is accepted) and returns its
+// canonical line spelling ("22", "22.14", "1.27"). Wildcards, ranges and
+// three-part exact pins are not lines.
+func VersionLine(raw string) (string, bool) {
+	p, ok := parsePartial(strings.TrimSpace(raw))
+	if !ok || p.wildcard || p.precision >= 3 {
+		return "", false
+	}
+	parts := make([]string, p.precision)
+	for i := 0; i < p.precision; i++ {
+		parts[i] = strconv.Itoa(p.v[i])
+	}
+	return strings.Join(parts, "."), true
+}
+
+// CombineCompatibilityLines merges prefix-compatible compatibility lines
+// into the most specific one ("3" beside "3.12" -> "3.12"). Lines on
+// different version lines are a conflict; empty input is a caller error.
+func CombineCompatibilityLines(lines []string) (string, error) {
+	if len(lines) == 0 {
+		return "", fmt.Errorf("no compatibility line among the declared versions")
+	}
+	chosen := lines[0]
+	for _, l := range lines[1:] {
+		if l == chosen || strings.HasPrefix(chosen, l+".") {
+			continue
+		}
+		if strings.HasPrefix(l, chosen+".") {
+			chosen = l
+			continue
+		}
+		return "", fmt.Errorf("conflicting declared version lines %s and %s", chosen, l)
+	}
+	return chosen, nil
+}
+
+// VersionDimensionRange parses one hard version declaration into the range
+// it constrains: a bare short numeric token is a compatibility line (its
+// whole [line, next-line) range), otherwise the shared ParseVersionConstraint
+// syntax applies. Conflict detection and execution-preparation selection
+// therefore agree on short declarations.
+func VersionDimensionRange(raw string) (VersionRange, bool) {
+	if p, ok := parsePartial(strings.TrimSpace(raw)); ok && !p.wildcard && p.precision < 3 {
+		return xWildcardRange(p), true
+	}
+	return ParseVersionConstraint(raw)
+}
+
 func nextPrecision(p partialVersion) Version {
 	switch p.precision {
 	case 1:

@@ -11,6 +11,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -40,7 +42,14 @@ type distSource struct {
 	checksum func(ctx context.Context, artifact string) (string, error)
 	// checksumSource names the checksum document for failure messages.
 	checksumSource string
+	// postExtract optionally performs a source-specific layout/launcher
+	// step on the verified, extracted staged tree before probing.
+	postExtract func(staged string, spec toolenv.Spec) error
 }
+
+// maxMetadataBytes bounds one official release metadata document (the
+// python-build-standalone release listing is the largest, a few MB).
+const maxMetadataBytes = 32 << 20
 
 // goHosts: go.dev serves both the artifact (via a redirect) and the
 // checksum JSON; dl.google.com is the official redirect target.
@@ -54,10 +63,13 @@ var nodeHosts = map[string]bool{"nodejs.org": true}
 func officialSource(spec toolenv.Spec) (distSource, error) {
 	switch spec.Tool {
 	case toolenv.Go:
+		if !exactGoReleaseToken(strings.TrimPrefix(spec.Version, "v")) {
+			return distSource{}, fmt.Errorf("go %s: pinned source requires an exact published release token; a compatibility line must be resolved first", spec.Version)
+		}
 		return distSource{
 			hosts: goHosts,
 			artifactName: func(v, goos, goarch string) string {
-				return fmt.Sprintf("go%s.%s-%s.tar.gz", v, goos, goarch)
+				return goArtifactName(v, goos, goarch)
 			},
 			artifactURL: func(artifact string) string {
 				return "https://go.dev/dl/" + artifact
@@ -66,14 +78,13 @@ func officialSource(spec toolenv.Spec) (distSource, error) {
 			checksumSource: "https://go.dev/dl/?mode=json&include=all",
 		}, nil
 	case toolenv.Node:
+		if !exactGoReleaseToken(strings.TrimPrefix(spec.Version, "v")) {
+			return distSource{}, fmt.Errorf("node %s: pinned source requires an exact published release token; a compatibility line must be resolved first", spec.Version)
+		}
 		return distSource{
 			hosts: nodeHosts,
 			artifactName: func(v, goos, goarch string) string {
-				arch := nodeArch(goarch)
-				if arch == "" || nodeOS(goos) == "" {
-					return ""
-				}
-				return fmt.Sprintf("node-v%s-%s-%s.tar.gz", v, nodeOS(goos), arch)
+				return nodeArtifactName(v, goos, goarch)
 			},
 			artifactURL: func(artifact string) string {
 				// artifact is node-v<version>-...; the dist path needs the
@@ -95,8 +106,14 @@ func officialSource(spec toolenv.Spec) (distSource, error) {
 			},
 			checksumSource: "https://nodejs.org/dist/v" + strings.TrimPrefix(spec.Version, "v") + "/SHASUMS256.txt",
 		}, nil
+	case toolenv.JDK:
+		return jdkSource(spec)
+	case toolenv.Python:
+		return pythonSource(spec)
+	case toolenv.Pnpm:
+		return pnpmSource(spec)
 	default:
-		return distSource{}, fmt.Errorf("tool %q is not provisioned in this wave: only go and node have pinned official sources", spec.Tool)
+		return distSource{}, fmt.Errorf("tool %q is not a supported managed tool family", spec.Tool)
 	}
 }
 
@@ -174,8 +191,29 @@ func (s distSource) fetchHTTP(ctx context.Context, urlStr, dest string, limit in
 }
 
 // verifySum checks a downloaded archive against the official checksum.
+// A raw 64-hex digest is SHA-256 (Go, Node.js, Temurin, Python build
+// standalone); an npm-style "sha512-<base64>" integrity value is verified
+// with SHA-512. Malformed or foreign digests are refused before hashing.
 func verifySum(path, wantSum, checksumSource string) error {
-	if !isHex64(wantSum) {
+	algo := "sha256"
+	wantHex := wantSum
+	if encoded, ok := strings.CutPrefix(wantSum, "sha512-"); ok {
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || len(raw) != sha512.Size {
+			return fmt.Errorf("official checksum %q from %s is not a valid sha512 integrity digest, refusing", wantSum, checksumSource)
+		}
+		algo = "sha512"
+		wantHex = hex.EncodeToString(raw)
+	} else if strings.HasPrefix(wantSum, "sha512:") {
+		wantHex = strings.TrimPrefix(wantSum, "sha512:")
+		if len(wantHex) != sha512.Size*2 {
+			return fmt.Errorf("official checksum %q from %s is not a valid sha512 digest, refusing", wantSum, checksumSource)
+		}
+		if _, err := hex.DecodeString(wantHex); err != nil {
+			return fmt.Errorf("official checksum %q from %s is not a valid sha512 digest, refusing", wantSum, checksumSource)
+		}
+		algo = "sha512"
+	} else if !isHex64(wantSum) {
 		return fmt.Errorf("official checksum %q from %s is not a sha256 digest, refusing", wantSum, checksumSource)
 	}
 	f, err := os.Open(path)
@@ -183,13 +221,23 @@ func verifySum(path, wantSum, checksumSource string) error {
 		return fmt.Errorf("open downloaded archive: %w", err)
 	}
 	defer f.Close()
-	h := sha256.New()
+	var h io.Writer
+	var sum func() []byte
+	if algo == "sha512" {
+		hh := sha512.New()
+		h = hh
+		sum = func() []byte { return hh.Sum(nil) }
+	} else {
+		hh := sha256.New()
+		h = hh
+		sum = func() []byte { return hh.Sum(nil) }
+	}
 	if _, err := io.Copy(h, f); err != nil {
 		return fmt.Errorf("hash downloaded archive: %w", err)
 	}
-	got := hex.EncodeToString(h.Sum(nil))
-	if got != wantSum {
-		return fmt.Errorf("checksum mismatch: downloaded archive hashes to %s but official listing %s says %s, refusing to extract", got, checksumSource, wantSum)
+	got := hex.EncodeToString(sum())
+	if got != wantHex {
+		return fmt.Errorf("checksum mismatch: downloaded archive (%s) hashes to %s but official listing %s says %s, refusing to extract", algo, got, checksumSource, wantHex)
 	}
 	return nil
 }
@@ -315,6 +363,12 @@ func extractEntry(root *os.Root, r io.Reader, hdr *tar.Header) error {
 		if resolved != inside && !strings.HasPrefix(resolved, inside+string(filepath.Separator)) {
 			return fmt.Errorf("archive entry %q is a symlink leaving the distribution directory (%q), refusing", name, link)
 		}
+		// Archives such as python-build-standalone list a symlink before
+		// any directory entry for its parent (their tar has no directory
+		// entries at all), so create the parent explicitly.
+		if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return fmt.Errorf("prepare parent of symlink %q: %w", name, err)
+		}
 		if err := root.Symlink(link, target); err != nil {
 			return fmt.Errorf("extract symlink %q: %w", name, err)
 		}
@@ -328,6 +382,9 @@ func extractEntry(root *os.Root, r io.Reader, hdr *tar.Header) error {
 		data, err := root.ReadFile(src)
 		if err != nil {
 			return fmt.Errorf("extract hard link %q: %w", name, err)
+		}
+		if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return fmt.Errorf("prepare parent of hard link %q: %w", name, err)
 		}
 		if err := root.WriteFile(target, data, 0o755); err != nil {
 			return fmt.Errorf("extract hard link %q: %w", name, err)
