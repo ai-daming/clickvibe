@@ -206,11 +206,11 @@ func TestE2ETaskEnvGapConfirmedHandoffHTTP(t *testing.T) {
 		t.Fatal("the first claim must dispatch work")
 	}
 	// The Runner saved development progress through the existing progress
-	// contract before the gap interrupted the formal check.
-	tree := gitTest(t, pr.Path, "mktree")
-	cand := gitTest(t, pr.Path, "commit-tree", tree, "-p", j.Base, "-m", "progress")
-	version := writeProgress(t, ctx, pr, j.Issue.ID, cand, j.Base, "gap-digest")
-	if code := gapE2EFinish(t, url, "1111111111111111", j.Claim, gapE2ECheckGap(t, pr, j, version)); code != http.StatusOK {
+	// contract before the gap interrupted the formal check, and reports
+	// the Server-confirmed candidate — the receipt-confirmed echo head.
+	cand, _ := taskConfirmedGap(t, ctx, pr, j)
+	version := progressRefVersion(t, ctx, pr, j.Issue.ID)
+	if code := gapE2EFinish(t, url, "1111111111111111", j.Claim, gapE2ECheckGap(t, pr, j, cand)); code != http.StatusOK {
 		t.Fatalf("finish confirmed gap: status %d, want 200", code)
 	}
 	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
@@ -235,16 +235,19 @@ func TestE2ETaskEnvGapConfirmedHandoffHTTP(t *testing.T) {
 	}
 }
 
-// TestE2ETaskEnvGapUnconfirmedKeepsLeaseHTTP proves acceptance item 3's
-// conservative form: a check-stage gap with an unreported live workspace
-// (empty head) is unconfirmed — the settlement keeps the ordinary model
-// wait, the lease stays held so the scene is not wrongly released, no
-// machine gate is recorded and no lossless recovery is claimed.
-func TestE2ETaskEnvGapUnconfirmedKeepsLeaseHTTP(t *testing.T) {
+// TestE2ETaskEnvGapUnconfirmedTypedEnvWaitHTTP proves the typed
+// unconfirmed-handoff settlement over the real transport: a check-stage
+// gap with an unreported live workspace (empty head) settles as a typed
+// environment wait — never a model failure — the scene is pinned to the
+// reporting machine, no other machine receives the issue while the
+// record is fresh, and the named machine re-judges after its own
+// environment backoff.
+func TestE2ETaskEnvGapUnconfirmedTypedEnvWaitHTTP(t *testing.T) {
 	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	pr = taskChecks(t, s, pr)
 	url := gapE2ERun(t, s)
+	ctx := t.Context()
 
 	_, j := gapE2EClaim(t, url, "1111111111111111", gapE2EObservation())
 	if j.Claim == "" {
@@ -253,19 +256,27 @@ func TestE2ETaskEnvGapUnconfirmedKeepsLeaseHTTP(t *testing.T) {
 	if code := gapE2EFinish(t, url, "1111111111111111", j.Claim, gapE2ECheckGap(t, pr, j, "")); code != http.StatusOK {
 		t.Fatalf("finish unconfirmed gap: status %d, want 200", code)
 	}
-	d := readDecisionOr(t, t.Context(), pr, j.Issue.ID)
-	if d.Wait == nil || d.Wait.Kind != "model" {
-		t.Fatalf("an unconfirmed gap must keep the conservative model wait: %+v", d.Wait)
+	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Wait == nil || d.Wait.Kind != "env" || d.Wait.Count != 1 {
+		t.Fatalf("the unconfirmed handoff must settle as a typed environment wait: %+v", d.Wait)
 	}
-	if d.EnvGap != nil {
-		t.Fatalf("an unconfirmed gap must record no machine gate: %+v", d.EnvGap)
+	if d.EnvGap == nil || d.EnvGap.RunnerID != "1111111111111111" || !d.EnvGap.Unconfirmed {
+		t.Fatalf("the record must pin the scene to the reporting machine: %+v", d.EnvGap)
 	}
 	if key := s.issueLeaseKey(pr.Name, j.Issue.ID); key != "" {
-		t.Fatalf("the conservative settlement must release the claim for its own pacing, got %q", key)
+		t.Fatalf("the settlement must release the claim for its own pacing, got %q", key)
 	}
-	// No machine receives the work while the conservative wait is live:
-	// the scene stays with the Runner, nothing re-dispatches, and no
+	// While the record is fresh no machine receives the work: the scene
+	// stays with the reporting Runner, nothing re-dispatches, and no
 	// lossless recovery is claimed anywhere on the wire.
+	gapE2EExpectNoWork(t, url, "2222222222222222", nil)
+	gapE2EExpectNoWork(t, url, "1111111111111111", gapE2EObservation())
+	// After the environment backoff the named machine re-judges first.
+	advanceClock(t, s, d.Wait.Next.Sub(s.now())+time.Second)
+	j2 := gapE2EExpectWork(t, url, "1111111111111111", gapE2EObservation())
+	if j2.Issue.ID != j.Issue.ID || j2.Claim == j.Claim {
+		t.Fatalf("the re-judged dispatch = %+v, want the same issue on a fresh lease", j2.Issue)
+	}
 	gapE2EExpectNoWork(t, url, "2222222222222222", nil)
 }
 
@@ -364,12 +375,11 @@ func TestE2ETaskEnvGapRestartKeepsGateHTTP(t *testing.T) {
 		t.Fatal("the first claim must dispatch work")
 	}
 	// The confirmed form: the Runner saved development progress through
-	// the existing progress contract before the gap, and reports that
-	// Server-confirmed head.
-	tree := gitTest(t, pr.Path, "mktree")
-	cand := gitTest(t, pr.Path, "commit-tree", tree, "-p", j.Base, "-m", "progress")
-	version := writeProgress(t, ctx, pr, j.Issue.ID, cand, j.Base, "gap-digest")
-	if code := gapE2EFinish(t, url, "1111111111111111", j.Claim, gapE2ECheckGap(t, pr, j, version)); code != http.StatusOK {
+	// the existing progress contract before the gap, and reports the
+	// Server-confirmed candidate head.
+	cand, _ := taskConfirmedGap(t, ctx, pr, j)
+	version := progressRefVersion(t, ctx, pr, j.Issue.ID)
+	if code := gapE2EFinish(t, url, "1111111111111111", j.Claim, gapE2ECheckGap(t, pr, j, cand)); code != http.StatusOK {
 		t.Fatalf("finish: status %d, want 200", code)
 	}
 	d := readDecisionOr(t, ctx, pr, j.Issue.ID)

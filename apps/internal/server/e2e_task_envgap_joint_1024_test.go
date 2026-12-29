@@ -180,15 +180,19 @@ func gapJointLease(t *testing.T, s *Server, key string) *lease {
 	return s.active[key]
 }
 
-// TestJointTaskEnvGap1024NodeExecuteConfirmedHandoff is the coupled
+// TestJointTaskEnvGap1024NodeExecuteUnconfirmedHandoff is the coupled
 // production chain: a real Runner loop (node.Execute) saves development
 // progress through the real Git/artifact/progress store over HTTP, the
-// same machine then hits a proved environment gap and reports the typed
-// wire result (controlled producer, declared), the Server proves the
-// confirmed handoff from its own progress ref, releases the lease, arms
-// the machine gate, and dispatches the next machine with the exact saved
-// progress — same issue, same candidate, same ref, a fresh lease.
-func TestJointTaskEnvGap1024NodeExecuteConfirmedHandoff(t *testing.T) {
+// same machine then hits a proved environment gap during a formal check
+// and reports the typed wire result (controlled producer, declared, in
+// the real producer's own echo shape for this run: an unfinished
+// snapshot has no confirmed candidate, so the head stays empty). The
+// Server settles the typed unconfirmed handoff, pins the scene to the
+// reporting machine, blocks every other machine while the record is
+// fresh — across a Server restart — and hands the issue back to the
+// named machine with the exact saved progress once its environment
+// backoff runs out: same issue, same ref, a fresh lease.
+func TestJointTaskEnvGap1024NodeExecuteUnconfirmedHandoff(t *testing.T) {
 	s, _, pr, _ := setup(t, false)
 	pr = taskChecks(t, s, pr)
 	tr, url := gapJointServer(t, s)
@@ -334,45 +338,62 @@ fi
 	if jobA2.Progress == nil || jobA2.Progress.Version != version || jobA2.Progress.Base != jobA.Base {
 		t.Fatalf("re-claim must carry the saved progress %s, got %+v", version, jobA2.Progress)
 	}
-	code, postErr := gapJointPostDrop(t, url, "result", machineA, jobA2.Claim, taskCheckGap(t, pr, jobA2, version), true)
+	// The report is the real producer's shape for this exact run: the
+	// interrupted check carried a live workspace whose snapshot has no
+	// confirmed candidate (the run never submitted work), so the echo
+	// head stays empty — the typed unconfirmed handoff, never a claimed
+	// lossless recovery.
+	if meta.Candidate != "" {
+		t.Fatalf("an unfinished snapshot must carry no candidate, got %q", meta.Candidate)
+	}
+	code, postErr := gapJointPostDrop(t, url, "result", machineA, jobA2.Claim, taskCheckGap(t, pr, jobA2, ""), true)
 	if postErr == nil {
 		t.Fatalf("the dropped receipt must not reach the Runner, got status %d", code)
 	}
-	// The Server settled the confirmed handoff despite the lost receipt:
-	// lease released, environment backoff armed, the reporting machine
-	// gated under its authenticated identity.
+	// The Server settled the typed unconfirmed handoff despite the lost
+	// receipt: environment backoff armed, the scene pinned to the
+	// reporting machine, the lease released.
 	d := readDecisionOr(t, ctx, pr, jobA.Issue.ID)
 	if d.Wait == nil || d.Wait.Kind != "env" {
-		t.Fatalf("the confirmed gap must settle as an environment gap: %+v", d.Wait)
+		t.Fatalf("the unconfirmed handoff must settle as a typed environment wait: %+v", d.Wait)
 	}
-	if d.EnvGap == nil || d.EnvGap.RunnerID != machineA {
-		t.Fatalf("the machine gate must name the reporting machine %q: %+v", machineA, d.EnvGap)
+	if d.EnvGap == nil || d.EnvGap.RunnerID != machineA || !d.EnvGap.Unconfirmed {
+		t.Fatalf("the record must pin the scene to machine %q as unconfirmed: %+v", machineA, d.EnvGap)
 	}
 	if key := s.issueLeaseKey(pr.Name, jobA.Issue.ID); key != "" {
 		t.Fatalf("the claim must be released, got %q", key)
 	}
 	if progressRefVersion(t, ctx, pr, jobA.Issue.ID) != version {
-		t.Fatal("the confirmed progress ref must survive the gap untouched")
+		t.Fatal("the saved progress ref must survive the gap untouched")
 	}
 
-	// The gated machine receives nothing; the next machine's dispatch
-	// carries the exact same saved progress — same issue, same candidate
-	// baseline, same ref, a fresh lease.
-	gapE2EExpectNoWork(t, url, machineA, nil)
-	jobB := gapJointClaim(t, url, "4444444444444444")
+	// While the record is fresh, no other machine may take the issue: the
+	// scene stays on its machine — and this survives a Server restart,
+	// because the record lives in the decision.
+	url2 := gapE2ERun(t, restart(t, s, pr))
+	gapE2EExpectNoWork(t, url2, "4444444444444444", nil)
+	gapE2EExpectNoWork(t, url2, machineA, nil)
+	// After the backoff the named machine re-judges first: it is freed
+	// ahead of every other machine and the saved progress travels with
+	// the dispatch — same issue, same ref, a fresh lease. The clock
+	// advance applies to the restarted Server instance the claims poll.
+	sRestarted := restart(t, s, pr)
+	advanceClock(t, sRestarted, d.Wait.Next.Sub(sRestarted.now())+time.Second)
+	url2 = gapE2ERun(t, sRestarted)
+	jobB := gapJointClaim(t, url2, machineA)
 	if jobB.Claim == "" {
-		t.Fatalf("the next machine received no dispatch")
+		t.Fatalf("the named machine received no dispatch after its backoff")
 	}
-	if jobB.Issue.ID != jobA.Issue.ID {
-		t.Fatalf("the next machine resumed issue %+v, want %s", jobB.Issue, jobA.Issue.ID)
-	}
-	if jobB.Claim == jobA2.Claim {
-		t.Fatal("the resumed dispatch must be a fresh lease")
+	if jobB.Issue.ID != jobA.Issue.ID || jobB.Claim == jobA2.Claim {
+		t.Fatalf("the re-judged dispatch = issue %+v claim %q, want the same issue on a fresh lease", jobB.Issue, jobB.Claim)
 	}
 	if jobB.Progress == nil || jobB.Progress.Version != version ||
 		jobB.Progress.Base != jobA2.Progress.Base || jobB.Progress.Digest != jobA2.Progress.Digest {
-		t.Fatalf("the resumed dispatch must carry the same saved progress %+v, want version %s", jobB.Progress, version)
+		t.Fatalf("the re-judged dispatch must carry the same saved progress %+v, want version %s", jobB.Progress, version)
 	}
+	// Another machine stays pinned out until the scene holder's round
+	// actually moves the record.
+	gapE2EExpectNoWork(t, url2, "4444444444444444", nil)
 	if n := tr.writes(); n != 1 {
 		t.Fatalf("the gap round performed %d result writes, want exactly the one settlement", n)
 	}
@@ -530,4 +551,178 @@ exit 42
 	if key := s.issueLeaseKey(pr.Name, jobA.Issue.ID); key != "" {
 		t.Fatalf("the failed round must release the claim, got %q", key)
 	}
+}
+
+// TestJointTaskEnvGap1024RealPreStartProducer runs the production chain
+// with no controlled producer anywhere: a real node.Execute loop whose
+// bound model command does not resolve through the shared typed
+// preparation entry proves a real cli-stage EnvMissing, the Runner posts
+// the typed wait itself, the Server settles the machine-scoped gate, and
+// after the environment "repair" (a working model command) the same
+// machine re-judges and saves real development progress through the
+// real Git/progress store — the recovery path a proved pre-start gap
+// exists for.
+func TestJointTaskEnvGap1024RealPreStartProducer(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	pr = taskChecks(t, s, pr)
+	_, url := gapJointServer(t, s)
+	ctx := t.Context()
+
+	bin := progressTeamModelBin(t)
+
+	// ---- round 1: the proved gap, produced by the real Runner loop ----
+	// The claim carries the machine identity the production Runner sends.
+	// The runtime root refuses writes: the real tmpdir probe proves the
+	// gap before anything starts, and the Runner delivers the typed wait
+	// itself through the authenticated result transport.
+	runtimeA := filepath.Join(t.TempDir(), "runner-g-a")
+	if err := os.MkdirAll(runtimeA, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(runtimeA, 0500); err != nil {
+		t.Fatal(err)
+	}
+	machineA := node.RunnerID(runtimeA)
+	jobA := gapJointClaim(t, url, machineA)
+	if jobA.Claim == "" {
+		t.Fatal("first ordinary claim received no dispatch")
+	}
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		errCh <- node.Execute(ctx, node.Config{Server: url, Runtime: runtimeA}, "exec", jobA, team.Dispatch)
+		close(done)
+	}()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("the Runner loop must post the typed gap itself, got %v", err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("the Runner loop did not settle its proved pre-start gap")
+	}
+	d := readDecisionOr(t, ctx, pr, jobA.Issue.ID)
+	if d.Wait == nil || d.Wait.Kind != "env" || d.Wait.Count != 1 {
+		t.Fatalf("the proved pre-start gap must arm the environment backoff: %+v", d.Wait)
+	}
+	if d.EnvGap == nil || d.EnvGap.RunnerID != machineA || d.EnvGap.Stage != p.EnvStageTmpDir || d.EnvGap.Tool != "" {
+		t.Fatalf("the machine gate must carry the typed tmpdir gap for %q: %+v", machineA, d.EnvGap)
+	}
+	if key := s.issueLeaseKey(pr.Name, jobA.Issue.ID); key != "" {
+		t.Fatalf("the gap round must release the claim, got %q", key)
+	}
+	// The named machine is paced; another machine receives the work.
+	gapE2EExpectNoWork(t, url, machineA, nil)
+	jobB := gapJointClaim(t, url, "7777777777777777")
+	if jobB.Claim == "" {
+		t.Fatal("another machine must receive the work immediately")
+	}
+	// The proof complete, machine B goes silent: its lease expires and
+	// the issue returns to the dispatch pool.
+	s.leases.Lock()
+	s.active[jobB.Claim].Until = s.now().Add(-time.Second)
+	s.leases.Unlock()
+
+	// ---- round 2: the environment is repaired; the same machine re-judges ----
+	if err := os.Chmod(runtimeA, 0700); err != nil {
+		t.Fatal(err)
+	}
+	advanceClock(t, s, d.Wait.Next.Sub(s.now())+time.Second)
+	clientA2 := node.NewClient(url, "exec", "", filepath.Join(t.TempDir(), "claimer-g2"))
+	jobA2, err := clientA2.Claim(ctx, p.ClaimWork, true)
+	if err != nil || jobA2.Claim == "" {
+		t.Fatalf("repaired re-claim: %+v %v", jobA2, err)
+	}
+	if jobA2.Issue.ID != jobA.Issue.ID {
+		t.Fatalf("re-claim moved to issue %+v, want the same issue", jobA2.Issue)
+	}
+
+	// A working model: the worker commits a real file, the lead reports
+	// the unfinished snapshot — the ordinary production chain.
+	const (
+		member    = "w"
+		sliceFile = "repair-slice.txt"
+		sliceBody = "repair-slice-content"
+	)
+	call := func(name string, args map[string]any) string {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{"name": name, "arguments": args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	commitCommand := fmt.Sprintf("printf %s > %s && git add %s && git -c user.name=w -c user.email=w@example.org -c commit.gpgsign=false commit -qm repaired",
+		sliceBody, sliceFile, sliceFile)
+	leadW := writeProgressTeamModel(t, bin, "joint-lead-w", fmt.Sprintf(`
+if [ "$n" = 1 ]; then
+  call %s
+elif [ "$n" = 2 ]; then
+  call %s
+else
+  sleep 300
+fi
+`, shellSingleQuote(call("cv_assign", map[string]any{
+		"assignments": []map[string]any{{"id": member, "task": "commit after repair"}},
+	})),
+		shellSingleQuote(call("cv_no_changes", map[string]any{"summary": "worker did not finish"}))))
+	workerW := writeProgressTeamModel(t, bin, "joint-worker-w", fmt.Sprintf(`
+if [ "$n" = 1 ]; then
+  call %s
+else
+  sleep 300
+fi
+`, shellSingleQuote(call("cv_exec", map[string]any{"command": commitCommand}))))
+	modelsW := p.Models{
+		Lead: []string{leadW}, Worker: []string{workerW}, Reviewer: []string{"/bin/true"},
+		MaxWorkers: 2, TimeoutSeconds: 90, ShellFallback: []string{workerW},
+	}
+	runtimeW := filepath.Join(t.TempDir(), "runner-g-w")
+	if err := os.MkdirAll(runtimeW, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctxW, cancelW := context.WithCancel(ctx)
+	defer cancelW()
+	doneW := make(chan struct{})
+	go func() {
+		_ = node.Execute(ctxW, node.Config{Server: url, Runtime: runtimeW, Models: modelsW}, "exec", jobA2, team.Dispatch)
+		close(doneW)
+	}()
+	progressRef, err := p.ProgressRef(jobA.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(90 * time.Second)
+	var head string
+	for {
+		select {
+		case <-doneW:
+			t.Fatal("the repaired Runner ended before its progress was accepted")
+		default:
+		}
+		if v, readErr := readProgressRef(ctx, pr.Path, progressRef); readErr == nil && v != "" {
+			if m, parseErr := parseProgressCommit(ctx, pr.Path, v); parseErr == nil &&
+				len(m.Workers) == 1 && m.Workers[0].Member == member && m.Workers[0].Head != jobA2.Base {
+				head = m.Workers[0].Head
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the repaired round to save real progress")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancelW()
+	select {
+	case <-doneW:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the repaired Runner did not stop")
+	}
+	if got := gitTest(t, pr.Path, "show", head+":"+sliceFile); got != sliceBody {
+		t.Fatalf("the repaired round lost its committed file: %q", got)
+	}
+	// The gap record itself is retired only by a delivery; the repaired
+	// round's dispatch proves the record no longer blocks the repaired
+	// machine, and the saved progress above is the recovery a proved
+	// pre-start gap exists to protect.
 }
