@@ -21,6 +21,36 @@ func serverOnlyContext(root string) *Context {
 	return NewContext(root, Choices{Mode: ModeNew, Services: ServiceSet{Server: true}, Hosting: HostingLocal})
 }
 
+func TestSpaceBudgetFollowsSelectedMode(t *testing.T) {
+	budget, reason := spaceBudget(Choices{Mode: ModeJoin})
+	if budget != JoinMinFreeSpaceBytes || budget >= MinFreeSpaceBytes {
+		t.Fatalf("join budget = %d (%q), want the smaller join budget %d", budget, reason, JoinMinFreeSpaceBytes)
+	}
+	if reason == "" {
+		t.Fatal("join budget must name what it covers")
+	}
+	budget, reason = spaceBudget(Choices{Mode: ModeNew, Services: ServiceSet{Runner: true}})
+	if budget != MinFreeSpaceBytes || reason == "" {
+		t.Fatalf("new-install budget = %d (%q), want the full budget %d with its stated scope", budget, reason, MinFreeSpaceBytes)
+	}
+	if !strings.Contains(reason, "reused") {
+		t.Fatalf("new-install budget must state that PATH-reused tools are not counted: %q", reason)
+	}
+}
+
+func TestSpaceReadyDetailStatesBudgetScope(t *testing.T) {
+	root := t.TempDir()
+	withOverride(t, &freeSpaceProbe, func(string) (int64, error) { return JoinMinFreeSpaceBytes + 1, nil })
+	ctx := NewContext(root, Choices{Mode: ModeJoin})
+	res := checkSpace(context.Background(), Request{Component: CompSpace, Context: ctx})
+	if res.Status != StatusReady {
+		t.Fatalf("join mode with join-budget free space = %+v, want ready", res)
+	}
+	if !strings.Contains(res.Detail, "Runner") {
+		t.Fatalf("join ready detail must state the join budget covers only the Runner programs: %q", res.Detail)
+	}
+}
+
 func TestPlatformHooksRegistration(t *testing.T) {
 	hooks := PlatformHooks()
 	if len(hooks) != 4 {

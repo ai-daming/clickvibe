@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/team"
@@ -39,8 +40,9 @@ func checkIsolation(ctx context.Context, req Request) CheckResult {
 		return isolationRunResult(err)
 	}
 	return CheckResult{
-		Status: StatusReady,
-		Detail: fmt.Sprintf("sandbox-exec (%s) launched a real probe process inside its sandbox boundary", isolationToolPath()),
+		Status:   StatusReady,
+		Detail:   fmt.Sprintf("sandbox-exec (%s) launched a real probe process inside its sandbox boundary", isolationToolPath()),
+		Resolved: filepath.Dir(isolationToolPath()),
 	}
 }
 

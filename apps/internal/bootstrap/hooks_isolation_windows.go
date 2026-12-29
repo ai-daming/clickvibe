@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 	"golang.org/x/sys/windows"
@@ -60,15 +61,17 @@ func checkIsolation(ctx context.Context, req Request) CheckResult {
 		)
 	}
 	return CheckResult{
-		Status: StatusReady,
-		Detail: fmt.Sprintf("MXC (%s) launched a real process inside its ProcessContainer boundary; session: %s — verify the services run in this same session kind", executor, session),
+		Status:   StatusReady,
+		Detail:   fmt.Sprintf("MXC (%s) launched a real process inside its ProcessContainer boundary; session: %s — verify the services run in this same session kind", executor, session),
+		Resolved: filepath.Dir(executor),
 	}
 }
 
 // windowsSessionReport classifies the current process's logon session: a
 // session equal to the active console session is the logged-on desktop
-// session; anything else (services, scheduled tasks, SSH) is a background
-// session. An unknown session is reported as such, never guessed.
+// session, session 0 is a background services session, and any other
+// session is of unverified kind (a remote-desktop or other interactive
+// desktop is possible and is never overclaimed as background).
 func windowsSessionReport() string {
 	var session uint32
 	known := windows.ProcessIdToSessionId(uint32(os.Getpid()), &session) == nil

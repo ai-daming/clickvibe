@@ -19,12 +19,22 @@ import (
 	"time"
 )
 
-// MinFreeSpaceBytes is the free writable space the entry requires at the
-// working root: the prebuilt programs plus the managed tooling the selected
-// services need (runtime, model CLI releases and caches) fit within this
-// budget. The check reports the actual free space either way, so a customer
-// slightly below the budget still sees the real number and decides.
+// MinFreeSpaceBytes is the free writable space a new installation requires
+// at the working root: the prebuilt programs plus the managed tooling the
+// selected services download there (runtime, model CLI releases and caches)
+// fit within this budget. Tools the customer already has installed and that
+// the entry reuses from PATH are not counted against this budget, so a
+// machine reusing its existing tooling is not blocked by an unconfirmed
+// floor. Joining an existing Server installs only the local Runner's
+// prebuilt programs and needs the smaller JoinMinFreeSpaceBytes budget.
+// The check always reports the actual free space either way, so a customer
+// below the budget still sees the real number and decides.
 const MinFreeSpaceBytes = int64(2) << 30
+
+// JoinMinFreeSpaceBytes is the space budget of join mode: only the local
+// Runner's prebuilt programs, no managed tooling downloads and no local
+// Server.
+const JoinMinFreeSpaceBytes = int64(512) << 20
 
 // probeTimeout bounds one real probe run (isolation, and any later real
 // execution probe) so an interrupted or wedged run cannot hang the entry.
@@ -165,6 +175,7 @@ func prepareRoot(ctx context.Context, req Request) CheckResult {
 // which volume to free.
 func checkSpace(ctx context.Context, req Request) CheckResult {
 	root := req.Context.Root
+	budget, reason := spaceBudget(req.Context.Choices)
 	volumeDir := nearestExistingDir(root)
 	free, err := freeSpaceProbe(volumeDir)
 	if err != nil {
@@ -173,16 +184,27 @@ func checkSpace(ctx context.Context, req Request) CheckResult {
 			fmt.Sprintf("check that the current user can read the volume of %s, or re-run this entry and choose another install root, then re-check", volumeDir),
 		)
 	}
-	if free < MinFreeSpaceBytes {
+	if free < budget {
 		return failed(
-			fmt.Sprintf("%.1f GiB free on the volume of %s (root %s), below the required %.1f GiB for the prebuilt programs and managed tooling", gib(free), volumeDir, root, gib(MinFreeSpaceBytes)),
-			fmt.Sprintf("free at least %.1f GiB on the volume of %s (currently %.1f GiB free), or re-run this entry and choose a root on another volume, then re-check", gib(MinFreeSpaceBytes-free), volumeDir, gib(free)),
+			fmt.Sprintf("%.1f GiB free on the volume of %s (root %s), below the required %.1f GiB for %s", gib(free), volumeDir, root, gib(budget), reason),
+			fmt.Sprintf("free at least %.1f GiB on the volume of %s (currently %.1f GiB free), or re-run this entry and choose a root on another volume, then re-check", gib(budget-free), volumeDir, gib(free)),
 		)
 	}
 	return CheckResult{
 		Status: StatusReady,
-		Detail: fmt.Sprintf("%.1f GiB free on the volume of %s (root %s), at least the required %.1f GiB", gib(free), volumeDir, root, gib(MinFreeSpaceBytes)),
+		Detail: fmt.Sprintf("%.1f GiB free on the volume of %s (root %s), at least the required %.1f GiB for %s", gib(free), volumeDir, root, gib(budget), reason),
 	}
+}
+
+// spaceBudget names the required free space and what it is required for,
+// from the customer's selections. It is a named assumption, not a hidden
+// constant: the ready detail states what the budget covers so the customer
+// can judge a value near the floor against their actual plan.
+func spaceBudget(choices Choices) (int64, string) {
+	if choices.Mode == ModeJoin {
+		return JoinMinFreeSpaceBytes, "the local Runner's prebuilt programs (join mode installs no managed tooling and no local Server)"
+	}
+	return MinFreeSpaceBytes, "the prebuilt programs and the managed tooling the selected services download at the root (tools reused from the customer's existing PATH installation are not counted)"
 }
 
 // nearestExistingDir walks up from root to the nearest directory that
