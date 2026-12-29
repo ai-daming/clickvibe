@@ -83,6 +83,12 @@ func TestQueueVerifyMissingToolWaitsWithEnvMissing(t *testing.T) {
 	if m.Tool != "node" || m.Version != "99.99.99" || m.Stage != protocol.EnvStageCache {
 		t.Fatalf("typed fact lost on the wire: %+v", m)
 	}
+	// The real typed cache-unconfigured failure carries the positive
+	// marker; it is never inferred, so a non-cache stage must leave it
+	// false (asserted in the other producer cases below).
+	if !m.CacheUnconfigured {
+		t.Fatalf("typed cache-unconfigured gap lost the positive marker: %+v", m)
+	}
 	if m.Cause == "" || strings.ContainsAny(m.Cause, "\n\r") {
 		t.Fatalf("cause must be a bounded single line: %q", m.Cause)
 	}

@@ -18,43 +18,35 @@ func fixtureHostFacts() []execprep.HostFact {
 	}
 }
 
-func TestDeriveEnvObservationCacheUnconfigured(t *testing.T) {
+// TestDeriveEnvObservationCacheTokens pins the cache-token semantics of
+// the claim-poll observation. The positive unconfigured proof does not
+// travel here at all: it rides only EnvMissing.CacheUnconfigured on the
+// proved queue result, from the real typed cache-unconfigured failure. A
+// blank GoBuildCache config is a managed default, which production passes
+// to team — it is configured, never unconfigured, and no flag may ever be
+// inferred from an omitted config.
+func TestDeriveEnvObservationCacheTokens(t *testing.T) {
 	host := fixtureHostFacts()
 
-	// Unconfigured config: the authoritative gocache resolution proves the
-	// configuration absent, so every fact carries the flag — with or
-	// without a cache token.
-	obs := deriveEnvObservationFacts("", host)
+	// Configured config with an absent cache root: the unreadable root
+	// stays an unproved token (unknown), nothing else.
+	cfg := filepath.Join(t.TempDir(), "go-build")
+	obs := deriveEnvObservationFacts(cfg, host)
 	if len(obs.Tools) != 2 {
 		t.Fatalf("observation lost families: %+v", obs.Tools)
 	}
 	for _, f := range obs.Tools {
-		if !f.CacheUnconfigured {
-			t.Fatalf("%s: unconfigured config did not prove CacheUnconfigured", f.Tool)
-		}
-	}
-
-	// Configured config with an absent cache root: never unconfigured, and
-	// the unreadable root stays an unproved token (unknown), distinct from
-	// the unconfigured state above.
-	cfg := filepath.Join(t.TempDir(), "go-build")
-	obs = deriveEnvObservationFacts(cfg, host)
-	for _, f := range obs.Tools {
-		if f.CacheUnconfigured {
-			t.Fatalf("%s: configured path carried the unconfigured flag", f.Tool)
-		}
 		if f.Cache != "" {
 			t.Fatalf("%s: absent cache root reported token %q", f.Tool, f.Cache)
 		}
 	}
 
 	// A failed resolution (non-absolute configured path) leaves the cache
-	// configuration unknown on every family: absence alone never means
-	// unconfigured.
+	// state unknown on every family: no token is reported at all.
 	obs = deriveEnvObservationFacts("relative/not-absolute", host)
 	for _, f := range obs.Tools {
-		if f.CacheUnconfigured || f.Cache != "" {
-			t.Fatalf("%s: unknown cache resolution reported flag=%v token=%q", f.Tool, f.CacheUnconfigured, f.Cache)
+		if f.Cache != "" {
+			t.Fatalf("%s: unknown cache resolution reported token %q", f.Tool, f.Cache)
 		}
 	}
 
@@ -71,19 +63,34 @@ func TestDeriveEnvObservationCacheUnconfigured(t *testing.T) {
 
 func TestDeriveEnvObservationConfiguredEmptyCacheDistinct(t *testing.T) {
 	// A configured and proved-empty cache reports the empty-list digest:
-	// a token, with no unconfigured flag — distinct from unknown (no
-	// token) and from unconfigured (flag).
+	// a token distinct from unknown (no token), and never conflated with
+	// any unconfigured state.
 	cfg := filepath.Join(t.TempDir(), "go-build")
 	toolsRoot := filepath.Join(filepath.Dir(cfg), "tools")
 	writeFixtureReleases(t, toolsRoot, "go")
 	writeFixtureReleases(t, toolsRoot, "node")
 	obs := deriveEnvObservationFacts(cfg, fixtureHostFacts())
 	for _, f := range obs.Tools {
-		if f.CacheUnconfigured {
-			t.Fatalf("%s: configured cache carried the unconfigured flag", f.Tool)
-		}
 		if f.Cache == "" {
 			t.Fatalf("%s: configured empty cache reported no token", f.Tool)
 		}
+	}
+	if !obs.Valid() {
+		t.Fatalf("configured-empty observation rejected: %+v", obs)
+	}
+}
+
+func TestDeriveEnvObservationBlankConfigStaysValidObservation(t *testing.T) {
+	// Omitted config but active default cache: the derivation must keep a
+	// fully valid observation. Whatever the host's real default resolves
+	// to (a token when the managed default root is readable, none when
+	// not), the observation never invents an unconfigured fact — the
+	// field does not even exist on EnvToolFact.
+	obs := deriveEnvObservationFacts("", fixtureHostFacts())
+	if !obs.Valid() {
+		t.Fatalf("blank-config observation rejected: %+v", obs)
+	}
+	if len(obs.Tools) != 2 {
+		t.Fatalf("observation lost families: %+v", obs.Tools)
 	}
 }

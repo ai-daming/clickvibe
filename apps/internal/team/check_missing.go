@@ -89,6 +89,11 @@ func (t *team) queueEnvMissingResult(ctx context.Context, wt string, job protoco
 		Stage:         cm.missing.Stage,
 		Cause:         oneLine(redactSecrets(cm.missing.Error())),
 		Platform:      protocol.RunnerPlatform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH},
+		// Positive unconfigured proof: only the real typed cache-unconfigured
+		// failure (CurrentlyMissingTool guarantees the internal marker at the
+		// cache stage). Never inferred from an omitted config or any other
+		// stage.
+		CacheUnconfigured: cm.missing.Stage == protocol.EnvStageCache,
 	}
 	if !m.Valid() {
 		return protocol.Result{}, false

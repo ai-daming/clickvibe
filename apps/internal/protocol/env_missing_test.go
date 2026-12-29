@@ -45,6 +45,8 @@ func TestEnvMissingValidRejectsUnprovedShapes(t *testing.T) {
 		"control char cause":   func(m *EnvMissing) { m.Cause = "a\x07b" },
 		"unknown platform":     func(m *EnvMissing) { m.Platform = RunnerPlatform{} },
 		"bad platform value":   func(m *EnvMissing) { m.Platform = RunnerPlatform{GOOS: "linux x", GOARCH: "amd64"} },
+		"unconfigured outside cache stage": func(m *EnvMissing) { m.CacheUnconfigured = true },
+		"unconfigured with unknown stage":  func(m *EnvMissing) { m.CacheUnconfigured = true; m.Stage = "exit-1" },
 	}
 	for name, mutate := range cases {
 		m := validEnvMissing()
@@ -61,6 +63,25 @@ func TestEnvMissingValidAcceptsEmptyVersionAndTool(t *testing.T) {
 	m.Version = ""
 	if !m.Valid() {
 		t.Errorf("report without family/version rejected; a refusal may precede any version choice")
+	}
+}
+
+func TestEnvMissingValidAcceptsCacheUnconfiguredProof(t *testing.T) {
+	m := validEnvMissing()
+	m.Stage = EnvStageCache
+	m.CacheUnconfigured = true
+	if !m.Valid() {
+		t.Fatalf("cache-stage unconfigured proof rejected")
+	}
+	// The marker is only ever sent at the cache stage; the same JSON key
+	// previously carried the observation flag and must not be read back
+	// into EnvObservation facts.
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(b), `"cache_unconfigured":true`) {
+		t.Fatalf("wire key lost: %s", b)
 	}
 }
 
@@ -102,7 +123,7 @@ func TestEnvObservationValid(t *testing.T) {
 		Platform: RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"},
 		Tools: []EnvToolFact{
 			{Tool: "go", Version: "1.22.5", Sibling: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Cache: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
-			{Tool: "node", Version: "20.12.2", CacheUnconfigured: true},
+			{Tool: "node", Version: "20.12.2"},
 		},
 	}
 	if !ok.Valid() {
@@ -114,7 +135,6 @@ func TestEnvObservationValid(t *testing.T) {
 		"unknown family":                      func(o *EnvObservation) { o.Tools[0].Tool = "rust" },
 		"empty family":                        func(o *EnvObservation) { o.Tools[0].Tool = "" },
 		"non-hex cache":                       func(o *EnvObservation) { o.Tools[0].Cache = "not-hex" },
-		"cache digest with unconfigured flag": func(o *EnvObservation) { o.Tools[0].CacheUnconfigured = true },
 		"non-hex sibling":                     func(o *EnvObservation) { o.Tools[0].Sibling = "not-hex" },
 		"overlong sibling":                    func(o *EnvObservation) { o.Tools[0].Sibling = strings.Repeat("a", 65) },
 		"whitespace version":                  func(o *EnvObservation) { o.Tools[0].Version = "1.22 5" },
@@ -135,13 +155,7 @@ func TestEnvObservationValid(t *testing.T) {
 	// Cache absence alone must stay valid: unknown is not unconfigured.
 	unknown := &EnvObservation{Platform: RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, Tools: []EnvToolFact{{Tool: "go"}}}
 	if !unknown.Valid() {
-		t.Errorf("unknown cache state (no token, no flag) rejected; absence alone never means unconfigured")
-	}
-	// A proved-unconfigured config without a token is valid and distinct
-	// from unknown and from configured-empty.
-	unprovedUnconfigured := &EnvObservation{Platform: RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, Tools: []EnvToolFact{{Tool: "go", CacheUnconfigured: true}}}
-	if !unprovedUnconfigured.Valid() {
-		t.Errorf("proved-unconfigured fact without token rejected")
+		t.Errorf("unknown cache state (no token) rejected; absence alone never means unconfigured")
 	}
 	var nilObs *EnvObservation
 	if nilObs.Valid() {

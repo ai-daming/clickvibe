@@ -20,11 +20,12 @@ package node
 //     the cache token; so does repairing a missing entry executable
 //     inside an existing version's release directory;
 //   - a configured but empty cache carries the empty-list digest, which
-//     is distinct from absence; when the configuration itself is absent
-//     the fact carries CacheUnconfigured, so the Server's positive proof
-//     can separate "cache configured and empty" from "cache not
-//     configured" and from "cache state unknown" (an unreadable or
-//     overflowed listing reports no token and never claims unconfigured).
+//     is distinct from absence; the positive unconfigured proof does not
+//     travel here at all: it rides only EnvMissing.CacheUnconfigured on
+//     the proved queue result, from the real typed cache-unconfigured
+//     failure (a blank GoBuildCache config is a managed default, never
+//     unconfigured). Unknown cache state (an unreadable or overflowed
+//     listing) reports no token and claims nothing.
 //
 // The cache token digests the sorted release directory names under
 // <tools>/toolchain/<tool>/<goos>-<goarch> in one bounded top-level
@@ -118,11 +119,11 @@ func deriveEnvObservation(goBuildCache string) p.EnvObservation {
 
 // deriveEnvObservationFacts combines proved host facts with the managed
 // tool cache state for the same installation, so each wire fact pairs the
-// optional cache digest with the proved configuration fact: unconfigured
-// only when the config itself is absent (the authoritative gocache
-// resolution fell back to the install default) and the resolution itself
-// proved. A failed resolution leaves the cache configuration unknown —
-// absence alone never means unconfigured.
+// optional cache digest with the family. A blank GoBuildCache config is a
+// managed default, which production passes to team: it is configured, and
+// its digest is carried like any other. Unconfigured is never inferred
+// here from an omitted config; the positive proof rides only the typed
+// EnvMissing result.
 func deriveEnvObservationFacts(goBuildCache string, host []execprep.HostFact) p.EnvObservation {
 	obs := p.EnvObservation{
 		Platform: p.RunnerPlatform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH},
@@ -140,14 +141,11 @@ func deriveEnvObservationFacts(goBuildCache string, host []execprep.HostFact) p.
 			fact.Sibling = siblingToken(f.Tool, f.Siblings)
 		}
 		if root != "" {
+			// The token proves only the cache's observed material, never the
+			// configuration: a failed ResolveTools leaves no token at all
+			// (unknown), and unconfigured is never inferred from an omitted
+			// config — that proof travels only on the typed EnvMissing result.
 			fact.Cache = toolchainCacheToken(root, f.Tool)
-			// Exact authoritative config fact: the token proves nothing
-			// about the configuration, so unconfigured is carried only
-			// when the config itself is absent (ResolveTools fell back to
-			// the install default) and the resolution itself proved. When
-			// ResolveTools failed, the config state is unknown and stays
-			// false — absence alone never means unconfigured.
-			fact.CacheUnconfigured = goBuildCache == ""
 		}
 		obs.Tools = append(obs.Tools, fact)
 	}

@@ -119,6 +119,14 @@ type EnvMissing struct {
 	Tool    string `json:"tool,omitempty"`
 	Version string `json:"version,omitempty"`
 	Stage   string `json:"stage"`
+	// CacheUnconfigured is the proved positive marker that the cache-stage
+	// refusal means the managed tool cache configuration itself is absent
+	// (the typed execprep gap proved it after CurrentlyMissingTool). It is
+	// set only from the real typed cache-unconfigured failure; it is never
+	// inferred from an omitted configuration, an empty cache digest or any
+	// other stage, and Valid rejects it outside the cache stage. A blank
+	// GoBuildCache config is a managed default, never unconfigured.
+	CacheUnconfigured bool `json:"cache_unconfigured,omitempty"`
 	// Cause is the bounded, redacted single-line gap text exactly as the
 	// typed error rendered it. It is evidence for humans; the machine
 	// identity of the gap is the typed field set above.
@@ -153,6 +161,11 @@ func (m *EnvMissing) Valid() bool {
 		return false
 	}
 	if !ValidEnvStage(m.Stage) || !validEnvTool(m.Tool) {
+		return false
+	}
+	if m.CacheUnconfigured && m.Stage != EnvStageCache {
+		// The positive unconfigured proof exists only at the cache stage;
+		// anywhere else it is a malformed or hostile report.
 		return false
 	}
 	if !validEnvObservationToken(m.Version) {
@@ -211,23 +224,16 @@ func validEnvTool(t string) bool {
 // so a repaired gofmt/npm sibling still changes the observation without
 // any version change), and Cache the opaque digest token of the family's
 // configured managed cache root (absent when nothing was proved: unknown,
-// unreadable or listing-overflow). CacheUnconfigured is true only when
-// the actual configuration was proved absent through the authoritative
-// gocache resolution — it is never inferred from an empty Cache. Cache
-// set together with CacheUnconfigured is an inconsistent mix and makes
-// the whole observation invalid. Absence of both means the cache state
-// was simply unknown and must never be read as unconfigured. All are bounded tokens: never paths, never binary
-// content, never times, never process identities.
+// unreadable or listing-overflow). A blank GoBuildCache config resolves to
+// the installation's managed default and is configured, never unconfigured;
+// the positive unconfigured proof travels only on EnvMissing.CacheUnconfigured,
+// from the real typed cache-unconfigured failure. All are bounded tokens:
+// never paths, never binary content, never times, never process identities.
 type EnvToolFact struct {
 	Tool    string `json:"tool"`
 	Version string `json:"version,omitempty"`
 	Sibling string `json:"sibling,omitempty"`
 	Cache   string `json:"cache,omitempty"`
-	// CacheUnconfigured is a proved fact: the managed tool cache
-	// configuration itself is absent (the authoritative gocache/execprep
-	// resolution fell back to the install default or found no config at
-	// all). Unknown, unreadable or unproved cache states leave it false.
-	CacheUnconfigured bool `json:"cache_unconfigured,omitempty"`
 }
 
 // EnvObservation is the optional environment evidence a Runner may attach
@@ -260,12 +266,6 @@ func (o *EnvObservation) Valid() bool {
 			return false
 		}
 		if !validObservationDigest(f.Sibling) || !validObservationDigest(f.Cache) {
-			return false
-		}
-		if f.Cache != "" && f.CacheUnconfigured {
-			// A proved cache digest and a proved-unconfigured config are
-			// mutually exclusive: this mix can only come from a hostile or
-			// malformed report.
 			return false
 		}
 	}
