@@ -118,8 +118,28 @@ func TestCollectInputsJoinFreshAsksAddressOnce(t *testing.T) {
 	if !reflect.DeepEqual(got.RoleCommands, want) {
 		t.Fatalf("RoleCommands = %v, want the documented codex defaults", got.RoleCommands)
 	}
-	if !strings.Contains(out.String(), "not a usable http(s) address") {
+	if !strings.Contains(out.String(), "not a usable Server address") {
 		t.Fatalf("invalid address was not re-asked with guidance:\n%s", out.String())
+	}
+}
+
+func TestCollectInputsJoinRejectsCredentialCarryingAddressWithoutEcho(t *testing.T) {
+	root := t.TempDir()
+	choices := Choices{Mode: ModeJoin, Services: JoinServices, ModelCLI: "codex"}
+	got, out, err := collect(t, root, choices,
+		"http://user:secret@127.0.0.1:8787\nhttp://127.0.0.1:8787?x=1\nhttp://127.0.0.1:8787#frag\nhttp://127.0.0.1:8787\n\n\n")
+	if err != nil {
+		t.Fatalf("collectInitInputs: %v\n%s", err, out.String())
+	}
+	if got.JoinServerURL != "http://127.0.0.1:8787" {
+		t.Fatalf("JoinServerURL = %q", got.JoinServerURL)
+	}
+	text := out.String()
+	if strings.Contains(text, "secret") || strings.Contains(text, "user@") || strings.Contains(text, "?x=1") || strings.Contains(text, "#frag") {
+		t.Fatalf("refused URL input was echoed back:\n%s", text)
+	}
+	if !strings.Contains(text, "no credentials, query or fragment") {
+		t.Fatalf("missing fixed guidance:\n%s", text)
 	}
 }
 
@@ -151,6 +171,77 @@ func TestCollectInputsNewRunnerDefaultsAndJSONArgv(t *testing.T) {
 	}
 	if !strings.Contains(out2.String(), "No documented example command exists") {
 		t.Fatalf("missing-cli guidance not shown:\n%s", out2.String())
+	}
+}
+
+func TestCollectInputsJoinFreshNeverNamesRepoEvenWithStaleServerJSON(t *testing.T) {
+	root := t.TempDir()
+	// A stale server.json with a sentinel repository must not leak into join
+	// mode: join ends after the Runner connection and role values.
+	serverDoc := `{"listen":"127.0.0.1:8787","admin":"admin","data_dir":"` + filepath.Join(root, "data") + `","projects":[{"name":"sentinel","path":"/sentinel/repo","kind":"local"}]}`
+	if err := os.WriteFile(filepath.Join(root, "server.json"), []byte(serverDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	choices := Choices{Mode: ModeJoin, Services: JoinServices, ModelCLI: "codex"}
+	got, out, err := collect(t, root, choices, "http://127.0.0.1:8787\n\n")
+	if err != nil {
+		t.Fatalf("collectInitInputs: %v\n%s", err, out.String())
+	}
+	if got.JoinServerURL != "http://127.0.0.1:8787" {
+		t.Fatalf("JoinServerURL = %q", got.JoinServerURL)
+	}
+	if got.FirstRepoPath != "" || got.CommitName != "" || got.CommitEmail != "" {
+		t.Fatalf("join collected repo/identity: %+v", got)
+	}
+	text := out.String()
+	if strings.Contains(text, "First repository") || strings.Contains(text, "user.name") {
+		t.Fatalf("join asked the repository or identity question:\n%s", text)
+	}
+	if strings.Contains(text, "/sentinel/repo") {
+		t.Fatalf("the stale server.json repository was printed:\n%s", text)
+	}
+}
+
+func TestCollectInputsJoinUnreadableRunnerGoesToConfigRecovery(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "runner.json"), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	choices := Choices{Mode: ModeJoin, Services: JoinServices, ModelCLI: "codex"}
+	// No terminal input at all: nothing is asked when the existing file
+	// cannot be read; the configuration step reports it.
+	got, out, err := collect(t, root, choices, "")
+	if err != nil {
+		t.Fatalf("collectInitInputs: %v\n%s", err, out.String())
+	}
+	if got.JoinServerURL != "" || len(got.RoleCommands) != 0 || got.FirstRepoPath != "" {
+		t.Fatalf("a replacement was collected for an unreadable file: %+v", got)
+	}
+	if !strings.Contains(out.String(), "could not be read") {
+		t.Fatalf("fixed recognition text missing:\n%s", out.String())
+	}
+}
+
+func TestCollectInputsJoinExistingRunnerWithBadServerURLNotShown(t *testing.T) {
+	root := t.TempDir()
+	choices := Choices{Mode: ModeJoin, Services: JoinServices, ModelCLI: "codex"}
+	doc := `{"name":"r","server":"http://bob:secret@127.0.0.1:9999","runtime":"` + filepath.Join(root, "runtime") + `","capacity":1,"poll_seconds":5,"models":{"lead":["l"],"worker":["w"],"reviewer":["r"],"max_workers":2,"timeout_seconds":1800}}`
+	if err := os.WriteFile(filepath.Join(root, "runner.json"), []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, out, err := collect(t, root, choices, "")
+	if err != nil {
+		t.Fatalf("collectInitInputs: %v\n%s", err, out.String())
+	}
+	if got.JoinServerURL != "" || len(got.RoleCommands) != 0 {
+		t.Fatalf("a replacement was collected although the existing connection is unusable: %+v", got)
+	}
+	text := out.String()
+	if strings.Contains(text, "secret") || strings.Contains(text, "bob") || strings.Contains(text, "9999") {
+		t.Fatalf("raw existing URL was printed:\n%s", text)
+	}
+	if !strings.Contains(text, "not a usable credential-free http(s) endpoint") {
+		t.Fatalf("fixed recognition text for the malformed connection missing:\n%s", text)
 	}
 }
 
@@ -209,6 +300,54 @@ func TestCollectInputsFirstRepoFromServerJSON(t *testing.T) {
 	}
 }
 
+func TestCollectInputsFirstRepoPromptBlankNoneAndOwnerName(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Blank means none: no path is assumed from the working directory, even
+	// when it is a checkout.
+	choices := Choices{Mode: ModeNew, Services: ServiceSet{Server: true}, Hosting: HostingLocal}
+	got, out, err := collect(t, root, choices, "\n")
+	if err != nil {
+		t.Fatalf("collectInitInputs: %v\n%s", err, out.String())
+	}
+	if got.FirstRepoPath != "" || got.CommitName != "" {
+		t.Fatalf("blank answer collected %q/%q, want no path and no identity", got.FirstRepoPath, got.CommitName)
+	}
+	if strings.Contains(out.String(), "press Enter") {
+		t.Fatalf("a convenience default was offered unrequested:\n%s", out.String())
+	}
+	if err != nil {
+		t.Fatalf("collectInitInputs: %v\n%s", err, out.String())
+	}
+	if got.FirstRepoPath != "" || got.CommitName != "" {
+		t.Fatalf("blank answer collected %q/%q, want no path and no identity", got.FirstRepoPath, got.CommitName)
+	}
+
+	// GitHub hosting: one prompt accepts owner/name for the hosted API-only
+	// proof; no repo-local identity is offered without a checkout path.
+	choices.Hosting = HostingGitHub
+	got, out, err = collect(t, root, choices, "acme/widgets\n")
+	if err != nil {
+		t.Fatalf("collectInitInputs: %v\n%s", err, out.String())
+	}
+	if got.FirstRepoPath != "acme/widgets" {
+		t.Fatalf("FirstRepoPath = %q, want the answered owner/name", got.FirstRepoPath)
+	}
+	if got.CommitName != "" || got.CommitEmail != "" || strings.Contains(out.String(), "user.name") {
+		t.Fatalf("commit identity was offered for an owner/name answer:\n%s", out.String())
+	}
+	// An explicit local checkout still offers the identity question.
+	got2, out2, err := collect(t, root, choices, root+"\nn\n")
+	if err != nil {
+		t.Fatalf("collectInitInputs: %v\n%s", err, out2.String())
+	}
+	if got2.FirstRepoPath != root || got2.CommitName != "" {
+		t.Fatalf("explicit checkout path = %q, identity = %q/%q", got2.FirstRepoPath, got2.CommitName, got2.CommitEmail)
+	}
+}
+
 func TestCollectInputsCommitIdentityOnlyWhenRepoSelectedAndExplicit(t *testing.T) {
 	root := t.TempDir()
 	choices := Choices{Mode: ModeNew, Services: ServiceSet{Server: true}, Hosting: HostingLocal}
@@ -259,8 +398,26 @@ func TestCollectInputsIdentityStatedNoStartRequested(t *testing.T) {
 		t.Fatalf("collectInitInputs: %v\n%s", err, out.String())
 	}
 	text := out.String()
-	if !strings.Contains(text, "service identity") || !strings.Contains(text, "never starts a service") {
+	if !strings.Contains(text, "service identity") || !strings.Contains(text, "starts no service") {
 		t.Fatalf("service identity prerequisite not stated clearly:\n%s", text)
+	}
+	if !strings.Contains(text, "authorization step later runs and confirms") {
+		t.Fatalf("later confirmation of the authorized role commands not stated:\n%s", text)
+	}
+}
+
+func TestServerURLProblemSharedRule(t *testing.T) {
+	good := []string{"http://127.0.0.1:8787", "https://server.example.invalid"}
+	bad := []string{"127.0.0.1:8787", "ftp://x", "http://user:pw@h:1", "http://h:1/?a=1", "http://h:1/#f", "", "not-a-url"}
+	for _, s := range good {
+		if node.ServerURLProblem(s) != "" {
+			t.Fatalf("ServerURLProblem(%q) = %q, want usable", s, node.ServerURLProblem(s))
+		}
+	}
+	for _, s := range bad {
+		if node.ServerURLProblem(s) == "" {
+			t.Fatalf("ServerURLProblem(%q) = \"\", want refused", s)
+		}
 	}
 }
 

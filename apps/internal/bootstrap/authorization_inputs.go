@@ -25,14 +25,21 @@
 //     service identity prerequisite — the CLI must already be logged in
 //     under the account this installation will use — is stated before any
 //     command is asked. No service is started here.
-//  3. One first-repository input per run serves commit identity and the
-//     later access step: the first project of an existing server.json (read
-//     through the shared servercfg loader) wins; otherwise one question
-//     accepts a local repository path (blank = none). The answer is used in
-//     this run only and never written into server.json projects.
-//  4. A repo-local commit identity is collected only when a checkout was
-//     selected and the customer explicitly wants one; blank keeps whatever
-//     identity the repository already has.
+//  3. A new installation names exactly one first-repository input per run:
+//     the first project of an existing server.json (read through the shared
+//     servercfg loader) wins; otherwise one question accepts an absolute
+//     local checkout path or, for GitHub hosting, an owner/name pair for
+//     the hosted API-only proof. Blank always means none: no path is ever
+//     assumed from the working directory. The answer is used in this run
+//     only and never written into server.json projects.
+//  4. A repo-local commit identity is collected only when a local checkout
+//     path was named and the customer explicitly wants one; blank keeps
+//     whatever identity the repository already has. An owner/name answer
+//     has no checkout, so no identity is offered for it.
+//
+// Join mode ends after the Runner connection and role values: it never
+// names a first repository and never asks or writes a Git identity, even
+// when a stale server.json exists under the install root.
 package bootstrap
 
 import (
@@ -70,10 +77,11 @@ func (f *Flow) collectInitInputs(ctx context.Context, c *Context) (InitConfigInp
 	join := c.Choices.Mode == ModeJoin
 
 	// Service identity prerequisite, stated once and before anything is
-	// collected. Nothing is started and no model call is made here.
+	// collected. Nothing is started here; the authorization step runs and
+	// confirms the authorized role commands later in the flow.
 	if c.Choices.NeedsModelCLI() {
 		fmt.Fprintln(t.Out, "\nThe model CLI must already be logged in under the account this installation will use (the service identity).")
-		fmt.Fprintln(t.Out, "This entry never starts a service or runs a model call; it only records the commands the services will use.")
+		fmt.Fprintln(t.Out, "This step only records the commands the services will use; it starts no service, and the authorization step later runs and confirms the authorized role commands.")
 	}
 
 	// 1. Existing runner.json first: recognize before collecting any default.
@@ -88,12 +96,23 @@ func (f *Flow) collectInitInputs(ctx context.Context, c *Context) (InitConfigInp
 		}
 	}
 
-	// Join mode: keep the existing connection explicitly, or cancel. No URL
-	// question when runner.json already exists — the configuration step
-	// recognizes it and reports a mismatch with any later confirmed address.
+	// Join mode collects the Runner connection and role values and then
+	// returns: no first repository and no Git identity is ever asked in
+	// join mode, even when a stale server.json exists under the root.
 	if join {
-		if runnerCfg != nil {
-			choice, err := t.choose(ctx, fmt.Sprintf("An existing runner.json already connects this machine to %s.", runnerCfg.Server),
+		switch {
+		case runnerCfg != nil:
+			if problem := node.ServerURLProblem(runnerCfg.Server); problem != "" {
+				// Decoded but not usable as a connection: the configuration
+				// step reports it and recovers, so no replacement is asked
+				// here and the raw value is never printed.
+				fmt.Fprintln(t.Out, "An existing runner.json is present here, but its Server address is not a usable credential-free http(s) endpoint.")
+				fmt.Fprintln(t.Out, "The configuration step reports it next; nothing is asked here.")
+				return in, nil
+			}
+			// A passing URL cannot carry credentials, a query or a fragment,
+			// so scheme://host is safe to show; the raw value never is.
+			choice, err := t.choose(ctx, fmt.Sprintf("An existing runner.json already connects this machine to %s.", safeServerHost(runnerCfg.Server)),
 				[]string{"keep the existing runner.json connection (recommended)", "cancel this run and use a different install root"}, 0, "")
 			if err != nil {
 				return in, err
@@ -102,18 +121,31 @@ func (f *Flow) collectInitInputs(ctx context.Context, c *Context) (InitConfigInp
 				return in, ErrCancelled
 			}
 			in.RoleCommands = roleCommandsFromConfig(runnerCfg)
-		} else {
+		case runnerFileExists:
+			// The file exists but cannot be read as a runner configuration:
+			// the configuration step reports it and recovers. Nothing is
+			// asked here, so no collected replacement goes unused.
+			fmt.Fprintln(t.Out, "An existing runner.json file is present here but could not be read as a runner configuration.")
+			fmt.Fprintln(t.Out, "The configuration step reports it next; nothing is asked here.")
+			return in, nil
+		default:
 			addr, err := askServerAddress(ctx, t)
 			if err != nil {
 				return in, err
 			}
 			in.JoinServerURL = addr
+			if c.Choices.Services.Runner {
+				roleCommands, err := collectRoleCommands(ctx, t, c.Choices.ModelCLI)
+				if err != nil {
+					return in, err
+				}
+				in.RoleCommands = roleCommands
+			}
 		}
+		return in, nil
 	}
 
-	// Role commands for a brand-new Runner (join mode with an existing
-	// runner.json already has them; no file or a not-yet-usable file is
-	// handled by the configuration step).
+	// Role commands for a brand-new Runner (join mode returned above).
 	// When a runner.json exists but is not usable, the configuration step
 	// reports it and never rewrites it, so no collected default would be
 	// used; skip the questions in that case.
@@ -141,16 +173,19 @@ func (f *Flow) collectInitInputs(ctx context.Context, c *Context) (InitConfigInp
 		}
 	}
 
-	// 3. One first-repository input for this run.
+	// 3. The one first-repository input of a new installation; join mode
+	// never reaches this point.
 	repo, err := collectFirstRepoPath(ctx, f, c)
 	if err != nil {
 		return in, err
 	}
 	in.FirstRepoPath = repo
 
-	// 4. Optional repo-local commit identity, only for a selected checkout
-	// and only when the customer explicitly wants one.
-	if in.FirstRepoPath != "" {
+	// 4. Optional repo-local commit identity, only for a named local
+	// checkout and only when the customer explicitly wants one. An
+	// owner/name answer (GitHub, hosted API-only proof) names no local
+	// path, so no repo-local identity is offered for it.
+	if in.FirstRepoPath != "" && filepath.IsAbs(in.FirstRepoPath) {
 		want, err := t.confirm("Set a repo-local commit identity (user.name / user.email) for this repository? Existing identities are kept otherwise.", false)
 		if err != nil {
 			return in, err
@@ -170,10 +205,23 @@ func (f *Flow) collectInitInputs(ctx context.Context, c *Context) (InitConfigInp
 	return in, nil
 }
 
+// safeServerHost renders a Server address that passed ServerURLProblem as
+// scheme://host only. It is called only after the shared URL rule refused
+// credential-carrying values, so the rendered form never includes userinfo,
+// a query or a fragment.
+func safeServerHost(server string) string {
+	u, err := url.Parse(server)
+	if err != nil || node.ServerURLProblem(server) != "" {
+		return "an address that is not shown"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 // askServerAddress asks one actionable question for the existing Server
-// address in join mode and re-asks until the answer parses as an http(s)
-// endpoint. The address itself is not a credential and is echoed back in the
-// confirmation of the customer's own input.
+// address in join mode and re-asks until the answer passes the same
+// side-effect-free URL rule as node.Config.Validate (credential-free
+// http(s), no query or fragment). The typed answer is never printed back:
+// only the fixed refusal guidance is shown.
 func askServerAddress(ctx context.Context, t *Terminal) (string, error) {
 	for {
 		if ctx.Err() != nil {
@@ -187,9 +235,8 @@ func askServerAddress(ctx context.Context, t *Terminal) (string, error) {
 			fmt.Fprintln(t.Out, "An address is needed to connect this Runner; answer with the Server's http(s) address.")
 			continue
 		}
-		u, err := url.Parse(ans)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-			fmt.Fprintln(t.Out, "That is not a usable http(s) address; include the scheme and host, for example http://127.0.0.1:8787.")
+		if problem := node.ServerURLProblem(ans); problem != "" {
+			fmt.Fprintln(t.Out, "That is not a usable Server address: give http or https with a host only — no credentials, query or fragment — for example http://127.0.0.1:8787.")
 			continue
 		}
 		return ans, nil
@@ -341,11 +388,15 @@ func existingIntakeModel(root string) []string {
 	return out
 }
 
-// collectFirstRepoPath resolves the one first-repository input of this run:
-// the first project of an existing server.json wins (read through the shared
-// servercfg loader); otherwise one question accepts a local repository path,
-// with the current directory offered as the default when it is a checkout.
-// The answer stays in this run's inputs and is never persisted.
+// collectFirstRepoPath resolves the one first-repository input of a new
+// installation: the first project of an existing server.json wins (read
+// through the shared servercfg loader); otherwise one prompt accepts an
+// absolute local checkout path or, for GitHub hosting, an owner/name pair
+// for the hosted API-only proof (the access step proves the actual pull
+// only with a checkout). Blank always means none: no path is ever assumed
+// from the working directory, so no convenience default is collected
+// unrequested. The answer stays in this run's inputs and is never
+// persisted.
 func collectFirstRepoPath(ctx context.Context, f *Flow, c *Context) (string, error) {
 	if cfg, err := servercfg.Load(filepath.Join(c.Root, "server.json")); err == nil && len(cfg.Projects) > 0 {
 		return cfg.Projects[0].Path, nil
@@ -353,13 +404,12 @@ func collectFirstRepoPath(ctx context.Context, f *Flow, c *Context) (string, err
 	if ctx.Err() != nil {
 		return "", ErrCancelled
 	}
-	def := ""
-	if isGitCheckout(f.CWD) {
-		def = f.CWD
-	}
-	label := "First repository for this run, used for the repo-local commit identity and the access check (absolute local path"
-	if def != "" {
-		label += fmt.Sprintf(", press Enter for %s", def)
+	github := c.Choices.Hosting == HostingGitHub
+	label := "First repository for this run, used for the repo-local commit identity and the access check"
+	if github {
+		label += " (absolute local checkout path, or owner/name for the hosted API-only proof"
+	} else {
+		label += " (absolute local checkout path"
 	}
 	label += "; blank = none): "
 	for {
@@ -369,21 +419,19 @@ func collectFirstRepoPath(ctx context.Context, f *Flow, c *Context) (string, err
 			return "", err
 		}
 		if ans == "" {
-			return def, nil
+			return "", nil
+		}
+		if github && ownerNamePattern.MatchString(ans) {
+			return ans, nil
 		}
 		if !filepath.IsAbs(ans) {
-			fmt.Fprintln(f.Term.Out, "Please give an absolute local path (JSON paths must not use ~ or $HOME).")
+			if github {
+				fmt.Fprintln(f.Term.Out, "Please give an absolute local checkout path, or owner/name for the hosted API-only proof (paths must not use ~ or $HOME).")
+			} else {
+				fmt.Fprintln(f.Term.Out, "Please give an absolute local path (paths must not use ~ or $HOME).")
+			}
 			continue
 		}
 		return ans, nil
 	}
-}
-
-// isGitCheckout reports whether dir contains a Git repository marker.
-func isGitCheckout(dir string) bool {
-	if dir == "" {
-		return false
-	}
-	fi, err := os.Stat(filepath.Join(dir, ".git"))
-	return err == nil && (fi.IsDir() || fi.Mode().IsRegular())
 }
