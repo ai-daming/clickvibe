@@ -1,8 +1,10 @@
-import { useState } from 'react'
-import type { ConvView, Item } from '../../api/types'
+import { useEffect, useState } from 'react'
+import { apiGet, discussionQuery } from '../../api/client'
+import type { ConvView, Item, Message } from '../../api/types'
 import AttachmentEditor, { type AttachmentSet } from '../AttachmentEditor'
 import { chatIssueStatus, currentQuestionText, itemWaitId } from '../chatIssueState'
 import { replyWaitId } from '../../lib/intervention'
+import { boundChoices, replyChoiceTarget, type ReplyChoiceTarget } from '../../lib/questionChoices'
 import { associatedIssues } from '../conversationGroups'
 import { TicketNote } from './TicketNote'
 import { TodoReply } from './TodoReply'
@@ -51,6 +53,46 @@ function TicketTodo({ conv, issue, item, onConflict, onRefresh }: {
   const replyWait = item ? replyWaitId(item) : ''
   const waitId = itemWaitId(item)
   const question = currentQuestionText(item)
+  // #1065: one-click choices come from the original Lead comment — read via
+  // the existing /api/issues/discussion for the associated ticket, never
+  // copied onto the Item. The shared replyChoiceTarget confirms the item is
+  // a real running-live question or a truly persisted needs_input hold
+  // (never a proposal, approval or automatic wait); a read failure or a
+  // comment without verifiable options leaves the legacy free-input hold
+  // untouched. Polling replaces the item wholesale; the target is re-derived
+  // from it so a stale read never lends its options to a new question.
+  const target = replyChoiceTarget(item)
+  const [choicesState, setChoicesState] = useState<{
+    target: ReplyChoiceTarget
+    options: string[]
+    recommended: string
+  } | null>(null)
+  useEffect(() => {
+    setChoicesState(null)
+    if (!target) return
+    let alive = true
+    apiGet<{ messages?: Message[] }>(discussionQuery(conv.project, issue))
+      .then((data) => {
+        if (!alive) return
+        const messages = Array.isArray(data.messages) ? data.messages : []
+        const choices = boundChoices(messages, target)
+        if (choices) setChoicesState({ target, ...choices })
+      })
+      .catch(() => {
+        // No choices on an unreadable thread: the free-input reply stays.
+      })
+    return () => {
+      alive = false
+    }
+  }, [conv.project, issue, target?.questionId, target?.waitId, target?.persisted])
+  // Choices render only while the resolved choices still match the item's
+  // current verified identity — a poll that moved the question or wait
+  // drops the stale options instead of offering them on a new question.
+  const choices = choicesState && target &&
+      choicesState.target.questionId === target.questionId &&
+      choicesState.target.waitId === target.waitId
+    ? choicesState
+    : null
   return (
     <li className="space-y-2 rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid={`conv-todo-${issue}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -62,9 +104,11 @@ function TicketTodo({ conv, issue, item, onConflict, onRefresh }: {
         <TodoReply
           project={conv.project}
           issue={issue}
-          questionId={item?.question_id ?? ''}
+          questionId={target?.questionId ?? item?.question_id ?? ''}
           waitId={replyWait}
           expectedStatus={item?.status ?? ''}
+          options={choices?.options}
+          recommendedOption={choices?.recommended}
           onConflict={onConflict}
           onSent={onRefresh}
         />

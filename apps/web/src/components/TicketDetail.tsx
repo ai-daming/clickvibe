@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { ArrowLeft, X } from 'lucide-react'
-import { apiGet } from '../api/client'
+import { apiGet, discussionQuery } from '../api/client'
 import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../api/types'
 import { chatIssueStatus, currentQuestionText, itemWaitId } from './chatIssueState'
 import { liveQuestionId, replyWaitId } from '../lib/intervention'
 import { recommendedLabel, recommendedOf } from '../lib/recommended'
+import { boundChoices as boundChoicesOf, replyChoiceTarget } from '../lib/questionChoices'
 import AttachmentEditor, { type AttachmentSet } from './AttachmentEditor'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { TicketNote } from './team/TicketNote'
@@ -64,10 +65,6 @@ interface LogsRead {
 
 interface LogsResponse {
   events?: LogEventView[]
-}
-
-function discussionQuery(project: string, issue: string): string {
-  return `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`
 }
 
 function logsQuery(project: string, issue: string): string {
@@ -275,17 +272,14 @@ function DetailBody({
   const question = currentQuestionText(item, messages)
   const replyTarget = item ? replyWaitId(item) : ''
   // #1065: the one-click choices shown beside the reply box are the options
-  // of the Lead message bound to the item's live question identity. The
-  // needs_input handback's question_id is a hold identity, not a replyable
-  // question — its reply binds to the verified result's wait identity and
-  // keeps the free-input path only. A stale or unbound message never lends
-  // its options to the live question.
-  const liveId = item ? liveQuestionId(item) : ''
-  const boundQuestion = liveId
-    ? messages.find((message) => message.role === 'lead' && message.request_id === liveId)
-    : undefined
-  const boundOptions = (boundQuestion?.options ?? []).filter((o) => typeof o === 'string' && o.trim() !== '')
-  const boundRecommended = boundQuestion && boundOptions.length > 0 ? recommendedOf(boundQuestion, boundOptions) : ''
+  // of the Lead message bound to the replyable question identity — shared
+  // confirmation via replyChoiceTarget covers both the running live question
+  // and a truly persisted needs_input hold (whose verified wait identity is
+  // the original Lead comment's request id, so the click binds question_id ==
+  // expected_wait_id to exactly the shown question). A stale or unbound
+  // message never lends its options; legacy holds keep free input.
+  const choiceTarget = replyChoiceTarget(item)
+  const choices = choiceTarget ? boundChoicesOf(messages, choiceTarget) : undefined
   const prUrl = safePRUrl(item?.pr)
   const issueUrl = safeHttpUrl(item?.issue.url)
   const leadQuestions = messages.filter(
@@ -389,11 +383,11 @@ function DetailBody({
                     <TodoReply
                       project={project}
                       issue={issue}
-                      questionId={item.question_id || ''}
+                      questionId={choiceTarget?.questionId || item.question_id || ''}
                       waitId={replyTarget}
                       expectedStatus={item.status}
-                      options={liveId ? boundOptions : undefined}
-                      recommendedOption={liveId ? boundRecommended : undefined}
+                      options={choices?.options}
+                      recommendedOption={choices?.recommended}
                       onSent={() => void refresh()}
                     />
                   </div>

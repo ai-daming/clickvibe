@@ -166,7 +166,29 @@ describe('#1065 recommendation in the ticket detail (待我处理入口)', () =>
     expect(typeof posts[0].request_id).toBe('string')
   })
 
-  it('keeps the needs_input handback on the free-input path even when old options exist in the discussion', async () => {
+  it('offers a truly persisted handback the choices of its verified original Lead comment (same WaitID + question_id)', async () => {
+    const user = userEvent.setup()
+    const item = detailItem({
+      status: 'needs_input',
+      question_id: 'hold-7',
+      result: { kind: 'needs_input', question: '采用哪种登录方式？', wait_id: 'w9' },
+    })
+    const posts = renderDetail(item, [
+      lead('采用哪种登录方式？', 'w9', { options: ['方案 A', '方案 B'], recommended_option: '方案 B' }),
+    ])
+    const group = await screen.findByTestId('todo-reply-options')
+    expect(Array.from(group.querySelectorAll('[data-testid="todo-reply-option"]')).map((b) => b.textContent))
+      .toEqual(['方案 A', '★推荐 · 方案 B'])
+    await user.click(screen.getByRole('button', { name: '方案 A' }))
+    await waitFor(() => expect(posts.length).toBe(1))
+    // The persisted click binds exactly the verified wait identity as BOTH
+    // question_id and expected_wait_id — the Server's persisted option rule.
+    expect(posts[0].text).toBe('方案 A')
+    expect(posts[0].question_id).toBe('w9')
+    expect(posts[0].expected_wait_id).toBe('w9')
+  })
+
+  it('keeps the needs_input handback on the free-input path when no original comment binds to its verified wait', async () => {
     const item = detailItem({
       status: 'needs_input',
       question_id: 'hold-7',
