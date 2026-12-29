@@ -2492,6 +2492,9 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		recoveredWork = strings.Join(t.recoveredRosterLocked(true), "\n")
 		if !reply {
 			reclaim = reclaimHandoff(t.job, t.progressInitial, base)
+			if m.launchSeq == 0 {
+				reclaim += archivedArtifactHandoff(t.job.ArchivedArtifacts)
+			}
 		}
 		returnedWork = t.returnedWorkerLinesLocked()
 	} else if m.recovered != nil {

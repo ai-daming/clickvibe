@@ -145,8 +145,25 @@ func (c *Client) FetchArtifact(ctx context.Context, kind, digest string, dst io.
 	return c.transferArtifact(ctx, http.MethodGet, url.Values{"kind": {kind}, "digest": {digest}}, "", dst, false)
 }
 
+func (c *Client) ListArchivedArtifacts(ctx context.Context, query p.ArchivedArtifactQuery) (p.ArchivedArtifactPage, error) {
+	var page p.ArchivedArtifactPage
+	err := c.send(ctx, "artifacts", query, &page, false)
+	var failure *serverFailure
+	if errors.As(err, &failure) && failure.status == http.StatusNotFound {
+		return page, errors.New("the Server does not support archived artifact discovery")
+	}
+	return page, err
+}
+
+func (c *Client) FetchArchivedArtifact(ctx context.Context, ref string, dst io.Writer) error {
+	if !p.ArtifactDigest(ref) {
+		return errors.New("invalid archive reference")
+	}
+	return c.transferArtifact(ctx, http.MethodGet, url.Values{"kind": {"artifact"}, "ref": {ref}}, "", dst, false)
+}
+
 func (c *Client) transferArtifact(ctx context.Context, method string, q url.Values, path string, dst io.Writer, wait bool) error {
-	if !p.ArtifactDigest(q.Get("digest")) {
+	if !p.ArtifactDigest(q.Get("digest")) && !(method == http.MethodGet && p.ArtifactDigest(q.Get("ref"))) {
 		return errors.New("invalid artifact digest")
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.ArtifactTimeout)
@@ -208,6 +225,22 @@ func (c *Client) artifactOnce(ctx context.Context, method string, q url.Values, 
 		return ErrRevoked
 	}
 	if resp.StatusCode != http.StatusOK {
+		if method == http.MethodGet {
+			switch resp.StatusCode {
+			case http.StatusUnauthorized, http.StatusForbidden:
+				return errors.New("archived artifact read is unauthorized for this claim")
+			case http.StatusNotFound:
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
+				if strings.TrimSpace(string(body)) == "shared archive reference not found in this claim" {
+					return errors.New("shared archive reference not found in this claim")
+				}
+				return errors.New("archived artifact file missing")
+			case http.StatusGone:
+				return errors.New("archived artifact expired")
+			case http.StatusUnprocessableEntity:
+				return errors.New("archived artifact is corrupt or failed digest verification")
+			}
+		}
 		err := fmt.Errorf("artifact transfer: HTTP %d", resp.StatusCode)
 		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
 			return transferRetry{err}
@@ -217,12 +250,19 @@ func (c *Client) artifactOnce(ctx context.Context, method string, q url.Values, 
 	if dst == nil {
 		return nil
 	}
+	digest := q.Get("digest")
+	if q.Get("ref") != "" {
+		digest = resp.Header.Get(p.ArtifactDigestHeader)
+		if !p.ArtifactDigest(digest) {
+			return errors.New("archived artifact response is missing a valid content digest")
+		}
+	}
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(resp.Body, p.MaxArtifactBytes+1))
 	if err != nil {
 		return err
 	}
-	if n > p.MaxArtifactBytes || fmt.Sprintf("%x", h.Sum(nil)) != q.Get("digest") {
+	if n > p.MaxArtifactBytes || fmt.Sprintf("%x", h.Sum(nil)) != digest {
 		return errors.New("downloaded artifact failed size or digest verification")
 	}
 	return nil
