@@ -652,6 +652,66 @@ func TestPnpmProbeUsesSelectedNodeRuntimeWithoutFallback(t *testing.T) {
 	}
 }
 
+// A pnpm release already in the cache must be re-probed under the newly
+// selected Node on every acquire: a cache published under one Node must
+// not be fast-path accepted when a different, incompatible Node is now
+// selected, and the failure must happen without any download attempt,
+// preserving the published release for a later retry under a compatible
+// Node.
+func TestPnpmReuseProbesSelectedNodeAndRefusesDownload(t *testing.T) {
+	layout := newToolsLayout(t)
+	goodDir := publishFakeNodeRelease(t, layout.Path, "22.14.0")
+	pinFamilySeams(t,
+		map[string]distSource{"pnpm/10.34.10": pnpmFixtureSource(t, "10.34.10")},
+		nil,
+	)
+	ctx := context.Background()
+
+	// First acquire publishes the cache under the good selected Node.
+	inst, err := Acquire(WithNodeRuntime(ctx, filepath.Join(toolenv.BinDir(goodDir), "node")), layout, toolenv.Spec{Tool: toolenv.Pnpm, Version: "10.34.10"})
+	if err != nil {
+		t.Fatalf("initial pnpm acquire under selected Node: %v", err)
+	}
+	releaseDir := inst.Dir
+
+	// A new selected Node that cannot run the cached launcher: reuse must
+	// fail before any download (no source pinned would surface a distinct
+	// "no source pinned" error if the fetch path were reached).
+	trapDir := publishFakeNodeRelease(t, layout.Path, "26.13.0")
+	trapNode := filepath.Join(toolenv.BinDir(trapDir), "node")
+	if err := os.WriteFile(trapNode, []byte("#!/bin/sh\necho trap-node >&2\nexit 7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Acquire(WithNodeRuntime(ctx, trapNode), layout, toolenv.Spec{Tool: toolenv.Pnpm, Version: "10.34.10"})
+	if err == nil {
+		t.Fatal("cached pnpm must not be reused when the newly selected Node cannot run it")
+	}
+	for _, want := range []string{"pnpm", "10.34.10", "cached release cannot run under the selected Node.js runtime", trapNode, "preserved", "retry"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("reuse-rejection error %q does not name %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "no source pinned") {
+		t.Errorf("reuse rejection reached the download path: %v", err)
+	}
+	if err := toolenv.Validate(releaseDir, toolenv.Spec{Tool: toolenv.Pnpm, Version: "10.34.10"}, runtime.GOOS, runtime.GOARCH); err != nil {
+		t.Fatalf("failed reuse must preserve the published release: %v", err)
+	}
+	assertNoStaging(t, filepath.Dir(releaseDir))
+	_ = inst.Close()
+
+	// Selecting the compatible Node again reuses the cached release with
+	// no fresh preparation.
+	reuse, fresh, err := acquire(WithNodeRuntime(ctx, filepath.Join(toolenv.BinDir(goodDir), "node")), layout, toolenv.Spec{Tool: toolenv.Pnpm, Version: "10.34.10"})
+	if err != nil {
+		t.Fatalf("compatible-Node reuse after rejection: %v", err)
+	}
+	if fresh || reuse.Dir != releaseDir {
+		t.Fatalf("compatible-Node reuse after rejection: fresh=%v dir=%s", fresh, reuse.Dir)
+	}
+	_ = reuse.Close()
+}
+
 func TestPnpmNativeOnlyPackageLayoutRejectedWithRecovery(t *testing.T) {
 	layout := newToolsLayout(t)
 	publishFakeNodeRelease(t, layout.Path, defaultNodeFixtureVersion)

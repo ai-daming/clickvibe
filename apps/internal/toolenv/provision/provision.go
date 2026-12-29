@@ -229,6 +229,19 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 		return nil, false, fmt.Errorf("acquire %s %s: inspect release directory %s: %w", spec.Tool, spec.Version, inst.Dir, lerr)
 	}
 	if err := toolenv.Validate(inst.Dir, spec, runtime.GOOS, runtime.GOARCH); err == nil {
+		// pnpm is not self-contained: it only runs under a Node.js runtime.
+		// Manifest validation cannot prove that pairing, so a reused pnpm
+		// release is probed exactly like a freshly fetched one — under the
+		// explicitly selected Node when the caller pinned one (WithNodeRuntime),
+		// otherwise the deterministic managed-cache/PATH fallback. A cache
+		// published under a different Node must not be fast-path accepted
+		// when the selected Node cannot run it. The probe never modifies the
+		// release, so a failure leaves the published copy intact for retry.
+		if spec.Tool == toolenv.Pnpm {
+			if perr := probeRelease(ctx, inst.Dir, spec, runtime.GOOS, runtime.GOARCH); perr != nil {
+				return nil, false, fmt.Errorf("acquire %s %s on %s/%s: cached release cannot run under the selected Node.js runtime: %w; the existing release is preserved, select a compatible Node.js release and retry", spec.Tool, spec.Version, runtime.GOOS, runtime.GOARCH, perr)
+			}
+		}
 		// Published release: touch its mtime for the recycle LRU and hand
 		// it out. Content is never modified, so an active version is never
 		// disturbed.
