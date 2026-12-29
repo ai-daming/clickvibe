@@ -116,14 +116,18 @@ func taskGoObservation(version, cache string) *p.EnvObservation {
 }
 
 // taskConfirmedGap records development progress for j's issue — the
-// existing progress contract — and returns the runner's 形态2 report
-// carrying its confirmed handoff head.
+// existing progress contract — and returns the confirmed candidate head
+// and the runner's 形态2 report carrying it: the Runner's echo discipline
+// names a head only when the confirmed candidate covers all the work.
 func taskConfirmedGap(t *testing.T, ctx context.Context, pr p.Project, j p.Job) (string, p.Result) {
 	t.Helper()
 	tree := gitTest(t, pr.Path, "mktree")
 	cand := gitTest(t, pr.Path, "commit-tree", tree, "-p", j.Base, "-m", "progress")
 	version := writeProgress(t, ctx, pr, j.Issue.ID, cand, j.Base, "gap-digest")
-	return version, taskCheckGap(t, pr, j, version)
+	if version == cand {
+		t.Fatal("the progress ref version must differ from the candidate")
+	}
+	return cand, taskCheckGap(t, pr, j, cand)
 }
 
 // TestTaskEnvGapPreStartSettles proves the core acceptance for 形态1: a
@@ -202,9 +206,9 @@ func TestTaskEnvGapNamedMachinePaced(t *testing.T) {
 }
 
 // TestTaskEnvGapChangedEnvironmentRejudges proves the gate never blocks a
-// changed environment: with the family fact changed, the same machine
-// re-judges the environment after the environment backoff falls due and
-// receives the work.
+// changed environment: with the family fact positively changed, the same
+// machine re-judges the environment immediately — the observation is
+// fresher than the backoff schedule — and receives the work.
 func TestTaskEnvGapChangedEnvironmentRejudges(t *testing.T) {
 	t.Parallel()
 	s, _, pr, _ := setup(t, false)
@@ -216,7 +220,6 @@ func TestTaskEnvGapChangedEnvironmentRejudges(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatalf("finish check gap: %v", err)
 	}
-	advanceClock(t, s, readDecisionOr(t, ctx, pr, j.Issue.ID).Wait.Next.Sub(s.now())+time.Second)
 	j2 := taskClaim(t, s, "m1", taskGoObservation("1.23.0", "cafe"))
 	taskDeliver(t, s, j2)
 	d := readDecisionOr(t, t.Context(), pr, j.Issue.ID)
@@ -227,23 +230,26 @@ func TestTaskEnvGapChangedEnvironmentRejudges(t *testing.T) {
 
 // TestTaskEnvGapProgressForms covers the head binding's minimal verifiable
 // distinction: a pre-start report affirming the head-less lease proves
-// "not started", a report naming development progress the Server's own
-// progress ref confirms proves "confirmed handoff", while a check-stage
-// report with an empty head (a live workspace whose produced state is
-// unreported) and any unverifiable head stay unconfirmed and keep the
-// conservative settlement.
+// "not started"; a report naming the issue's current confirmed candidate
+// proves "confirmed handoff"; an old progress-ref version, a stale start
+// or any other historical ref proves nothing — the latest state is the
+// candidate and nothing else — and joins the unconfirmed forms (the
+// empty head on a check gap, an unverifiable head), which settle the
+// typed pinned path, never the model wait.
 func TestTaskEnvGapProgressForms(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
-		head string // "progress" confirms via the progress ref, "empty" clears it, otherwise an unverifiable head
+		head string // "candidate" confirms, "version" is the old ref value, "empty" clears it, otherwise an unverifiable head
 		pre  bool   // pre-start form instead of a running-check gap
-		env  bool
+		env  bool   // either settlement form; false keeps the model wait
+		pin  bool   // the unconfirmed pinned form: the record marks the machine
 	}{
-		{"pre-start head-less lease", "", true, true},
-		{"confirmed progress handoff", "progress", false, true},
-		{"unconfirmed empty head on a check gap", "empty", false, false},
-		{"unverifiable head", "0123456789abcdef0123456789abcdef01234567", false, false},
+		{"pre-start head-less lease", "", true, true, false},
+		{"confirmed candidate handoff", "candidate", false, true, false},
+		{"old version ref is not the candidate", "version", false, true, true},
+		{"unconfirmed empty head on a check gap", "empty", false, true, true},
+		{"unverifiable head", "0123456789abcdef0123456789abcdef01234567", false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -255,14 +261,22 @@ func TestTaskEnvGapProgressForms(t *testing.T) {
 			if tc.pre {
 				r = taskPreStart(j)
 			} else {
-				_, r = taskConfirmedGap(t, ctx, pr, j)
+				cand, rr := taskConfirmedGap(t, ctx, pr, j)
+				r = rr
 				switch tc.head {
-				case "progress":
+				case "candidate":
+				case "version":
+					jp, rerr := readJobProgress(ctx, pr.Path, j.Issue.ID)
+					if rerr != nil || jp == nil || jp.Version == "" {
+						t.Fatalf("read progress ref: %v", rerr)
+					}
+					r.EnvMissing.Head = jp.Version
 				case "empty":
 					r.EnvMissing.Head = ""
 				default:
 					r.EnvMissing.Head = tc.head
 				}
+				_ = cand
 			}
 			if err := s.Finish(ctx, j.Claim, r); err != nil {
 				t.Fatalf("finish: %v", err)
@@ -270,6 +284,9 @@ func TestTaskEnvGapProgressForms(t *testing.T) {
 			d := readDecisionOr(t, ctx, pr, j.Issue.ID)
 			if tc.env != (d.Wait != nil && d.Wait.Kind == "env") {
 				t.Fatalf("settlement path mismatch: %+v", d.Wait)
+			}
+			if tc.pin != (d.EnvGap != nil && d.EnvGap.Unconfirmed) {
+				t.Fatalf("pin state mismatch: %+v", d.EnvGap)
 			}
 		})
 	}
@@ -289,6 +306,14 @@ func TestTaskEnvGapUnprovedKeepsModelWait(t *testing.T) {
 		{"wrong digest", func(m *p.EnvMissing, _ *p.Result) { m.ArgvDigest = strings.Repeat("ab", 32) }},
 		{"unproved stage", func(m *p.EnvMissing, _ *p.Result) { m.Stage = p.EnvStageSpec }},
 		{"cache stage without proof", func(m *p.EnvMissing, _ *p.Result) { m.Stage = p.EnvStageCache }},
+		{"running check with pre-start stage", func(m *p.EnvMissing, _ *p.Result) { m.Stage = p.EnvStageGit }},
+		{"running check without family tool", func(m *p.EnvMissing, _ *p.Result) { m.Tool = "git" }},
+		{"task-only stage with family tool", func(m *p.EnvMissing, _ *p.Result) {
+			m.Stage = p.EnvStageGit
+			m.Tool = "go"
+			m.ArgvDigest = ""
+			m.CheckIndex = 0
+		}},
 		{"ready payload mixed in", func(_ *p.EnvMissing, r *p.Result) { r.Head = "0123456789abcdef0123456789abcdef01234567" }},
 		{"wait payload mixed in", func(_ *p.EnvMissing, r *p.Result) { r.Wait = &p.WaitFailure{Reason: "model stalled"} }},
 		{"invalid scope", func(m *p.EnvMissing, _ *p.Result) { m.Scope = "elsewhere" }},
@@ -338,12 +363,14 @@ func TestTaskEnvGapLateReportStale(t *testing.T) {
 	}
 }
 
-// TestTaskEnvGapUnconfirmedHandoffKeepsScene proves the unconfirmed form
-// never takes the safe-release path: a running-check gap whose report
-// names no head (started work, unreported state) keeps the conservative
-// settlement — no machine record, no environment chain — and the Runner's
-// own bounded summary stays in the user-facing reason, so the scene and
-// its risk remain named.
+// TestTaskEnvGapUnconfirmedHandoffKeepsScene proves the typed unconfirmed
+// handoff (#1024): a running-check gap whose report names no head —
+// started work, unconfirmed state — arms its own environment chain (never
+// a model failure count), records the pinned machine gate, and keeps the
+// Runner's own bounded summary in the user-facing reason, which promises
+// no lossless recovery. No other machine receives the issue while the
+// record is fresh; the named machine waits the backoff out and re-judges
+// normally.
 func TestTaskEnvGapUnconfirmedHandoffKeepsScene(t *testing.T) {
 	t.Parallel()
 	s, _, pr, _ := setup(t, false)
@@ -355,15 +382,52 @@ func TestTaskEnvGapUnconfirmedHandoffKeepsScene(t *testing.T) {
 		t.Fatalf("finish: %v", err)
 	}
 	d := readDecisionOr(t, t.Context(), pr, j.Issue.ID)
-	if d.Wait == nil || d.Wait.Kind != "model" || d.EnvGap != nil {
-		t.Fatalf("an unconfirmed handoff must keep the conservative settlement: %+v %+v", d.Wait, d.EnvGap)
+	if d.Wait == nil || d.Wait.Kind != "env" || d.Wait.Count != 1 {
+		t.Fatalf("the unconfirmed handoff must arm its own chain: %+v", d.Wait)
 	}
-	if !strings.Contains(d.Wait.Reason, "缺少 go 可执行文件") {
-		t.Fatalf("the reason must keep the Runner's bounded summary: %q", d.Wait.Reason)
+	if d.EnvGap == nil || !d.EnvGap.Unconfirmed || d.EnvGap.RunnerID != "m1" {
+		t.Fatalf("the record must pin the scene machine: %+v", d.EnvGap)
+	}
+	if !strings.Contains(d.Wait.Reason, "no go executable in controlled PATH") || !strings.Contains(d.Wait.Reason, "不视为无损恢复") {
+		t.Fatalf("the reason must keep the bounded summary and refuse lossless recovery: %q", d.Wait.Reason)
 	}
 	if d.Hold != "" || s.issueLeaseKey(pr.Name, j.Issue.ID) != "" {
-		t.Fatalf("the ordinary wait release must stand: hold %q", d.Hold)
+		t.Fatalf("the pinned release must stand: hold %q", d.Hold)
 	}
+	// Another machine never receives the pinned issue.
+	if j2 := taskTryClaim(t, s, "m2", nil); j2.Claim != "" {
+		t.Fatal("another machine must not take the pinned issue")
+	}
+	// The named machine waits the chain out and re-judges normally.
+	if j2 := taskTryClaim(t, s, "m1", nil); j2.Claim != "" {
+		t.Fatal("the named machine must wait the environment backoff out")
+	}
+	advanceClock(t, s, d.Wait.Next.Sub(s.now())+time.Second)
+	j2 := taskClaim(t, s, "m1", nil)
+	taskDeliver(t, s, j2)
+	d = readDecisionOr(t, t.Context(), pr, j.Issue.ID)
+	if d.EnvGap != nil {
+		t.Fatalf("a delivery must retire the pinned record: %+v", d.EnvGap)
+	}
+}
+
+// TestTaskEnvGapHandoffChangedEnvironmentRejudges proves the pinned form
+// still yields to affirmative evidence: when the named machine's own poll
+// positively observes a changed environment, it re-judges immediately.
+func TestTaskEnvGapHandoffChangedEnvironmentRejudges(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	pr = taskChecks(t, s, pr)
+	ctx := t.Context()
+	obs := taskGoObservation("1.22.5", "cafe")
+	j := taskClaim(t, s, "m1", obs)
+	r := taskCheckGap(t, pr, j, j.Head)
+	r.EnvMissing.Head = ""
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	j2 := taskClaim(t, s, "m1", taskGoObservation("1.23.0", "cafe"))
+	taskDeliver(t, s, j2)
 }
 
 // TestTaskEnvGapStaleRecordRejudges proves the gate uses the record's own
@@ -403,6 +467,25 @@ func TestTaskEnvGapStaleRecordRejudges(t *testing.T) {
 		f.mu.Lock()
 		f.base = gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", seed.base, "-m", "new base")
 		f.mu.Unlock()
+		j2 := taskClaim(t, s, "m1", obs)
+		taskDeliver(t, s, j2)
+	})
+	t.Run("moved candidate", func(t *testing.T) {
+		t.Parallel()
+		s, _, pr, _ := setup(t, false)
+		pr = taskChecks(t, s, pr)
+		ctx := t.Context()
+		obs := taskGoObservation("1.22.5", "cafe")
+		j := taskClaim(t, s, "m1", obs)
+		_, r := taskConfirmedGap(t, ctx, pr, j)
+		if err := s.Finish(ctx, j.Claim, r); err != nil {
+			t.Fatalf("finish: %v", err)
+		}
+		// The applicable candidate moved: the issue branch advanced beyond
+		// the head the gap settled against, so the record is stale and the
+		// previously named machine re-judges immediately.
+		moved := gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", seed.head, "-m", "moved")
+		gitTest(t, pr.Path, "update-ref", "refs/heads/"+j.Branch, moved)
 		j2 := taskClaim(t, s, "m1", obs)
 		taskDeliver(t, s, j2)
 	})

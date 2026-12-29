@@ -1282,13 +1282,11 @@ func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) 
 	return tip, nil
 }
 
-func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decision) (p.Job, error) {
+func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decision, base string) (p.Job, error) {
 	i.CreatedAt = i.CreatedAt.UTC()
 	h := s.hosts[pr.Name]
-	base, e := s.projectBase(ctx, pr)
-	if e != nil {
-		return p.Job{}, e
-	}
+	// base arrives from the claim gate's single per-candidate read; the
+	// caller owns the transient-failure handling.
 	// The dispatch-time platform match (#1022) below derives its facts
 	// here, at the gate itself, against the exact tree the checks will run
 	// on — the selected baseline for fresh work, the resumed candidate's

@@ -339,6 +339,14 @@ func isPrintableLine(s string) bool {
 // validEnvTool reports whether t names a managed family on the wire. The
 // list is fixed here so a hostile value can never widen it.
 func validEnvTool(t string) bool {
+	return ValidEnvTool(t)
+}
+
+// ValidEnvTool reports whether t names one of the fixed managed families
+// (or is empty). The Server uses it to bind a task-scope report's tool
+// to the stage it names, so the judgment cannot drift from the wire's
+// own vocabulary.
+func ValidEnvTool(t string) bool {
 	return t == "" || t == "go" || t == "node"
 }
 

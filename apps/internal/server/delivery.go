@@ -148,7 +148,16 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// path: it never counts as a failure of the work and never enters
 		// the model-failure backoff below.
 		if m := s.provedTaskEnvGap(ctx, pr, j, r); m != nil {
-			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m)
+			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m, false)
+		}
+		// The typed unconfirmed handoff (#1024): every typed fact binds but
+		// the head proves nothing about the round's state. The settlement
+		// pins the scene to the reporting machine — other machines never
+		// receive it as a safe continuation — keeps its own backoff chain,
+		// and names the human recovery path; it never counts a model
+		// failure and never claims lossless recovery.
+		if m := s.unconfirmedTaskHandoff(ctx, pr, j, r); m != nil {
+			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m, true)
 		}
 		// A stable resumed run ends the previous failure streak. A lease
 		// written before ClaimedAt existed cannot prove a stable run.
