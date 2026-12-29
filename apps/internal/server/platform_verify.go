@@ -278,22 +278,30 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 		if err := s.verifyStep(existing); err != nil {
 			return p.PlatformVerifyStatus{}, err
 		}
-		// An untested conclusion the bounded wait itself produced — no
-		// matching Runner ever claimed it, or a claimed Runner never
-		// delivered an accepted receipt before the deadline — is a lack of
-		// evidence, not evidence. A replay of the exact same request (the
-		// same unchanged candidate, baseline, requirement, target and
-		// scope) may start a fresh bounded attempt instead of replaying the
-		// old terminal record forever. A record carrying an accepted
-		// receipt, of any outcome, stays final and keeps the
-		// late/duplicate/conflict receipt isolation.
-		if existing.State == p.PlatformVerifyUntested && existing.Receipt == nil &&
-			(existing.Reason == p.PlatformVerifyReasonNoMatchingRunner || existing.Reason == p.PlatformVerifyReasonNoResult) {
+		// An untested conclusion — the bounded wait produced no receipt
+		// (no matching Runner, or a claimed Runner that never delivered),
+		// or a Runner returned an explicit all-untested receipt because a
+		// prerequisite was missing or dependency preparation failed — is
+		// a lack of verified results, not a pass or a failed test. An
+		// explicit replay of the exact same request (the same unchanged
+		// candidate, baseline, requirement, target, scope and commands)
+		// may start a fresh bounded attempt so a fixed environment or
+		// another suitable machine can complete it, instead of replaying
+		// the old terminal record forever. A passed or failed receipt
+		// stays final and keeps its real execution evidence; late,
+		// duplicate or conflicting receipts still cannot replace the
+		// current attempt's conclusion.
+		untestedWaitMiss := existing.State == p.PlatformVerifyUntested && existing.Receipt == nil &&
+			(existing.Reason == p.PlatformVerifyReasonNoMatchingRunner || existing.Reason == p.PlatformVerifyReasonNoResult)
+		untestedReceipt := existing.State == p.PlatformVerifyUntested &&
+			existing.Receipt != nil && existing.Receipt.Outcome == p.PlatformVerifyUntested
+		if untestedWaitMiss || untestedReceipt {
 			before := verifySnapshot(existing)
 			now := s.now()
 			existing.State = p.PlatformVerifyPending
 			existing.Attempt = 0
 			existing.Reason = ""
+			existing.Receipt = nil
 			existing.Lease, existing.LeaseUntil, existing.RunnerID = "", time.Time{}, ""
 			existing.Deadline = req.Deadline(now).UTC()
 			existing.UpdatedAt = now.UTC()

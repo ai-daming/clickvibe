@@ -19,11 +19,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 const (
@@ -95,12 +95,13 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 				ranAny = true
 			}
 			endedAt = res.EndedAt
-		} else if strings.HasPrefix(res.Cause, verifyMissingPrefix) {
+		} else if label, detail, ok := verifyPreStartGap(res.Cause); ok {
 			// A typed pre-start gap: the platform was available, the
 			// command never started because a named prerequisite is
-			// missing. It stays distinct from a lease-closed skip and
-			// from any real command exit in the gaps.
-			gaps = append(gaps, "missing prerequisite before start: "+cmd.Name)
+			// missing/conflicting or dependency preparation failed. It
+			// stays distinct from a lease-closed skip and from any real
+			// command exit in the gaps, and names the command and detail.
+			gaps = append(gaps, p.ExecutionDiagnosticSummary(label+": "+cmd.Name+": "+detail, p.PlatformVerifyMaxGapRunes))
 		}
 		results = append(results, res)
 	}
@@ -123,7 +124,7 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 	case p.PlatformVerifyFailed:
 		receipt.Cause = failedVerifyCause(results)
 	case p.PlatformVerifyUntested:
-		receipt.Cause = "not every requested command completed on this platform"
+		receipt.Cause = untestedVerifyCause(results)
 	}
 	return receipt
 }
@@ -172,50 +173,96 @@ var verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd 
 	return verifyCommandContext(ctx, argv...)
 }
 
-// verifyMissingPrefix marks a typed pre-start missing-prerequisite cause:
-// the platform was available and nothing started because a named tool,
-// cache or sandbox prerequisite is missing (a *execprep.MissingError).
-const verifyMissingPrefix = "pre-start missing prerequisite: "
+// Typed pre-start untested cause prefixes. Each names a distinct preparation
+// stage where nothing of the requested command started, so a receipt can
+// keep the item, stage and skipped command instead of conflating them with a
+// real command exit or an environment exemption.
+const (
+	verifyMissingPrefix    = "pre-start missing prerequisite: "
+	verifyConstraintPrefix = "pre-start constraint conflict: "
+	verifyPrepPrefix       = "preparation failed before start: "
+)
+
+// verifyPreStartGap splits one typed pre-start cause into its gap label and
+// bounded detail. A non-typed untested cause (a lease-closed skip or runner
+// shutdown) is not a preparation gap.
+func verifyPreStartGap(cause string) (label, detail string, ok bool) {
+	for _, k := range []struct{ prefix, label string }{
+		{verifyMissingPrefix, "missing prerequisite before start"},
+		{verifyConstraintPrefix, "constraint conflict before start"},
+		{verifyPrepPrefix, "preparation failed before start"},
+	} {
+		if strings.HasPrefix(cause, k.prefix) {
+			return k.label, strings.TrimPrefix(cause, k.prefix), true
+		}
+	}
+	return "", "", false
+}
+
+// preStartVerifyCommand records one requested command that never started
+// because a typed pre-start condition blocked it. Both the phase head and
+// the trailing cause stay in the bounded cause.
+func preStartVerifyCommand(cmd p.PlatformVerifyCommand, prefix, detail string) p.PlatformVerifyCommandResult {
+	return p.PlatformVerifyCommandResult{
+		Name:    cmd.Name,
+		Argv:    cmd.Argv,
+		Outcome: p.PlatformVerifyUntested,
+		Cause:   p.ExecutionDiagnosticSummary(prefix+detail, 400),
+	}
+}
+
+// classifyVerifyPreparationError maps a typed pre-start preparation error
+// to an explicit untested result. *execprep.MissingError names the missing
+// tool/cache/stage; *execprep.ConstraintError names conflicting candidate
+// declarations; neither means the requested command ran.
+func classifyVerifyPreparationError(cmd p.PlatformVerifyCommand, err error) p.PlatformVerifyCommandResult {
+	var missing *execprep.MissingError
+	if errors.As(err, &missing) {
+		return preStartVerifyCommand(cmd, verifyMissingPrefix, err.Error())
+	}
+	var conflict *execprep.ConstraintError
+	if errors.As(err, &conflict) {
+		return preStartVerifyCommand(cmd, verifyConstraintPrefix, err.Error())
+	}
+	return failedBeforeStartVerifyCommand(cmd, "execution preparation: "+err.Error())
+}
+
+// verifyEntryFor builds the checkenv entry for one requested command whose
+// actual working directory is the candidate checkout root.
+func verifyEntryFor(argv []string) checkenv.Entry {
+	return checkenv.Entry{Index: 0, Argv: append([]string(nil), argv...), Dir: "."}
+}
 
 // runVerifyCommand executes one requested command in the candidate checkout
-// under one bound. The command's managed toolchain is prepared through the
-// shared execprep contract first: preparation probes and selects but never
-// starts anything, so a typed *MissingError is reported as an explicit
-// pre-start untested result (verifyMissingPrefix) — never as a real command
-// exit and never as passed. A command that starts records its real window
-// and exit code, with StartedAt taken only at the actual launch after every
-// probe; a kill by the bound is failed with the bounded output as cause — an
-// executed command is never downgraded to untested.
+// under one bound. The command's declared requirements are derived fresh
+// from the actual candidate checkout, and its managed toolchain is prepared
+// through the shared execprep contract first: preparation probes and selects
+// but never starts anything, so a typed *MissingError or *ConstraintError is
+// reported as an explicit pre-start untested result — never as a real
+// command exit and never as passed. A command that starts records its real
+// window and exit code, with StartedAt taken only at the actual launch after
+// every probe; a kill by the bound is failed with the bounded output as
+// cause — an executed command is never downgraded to untested.
 func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath []string, cmd p.PlatformVerifyCommand, cache execprep.CacheSource, bound time.Duration) p.PlatformVerifyCommandResult {
 	if len(cmd.Argv) == 0 || cmd.Argv[0] == "" {
 		return failedBeforeStartVerifyCommand(cmd, "empty acceptance command argv")
 	}
-	result, err := execprep.Prepare(ctx, execprep.Request{
-		Argv:          append([]string(nil), cmd.Argv...),
-		Worktree:      work,
-		Tmp:           scratch,
-		Env:           env,
-		ExtraWritable: []string{scratch},
-		Cache:         cache,
-		Normalize:     team.NormalizeSandboxDir,
-		Guard: func(additions []string, release string) error {
-			return team.CheckReleaseWritable(cmd.Argv, work, []string{scratch}, release)
-		},
-	})
+	entry := verifyEntryFor(cmd.Argv)
+	requirement, err := execprep.Resolve(ctx, work, entry)
 	if err != nil {
-		var missing *execprep.MissingError
-		if errors.As(err, &missing) {
-			return untestedVerifyCommand(cmd, verifyMissingPrefix+err.Error())
-		}
-		return failedBeforeStartVerifyCommand(cmd, "execution preparation: "+err.Error())
+		return classifyVerifyPreparationError(cmd, err)
 	}
-	defer result.Close()
+	accepted, err := prepareVerifyCommand(ctx, work, scratch, env, cmd.Argv, requirement, cache)
+	if err != nil {
+		return classifyVerifyPreparationError(cmd, err)
+	}
+	defer accepted.Close()
 	// A managed family rewrote argv[0] to the exact resolved binary; a
 	// path-qualified or non-family command keeps the original argv and is
 	// resolved against the controlled PATH as before.
-	argv := result.Launch
-	cmdEnv := append(slices.Clone(env), result.Additions...)
-	if len(result.Selections) == 0 {
+	argv := append([]string(nil), accepted.Launch...)
+	cmdEnv := append(slices.Clone(env), accepted.Additions...)
+	if len(accepted.Selections) == 0 {
 		exe0, lookupErr := lookupVerifyExecutable(argv[0], work, toolPath)
 		if lookupErr != nil {
 			// The diagnostic names the requested tool exactly as it was
@@ -227,16 +274,24 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 		}
 		argv = append([]string{exe0}, argv[1:]...)
 	}
-	env = cmdEnv
 	// The only writable locations beyond the workspace itself are the
 	// attempt's own managed scratch root (carrying its HOME and TMPDIR);
 	// the ambient TMPDIR — which on a managed worker hosts every sibling
 	// attempt's workspace — stays out of reach.
-	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, env)
+	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, cmdEnv, verifyReadGrants(accepted))
 	if err != nil {
 		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+err.Error())
 	}
-	cctx, cancel := context.WithTimeout(ctx, bound)
+	deadline := time.Now().Add(bound)
+	return runVerifyPrepared(ctx, work, boxed, cmdEnv, cmd, deadline, bound)
+}
+
+// runVerifyPrepared launches one already isolated command under the shared
+// deadline and reports its real execution window and outcome. A command
+// that never starts returns untested; one that starts always records its
+// real window and exit code.
+func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cmd p.PlatformVerifyCommand, deadline time.Time, bound time.Duration) p.PlatformVerifyCommandResult {
+	cctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	exe := verifyCommandLauncher(cctx, boxed...)
 	exe.Dir = work
@@ -244,7 +299,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	var out boundedBuffer
 	exe.Stdout, exe.Stderr = &out, &out
 	started := time.Now()
-	err = exe.Run()
+	err := exe.Run()
 	ended := time.Now()
 	res := p.PlatformVerifyCommandResult{
 		Name:      cmd.Name,
@@ -365,6 +420,25 @@ func untestedVerifyReceipt(req p.PlatformVerifyRequest, claim *p.PlatformVerifyC
 		Cause:     cause,
 		Gaps:      gaps,
 	}
+}
+
+// untestedVerifyCause folds the untested commands' pre-start/execution
+// causes into one bounded receipt cause, so a missing prerequisite or
+// failed dependency preparation is visible at the receipt level, not only
+// inside one command result.
+func untestedVerifyCause(results []p.PlatformVerifyCommandResult) string {
+	var parts []string
+	seen := map[string]bool{}
+	for _, r := range results {
+		if r.Outcome == p.PlatformVerifyUntested && r.Cause != "" && !seen[r.Cause] {
+			seen[r.Cause] = true
+			parts = append(parts, r.Name+": "+r.Cause)
+		}
+	}
+	if len(parts) == 0 {
+		return "not every requested command completed on this platform"
+	}
+	return p.ExecutionDiagnosticSummary(strings.Join(parts, "; "), 400)
 }
 
 // failedVerifyCause folds the failed commands' bounded causes into one

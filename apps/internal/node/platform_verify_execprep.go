@@ -1,81 +1,219 @@
 package node
 
-// Platform-verify managed tool cache (#1021): the acceptance commands may
-// name a managed tool family (go, node, npm, ...), and preparation then
-// provisions a compatible release through this installation's shared
-// managed tool cache. The cache is validated, owned and leased once per
-// attempt — the same shared-lease semantics the team uses (shared/read
-// lock; a refused or unconfigured cache never downloads) — and the lease
-// lives for the attempt, released when every command of the attempt has
-// ended.
+// Platform-verify managed tool cache and execution preparation seams (#1021):
+// the acceptance commands may name a managed tool family (go, node, npm,
+// ...), and preparation then resolves the current candidate's declared
+// requirements and provisions a compatible release through this
+// installation's shared managed tool cache. The cache is validated, owned
+// and leased shared once per attempt when preparation actually needs it —
+// the same ownership and shared/read lease semantics the team uses — and
+// the lease lives for the attempt, released when every command of the
+// attempt has ended. A refused or unconfigured cache never downloads.
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
+
+// verifyProvisionAcquire is the supply entry. It is a variable only so tests
+// can publish fixture releases without network access; production always
+// uses provision.Acquire.
+var verifyProvisionAcquire = provision.Acquire
 
 // verifyToolCache validates the runner's managed shared tool cache once per
 // verification attempt and leases it shared for the attempt's lifetime.
-// The returned CacheSource serves the validated layout to execprep and
-// reports a bounded, redacted refusal reason instead when validation,
-// ownership or lease acquisition failed — a refused cache never downloads.
-// close releases the lease; it is always non-nil.
+// Validation is lazy: a command served by a compatible host toolchain never
+// needs a lease, while the first command that needs a managed release
+// validates ownership and overlap before any directory or marker is written,
+// then acquires the shared lease. The returned CacheSource serves the
+// validated layout to execprep and reports a bounded, redacted refusal reason
+// instead when validation, ownership or lease acquisition failed — a refused
+// cache never downloads. close releases the lease; it is always non-nil.
 func verifyToolCache(cachePath, work, scratch string) (execprep.CacheSource, func()) {
 	if cachePath == "" {
 		return nil, func() {}
 	}
-	layout := gocache.ToolsLayout(cachePath)
-	var issue string
-	fail := func(err error) {
-		if issue == "" {
-			issue = strings.ReplaceAll(err.Error(), layout.Path, "[tool-cache]")
+	var mu sync.Mutex
+	initialized := false
+	root, issue := "", ""
+	var lease *gocache.Lease
+	init := func() {
+		layout := gocache.ToolsLayout(cachePath)
+		fail := func(err error) {
+			issue = verifyCacheIssue(cachePath, layout.Path, err)
+		}
+		real, err := canonicalVerifyPath(layout.Path)
+		if err != nil {
+			fail(err)
+			return
+		}
+		for _, dir := range []string{work, scratch} {
+			other, oerr := team.NormalizeSandboxDir(dir)
+			if oerr != nil {
+				fail(fmt.Errorf("attempt directory %s: %w", dir, oerr))
+				return
+			}
+			if verifyPathsOverlap(real, other) {
+				fail(fmt.Errorf("managed shared tool cache %s overlaps the attempt workspace or scratch root; refusing", layout.Path))
+				return
+			}
+		}
+		if err := layout.Ensure(); err != nil {
+			fail(err)
+			return
+		}
+		actual, err := team.NormalizeSandboxDir(layout.Path)
+		if err != nil {
+			fail(err)
+			return
+		}
+		if actual != real {
+			fail(fmt.Errorf("managed shared tool cache %s canonicalizes to %s; refusing", layout.Path, actual))
+			return
+		}
+		l, err := layout.SharedLease()
+		if err != nil {
+			fail(err)
+			return
+		}
+		lease = l
+		root = layout.Path
+	}
+	source := func() (path, validatedRoot, reason string) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !initialized {
+			initialized = true
+			init()
+		}
+		return cachePath, root, issue
+	}
+	closeFn := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if lease != nil {
+			_ = lease.Close()
+			lease = nil
 		}
 	}
-	if real, err := team.NormalizeSandboxDir(layout.Path); err != nil {
-		fail(err)
-	} else if overlapsVerifyDir(real, work) || overlapsVerifyDir(real, scratch) {
-		fail(fmt.Errorf("managed shared tool cache %s overlaps the attempt workspace or scratch root; refusing", layout.Path))
-	} else if err := layout.Ensure(); err != nil {
-		fail(err)
-	} else if lease, lerr := layout.SharedLease(); lerr != nil {
-		fail(lerr)
-	} else {
-		root := layout.Path
-		return func() (path, validatedRoot, reason string) {
-			return cachePath, root, ""
-		}, func() { _ = lease.Close() }
-	}
-	return func() (path, validatedRoot, reason string) {
-		return cachePath, "", issue
-	}, func() {}
+	return source, closeFn
 }
 
-// overlapsVerifyDir reports whether dir lies inside or covers otherDir,
-// after canonicalization through the sandbox normalization (an
-// uncanonicalizable dir overlaps nothing: normalization already refused it
-// upstream).
-func overlapsVerifyDir(dir, otherDir string) bool {
-	real, err := team.NormalizeSandboxDir(dir)
-	if err != nil {
-		return false
+// verifyCacheIssue renders one bounded, single-line, redacted cache refusal
+// cause: both the shared tool root and the configured Go build cache path are
+// replaced by a fixed label, so a path under the personal home never reaches
+// a receipt.
+func verifyCacheIssue(cachePath, root string, err error) string {
+	msg := err.Error()
+	if root != "" {
+		msg = strings.ReplaceAll(msg, root, "[tool-cache]")
 	}
-	realOther, err := team.NormalizeSandboxDir(otherDir)
-	if err != nil {
-		return false
+	if cachePath != "" {
+		msg = strings.ReplaceAll(msg, cachePath, "[tool-cache]")
 	}
-	return containsRelPath(real, realOther) || containsRelPath(realOther, real)
+	return p.ExecutionDiagnosticSummary(msg, 400)
 }
 
-// containsRelPath reports whether path lies inside root (or equals it).
-func containsRelPath(root, path string) bool {
+// canonicalVerifyPath resolves a path that may not exist yet the way the
+// sandbox normalizes an existing directory: the nearest existing ancestor is
+// normalized through the Team sandbox rule (symlinks refused, standard root
+// aliases resolved) and the missing suffix is reattached. This lets the
+// cache-overlap guard run before Ensure writes anything at a fresh path.
+func canonicalVerifyPath(p string) (string, error) {
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("path %q is not absolute", p)
+	}
+	cur := clean
+	var tail []string
+	for {
+		fi, err := os.Lstat(cur)
+		if err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return "", fmt.Errorf("%s is not a real directory", cur)
+			}
+			real, nerr := team.NormalizeSandboxDir(cur)
+			if nerr != nil {
+				return "", nerr
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return real, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("no existing ancestor for %s", p)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// verifyPathsOverlap reports whether either directory lies inside or equals
+// the other (both already canonical).
+func verifyPathsOverlap(a, b string) bool {
+	return verifyContains(a, b) || verifyContains(b, a)
+}
+
+// verifyContains reports whether path is root itself or lies under root.
+func verifyContains(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
 		return false
 	}
-	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+	return rel == "." || (!filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// prepareVerifyCommand prepares one command's managed toolchain through the
+// shared execprep contract, using the candidate's freshly resolved
+// requirement and the attempt-scoped shared cache. A managed release is
+// behind the same sandbox write guard as the command's actual worktree and
+// scratch writable set.
+func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv []string, requirement execprep.Requirement, cache execprep.CacheSource) (execprep.Result, error) {
+	return execprep.Prepare(ctx, execprep.Request{
+		Argv:          append([]string(nil), argv...),
+		Worktree:      work,
+		Tmp:           scratch,
+		Env:           env,
+		ExtraWritable: []string{scratch},
+		Cache:         cache,
+		Acquire:       verifyProvisionAcquire,
+		Normalize:     team.NormalizeSandboxDir,
+		Guard: func(additions []string, release string) error {
+			return team.CheckReleaseWritable(argv, work, []string{scratch}, release)
+		},
+		Requirement: requirement,
+	})
+}
+
+// verifyReadGrants returns the managed release directories the selected
+// toolchain needs read access to inside a read-denying sandbox (macOS). A
+// host entry needs only its exact executable grant, which the sandbox helper
+// derives itself; a provisioned release may hold runtime libraries, standard
+// libraries and package-manager files, so its whole release directory is
+// granted read-only, never writable.
+func verifyReadGrants(prepared execprep.Result) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, sel := range prepared.Selections {
+		if sel.Release != "" && !seen[sel.Release] {
+			seen[sel.Release] = true
+			out = append(out, sel.Release)
+		}
+	}
+	return out
 }

@@ -10,9 +10,9 @@ package server
 import (
 	"bytes"
 	"encoding/json"
-	"os"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"testing"
 	"time"
@@ -182,6 +182,112 @@ func TestPlatformVerifyUntestedReceipt(t *testing.T) {
 	w, dec = verifyPost(t, s, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
 	if err := dec(&st); err != nil || st.Receipt.Cause != "no command could start" {
 		t.Fatalf("untested evidence must survive: %+v %v", st, err)
+	}
+}
+
+// An explicit untested receipt (a missing prerequisite or failed dependency
+// preparation) is not a pass or a failed test: replaying the exact same
+// request on the same candidate/platform/commands opens a fresh bounded
+// attempt so another suitable machine or a fixed environment can complete
+// it, while the old attempt's lease and receipt stay gone. A real passed or
+// failed receipt remains final against replay.
+func TestPlatformVerifyUntestedReceiptAllowsFreshAttempt(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, binding := verifyFixture(t)
+	key := s.owner(binding.Project, binding.Issue)
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH})
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	_, c1 := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "0123456789abcdef")
+	if c1.Lease == "" || c1.Attempt != 1 {
+		t.Fatalf("first claim: %+v", c1)
+	}
+	untested := p.PlatformVerifyReceipt{
+		RequestID: req.RequestID,
+		Binding:   req.Binding,
+		Attempt:   c1.Attempt,
+		Actual:    p.PlatformTarget{HostOS: req.Target.HostOS, HostArch: req.Target.HostArch},
+		Entry:     p.PlatformVerifyEntry,
+		Scope:     req.Scope,
+		Outcome:   p.PlatformVerifyUntested,
+		Commands: []p.PlatformVerifyCommandResult{{
+			Name:    req.Commands[0].Name,
+			Argv:    req.Commands[0].Argv,
+			Outcome: p.PlatformVerifyUntested,
+			Cause:   "pre-start missing prerequisite: node 22.14.0 (provision stage, command \"node\"): source unavailable",
+		}},
+		Cause: "pre-start missing prerequisite: node 22.14.0 (provision stage, command \"node\"): source unavailable",
+		Gaps:  []string{"missing prerequisite before start: smoke: node 22.14.0"},
+	}
+	w, dec := verifyPost(t, s, p.PlatformVerifyReceiptPath, untested, p.PlatformVerifyLeaseHeader, c1.Lease)
+	var ack p.PlatformVerifyReceiptAck
+	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("untested receipt: %d %+v %v %s", w.Code, ack, err, w.Body.String())
+	}
+	var st p.PlatformVerifyStatus
+	w, dec = verifyPost(t, s, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
+	if err := dec(&st); err != nil || st.State != p.PlatformVerifyUntested || st.Receipt == nil {
+		t.Fatalf("untested status: %+v %v", st, err)
+	}
+	// The identical request replay opens a fresh bounded attempt bound to
+	// the same candidate, platform, scope and commands.
+	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
+	var fresh p.PlatformVerifyStatus
+	if err := dec(&fresh); err != nil || fresh.State != p.PlatformVerifyPending || fresh.Receipt != nil ||
+		fresh.Attempt != 0 || fresh.Reason != "" || len(fresh.Untested) != 0 || !fresh.Deadline.After(time.Now()) {
+		t.Fatalf("replay after an untested receipt must reopen a fresh attempt: %d %+v %v %s", w.Code, fresh, err, w.Body.String())
+	}
+	// The previous attempt's lease can no longer answer the fresh record.
+	late := verifyReceiptResult(req, c1.Attempt, p.PlatformVerifyPassed)
+	w, dec = verifyPost(t, s, p.PlatformVerifyReceiptPath, late, p.PlatformVerifyLeaseHeader, c1.Lease)
+	if err := dec(&ack); err != nil || ack.Outcome == p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("old attempt receipt must stay rejected: %+v %v", ack, err)
+	}
+	// Another suitable machine claims the fresh attempt and completes it.
+	_, c2 := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "fedcba9876543210")
+	if c2.Lease == "" || c2.Attempt != 1 {
+		t.Fatalf("fresh attempt claim: %+v", c2)
+	}
+	w, dec = verifyPost(t, s, p.PlatformVerifyReceiptPath, verifyReceiptResult(req, c2.Attempt, p.PlatformVerifyPassed), p.PlatformVerifyLeaseHeader, c2.Lease)
+	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("fresh attempt receipt: %d %+v %v %s", w.Code, ack, err, w.Body.String())
+	}
+	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
+	var final p.PlatformVerifyStatus
+	if err := dec(&final); err != nil || final.State != p.PlatformVerifyPassed || final.Receipt == nil {
+		t.Fatalf("passed receipt stays final under replay: %d %+v %v %s", w.Code, final, err, w.Body.String())
+	}
+}
+
+// A receipt with a genuine executed failure stays final under an exact
+// request replay: a real test failure is never reopened as untested or
+// replaced by a later attempt.
+func TestPlatformVerifyFailedReceiptStaysFinalOnReplay(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, binding := verifyFixture(t)
+	key := s.owner(binding.Project, binding.Issue)
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH})
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	_, c := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "0123456789abcdef")
+	if c.Lease == "" {
+		t.Fatal("no claim")
+	}
+	failed := verifyReceiptResult(req, c.Attempt, p.PlatformVerifyFailed)
+	w, dec := verifyPost(t, s, p.PlatformVerifyReceiptPath, failed, p.PlatformVerifyLeaseHeader, c.Lease)
+	var ack p.PlatformVerifyReceiptAck
+	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("failed receipt: %d %+v %v %s", w.Code, ack, err, w.Body.String())
+	}
+	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
+	var st p.PlatformVerifyStatus
+	if err := dec(&st); err != nil || st.State != p.PlatformVerifyFailed || st.Receipt == nil || st.Receipt.Cause != failed.Cause {
+		t.Fatalf("failed receipt must stay final under replay: %d %+v %v %s", w.Code, st, err, w.Body.String())
+	}
+	if w, c2 := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "fedcba9876543210"); w.Code != http.StatusNoContent || c2.Lease != "" {
+		t.Fatalf("a failed request must not be claimable again: %d %+v", w.Code, c2)
 	}
 }
 
