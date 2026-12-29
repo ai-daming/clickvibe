@@ -229,6 +229,9 @@ type Server struct {
 	// tempMu guards the throttled interrupted-write reclamation.
 	tempMu   sync.Mutex
 	lastTemp time.Time
+	// snippets is the global prompt snippet library (#1080), lazily loaded
+	// from snippets.json on first use and guarded by its own mutex.
+	snippets snippetLibrary
 }
 
 // EnableConsoleLogin turns on the Web Console's in-site login gate (#995).
