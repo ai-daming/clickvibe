@@ -61,7 +61,10 @@ type verifyRecord struct {
 // wrote as a side effect. Every command must be untested, and no command may
 // carry the preparation-ran marker: a failed dependency restore started a
 // process that could have had effects even though the requested command
-// itself did not start.
+// itself did not start. Restore evidence has the same force without the
+// marker: a recorded restore outcome means the restore process really ran
+// in the candidate checkout, so a replay may silently re-run it only when
+// it is requested again explicitly, never as an automatic absence.
 func platformVerifyNeverLaunched(r *p.PlatformVerifyReceipt) bool {
 	if r == nil || r.Outcome != p.PlatformVerifyUntested || len(r.Commands) == 0 {
 		return false
@@ -70,7 +73,7 @@ func platformVerifyNeverLaunched(r *p.PlatformVerifyReceipt) bool {
 		if c.Outcome != p.PlatformVerifyUntested {
 			return false
 		}
-		if strings.HasPrefix(c.Cause, p.PlatformVerifyPreparationCause) {
+		if c.Restore != nil || strings.HasPrefix(c.Cause, p.PlatformVerifyPreparationCause) {
 			return false
 		}
 	}

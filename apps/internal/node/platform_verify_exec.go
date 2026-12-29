@@ -247,16 +247,24 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	if len(cmd.Argv) == 0 || cmd.Argv[0] == "" {
 		return failedBeforeStartVerifyCommand(cmd, "empty acceptance command argv")
 	}
+	// One absolute bound starts here, at the beginning of preparation, and
+	// covers requirement resolution, host probing, release acquisition,
+	// the companion-npm probe, the locked restore and the original command
+	// together — never a fresh window per stage on top of the lease.
+	deadline := time.Now().Add(bound)
+	pctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	entry := verifyEntryFor(cmd.Argv)
-	requirement, err := execprep.Resolve(ctx, work, entry)
+	requirement, err := execprep.Resolve(pctx, work, entry)
 	if err != nil {
 		return classifyVerifyPreparationError(cmd, err)
 	}
-	accepted, err := prepareVerifyCommand(ctx, work, scratch, env, cmd.Argv, requirement, cache)
+	accepted, err := prepareVerifyCommand(pctx, work, scratch, env, cmd.Argv, requirement, cache)
 	if err != nil {
 		return classifyVerifyPreparationError(cmd, err)
 	}
 	defer accepted.Close()
+	tools := verifyToolEvidence(accepted)
 	// A managed family rewrote argv[0] to the exact resolved binary; a
 	// path-qualified or non-family command keeps the original argv and is
 	// resolved against the controlled PATH as before.
@@ -289,7 +297,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	// identity as the requested command; on success the original command
 	// runs directly once, and on failure the original command does not run
 	// and the preparation failure is reported separately (no retry loop).
-	restoreArgv, restoreDir, planErr := execprep.LockedNPMInstall(ctx, work, entry)
+	restoreArgv, restoreDir, planErr := execprep.LockedNPMInstall(pctx, work, entry)
 	if planErr != nil {
 		return failedBeforeStartVerifyCommand(cmd, "dependency preparation plan: "+planErr.Error())
 	}
@@ -317,9 +325,8 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 			return preStartVerifyCommand(cmd, verifyPrepPrefix,
 				"dependency restore filesystem isolation unavailable: "+rerr.Error()+"; original command did not run")
 		}
-		overallDeadline := time.Now().Add(bound)
-		restoreCmd := p.PlatformVerifyCommand{Name: "npm-restore", Argv: restoreArgv}
-		restoreRes := runVerifyPrepared(ctx, work, restoreBoxed, cmdEnv, restoreCmd, overallDeadline, bound)
+		restoreRes := runVerifyPrepared(pctx, work, restoreBoxed, cmdEnv, p.PlatformVerifyCommand{Name: "npm-restore", Argv: restoreArgv}, deadline, bound)
+		restore := verifyRestoreEvidence(restoreArgv, restoreRes)
 		if restoreRes.Outcome != p.PlatformVerifyPassed {
 			detail := fmt.Sprintf("dependency restore %s", strings.Join(restoreArgv, " "))
 			if restoreRes.ExitCode != nil {
@@ -329,22 +336,73 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 				detail += ": " + restoreRes.Cause
 			}
 			detail += "; original command did not run"
-			return preStartVerifyCommand(cmd, verifyPrepPrefix, detail)
+			res := preStartVerifyCommand(cmd, verifyPrepPrefix, detail)
+			res.Restore = restore
+			return res
 		}
-		if !time.Now().Before(overallDeadline) || ctx.Err() != nil {
-			return preStartVerifyCommand(cmd, verifyPrepPrefix,
+		if !time.Now().Before(deadline) || ctx.Err() != nil {
+			res := preStartVerifyCommand(cmd, verifyPrepPrefix,
 				"verification bound elapsed during dependency restore "+strings.Join(restoreArgv, " ")+" before the command started; original command did not run")
+			res.Restore = restore
+			return res
 		}
-		return runVerifyPrepared(ctx, work, boxed, cmdEnv, cmd, overallDeadline, bound)
+		res := runVerifyPrepared(pctx, work, boxed, cmdEnv, cmd, deadline, bound)
+		res.Restore = restore
+		res.Tools = tools
+		return res
 	}
-	deadline := time.Now().Add(bound)
-	return runVerifyPrepared(ctx, work, boxed, cmdEnv, cmd, deadline, bound)
+	res := runVerifyPrepared(pctx, work, boxed, cmdEnv, cmd, deadline, bound)
+	res.Tools = tools
+	return res
+}
+
+// verifyToolEvidence renders one command's actually selected toolchain
+// facts as bounded, sanitized optional receipt evidence: target and probed
+// actual versions, the host/managed source and the absolute entry that
+// really launches. An unverified actual stays empty instead of copying the
+// target, so evidence never presents a chosen version as a measured one.
+func verifyToolEvidence(accepted execprep.Result) []p.PlatformVerifyToolEvidence {
+	if len(accepted.Selections) == 0 {
+		return nil
+	}
+	tools := make([]p.PlatformVerifyToolEvidence, 0, len(accepted.Selections))
+	for _, sel := range accepted.Selections {
+		tools = append(tools, p.PlatformVerifyToolEvidence{
+			Tool:    p.DiagnosticTail(string(sel.Tool)),
+			Version: p.DiagnosticTail(sel.Version),
+			Actual:  p.DiagnosticTail(sel.ActualVersion),
+			NPM:     p.DiagnosticTail(sel.NPMVersion),
+			Source:  sel.Source,
+			Entry:   p.DiagnosticTail(sel.Entry),
+		})
+	}
+	return tools
+}
+
+// verifyRestoreEvidence renders the real outcome of one locked restore that
+// ran in the candidate checkout as separate optional receipt evidence. The
+// restore's own window and exit stay visible even when the requested
+// command is untested because the restore failed or the bound elapsed.
+func verifyRestoreEvidence(argv []string, res p.PlatformVerifyCommandResult) *p.PlatformVerifyRestoreEvidence {
+	if res.StartedAt.IsZero() || res.EndedAt.IsZero() {
+		return nil
+	}
+	return &p.PlatformVerifyRestoreEvidence{
+		Argv:      append([]string(nil), argv...),
+		Outcome:   res.Outcome,
+		StartedAt: res.StartedAt,
+		EndedAt:   res.EndedAt,
+		ExitCode:  res.ExitCode,
+		Cause:     res.Cause,
+	}
 }
 
 // runVerifyPrepared launches one already isolated command under the shared
-// deadline and reports its real execution window and outcome. A command
-// that never starts returns untested; one that starts always records its
-// real window and exit code.
+// deadline and reports its real execution window and outcome. A sandbox
+// process that actually started always keeps its real window and exit as
+// failed evidence — including when the runner is shutting down or the bound
+// expired mid-run; only a command whose sandbox process verifiably never
+// launched is untested.
 func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cmd p.PlatformVerifyCommand, deadline time.Time, bound time.Duration) p.PlatformVerifyCommandResult {
 	cctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -356,34 +414,41 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 	started := time.Now()
 	err := exe.Run()
 	ended := time.Now()
+	if exe.Process == nil {
+		// The sandbox process itself never launched, so there is no
+		// execution window to preserve and no side effect to check.
+		if ctx.Err() != nil || cctx.Err() != nil {
+			return untestedVerifyCommand(cmd, "the bound elapsed before the sandbox process could launch")
+		}
+		return failedBeforeStartVerifyCommand(cmd, "sandboxed launch: "+err.Error()+": "+p.DiagnosticTail(out.String()))
+	}
 	res := p.PlatformVerifyCommandResult{
 		Name:      cmd.Name,
 		Argv:      cmd.Argv,
 		StartedAt: started.UTC(),
 		EndedAt:   ended.UTC(),
 	}
-	switch {
-	case ctx.Err() != nil:
-		// The runner is shutting down; the whole lease window is gone and
-		// this attempt cannot post a meaningful result either way.
-		return untestedVerifyCommand(cmd, "runner is shutting down during the command")
-	case err != nil:
-		res.Outcome = p.PlatformVerifyFailed
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			code := exit.ExitCode()
-			res.ExitCode = &code
-		}
-		cause := fmt.Sprintf("exited abnormally: %v: %s", err, p.DiagnosticTail(out.String()))
-		if cctx.Err() != nil {
-			cause = fmt.Sprintf("killed after the %s bound: %s", bound, p.DiagnosticTail(out.String()))
-		}
-		res.Cause = cause
-	default:
+	if err == nil {
+		// The process really exited zero; a shutdown racing the end cannot
+		// turn an observed success into a failure or a skip.
 		res.Outcome = p.PlatformVerifyPassed
 		code := 0
 		res.ExitCode = &code
+		return res
 	}
+	res.Outcome = p.PlatformVerifyFailed
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		code := exit.ExitCode()
+		res.ExitCode = &code
+	}
+	cause := fmt.Sprintf("exited abnormally: %v: %s", err, p.DiagnosticTail(out.String()))
+	if errors.Is(cctx.Err(), context.DeadlineExceeded) {
+		cause = fmt.Sprintf("killed after the %s bound: %s", bound, p.DiagnosticTail(out.String()))
+	} else if cctx.Err() != nil || ctx.Err() != nil {
+		cause = "runner is shutting down: " + p.DiagnosticTail(out.String())
+	}
+	res.Cause = cause
 	return res
 }
 
