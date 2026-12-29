@@ -16,7 +16,23 @@ import (
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 )
+
+// checkEntryRequirement derives the shared execution-preparation requirement
+// for one entry from the current copy (issue #1021): the exact version each
+// managed family must satisfy for this step, derived from the entry's hard
+// checkenv facts. It is a variable only so tests can replace it; production
+// delegates to the shared execprep.Resolve contract, which owns the
+// version-to-constraint semantics — the team never re-derives versions from
+// the snapshot itself. A returned error means the entry's hard facts provably
+// have no satisfying toolchain (for example two conflicting exact pins): the
+// caller refuses the start as a typed pre-start gap instead of silently
+// running the default release. A nil requirement (no constraining fact) keeps
+// the built-in default-release behavior unchanged.
+var checkEntryRequirement = func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
+	return execprep.Resolve(ctx, wt, entry)
+}
 
 // resolveCheckEnv derives one in-memory environment-fact snapshot for the
 // entry about to execute and logs a bounded, redacted summary into the

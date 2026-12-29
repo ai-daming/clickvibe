@@ -1,23 +1,20 @@
 package team
 
-// Task execution entry for managed Go and Node.js toolchains (Issue #1019,
-// wave 2). This is the single composition point where a project-check
-// command gains a managed toolchain: configured checks and the commands
-// whose bare argv names Go (go, gofmt) or Node.js (node, nodejs, npm, npx,
-// corepack) are resolved here; every other command is untouched, so
-// unrelated tasks never trigger a download. Path-qualified commands
-// ("./node", "/usr/bin/node") are left alone: prepending PATH cannot
-// replace an explicit executable path.
+// Task execution entry adapter for managed Go and Node.js toolchains
+// (Issue #1019 wave 2, refactored onto the shared execution-preparation
+// contract of Issue #1021 wave 1). The selection/version/supply core lives
+// in internal/execprep so Team checks and other platform entries (for
+// example Node platform verification) resolve one command's toolchain
+// through the same code path without duplicating version choice,
+// cache/lease handling or supply.
 //
-// Resolution for the named family:
-//  1. A binary already on the host PATH wins when it is compatible: a
-//     stable host release with the same major version and not lower than
-//     the default (Go 1.27.4, Node.js 26.13.0) is reused; a next major
-//     version or a pre-release is not assumed compatible.
-//  2. Otherwise the managed toolchain is provisioned through
-//     provision.Acquire against the shared managed tool cache, which
-//     requires the cache's ownership, overlap and shared-lease checks to
-//     pass first. A failed cache check never starts a download.
+// Team supplies the three entry-specific pieces of the contract:
+//   - the managed shared tool cache resolved and leased once per team
+//     (resolveSharedToolCache / toolCacheIssueText);
+//   - the environment additions already composed for this check run plus
+//     the evidence stage dir;
+//   - the existing sandbox read/write guard (normalizeSandboxDir and
+//     checkReleaseWritable over the fully normalized sandboxPaths set).
 //
 // The selected entry is what actually launches: the resolved absolute
 // binary path (host or release) replaces argv[0], so PATH differences
@@ -28,15 +25,15 @@ package team
 // directories and tool config files under the member tmp (ambient
 // XDG/GOENV/NPM_CONFIG_USERCONFIG overrides cannot send configuration
 // outside it), and GOTOOLCHAIN=local for Go so a build can never silently
-// download a toolchain past the selected one. Existing dependency caches and the worktree install remain
-// the caller's (memberEnv) variables. The release directory stays outside
-// the sandbox's writable set: before any bind, the real Acquire release
-// Dir is compared with the fully normalized writable set that
-// sandboxPaths computes (including the checkout worktree). If any
-// writable directory covers the release or any renameable ancestor of it
-// (including the whole shared cache root turning writable by accident),
-// the entry refuses to run instead of exposing the shared release to task
-// writes.
+// download a toolchain past the selected one. Existing dependency caches
+// and the worktree install remain the caller's (memberEnv) variables. The
+// release directory stays outside the sandbox's writable set: before any
+// bind, the real Acquire release Dir is compared with the fully normalized
+// writable set that sandboxPaths computes (including the checkout
+// worktree). If any writable directory covers the release or any renameable
+// ancestor of it (including the whole shared cache root turning writable by
+// accident), the entry refuses to run instead of exposing the shared
+// release to task writes.
 
 import (
 	"context"
@@ -47,24 +44,26 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
-// Default release versions used when the host has no compatible binary and
-// the project declares no version: Go and Node.js match the versions
-// approved for the current Runner environment manifest (apps/go.mod and
-// .node-version); JDK 21 and Python 3 are the compatibility lines from the
-// Runner environment design. pnpm has no default and always requires an
-// exact project declaration.
+// Default release versions used when the host has no compatible binary
+// and the project declares no version. The Go and Node.js defaults alias
+// the single authoritative values in execprep; JDK 21 and Python 3 are
+// the compatibility lines from the Runner environment design (#1030).
+// pnpm has no default and always requires an exact project declaration.
 const (
-	defaultGoVersion     = "1.27.4"
-	defaultNodeVersion   = "26.13.0"
+	defaultGoVersion     = execprep.DefaultGoVersion
+	defaultNodeVersion   = execprep.DefaultNodeVersion
 	defaultJDKVersion    = "21"
 	defaultPythonVersion = "3"
 )
 
-// probeTimeout bounds the host toolchain version probe.
+// probeTimeout bounds one host toolchain version/functional probe of the
+// Team families entry (execprep's shared Go/Node probe keeps its own
+// bound).
 const probeTimeout = 10 * time.Second
 
 // provisionAcquire is the supply wave's entry. It is a variable only so
@@ -171,7 +170,8 @@ func overrideEnv(env, overrides []string) []string {
 // function releases every installation acquired here (their shared
 // tool-cache leases) and is always non-nil. An error means the command
 // cannot run with a usable, unambiguous toolchain: nothing is started and
-// nothing was downloaded for a refused family/cache.
+// nothing was downloaded for a refused family/cache. The typed error is
+// *execprep.MissingError, distinct from a real command exit.
 func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
 	plan, err := t.buildToolchainPlan(ctx, argv, wt)
 	if err != nil {
@@ -184,6 +184,13 @@ func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, 
 		// empty argv.
 		return append([]string(nil), argv...), nil, func() {}, nil
 	}
+	return t.resolveToolchainPlan(ctx, plan, argv, wt, tmp, env, extraWritable)
+}
+
+// resolveToolchainPlan resolves an already-built plan to its launch argv,
+// environment additions and close function, recording each family's
+// resolved tool on the plan for evidence mapping.
+func (t *team) resolveToolchainPlan(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
 	var closes []func() error
 	closeAll := func() {
 		for i := len(closes) - 1; i >= 0; i-- {
@@ -237,7 +244,51 @@ func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, 
 			launch[0] = res.entry
 		}
 	}
+	plan.resolved = resolved
 	return launch, additions, closeAll, nil
+}
+
+// prepareToolchain is Team's compatibility adapter onto the shared
+// execution-preparation contract. extra, when non-empty, names the managed
+// families the caller has proven this command invokes through a wrapper
+// (the shared checkenv trace); they are prepared additively and never
+// rewrite the argv. requirement, when non-nil, is derived by
+// the caller from the current worktree's checkenv facts for this command;
+// nil preserves the existing default-release behavior. The result carries
+// the per-command selected tool facts for later evidence binding.
+func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement) (execprep.Result, error) {
+	// Non-Go/Node families (issue #1030): JDK/Python/pnpm and Gradle
+	// Wrapper entries go through the Team plan resolution, which shares
+	// the same cache/guard/supply seams; Go/Node-only commands keep the
+	// shared execprep preparation above, including its actual tool and
+	// companion npm version evidence.
+	if planNeedsTeamFamilies(argv, extra) {
+		return t.preparePlanToolchain(ctx, argv, wt, tmp, env, extraWritable)
+	}
+	return execprep.Prepare(ctx, execprep.Request{
+		Argv:          argv,
+		Worktree:      wt,
+		Tmp:           tmp,
+		Env:           env,
+		ExtraWritable: extraWritable,
+		ExtraFamilies: extra,
+		Cache: func() (path, root, issue string) {
+			if t.cachePath == "" {
+				return "", "", ""
+			}
+			root = t.resolveSharedToolCache()
+			if root == "" {
+				issue = t.toolCacheIssueText()
+			}
+			return t.cachePath, root, issue
+		},
+		Acquire:   provisionAcquire,
+		Normalize: normalizeSandboxDir,
+		Guard: func(additions []string, release string) error {
+			return checkReleaseWritable(argv, wt, toolchainEnvWritable(env, additions, tmp, extraWritable), release)
+		},
+		Requirement: requirement,
+	})
 }
 
 // toolCacheIssueText returns the bounded, already-redacted reason the
@@ -264,42 +315,4 @@ func checkReleaseWritable(argv []string, wt string, writable []string, release s
 		}
 	}
 	return nil
-}
-
-// canonicalPlannedDir canonicalizes a release path that Acquire may not
-// have created yet: it resolves the nearest existing ancestor through the
-// same symlink-refusing normalization sandboxPaths uses, then reattaches
-// the planned suffix.
-func canonicalPlannedDir(p string) (string, error) {
-	clean := filepath.Clean(p)
-	if !filepath.IsAbs(clean) {
-		return "", fmt.Errorf("path %q is not absolute", p)
-	}
-	cur := clean
-	var tail []string
-	for {
-		fi, err := os.Lstat(cur)
-		if err == nil {
-			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-				return "", fmt.Errorf("%s is not a real directory", cur)
-			}
-			real, err := normalizeSandboxDir(cur)
-			if err != nil {
-				return "", err
-			}
-			for i := len(tail) - 1; i >= 0; i-- {
-				real = filepath.Join(real, tail[i])
-			}
-			return real, nil
-		}
-		if !os.IsNotExist(err) {
-			return "", err
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("no existing ancestor for %s", p)
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
 }

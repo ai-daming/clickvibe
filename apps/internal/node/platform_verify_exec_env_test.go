@@ -113,7 +113,7 @@ func TestVerifyCommandToolLookupRefusedBeforeStart(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "absent-tool",
 		Argv: []string{"definitely-not-a-verify-tool-1015", "-v"},
-	}, 30*time.Second)
+	}, nil, 30*time.Second)
 	if res.Outcome != p.PlatformVerifyFailed {
 		t.Fatalf("unresolvable tool: outcome %s, want failed: %+v", res.Outcome, res)
 	}
@@ -128,7 +128,7 @@ func TestVerifyCommandRelativeToolRefusedBeforeStart(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "relative-tool",
 		Argv: []string{"./verifytool", "-v"},
-	}, 30*time.Second)
+	}, nil, 30*time.Second)
 	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "lookup") || !strings.Contains(res.Cause, "verifytool") {
 		t.Fatalf("relative tool: %+v", res)
 	}
@@ -145,12 +145,12 @@ func TestVerifyCommandRunsCheckoutRelativeTool(t *testing.T) {
 	scratch, env, toolPath := verifyTestEnv(t, work)
 	script := filepath.Join(work, "verifytool")
 	marker := filepath.Join(work, "relative-ran.txt")
-	writeExecutable(t, script, "#!/bin/sh\necho cwd=$PWD >> " + marker + "\n")
+	writeExecutable(t, script, "#!/bin/sh\necho cwd=$PWD >> "+marker+"\n")
 
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "checkout-relative-tool",
 		Argv: []string{"./verifytool"},
-	}, 30*time.Second)
+	}, nil, 30*time.Second)
 	if res.Outcome != p.PlatformVerifyPassed {
 		t.Fatalf("checkout-relative tool: %+v", res)
 	}
@@ -168,7 +168,7 @@ func TestVerifyCommandRunsCheckoutRelativeTool(t *testing.T) {
 	bare := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "bare-checkout-local-name",
 		Argv: []string{"verifytool"},
-	}, 30*time.Second)
+	}, nil, 30*time.Second)
 	if bare.Outcome != p.PlatformVerifyFailed || !strings.Contains(bare.Cause, "lookup") || !strings.Contains(bare.Cause, "controlled PATH") {
 		t.Fatalf("bare name found a checkout-local tool: %+v", bare)
 	}
@@ -190,7 +190,7 @@ func TestVerifyCommandRelativeSubdirectoryTool(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "subdir-tool",
 		Argv: []string{"scripts/gen"},
-	}, 30*time.Second)
+	}, nil, 30*time.Second)
 	if res.Outcome != p.PlatformVerifyPassed {
 		t.Fatalf("subdirectory-relative tool: %+v", res)
 	}
@@ -231,7 +231,7 @@ func TestVerifyCommandLongPathRefusalKeepsPhaseAndCause(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "long-path-relative-tool",
 		Argv: []string{"./verifytool", "-v"},
-	}, 30*time.Second)
+	}, nil, 30*time.Second)
 	if res.Outcome != p.PlatformVerifyFailed {
 		t.Fatalf("missing relative tool: outcome %s, want failed: %+v", res.Outcome, res)
 	}
@@ -256,7 +256,7 @@ func TestVerifyCommandLongPathRefusalKeepsPhaseAndCause(t *testing.T) {
 	recovered := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "long-path-relative-tool",
 		Argv: []string{"./verifytool"},
-	}, 30*time.Second)
+	}, nil, 30*time.Second)
 	if recovered.Outcome != p.PlatformVerifyPassed {
 		t.Fatalf("recovery after the tool appeared: %+v", recovered)
 	}
@@ -279,7 +279,7 @@ func TestVerifyCommandUsesManagedScratch(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "dump-dirs",
 		Argv: []string{"sh", "-c", "echo $HOME > " + out + " && touch $HOME/scratch-probe && echo ok >> " + out},
-	}, 30*time.Second)
+	}, nil, 30*time.Second)
 	if res.Outcome != p.PlatformVerifyPassed {
 		t.Fatalf("dump-dirs failed: %+v", res)
 	}

@@ -22,62 +22,63 @@ import (
 //     Gradle Wrapper entries; a literal Gradle Exec task invoking Python
 //     that processResources depends on constrains Python for the wrapper
 //     task graph entry that reaches processResources;
-//   - nearest ancestor package.json's engines (node, os, cpu) and
-//     packageManager constrain the matching package-manager entry. A
-//     packageManager for one manager never applies to another manager's
-//     entry (root pnpm does not override an npm entry);
-//   - the lock file matching the entry's package manager, in the entry's
-//     directory or an ancestor, is recorded; a missing one is an unknown,
-//     not a failed constraint;
-//   - a script named by the argv (shell, Python, .mjs/.js) is traced
-//     statically and bounded: known tool invocations on its top-level
-//     lines derive facts with the script's file origin. A shell script
-//     inherits the caller's working directory; its own directory is
-//     selected only by a recognized `cd` (a literal path, the
-//     `cd "$(dirname "$0")"` script-dir idiom, or an absolute literal
-//     path). A subshell `( ... )` scopes its cd changes: at `)` the
-//     outer directory is restored, so a subshell's cd never leaks into
-//     later commands. Anything dynamic leaves the cwd unknown. A .mjs/.js
-//     script named by a node entry is branch-aware: a simple `identifier
-//     === "literal"` guard selects a branch only when the identifier is
-//     provably argv-bound (a top-level `const/let/var ident =
-//     process.argv[N]`) and the entry's token at that argv position equals
-//     the literal; guards on other variables, and bodies of functions the
-//     entry does not provably call, are never treated as entry control
-//     flow. An if/else-if chain executes exactly one branch: a chain
-//     member after an already matched member is dead, so its body —
-//     including any platform guard inside it — yields no fact. A braceless
-//     guard scopes its single next significant statement, not itself.
-//     A process.platform / process.arch guard on that proven path is
-//     a hard platform constraint only when a mismatch provably terminates
-//     — the guard's own consequence statement (same-line remainder, or a
-//     braceless guard's next significant line) throws or exits, and the
-//     throw is not recovered by a local catch clause (a guard inside a
-//     try with catch does not provably terminate) — and only
-//     when the comparisons are joined by `||` (an `&&` guard proves no
-//     single dimension hard); a non-terminating comparison stays an
-//     explicit unknown; unmatched or absent selections stay unknown.
-//     Argv bindings are scope-respecting: a binding declared inside a
-//     function body selects guards only within that function, never
-//     across same-named identifiers in other scopes. A terminating
-//     statement (`process.exit(...)`, an unrecovered `throw`, a bare
-//     `return`) reached on the proven path makes every later line
-//     unreachable — no fact or unknown is derived from them.
-//     Comments (line and block) and template-literal text are never code:
-//     comment stripping happens before any recognition, so a pseudo
-//     statement inside a comment or template text yields nothing. A
-//     constant condition is decided statically (`if (false)` is provably
-//     dead — its body is skipped without an unknown; `if (true)` is
-//     provably on the path); any other single-line conditional whose
-//     condition is neither a provable selector nor a platform guard opens
-//     an unproven branch — its body is skipped, not negated, and the
-//     branch stays an explicit unknown. An argv binding survives only
-//     while no provable reassignment (`id = ...`, compound assignment,
-//     `id++`, or a fresh declaration) of the identifier occurs earlier on
-//     a control-reachable path; a guard on a reassigned identifier is
-//     unprovable and never selects a branch. The resolver never executes
-//     repository code and never interprets beyond these conservative
-//     patterns.
+//   - nearest ancestor package.json's engines (node, npm, os, cpu) and
+//     packageManager constrain the matching tool/package-manager entry. A
+
+//	  packageManager for one manager never applies to another manager's
+//	  entry (root pnpm does not override an npm entry);
+//	- the lock file matching the entry's package manager, in the entry's
+//	  directory or an ancestor, is recorded; a missing one is an unknown,
+//	  not a failed constraint;
+//	- a script named by the argv (shell, Python, .mjs/.js) is traced
+//	  statically and bounded: known tool invocations on its top-level
+//	  lines derive facts with the script's file origin. A shell script
+//	  inherits the caller's working directory; its own directory is
+//	  selected only by a recognized `cd` (a literal path, the
+//	  `cd "$(dirname "$0")"` script-dir idiom, or an absolute literal
+//	  path). A subshell `( ... )` scopes its cd changes: at `)` the
+//	  outer directory is restored, so a subshell's cd never leaks into
+//	  later commands. Anything dynamic leaves the cwd unknown. A .mjs/.js
+//	  script named by a node entry is branch-aware: a simple `identifier
+//	  === "literal"` guard selects a branch only when the identifier is
+//	  provably argv-bound (a top-level `const/let/var ident =
+//	  process.argv[N]`) and the entry's token at that argv position equals
+//	  the literal; guards on other variables, and bodies of functions the
+//	  entry does not provably call, are never treated as entry control
+//	  flow. An if/else-if chain executes exactly one branch: a chain
+//	  member after an already matched member is dead, so its body —
+//	  including any platform guard inside it — yields no fact. A braceless
+//	  guard scopes its single next significant statement, not itself.
+//	  A process.platform / process.arch guard on that proven path is
+//	  a hard platform constraint only when a mismatch provably terminates
+//	  — the guard's own consequence statement (same-line remainder, or a
+//	  braceless guard's next significant line) throws or exits, and the
+//	  throw is not recovered by a local catch clause (a guard inside a
+//	  try with catch does not provably terminate) — and only
+//	  when the comparisons are joined by `||` (an `&&` guard proves no
+//	  single dimension hard); a non-terminating comparison stays an
+//	  explicit unknown; unmatched or absent selections stay unknown.
+//	  Argv bindings are scope-respecting: a binding declared inside a
+//	  function body selects guards only within that function, never
+//	  across same-named identifiers in other scopes. A terminating
+//	  statement (`process.exit(...)`, an unrecovered `throw`, a bare
+//	  `return`) reached on the proven path makes every later line
+//	  unreachable — no fact or unknown is derived from them.
+//	  Comments (line and block) and template-literal text are never code:
+//	  comment stripping happens before any recognition, so a pseudo
+//	  statement inside a comment or template text yields nothing. A
+//	  constant condition is decided statically (`if (false)` is provably
+//	  dead — its body is skipped without an unknown; `if (true)` is
+//	  provably on the path); any other single-line conditional whose
+//	  condition is neither a provable selector nor a platform guard opens
+//	  an unproven branch — its body is skipped, not negated, and the
+//	  branch stays an explicit unknown. An argv binding survives only
+//	  while no provable reassignment (`id = ...`, compound assignment,
+//	  `id++`, or a fresh declaration) of the identifier occurs earlier on
+//	  a control-reachable path; a guard on a reassigned identifier is
+//	  unprovable and never selects a branch. The resolver never executes
+//	  repository code and never interprets beyond these conservative
+//	  patterns.
 //
 // Conflict detection compares only same-dimension constraints (a version,
 // an os or a cpu pin) and only when it can prove the intersection empty
@@ -95,12 +96,29 @@ import (
 // version file, command, directory, uncommitted change or synthesized
 // candidate change.
 func Resolve(ctx context.Context, reader Reader, entries []Entry) Snapshot {
-	r := &resolver{ctx: ctx, reader: reader}
+	r := &resolver{ctx: ctx, reader: reader, invoked: map[int]map[string]bool{}}
 	r.snap.Entries = append([]Entry(nil), entries...)
 	for _, e := range entries {
 		r.resolveEntry(e)
 	}
 	r.recordConflicts()
+	// Flatten the provable invocations into the shared metadata: stable
+	// entry order, families alphabetical within an entry.
+	indexes := make([]int, 0, len(r.invoked))
+	for idx := range r.invoked {
+		indexes = append(indexes, idx)
+	}
+	sort.Ints(indexes)
+	for _, idx := range indexes {
+		fams := make([]string, 0, len(r.invoked[idx]))
+		for fam := range r.invoked[idx] {
+			fams = append(fams, fam)
+		}
+		sort.Strings(fams)
+		for _, fam := range fams {
+			r.snap.Invoked = append(r.snap.Invoked, Invoked{Entry: idx, Family: fam})
+		}
+	}
 	return r.snap
 }
 
@@ -127,6 +145,10 @@ type resolver struct {
 	reader Reader
 	snap   Snapshot
 	budget int // files left in the current entry's trace budget
+	// invoked collects the provable managed-family invocations per entry
+	// (direct argv and traced scripts on provable paths); flattened into
+	// Snapshot.Invoked at the end of Resolve.
+	invoked map[int]map[string]bool
 }
 
 func (r *resolver) addFact(e Entry, file string, f Fact) {
@@ -142,6 +164,15 @@ func (r *resolver) addFact(e Entry, file string, f Fact) {
 		}
 	}
 	r.snap.Facts = append(r.snap.Facts, f)
+}
+
+// recordInvoked records one provable managed-family invocation for the
+// entry: direct argv or a traced script on a provable path.
+func (r *resolver) recordInvoked(e Entry, family string) {
+	if r.invoked[e.Index] == nil {
+		r.invoked[e.Index] = map[string]bool{}
+	}
+	r.invoked[e.Index][family] = true
 }
 
 func (r *resolver) addUnknown(e Entry, tool string, cause UnknownCause, file string) {
@@ -261,6 +292,9 @@ func programName(p string) string {
 // trace: their absence is recorded but a missing lock or package.json
 // there stays quiet to keep traced noise bounded.
 func (r *resolver) nodeEntry(e Entry, prog, dir string, traced bool) {
+	// The invocation itself is provable whatever the declarations say:
+	// record the family for the shared execution-preparation metadata.
+	r.recordInvoked(e, "node")
 	// Nearest ancestor version file is a hard constraint; a missing one is
 	// an unknown, never a failed hard constraint.
 	if v, st, file := r.nearestFile(e, dir, ".node-version"); st == readOK {
@@ -302,6 +336,7 @@ func (r *resolver) packageJSON(e Entry, dir, prog string, traced bool) {
 		var pkg struct {
 			Engines struct {
 				Node string   `json:"node"`
+				NPM  string   `json:"npm"`
 				OS   []string `json:"os"`
 				CPU  []string `json:"cpu"`
 			} `json:"engines"`
@@ -311,6 +346,9 @@ func (r *resolver) packageJSON(e Entry, dir, prog string, traced bool) {
 		} else {
 			if pkg.Engines.Node != "" {
 				r.addFact(e, p, Fact{Kind: FactHard, Tool: "node", Constraint: pkg.Engines.Node})
+			}
+			if pkg.Engines.NPM != "" {
+				r.addFact(e, p, Fact{Kind: FactHard, Tool: "npm", Constraint: pkg.Engines.NPM})
 			}
 			r.addEngineListFact(e, p, "os", pkg.Engines.OS)
 			r.addEngineListFact(e, p, "cpu", pkg.Engines.CPU)
@@ -385,6 +423,7 @@ func (r *resolver) packageManagerUp(dir string) (string, decl, bool) {
 // goEntry applies the Go rules against dir: nearest ancestor go.mod's go
 // directive.
 func (r *resolver) goEntry(e Entry, dir string) {
+	r.recordInvoked(e, "go")
 	src, st, file := r.nearestFile(e, dir, "go.mod")
 	if st == readOK {
 		if v, ok := goDirective(src); ok {
@@ -1763,48 +1802,27 @@ func plainToken(s string) bool {
 	return true
 }
 
-// exactVersion reports whether s is a bare exact version pin (e.g.
-// "1.27.4", "v26.13.0") with no range, comparison or wildcard syntax.
-func exactVersion(s string) bool {
-	s = strings.TrimPrefix(s, "v")
-	if s == "" {
-		return false
-	}
-	for i, c := range s {
-		switch {
-		case c >= '0' && c <= '9':
-		case (c >= 'a' && c <= 'z' || c == '-' || c == '+' || c == '.') && i > 0:
-		default:
-			return false
-		}
-	}
-	return true
-}
-
 // provableEmpty reports whether a dimension's hard facts provably have an
 // empty intersection, and returns every source file either way. Version
 // dimensions: distinct version pins conflict only when neither refines
 // the other (a shorter pin is a compatibility line of a longer one); an
-// exact pin that violates a simple comparator range (>=, >, <=, <, =)
-// conflicts; ranges alone are not provable. Platform dimensions: disjoint
+// exact pin outside a range, or disjoint ranges, conflicts. Version
+// dimensions use the shared stable-version range parser (version.go), so
+// conflict detection and execution-preparation selection apply exactly
+// the same supported range syntax. Platform dimensions: disjoint
 // inclusion sets conflict; exclusion lists and unrecognized values keep
 // the uncertainty instead of guessing a verdict.
-// versionPinRefines reports whether pin a is a compatibility line that
-// pin b satisfies: every component of a matches b ("1.27" refines to
-// "1.27.4"). Equal-length pins with identical numbers refine each other:
-// distinct spellings of one release ("v22.14.0" beside "22.14.0", which
-// string deduplication cannot collapse) are the same pin, never a
-// conflict.
-func versionPinRefines(a, b []int) bool {
-	if len(a) > len(b) {
-		return false
+
+// versionDimRange parses one version-dimension hard constraint through
+// the shared stable-version parser. A bare short pin ("22", "1.27", an
+// optional leading "v") is a compatibility line, not the exact padded
+// release: it spans [line.min, next line up), so a distinct spelling of
+// one release beside its line ("22.14.0" beside "22.14") never conflicts.
+func versionDimRange(raw string) (VersionRange, bool) {
+	if p, ok := parsePartial(strings.TrimSpace(raw)); ok && !p.wildcard && p.precision < 3 {
+		return xWildcardRange(p), true
 	}
-	for i, v := range a {
-		if b[i] != v {
-			return false
-		}
-	}
-	return true
+	return ParseVersionConstraint(raw)
 }
 
 func provableEmpty(dim string, fs []Fact) ([]string, bool) {
@@ -1813,48 +1831,22 @@ func provableEmpty(dim string, fs []Fact) ([]string, bool) {
 		files = append(files, f.Origin.File)
 	}
 	if dim == "version" {
-		var pins [][]int
-		var ranges []verRange
+		var ranges []VersionRange
 		for _, f := range fs {
-			v := f.Constraint
-			if rg, ok := parseVerRange(v); ok {
-				ranges = append(ranges, rg)
-				continue
-			}
-			n := numericVersion(v)
-			if n == nil {
+			r, ok := versionDimRange(f.Constraint)
+			if !ok {
 				return files, false
 			}
-			pins = append(pins, n)
+			ranges = append(ranges, r)
 		}
-		// A shorter numeric pin is a compatibility line of a longer one
-		// (go.mod "go 1.27" beside engines "1.27.4", .node-version "22"
-		// beside "22.14.0"): the intersection is the refined line, never
-		// empty. Pins conflict only when neither refines the other. A short
-		// pin beside a comparator range conflicts only when the range is
-		// provably disjoint from the pin's whole line — the line's minimum
-		// is neither the release actually selected nor its upper bound
-		// ("22" beside ">=22.14.0" keeps releases on the line, "22" beside
-		// "<22.15.0" excludes its upper ones).
-		for i := 0; i < len(pins); i++ {
-			for j := i + 1; j < len(pins); j++ {
-				if !versionPinRefines(pins[i], pins[j]) && !versionPinRefines(pins[j], pins[i]) {
-					return files, true
-				}
-			}
-			for _, rg := range ranges {
-				if len(pins[i]) < 3 {
-					if lineRangeDisjoint(pins[i], rg) {
-						return files, true
-					}
-					continue
-				}
-				if !satisfies(pins[i], rg) {
-					return files, true
-				}
-			}
+		if len(ranges) < 2 {
+			return files, false
 		}
-		return files, false
+		combined := ranges[0]
+		for _, r := range ranges[1:] {
+			combined = combined.Intersect(r)
+		}
+		return files, combined.Empty()
 	}
 	// os/cpu: inclusion sets; an exclusion list never yields a verdict.
 	var acc map[string]bool
@@ -1884,128 +1876,16 @@ func provableEmpty(dim string, fs []Fact) ([]string, bool) {
 	return files, len(acc) == 0
 }
 
-// verRange is a simple semver comparator range: operator and numeric
-// version.
-type verRange struct {
-	op string
-	v  []int
-}
-
-// parseVerRange parses a constraint of the form ">=1.2", ">2", "<=3.4.5",
-// "<5" or "=6" (a leading "v" is allowed). Anything else — bare pins,
-// wildcards, compound ranges — yields no match and stays unprovable.
-func parseVerRange(s string) (verRange, bool) {
-	s = strings.TrimSpace(s)
-	var op string
-	for _, cand := range []string{">=", "<=", ">", "<", "="} {
-		if strings.HasPrefix(s, cand) {
-			op = cand
-			s = strings.TrimPrefix(s, cand)
-			break
-		}
-	}
-	if op == "" {
-		return verRange{}, false
-	}
-	if n := numericVersion(s); n != nil {
-		return verRange{op: op, v: n}, true
-	}
-	return verRange{}, false
-}
-
 // numericVersion parses a bare dotted numeric version ("26.13.0",
-// "1.27"); nil when s is not one — ranges, wildcards and pre-release
-// tags stay unprovable rather than guessed.
+// "1.27") through the shared stable-version parser; nil when s is not
+// one — ranges, wildcards and pre-release tags stay unprovable rather
+// than guessed.
 func numericVersion(s string) []int {
-	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "v"))
-	if s == "" {
+	p, ok := parsePartial(s)
+	if !ok || p.wildcard {
 		return nil
 	}
-	parts := strings.Split(s, ".")
-	out := make([]int, len(parts))
-	for i, p := range parts {
-		if p == "" {
-			return nil
-		}
-		n := 0
-		for _, c := range p {
-			if c < '0' || c > '9' {
-				return nil
-			}
-			n = n*10 + int(c-'0')
-		}
-		out[i] = n
-	}
+	out := make([]int, p.precision)
+	copy(out, p.v[:p.precision])
 	return out
-}
-
-// cmpVersions compares two dotted numeric versions, padding with zeros.
-func cmpVersions(a, b []int) int {
-	n := len(a)
-	if len(b) > n {
-		n = len(b)
-	}
-	for i := 0; i < n; i++ {
-		var x, y int
-		if i < len(a) {
-			x = a[i]
-		}
-		if i < len(b) {
-			y = b[i]
-		}
-		if x != y {
-			if x < y {
-				return -1
-			}
-			return 1
-		}
-	}
-	return 0
-}
-
-// satisfies reports whether a numeric version satisfies a simple range.
-func satisfies(v []int, rg verRange) bool {
-	c := cmpVersions(v, rg.v)
-	switch rg.op {
-	case ">=":
-		return c >= 0
-	case ">":
-		return c > 0
-	case "<=":
-		return c <= 0
-	case "<":
-		return c < 0
-	default: // "="
-		return c == 0
-	}
-}
-
-// lineRangeDisjoint reports whether a comparator range provably has no
-// common release with a short pin's compatibility line: the line covers
-// [min(line), next line up) ("22" covers [22.0.0, 23.0.0), "22.14" covers
-// [22.14.0, 22.15.0)), so the intersection is empty exactly when the
-// range's bound lies wholly outside that interval.
-func lineRangeDisjoint(pin []int, rg verRange) bool {
-	if len(pin) == 0 || len(pin) >= 3 || len(rg.v) == 0 {
-		return false
-	}
-	min := make([]int, 3)
-	copy(min, pin)
-	upper := make([]int, 3)
-	copy(upper, pin)
-	upper[len(pin)-1]++
-	bound := make([]int, 3)
-	copy(bound, rg.v)
-	switch rg.op {
-	case ">", ">=":
-		// Every release on the line is below upper; the range is empty
-		// exactly when its bound is at or above that boundary.
-		return cmpVersions(bound, upper) >= 0
-	case "<":
-		return cmpVersions(bound, min) <= 0
-	case "<=":
-		return cmpVersions(bound, min) < 0
-	default: // "="
-		return cmpVersions(bound, min) < 0 || cmpVersions(bound, upper) >= 0
-	}
 }

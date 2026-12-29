@@ -96,6 +96,23 @@ type JournalSummary struct {
 	Cause        string         `json:"cause,omitempty"`   // bounded, redacted end cause
 	Files        []JournalEntry `json:"files,omitempty"`
 	Gaps         []string       `json:"gaps,omitempty"` // explicitly recorded gaps, never guessed
+	// Tools records the managed Go/Node toolchain facts the launch's shared
+	// preparation selected (#1021), additive and secret-safe: family, target
+	// version, host/managed source and the probed actual versions. Paths,
+	// environment values and credentials are never recorded here.
+	Tools []LaunchTool `json:"tools,omitempty"`
+}
+
+// LaunchTool is one selected managed tool fact of one CLI launch. Source is
+// "host" (compatible host binary reused) or "managed" (provisioned
+// release); Actual and NPM are the probed actual versions, absent when
+// they could not be verified.
+type LaunchTool struct {
+	Tool    string `json:"tool"`
+	Version string `json:"version,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Actual  string `json:"actual,omitempty"`
+	NPM     string `json:"npm,omitempty"`
 }
 
 // JournalUsageName is the per-launch usage record's spool relative name

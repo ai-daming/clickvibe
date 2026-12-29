@@ -33,6 +33,7 @@ type resolvedTool struct {
 	binDir     string
 	entry      string // absolute executable for the requested command
 	javaHome   string // JDK home for JAVA_HOME
+	actual     string // actual probed/published version of the selected release
 	closeFn    func() error
 }
 
@@ -70,6 +71,7 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 		if hostVersion != "" && hostToolCompatible(tool, hostVersion, req.request) && versionRangesAccept(req.ranges, hostVersion) {
 			res, err := resolveHostEntry(host, probeBin, req.entry, tool)
 			if err == nil {
+				res.actual = hostVersion
 				return res, nil
 			}
 			if tool == toolenv.JDK {
@@ -167,7 +169,7 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 			return fail(err)
 		}
 	}
-	res := &resolvedTool{tool: tool, releaseDir: dir, binDir: binDir, entry: binPath, closeFn: inst.Close}
+	res := &resolvedTool{tool: tool, releaseDir: dir, binDir: binDir, entry: binPath, actual: manifest.Version, closeFn: inst.Close}
 	if tool == toolenv.JDK {
 		res.javaHome = dir
 	}
@@ -332,4 +334,42 @@ func resolveOrder(reqs []*toolRequirement) []*toolRequirement {
 		}
 	}
 	return out
+}
+
+// canonicalPlannedDir canonicalizes a release path that Acquire may not
+// have created yet: it resolves the nearest existing ancestor through the
+// same symlink-refusing normalization sandboxPaths uses, then reattaches
+// the planned suffix.
+func canonicalPlannedDir(p string) (string, error) {
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("path %q is not absolute", p)
+	}
+	cur := clean
+	var tail []string
+	for {
+		fi, err := os.Lstat(cur)
+		if err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return "", fmt.Errorf("%s is not a real directory", cur)
+			}
+			real, err := normalizeSandboxDir(cur)
+			if err != nil {
+				return "", err
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				real = filepath.Join(real, tail[i])
+			}
+			return real, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("no existing ancestor for %s", p)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }

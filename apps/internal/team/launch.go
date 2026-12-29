@@ -56,11 +56,12 @@ type LaunchRecord struct {
 	NativeSource string // the private CLI state dir recorded before exec
 	RawStdout    string
 	RawStderr    string
-	RawStdin     string // the bytes actually written into the child's stdin pipe (duplex launches)
-	FinalText    string // what the member actually received after parsing
-	UsedTools    bool   // the session answered through tools only (FinalText may still carry text)
-	Outcome      string // ok, failover, timeout, watchdog, error, cancelled
-	Cause        string // redacted, bounded diagnostic; empty on success
+	RawStdin     string                // the bytes actually written into the child's stdin pipe (duplex launches)
+	FinalText    string                // what the member actually received after parsing
+	UsedTools    bool                  // the session answered through tools only (FinalText may still carry text)
+	Tools        []protocol.LaunchTool // the managed toolchain facts the shared preparation selected (#1021), secret-safe
+	Outcome      string                // ok, failover, timeout, watchdog, error, cancelled
+	Cause        string                // redacted, bounded diagnostic; empty on success
 	StartedAt    time.Time
 	EndedAt      time.Time
 	Roots        []string // native-session subpaths this CLI keeps in its private dir
@@ -157,6 +158,7 @@ type launchSpan struct {
 	argvKey  string
 	argv     []string
 	input    string
+	tools    []protocol.LaunchTool // the selected managed tool facts of this launch (#1021); empty when none were prepared
 	start    time.Time
 	roots    []string
 	spoolErr string
@@ -209,6 +211,7 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 		RawStdin:     span.capture.in.String(),
 		FinalText:    finalText,
 		UsedTools:    usedTools,
+		Tools:        span.tools,
 		Outcome:      outcome,
 		Cause:        cause,
 		StartedAt:    span.start,

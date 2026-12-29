@@ -37,6 +37,10 @@ func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writ
 	if err != nil {
 		return nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}
+	// The launch's selected managed tools (#1021): their validated release
+	// directories or exact host entry files are explicit read grants the
+	// same boundary flow validates; nothing else is derived.
+	readable = append(readable, toolReadGrants(ctx)...)
 	boxed, err := sandboxArgvReadGrants(argv, dir, writable, readable, readOnlyDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("filesystem isolation: %w", err)

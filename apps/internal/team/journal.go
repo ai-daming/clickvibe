@@ -429,6 +429,7 @@ func (j *durableJournal) meta(rec LaunchRecord, files []protocol.JournalEntry, g
 		Cause:        rec.Cause,
 		Files:        files,
 		Gaps:         gaps,
+		Tools:        rec.Tools,
 	}
 }
 

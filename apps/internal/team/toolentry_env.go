@@ -1,9 +1,14 @@
 package team
 
-// Environment composition and host-version probing helpers for the managed
-// toolchain entry (Issues #1019 and #1030). Keeping the task-private
-// HOME/config/temp wiring and the bounded host probe beside each other
-// makes the isolation boundary easy to audit.
+// Writable-set derivation plus the task-private environment composition and
+// bounded host-version probing helpers of the managed toolchain entry
+// (Issues #1019, #1021 and #1030). The Go/Node selection, supply and
+// default-release logic live in internal/execprep; the Team-specific
+// writable set (which also sees the evidence stage dir), the task-private
+// HOME/config/temp wiring and the whole-family functional probes stay
+// here so the isolation boundary remains easy to audit. The JDK, Python
+// and pnpm families resolve through the Team plan flow and rely on these
+// helpers.
 
 import (
 	"context"
@@ -16,74 +21,6 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
-
-// toolEnvDefaultVersion is the built-in default release for Go/Node and
-// the default compatibility line for JDK/Python; pnpm has no default and
-// always requires an exact project declaration.
-func toolEnvDefaultVersion(tool toolenv.Tool) string {
-	switch tool {
-	case toolenv.Go:
-		return defaultGoVersion
-	case toolenv.Node:
-		return defaultNodeVersion
-	case toolenv.JDK:
-		return defaultJDKVersion
-	case toolenv.Python:
-		return defaultPythonVersion
-	}
-	return ""
-}
-
-// toolchainPrivateEnv is the environment for a provisioned run: a private
-// HOME plus explicit config/cache/state paths under it, so ambient XDG,
-// Go and npm user-config overrides cannot write outside the task's private
-// tree. Dependency cache variables from memberEnv (GOMODCACHE, GOCACHE,
-// npm_config_cache, ...) are deliberately not overridden.
-func toolchainPrivateEnv(tool toolenv.Tool, tmp string) (string, []string) {
-	return toolchainPrivateEnvTools([]toolenv.Tool{tool}, tmp)
-}
-
-// toolchainPrivateEnvTools composes one private task environment for all
-// selected tool families without duplicating the shared HOME/XDG/TMPDIR
-// entries when a command needs more than one managed release.
-func toolchainPrivateEnvTools(tools []toolenv.Tool, tmp string) (string, []string) {
-	home := toolEnvPrivateHome(tmp)
-	config := filepath.Join(home, ".config")
-	add := []string{
-		"HOME=" + home,
-		"TMPDIR=" + tmp,
-		"XDG_CONFIG_HOME=" + config,
-		"XDG_CACHE_HOME=" + filepath.Join(home, ".cache"),
-		"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
-		"XDG_STATE_HOME=" + filepath.Join(home, ".local", "state"),
-	}
-	seen := map[toolenv.Tool]bool{}
-	for _, tool := range tools {
-		if seen[tool] {
-			continue
-		}
-		seen[tool] = true
-		switch tool {
-		case toolenv.Go:
-			add = append(add,
-				"GOTOOLCHAIN=local",
-				"GOENV="+filepath.Join(config, "go", "env"),
-				"GOPATH="+filepath.Join(home, "go"),
-				"GOBIN="+filepath.Join(home, "go", "bin"),
-				"GOTMPDIR="+tmp,
-			)
-		case toolenv.Node:
-			add = append(add,
-				"NPM_CONFIG_USERCONFIG="+filepath.Join(home, ".npmrc"),
-				"npm_config_userconfig="+filepath.Join(home, ".npmrc"),
-				"NPM_CONFIG_PREFIX="+filepath.Join(home, ".npm-global"),
-				"npm_config_prefix="+filepath.Join(home, ".npm-global"),
-				"COREPACK_HOME="+filepath.Join(home, ".cache", "node", "corepack"),
-			)
-		}
-	}
-	return home, add
-}
 
 // toolchainEnvWritable computes the writable set for a composed toolchain
 // environment, adding the caller's task tmp when env does not already name
@@ -146,6 +83,57 @@ func toolEnvPrivateHome(tmp string) string {
 		return tmp
 	}
 	return home
+}
+
+// toolchainPrivateEnv is the environment for a provisioned run: a private
+// HOME plus explicit config/cache/state paths under it, so ambient XDG,
+// Go and npm user-config overrides cannot write outside the task's private
+// tree. Dependency cache variables from memberEnv (GOMODCACHE, GOCACHE,
+// npm_config_cache, ...) are deliberately not overridden.
+func toolchainPrivateEnv(tool toolenv.Tool, tmp string) (string, []string) {
+	return toolchainPrivateEnvTools([]toolenv.Tool{tool}, tmp)
+}
+
+// toolchainPrivateEnvTools composes one private task environment for all
+// selected tool families without duplicating the shared HOME/XDG/TMPDIR
+// entries when a command needs more than one managed release.
+func toolchainPrivateEnvTools(tools []toolenv.Tool, tmp string) (string, []string) {
+	home := toolEnvPrivateHome(tmp)
+	config := filepath.Join(home, ".config")
+	add := []string{
+		"HOME=" + home,
+		"TMPDIR=" + tmp,
+		"XDG_CONFIG_HOME=" + config,
+		"XDG_CACHE_HOME=" + filepath.Join(home, ".cache"),
+		"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
+		"XDG_STATE_HOME=" + filepath.Join(home, ".local", "state"),
+	}
+	seen := map[toolenv.Tool]bool{}
+	for _, tool := range tools {
+		if seen[tool] {
+			continue
+		}
+		seen[tool] = true
+		switch tool {
+		case toolenv.Go:
+			add = append(add,
+				"GOTOOLCHAIN=local",
+				"GOENV="+filepath.Join(config, "go", "env"),
+				"GOPATH="+filepath.Join(home, "go"),
+				"GOBIN="+filepath.Join(home, "go", "bin"),
+				"GOTMPDIR="+tmp,
+			)
+		case toolenv.Node:
+			add = append(add,
+				"NPM_CONFIG_USERCONFIG="+filepath.Join(home, ".npmrc"),
+				"npm_config_userconfig="+filepath.Join(home, ".npmrc"),
+				"NPM_CONFIG_PREFIX="+filepath.Join(home, ".npm-global"),
+				"npm_config_prefix="+filepath.Join(home, ".npm-global"),
+				"COREPACK_HOME="+filepath.Join(home, ".cache", "node", "corepack"),
+			)
+		}
+	}
+	return home, add
 }
 
 // toolEnvNormalized normalizes a probed version for comparison: leading

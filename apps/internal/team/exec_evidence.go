@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -171,34 +172,70 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		finish(outcome, ctxCause, false, nil, "", nil)
 	}
 
-	// Explicit toolchain entry (#1030): the worker execution entry uses the
-	// same real-argv/effective-cwd resolution and lease/read-only release
-	// guard as configured project checks. Commands that name no managed
-	// tool are returned untouched.
-	tmpDir := ""
-	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, "TMPDIR="); ok && v != "" {
-			tmpDir = v
-			break
-		}
-	}
-	if tmpDir == "" && t.dir != "" {
-		tmpDir = filepath.Join(t.dir, "tmp", "@checks")
-	}
-	launchArgv, toolEnv, closeTools, terr := t.toolchainEnv(ctx, argv, wt, tmpDir, env, nil)
-	if terr != nil {
-		startFailure(terr)
-		return "", final(), gaps.snapshot(), terr
-	}
-	defer closeTools()
-	env = append(overrideEnv(env, toolEnv), toolEnv...)
-
 	// Identical isolation and environment to runIsolatedNotify: the
 	// constructed launch is built once by the platform boundary from the
 	// authorized argv, workspace and filtered environment — one-shot, no
 	// endpoint, no duplex input. A construction failure is reported as the
 	// boundary built it, and the command is never run unwrapped.
-	cmd, waitStarted, err := sandboxCommand(ctx, launchArgv, wt, writableDirs(env), append(overrideEnv(procBaseEnv(), toolEnv), env...), false)
+	// Managed toolchain entry (#1021): the member shell command resolves its
+	// own managed Go/Node family entry through the shared preparation before
+	// anything starts, so an empty or incompatible host PATH cannot run a
+	// different binary than the prepared one; the member's own TMPDIR (the
+	// private environment tree memberEnv composed) hosts a provisioned
+	// run's private config, and the default releases apply — a member shell
+	// command has no per-entry declared requirement. A typed missing
+	// prerequisite fails before exec and nothing is started.
+	toolTmp := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "TMPDIR="); ok && v != "" {
+			toolTmp = v
+			break
+		}
+	}
+	if toolTmp == "" {
+		// The member's own private environment tree memberEnv composes; a
+		// provisioned run's private HOME/config/temp must live under it even
+		// when the caller passed no explicit TMPDIR.
+		toolTmp = filepath.Join(t.dir, "tmp", ident.Member)
+	}
+	// Fresh per-invocation requirement (#1021): each Shell request derives
+	// its own toolchain requirement from the current copy at the moment it
+	// runs — a declaration changed since the previous invocation is seen by
+	// the very next safe command — through the same shared contract the
+	// configured checks use. The entry is not a configured check, so it
+	// carries a sentinel index and the exact live argv; the user-provided
+	// argv stays the reported command. A typed provably-unsatisfiable
+	// derivation refuses the start; every other resolution problem is
+	// fail-open with the default releases.
+	requirement, requirementErr := checkEntryRequirement(ctx, wt, checkenv.Entry{Index: -1, Argv: append([]string(nil), argv...), Dir: "."})
+	if requirementErr != nil {
+		err := fmt.Errorf("toolchain requirement: %s", t.checkDiagnostic(requirementErr.Error()))
+		startFailure(err)
+		return "", final(), gaps.snapshot(), err
+	}
+	// Provable wrapper families (issue #1021): a member shell command may
+	// invoke go/node/npm through a wrapper script or command string; the
+	// same static trace proves those invocations from the current copy and
+	// the preparation prepares them additively — the user argv stays the
+	// report and launch wrapper.
+	families := CheckEntryFamilies(ctx, wt, checkenv.Entry{Index: -1, Argv: append([]string(nil), argv...), Dir: "."})
+	toolResult, terr := t.prepareToolchain(ctx, argv, wt, toolTmp, env, nil, families, requirement)
+	if terr != nil {
+		startFailure(terr)
+		return "", final(), gaps.snapshot(), terr
+	}
+	defer toolResult.Close()
+	for _, sel := range toolResult.Selections {
+		report.Tools = append(report.Tools, checkToolFact{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Entry: sel.Entry, Actual: sel.ActualVersion, NPM: sel.NPMVersion})
+	}
+	launchArgv, toolEnv := toolResult.Launch, toolResult.Additions
+	// The selected tools' validated release directories / exact host entry
+	// files travel as explicit read grants to the boundary (#1021); a
+	// wrapper-dispatched go/node/npm inside the shell must be able to exec
+	// and load under the macOS default-deny read boundary. Nothing
+	// writable is added.
+	ctx = withToolReadGrants(ctx, toolResult.Selections)
+	cmd, waitStarted, err := sandboxCommand(ctx, launchArgv, wt, writableDirs(env), append(overrideEnv(procBaseEnv(), toolEnv), append(overrideEnv(env, toolEnv), toolEnv...)...), false)
 	if err != nil {
 		startFailure(err)
 		return "", final(), gaps.snapshot(), err

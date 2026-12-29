@@ -50,7 +50,8 @@ type toolPlan struct {
 	argv     []string
 	required []*toolRequirement
 	byTool   map[toolenv.Tool]*toolRequirement
-	pinTool  toolenv.Tool // non-empty: launch[0] becomes the resolved entry
+	pinTool  toolenv.Tool                   // non-empty: launch[0] becomes the resolved entry
+	resolved map[toolenv.Tool]*resolvedTool // set by resolveToolchainPlan
 	wrapper  bool
 	shell    bool
 	snapshot checkenv.Snapshot
