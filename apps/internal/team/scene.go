@@ -503,6 +503,7 @@ func PreserveClaimScenes(claimDir string, note func(string)) bool {
 	// a named gap on that member's scene, never a guessed identity.
 	idents := readClaimIdentities(claimDir)
 	seqs := map[string]int{}
+	captured := map[string]bool{}
 	// A member whose scene an earlier sweep already preserved — settled
 	// spools are removed on the confirmed handoff, so the fact needs its
 	// own durable marker — is never captured twice: the store keeps exactly
@@ -552,17 +553,21 @@ func PreserveClaimScenes(claimDir string, note func(string)) bool {
 		if note != nil {
 			note("preserved " + member + " failure scene in " + evidenceDirName(id))
 		}
+		captured[member] = true
 		marked = true
 	}
 	if marked {
 		// Record who is covered before any claim of completeness: the list
 		// is rewritten from the full member set, so a replayed sweep stays
-		// idempotent.
+		// idempotent. Only members with a complete record on disk count as
+		// covered — a member whose capture failed or stayed incomplete must
+		// stay out, or a later sweep would accept the marker as proof the
+		// scene is preserved and skip the retry that recovers it.
 		var covered []string
 		for member := range done {
 			covered = append(covered, member)
 		}
-		for member := range seqs {
+		for member := range captured {
 			covered = append(covered, member)
 		}
 		sort.Strings(covered)
