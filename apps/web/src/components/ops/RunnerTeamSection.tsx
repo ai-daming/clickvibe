@@ -2,6 +2,7 @@ import type { RuntimeViewProps } from './contracts'
 import ProjectTaskOverview from './ProjectTaskOverview'
 import { Badge, Kv } from './RuntimePresentation'
 import RuntimeSnapshot from './RuntimeSnapshot'
+import RunnerCapabilitiesPanel from './RunnerCapabilitiesPanel'
 import { formatTime, type RuntimeRunner, type RuntimeTeam } from './runtimeModel'
 
 function groupTeamsByRunner(teams: RuntimeTeam[]): Map<string, RuntimeTeam[]> {
@@ -91,6 +92,7 @@ function RunnerCard({ runner: r, teams, teamsIncomplete, onOpenIssue }: {
         <Kv label="最近上报" value={r.last_seen ? formatTime(r.last_seen) : '未上报'} />
       </div>
       {r.online === false && <div className="text-xs text-danger">超过失联阈值未上报。</div>}
+      <RunnerCapabilitiesPanel capabilities={r.capabilities} online={r.online} />
       <TeamList teams={teams} incomplete={teamsIncomplete} onOpenIssue={onOpenIssue} />
     </article>
   )

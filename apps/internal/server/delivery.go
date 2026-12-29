@@ -190,7 +190,11 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			d.EnvGap = nil
 		}
 		// Both Runner failure stages use the same re-claim schedule.
-		if e := s.armWaitUntil(ctx, pr, i, &d, "model", resultWaitFailure(r), proofUnknown, r.RetryAt, false, false); e != nil {
+		failure, ferr := resultWaitFailure(r)
+		if ferr != nil {
+			return ferr
+		}
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", failure, proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
 		}
 		// The handoff describes current admission. Labels and native
@@ -219,7 +223,11 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if !l.ClaimedAt.IsZero() && finishedAt.Sub(l.ClaimedAt) >= stableRunResetWindow {
 			d.Wait = nil
 		}
-		if e := s.armWaitUntil(ctx, pr, i, &d, "model", resultWaitFailure(r), proofUnknown, r.RetryAt, false, false); e != nil {
+		failure, ferr := resultWaitFailure(r)
+		if ferr != nil {
+			return ferr
+		}
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", failure, proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
 		}
 		return s.release(ctx, key, i, &d)
