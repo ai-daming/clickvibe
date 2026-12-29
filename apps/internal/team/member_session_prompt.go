@@ -43,6 +43,11 @@ func (t *team) memberSessionFacts(ctx context.Context, m *member, g *memberSessi
 		ci: presentableCIDiagnosis(t.job.Handoff),
 	}
 	if isLead {
+		for id, n := range t.replyQuestions {
+			if text, ok := facts.comments[id]; ok {
+				facts.comments[id] = linkedAnswer(n, text)
+			}
+		}
 		if t.hasPendingProposal() && t.pendingProposal.ID != "" {
 			facts.pendingProposal = fmt.Sprintf("Proposal %s (%s) still blocks delivery.", t.pendingProposal.ID, t.pendingProposal.Title)
 		}

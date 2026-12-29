@@ -130,6 +130,7 @@ func TestNeedsInputWaitsForExactPersistedAnswer(t *testing.T) {
   grep -q '\[user pm\] 另外请支持 HEIC 图片' "$d.in-$n.md" || exit 32
   grep -q '方案 B' "$d.in-$n.md" || exit 33
   grep -q '方案 A' "$d.in-$n.md" || exit 34
+  grep -q '方案 B (answer to feedback entry 1)' "$d.in-$n.md" || exit 36
   grep -q 'Feedback entry' "$d.in-$n.md" || exit 35
 fi`, []string{
 		`{"name":"cv_needs_input","arguments":{"summary":"选哪个模型？","options":["方案 A","方案 B"]}}`,

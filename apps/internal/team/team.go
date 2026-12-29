@@ -278,6 +278,8 @@ type team struct {
 	toolCacheLease *gocache.Lease // shared lease on the managed shared tool cache, held for the team's lifetime
 	toolCacheIssue string         // redacted reason the managed tool cache was refused, "" while it serves
 	order          []string
+	promptFeedback string
+	replyQuestions map[string]int    // user comment ID -> original question position, for model context only
 	seen           map[string]string // digested user comment ID -> text (Lead goroutine only)
 	feedbackHuman  string            // digest of the human feedback the Lead actually processed on this claim
 	adopted        []workResult      // integrated worker contributions, provenance kept
@@ -329,7 +331,7 @@ type team struct {
 	commentRetryWindow   time.Duration
 
 	cooldowns *modelCooldownStore // shared per-model cooldown across runs
-	idleWaits int                 // consecutive Lead cv_wait calls with no active workers (Lead goroutine only)
+	idleWaits int                 // consecutive idle Lead waits or text-only turns (Lead goroutine only)
 
 	sessMu   sync.Mutex     // serializes the claim directory's session record file
 	sceneMu  sync.Mutex     // serializes exception-scene evidence capture (sequence allocation and spool open)
@@ -784,6 +786,13 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 		case "stop":
 			t.stopWorker(ctx, out)
+		case "":
+			// A plain status message has no handoff. With active work, wait
+			// for a real event. Otherwise apply the same idle bound as cv_wait.
+			if !out.quiet {
+				continue
+			}
+			fallthrough
 		case "wait":
 			t.mu.Lock()
 			act := t.active
@@ -792,9 +801,9 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			if act == 0 && !in {
 				t.idleWaits++
 				if t.idleWaits >= maxIdleWaits {
-					return protocol.Result{}, t.failf(ctx, "lead", "lead called cv_wait %d consecutive times with no active workers and no new input; aborting idle loop", t.idleWaits)
+					return protocol.Result{}, t.failf(ctx, "lead", "lead returned plain text or called cv_wait %d consecutive times with no active workers and no new input; aborting idle loop", t.idleWaits)
 				}
-				t.note("lead", "No workers are currently running, so cv_wait cannot wait for work. Assign a worker with cv_assign, ask the human with cv_needs_input, or finish this run.")
+				t.note("lead", "No workers are currently running. Plain status summaries and cv_wait cannot advance this run. Use the team tools for remaining work or report the outcome. Ask only if a new human decision can unblock progress.")
 				continue
 			}
 			t.idleWaits = 0
@@ -993,8 +1002,10 @@ func (t *team) absorbComments(ctx context.Context) error {
 	}
 	t.mu.Lock()
 	t.seen = seen
+	t.replyQuestions = feedbackQuestions(cs)
 	t.reviewAnswered = nil
 	t.job.Feedback = protocol.Transcript(cs)
+	t.promptFeedback = linkedFeedback(cs, t.replyQuestions)
 	t.feedbackHuman = protocol.HumanFeedbackDigest(t.job.Issue.ID, cs)
 	if len(unread) > 0 {
 		t.idleWaits = 0
@@ -2398,6 +2409,9 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		}()
 	}
 	base, target, spec, superseded, fb := t.base, t.job.Base, t.spec, t.priorSpec, t.job.Feedback
+	if m.role == "lead" && t.promptFeedback != "" {
+		fb = t.promptFeedback
+	}
 	digest := t.job.Digest
 	iss := t.job.Issue
 	hand := t.job.Handoff

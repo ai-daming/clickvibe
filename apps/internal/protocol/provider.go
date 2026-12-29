@@ -100,6 +100,8 @@ var (
 		`could not resolve to a`,
 	}, "|"))
 
+	modelTrustFailure = regexp.MustCompile(`(?i)(?:self[- ]signed certificate in certificate chain|unable to get local issuer certificate|unable to verify the first certificate)(?: \((?:SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|UNABLE_TO_VERIFY_LEAF_SIGNATURE)\))?\.?$`)
+
 	// Step 2: billing and balance refusals.
 	modelBillingPatterns = regexp.MustCompile(`(?i)` + strings.Join([]string{
 		`billing_hard_limit_reached`, `billing`,
@@ -153,6 +155,13 @@ func ClassifyModelFailure(argv []string, text string, now time.Time) ModelFailur
 	// 2. Billing and balance refusals.
 	if modelBillingPatterns.MatchString(text) {
 		return ModelFailure{Provider: prov, Kind: ModelFailureBilling}
+	}
+
+	// A CLI trust-chain failure belongs to the model endpoint. Keep TLS
+	// verification mandatory and use the existing fallback and bounded
+	// external wait, which can resume on a healthy Runner.
+	if modelTrustFailure.MatchString(strings.TrimSpace(text)) {
+		return ModelFailure{Provider: prov, Kind: ModelFailureTransient}
 	}
 
 	// 3. Zhipu structured codes (recognized even when provider is generic/other
