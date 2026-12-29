@@ -77,6 +77,15 @@ func brewNodeReads(node string) []string {
 			if f, err := os.Lstat(cfg); err == nil && f.Mode().IsRegular() {
 				libs = append(libs, cfg)
 			}
+			// Homebrew OpenSSL opens cert.pem through its versioned link.
+			// Keep the link for sandbox metadata, pin the regular file target.
+			pem := filepath.Join(filepath.Dir(cfg), "cert.pem")
+			bundle := filepath.Join(filepath.Dir(cellar), "etc", "ca-certificates", "cert.pem")
+			if real, err := filepath.EvalSymlinks(pem); err == nil && (real == pem || real == bundle) {
+				if f, err := os.Lstat(real); err == nil && f.Mode().IsRegular() {
+					libs = append(libs, pem)
+				}
+			}
 		}
 	}
 	return libs
