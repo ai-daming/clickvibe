@@ -288,6 +288,9 @@ func TestTaskEnvGapProgressForms(t *testing.T) {
 			if tc.pin != (d.EnvGap != nil && d.EnvGap.Unconfirmed) {
 				t.Fatalf("pin state mismatch: %+v", d.EnvGap)
 			}
+			if tc.pin && d.Hold != "paused" {
+				t.Fatalf("the unconfirmed form must pause for a human: hold %q", d.Hold)
+			}
 		})
 	}
 }
@@ -365,12 +368,14 @@ func TestTaskEnvGapLateReportStale(t *testing.T) {
 
 // TestTaskEnvGapUnconfirmedHandoffKeepsScene proves the typed unconfirmed
 // handoff (#1024): a running-check gap whose report names no head —
-// started work, unconfirmed state — arms its own environment chain (never
-// a model failure count), records the pinned machine gate, and keeps the
-// Runner's own bounded summary in the user-facing reason, which promises
-// no lossless recovery. No other machine receives the issue while the
-// record is fresh; the named machine waits the backoff out and re-judges
-// normally.
+// started work, unconfirmed state — settles into the existing human
+// pause (never a model failure count), records the pinned machine marker,
+// and keeps the Runner's own bounded summary in the user-facing reason,
+// which refuses lossless recovery and never promises a preserved scene
+// the Server holds no receipt of. No machine — the named one included,
+// on its backoff schedule — receives the issue automatically; restart,
+// a moved candidate or a changed configuration keeps the pause; only the
+// existing resume entry hands the work back out.
 func TestTaskEnvGapUnconfirmedHandoffKeepsScene(t *testing.T) {
 	t.Parallel()
 	s, _, pr, _ := setup(t, false)
@@ -382,8 +387,8 @@ func TestTaskEnvGapUnconfirmedHandoffKeepsScene(t *testing.T) {
 		t.Fatalf("finish: %v", err)
 	}
 	d := readDecisionOr(t, t.Context(), pr, j.Issue.ID)
-	if d.Wait == nil || d.Wait.Kind != "env" || d.Wait.Count != 1 {
-		t.Fatalf("the unconfirmed handoff must arm its own chain: %+v", d.Wait)
+	if d.Hold != "paused" || d.Wait == nil || d.Wait.Kind != "env" || d.Wait.Count != 1 {
+		t.Fatalf("the unconfirmed handoff must pause for a human on the env record: hold %q wait %+v", d.Hold, d.Wait)
 	}
 	if d.EnvGap == nil || !d.EnvGap.Unconfirmed || d.EnvGap.RunnerID != "m1" {
 		t.Fatalf("the record must pin the scene machine: %+v", d.EnvGap)
@@ -391,19 +396,37 @@ func TestTaskEnvGapUnconfirmedHandoffKeepsScene(t *testing.T) {
 	if !strings.Contains(d.Wait.Reason, "no go executable in controlled PATH") || !strings.Contains(d.Wait.Reason, "不视为无损恢复") {
 		t.Fatalf("the reason must keep the bounded summary and refuse lossless recovery: %q", d.Wait.Reason)
 	}
-	if d.Hold != "" || s.issueLeaseKey(pr.Name, j.Issue.ID) != "" {
-		t.Fatalf("the pinned release must stand: hold %q", d.Hold)
+	if strings.Contains(d.Wait.Reason, "现场保留在原机") || !strings.Contains(d.Wait.Reason, "现场是否留存需原机核实") {
+		t.Fatalf("the reason must not promise a preserved scene the Server holds no receipt of: %q", d.Wait.Reason)
 	}
-	// Another machine never receives the pinned issue.
+	if key := s.issueLeaseKey(pr.Name, j.Issue.ID); key != "" {
+		t.Fatalf("the claim must be released, got %q", key)
+	}
+	// No machine takes the issue automatically: not another machine, not
+	// the named machine after its backoff window, not after a moved
+	// candidate or a changed check configuration, and not after a restart.
 	if j2 := taskTryClaim(t, s, "m2", nil); j2.Claim != "" {
-		t.Fatal("another machine must not take the pinned issue")
+		t.Fatal("another machine must not take the paused issue")
 	}
-	// The named machine waits the chain out and re-judges normally.
+	advanceClock(t, s, time.Hour)
+	if j2 := taskTryClaim(t, s, "m1", taskGoObservation("1.23.0", "decaf")); j2.Claim != "" {
+		t.Fatal("the named machine must not auto-reclaim, changed environment or not")
+	}
+	gitTest(t, pr.Path, "update-ref", "refs/heads/"+j.Branch, gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", seed.head, "-m", "moved"))
+	pj := s.projects[pr.Name]
+	pj.Checks = [][]string{{"go", "vet", "./..."}}
+	s.projects[pr.Name] = pj
+	s = restart(t, s, pr)
 	if j2 := taskTryClaim(t, s, "m1", nil); j2.Claim != "" {
-		t.Fatal("the named machine must wait the environment backoff out")
+		t.Fatal("the pause must survive a restart, a moved candidate and a changed configuration")
 	}
-	advanceClock(t, s, d.Wait.Next.Sub(s.now())+time.Second)
-	j2 := taskClaim(t, s, "m1", nil)
+	// The existing resume entry is the only way back: it withdraws the
+	// paused round, and the work is handed out again — the explicit human
+	// confirmation the unverified scene requires.
+	if err := s.Act(t.Context(), p.Action{Action: "resume", Project: pr.Name, Issue: j.Issue.ID}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	j2 := taskClaim(t, s, "m2", nil)
 	taskDeliver(t, s, j2)
 	d = readDecisionOr(t, t.Context(), pr, j.Issue.ID)
 	if d.EnvGap != nil {
@@ -411,23 +434,25 @@ func TestTaskEnvGapUnconfirmedHandoffKeepsScene(t *testing.T) {
 	}
 }
 
-// TestTaskEnvGapHandoffChangedEnvironmentRejudges proves the pinned form
-// still yields to affirmative evidence: when the named machine's own poll
-// positively observes a changed environment, it re-judges immediately.
-func TestTaskEnvGapHandoffChangedEnvironmentRejudges(t *testing.T) {
+// TestTaskEnvGapHandoffPausedIgnoresEnvironment proves the unconfirmed
+// handoff never auto-recovers, even on affirmative evidence: when the
+// named machine's own poll positively observes a changed environment, the
+// issue stays paused — the human resume entry, not an observation, is
+// what reopens an unverified scene.
+func TestTaskEnvGapHandoffPausedIgnoresEnvironment(t *testing.T) {
 	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	pr = taskChecks(t, s, pr)
-	ctx := t.Context()
 	obs := taskGoObservation("1.22.5", "cafe")
 	j := taskClaim(t, s, "m1", obs)
 	r := taskCheckGap(t, pr, j, j.Head)
 	r.EnvMissing.Head = ""
-	if err := s.Finish(ctx, j.Claim, r); err != nil {
+	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
-	j2 := taskClaim(t, s, "m1", taskGoObservation("1.23.0", "cafe"))
-	taskDeliver(t, s, j2)
+	if j2 := taskTryClaim(t, s, "m1", taskGoObservation("1.23.0", "decaf")); j2.Claim != "" {
+		t.Fatal("a changed environment must not auto-reopen the unconfirmed handoff")
+	}
 }
 
 // TestTaskEnvGapStaleRecordRejudges proves the gate uses the record's own

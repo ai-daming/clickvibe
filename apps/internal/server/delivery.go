@@ -152,9 +152,9 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		}
 		// The typed unconfirmed handoff (#1024): every typed fact binds but
 		// the head proves nothing about the round's state. The settlement
-		// pins the scene to the reporting machine — other machines never
-		// receive it as a safe continuation — keeps its own backoff chain,
-		// and names the human recovery path; it never counts a model
+		// pauses the issue for a human through the existing pause entry —
+		// no machine, schedule, restart or candidate change re-dispatches
+		// it — and names the recovery path; it never counts a model
 		// failure and never claims lossless recovery.
 		if m := s.unconfirmedTaskHandoff(ctx, pr, j, r); m != nil {
 			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m, true)

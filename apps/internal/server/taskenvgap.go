@@ -14,10 +14,15 @@ package server
 // other historical ref proves nothing. The typed unconfirmed handoff —
 // every fact bound but a head that proves nothing about the round's
 // state, typically the empty head of an interrupted live workspace —
-// pins the scene to the reporting machine: no other machine receives the
-// issue while the record is fresh, the same environment chain retries,
-// and the reason names the human recovery path; a re-dispatch is never
-// presented as lossless recovery. An unproved or unbound report keeps
+// pins the scene to the reporting machine by the existing human pause:
+// the issue settles paused, no machine — not even the named one on its
+// backoff schedule, and no restart, moved base, changed configuration or
+// moved candidate — receives it automatically, and only the existing
+// resume entry, the authoritative recovery path that re-verifies before
+// continuing, hands the work back out. Whether the Runner actually
+// preserved the local scene is not reported to the Server, so the reason
+// never promises a preserved scene; a re-dispatch is never presented as
+// lossless recovery. An unproved or unbound report keeps
 // the conservative settlement: the ordinary "wait" handling with its
 // model-failure backoff, exactly as before. Ordinary Git, network and
 // disk errors never enter this channel.
@@ -61,11 +66,11 @@ type taskEnvGap struct {
 	Observation *p.EnvObservation `json:"observation,omitempty"`
 	// Unconfirmed marks the unconfirmed-handoff form: the report's typed
 	// facts all bind, but its head proves nothing about what the
-	// interrupted run already produced, so the scene stays with the
-	// reporting machine. While the record is fresh and the env wait live,
-	// no other machine may take the issue — a re-dispatch is never
-	// presented as lossless recovery; the named machine re-judges on its
-	// own schedule and the backoff cap pauses for a human.
+	// interrupted run already produced, so the settlement pauses the issue
+	// for a human — no machine takes it automatically, and only the
+	// existing resume entry reopens it. The dispatch gates below still
+	// honour the flag should a record ever be found live, so no upgrade or
+	// stale path silently reopens automatic claiming.
 	Unconfirmed bool `json:"unconfirmed,omitempty"`
 }
 
@@ -239,11 +244,15 @@ func taskEnvGapReason(pr p.Project, m *p.EnvMissing) string {
 // taskEnvGapHandoffReason renders the bounded user-facing wait reason of
 // an unconfirmed handoff (#1024): the interruption is real, but nothing
 // proves what the run produced, so the scene stays with the reporting
-// machine and no automatic continuation is promised. The named check is
-// the position only; the cause is the report's own bounded text.
+// machine and nothing automatic continues. The Server never receives a
+// receipt of the Runner's scene preservation, so the line never claims
+// the scene is preserved — it names the original machine and asks the
+// human to verify retention there through the existing resume entry. The
+// named check is the position only; the cause is the report's own
+// bounded text.
 func taskEnvGapHandoffReason(pr p.Project, m *p.EnvMissing) string {
 	var b strings.Builder
-	b.WriteString("运行中断但交接未确认：执行现场保留在原机，续作不视为无损恢复，需原机核实或人工确认")
+	b.WriteString("运行中断但交接未确认：执行现场在原机，系统不会自动恢复或改派，现场是否留存需原机核实，续作不视为无损恢复，请人工通过恢复入口处理")
 	if m.ArgvDigest != "" && m.CheckIndex < len(pr.Checks) {
 		b.WriteString("，第 ")
 		b.WriteString(strconv.Itoa(m.CheckIndex + 1))
@@ -262,12 +271,15 @@ func taskEnvGapHandoffReason(pr p.Project, m *p.EnvMissing) string {
 // called from the finish wait branch under the issue's keyed lock. A
 // proved gap (#1024) arms the environment backoff — its own chain, never
 // a failure count of the work — records the machine-scoped gap for the
-// dispatch gate, and releases. An unconfirmed handoff settles the same
-// way but pins the scene: the record marks the machine, no other machine
-// may take the issue while the record is fresh, and the reason states
-// that no automatic continuation is promised. The confirmed progress
-// already lives in the Server's progress ref; the report itself is never
-// adopted as state.
+// dispatch gate, and releases. An unconfirmed handoff settles into the
+// existing human pause: the record marks the machine for the gates, the
+// reason states that nothing automatic continues and that scene
+// retention must be verified on the original machine, and the issue
+// stays paused — no backoff schedule, restart or changed candidate
+// re-dispatches it — until a human reopens it through the existing
+// resume entry, the authoritative recovery path that re-verifies actual
+// state before continuing. The confirmed progress already lives in the
+// Server's progress ref; the report itself is never adopted as state.
 func (s *Server) taskEnvGapSettle(ctx context.Context, pr p.Project, key string, i p.Issue, d *decision, j p.Job, m *p.EnvMissing, unconfirmed bool) error {
 	// The machine-scoped record needs the lease's authenticated RunnerID
 	// and its admitted observation. A lease without an authenticated
@@ -290,6 +302,14 @@ func (s *Server) taskEnvGapSettle(ctx context.Context, pr p.Project, key string,
 	if e := s.armWaitUntil(ctx, pr, i, d, "env", p.WaitFailure{Reason: reason}, proofUnknown, time.Time{}, false, false); e != nil {
 		return e
 	}
+	if unconfirmed {
+		// The typed unconfirmed handoff never auto-retries: the armed
+		// environment wait goes straight to the existing human pause, whose
+		// own resume entry is the only way the issue is handed out again.
+		if e := s.pauseWait(ctx, pr, i, d, d.Wait); e != nil {
+			return e
+		}
+	}
 	return s.release(ctx, key, i, d)
 }
 
@@ -298,10 +318,11 @@ func (s *Server) taskEnvGapSettle(ctx context.Context, pr p.Project, key string,
 // machine the fresh record names — by its own affirming observation, or,
 // without a positively observed change, by the environment chain pacing
 // its repetitions; a machine whose poll positively observes a changed
-// environment re-judges immediately. An unconfirmed handoff inverts the
-// gate: no machine but the one the record names may take the issue while
-// the record is fresh — the scene stays there — and that machine is
-// paced by the same chain until its own re-judgment. Any stale record,
+// environment re-judges immediately. An unconfirmed handoff is settled
+// paused, so a live record reaches here only defensively (an older live
+// record): it still inverts the gate — no machine but the one the record
+// names may take the issue while the record is fresh — and that machine
+// is paced by the same chain until its own re-judgment. Any stale record,
 // any changed configuration, any moved baseline or candidate dispatches
 // normally.
 func (s *Server) taskEnvGapSkip(ctx context.Context, pr p.Project, issue string, d *decision, base string) bool {
@@ -330,8 +351,8 @@ func (s *Server) taskEnvGapSkip(ctx context.Context, pr p.Project, issue string,
 // gap on a fresh record holds only the machine it names, and that
 // machine reaches admission once its observation positively shows the
 // environment changed. An unconfirmed handoff holds every machine except
-// the one it names: the issue stays with the scene while the record is
-// fresh.
+// the one it names — a settled unconfirmed record is paused, so this
+// branch guards only a defensively live older record.
 func (s *Server) taskEnvGapFrees(ctx context.Context, pr p.Project, issue string, d *decision, base string) bool {
 	if d.Wait == nil || d.Wait.Kind != "env" {
 		return false
