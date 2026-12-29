@@ -152,18 +152,61 @@ func TestFindCompatibleReleaseChoosesDeterministically(t *testing.T) {
 	// A directory whose manifest does not match its name is never reused.
 	write("21.0.9+1", "9.9.9")
 
-	got, ok, err := findCompatibleRelease(parent, toolenv.Spec{Tool: toolenv.JDK, Version: "21"}, "linux", "amd64")
+	got, ok, err := findCompatibleRelease(context.Background(), parent, toolenv.Spec{Tool: toolenv.JDK, Version: "21"}, "linux", "amd64")
 	if err != nil || !ok || got != "21.0.13.1+2" {
 		t.Fatalf("line 21 chose %q ok=%v err=%v, want 21.0.13.1+2", got, ok, err)
 	}
 	// Exact spelling wins when several builds satisfy the request.
-	got, ok, err = findCompatibleRelease(parent, toolenv.Spec{Tool: toolenv.JDK, Version: "21.0.5+11"}, "linux", "amd64")
+	got, ok, err = findCompatibleRelease(context.Background(), parent, toolenv.Spec{Tool: toolenv.JDK, Version: "21.0.5+11"}, "linux", "amd64")
 	if err != nil || !ok || got != "21.0.5+11" {
 		t.Fatalf("exact 21.0.5+11 chose %q ok=%v err=%v", got, ok, err)
 	}
 	// A different platform has no candidate.
-	_, ok, err = findCompatibleRelease(parent, toolenv.Spec{Tool: toolenv.JDK, Version: "21"}, "darwin", "arm64")
+	_, ok, err = findCompatibleRelease(context.Background(), parent, toolenv.Spec{Tool: toolenv.JDK, Version: "21"}, "darwin", "arm64")
 	if err != nil || ok {
 		t.Fatalf("wrong host platform must not reuse: ok=%v err=%v", ok, err)
+	}
+}
+
+// A caller version filter must constrain cache reuse: a published release
+// violating the declared constraints is skipped in favor of a lower
+// satisfying release (minimal reuse without running a violating version),
+// and when no cached release satisfies, nothing is reused so Acquire
+// falls through to resolution.
+func TestFindCompatibleReleaseAppliesCallerVersionFilter(t *testing.T) {
+	layout := newToolsLayout(t)
+	parent := filepath.Join(layout.Path, "toolchain", "node", "linux-amd64")
+	if err := verifyRealDirPath(layout.Path, parent); err != nil {
+		t.Fatal(err)
+	}
+	write := func(version string) {
+		t.Helper()
+		dir := toolenv.Dir(layout.Path, toolenv.Spec{Tool: toolenv.Node, Version: version}, "linux", "amd64")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := toolenv.WriteManifest(dir, toolenv.Manifest{Tool: toolenv.Node, Version: version, OS: "linux", Arch: "amd64"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("22.24.0")
+	write("22.14.0")
+	spec := toolenv.Spec{Tool: toolenv.Node, Version: "22"}
+
+	ctx := WithVersionFilter(context.Background(), func(v string) bool {
+		// engines.node "<22.15.0": the highest cached 22.24.0 violates it.
+		return strings.Compare(v, "22.15.0") < 0
+	})
+	got, ok, err := findCompatibleRelease(ctx, parent, spec, "linux", "amd64")
+	if err != nil || !ok || got != "22.14.0" {
+		t.Fatalf("filtered reuse chose %q ok=%v err=%v, want 22.14.0", got, ok, err)
+	}
+
+	ctx = WithVersionFilter(context.Background(), func(v string) bool {
+		return strings.Compare(v, "22.30.0") >= 0
+	})
+	got, ok, err = findCompatibleRelease(ctx, parent, spec, "linux", "amd64")
+	if err != nil || ok {
+		t.Fatalf("no cached release satisfies the filter: chose %q ok=%v err=%v", got, ok, err)
 	}
 }

@@ -1791,9 +1791,12 @@ func exactVersion(s string) bool {
 // the uncertainty instead of guessing a verdict.
 // versionPinRefines reports whether pin a is a compatibility line that
 // pin b satisfies: every component of a matches b ("1.27" refines to
-// "1.27.4").
+// "1.27.4"). Equal-length pins with identical numbers refine each other:
+// distinct spellings of one release ("v22.14.0" beside "22.14.0", which
+// string deduplication cannot collapse) are the same pin, never a
+// conflict.
 func versionPinRefines(a, b []int) bool {
-	if len(a) >= len(b) {
+	if len(a) > len(b) {
 		return false
 	}
 	for i, v := range a {
@@ -1827,7 +1830,12 @@ func provableEmpty(dim string, fs []Fact) ([]string, bool) {
 		// A shorter numeric pin is a compatibility line of a longer one
 		// (go.mod "go 1.27" beside engines "1.27.4", .node-version "22"
 		// beside "22.14.0"): the intersection is the refined line, never
-		// empty. Pins conflict only when neither refines the other.
+		// empty. Pins conflict only when neither refines the other. A short
+		// pin beside a comparator range conflicts only when the range is
+		// provably disjoint from the pin's whole line — the line's minimum
+		// is neither the release actually selected nor its upper bound
+		// ("22" beside ">=22.14.0" keeps releases on the line, "22" beside
+		// "<22.15.0" excludes its upper ones).
 		for i := 0; i < len(pins); i++ {
 			for j := i + 1; j < len(pins); j++ {
 				if !versionPinRefines(pins[i], pins[j]) && !versionPinRefines(pins[j], pins[i]) {
@@ -1835,6 +1843,12 @@ func provableEmpty(dim string, fs []Fact) ([]string, bool) {
 				}
 			}
 			for _, rg := range ranges {
+				if len(pins[i]) < 3 {
+					if lineRangeDisjoint(pins[i], rg) {
+						return files, true
+					}
+					continue
+				}
 				if !satisfies(pins[i], rg) {
 					return files, true
 				}
@@ -1963,5 +1977,35 @@ func satisfies(v []int, rg verRange) bool {
 		return c < 0
 	default: // "="
 		return c == 0
+	}
+}
+
+// lineRangeDisjoint reports whether a comparator range provably has no
+// common release with a short pin's compatibility line: the line covers
+// [min(line), next line up) ("22" covers [22.0.0, 23.0.0), "22.14" covers
+// [22.14.0, 22.15.0)), so the intersection is empty exactly when the
+// range's bound lies wholly outside that interval.
+func lineRangeDisjoint(pin []int, rg verRange) bool {
+	if len(pin) == 0 || len(pin) >= 3 || len(rg.v) == 0 {
+		return false
+	}
+	min := make([]int, 3)
+	copy(min, pin)
+	upper := make([]int, 3)
+	copy(upper, pin)
+	upper[len(pin)-1]++
+	bound := make([]int, 3)
+	copy(bound, rg.v)
+	switch rg.op {
+	case ">", ">=":
+		// Every release on the line is below upper; the range is empty
+		// exactly when its bound is at or above that boundary.
+		return cmpVersions(bound, upper) >= 0
+	case "<":
+		return cmpVersions(bound, min) <= 0
+	case "<=":
+		return cmpVersions(bound, min) < 0
+	default: // "="
+		return cmpVersions(bound, min) < 0 || cmpVersions(bound, upper) >= 0
 	}
 }

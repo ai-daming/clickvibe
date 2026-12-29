@@ -67,7 +67,7 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 			probeEnv = append(overrideEnv(probeEnv, []string{"PATH=" + path}), "PATH="+path)
 		}
 		hostVersion := toolchainProbeVersionEnv(ctx, host, probeBin, tool, probeEnv)
-		if hostVersion != "" && hostToolCompatible(tool, hostVersion, req.request) {
+		if hostVersion != "" && hostToolCompatible(tool, hostVersion, req.request) && versionRangesAccept(req.ranges, hostVersion) {
 			res, err := resolveHostEntry(host, probeBin, req.entry, tool)
 			if err == nil {
 				return res, nil
@@ -118,6 +118,16 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 		}
 		acquireCtx = withPnpmNodeRuntime(ctx, node.entry)
 	}
+	if len(req.ranges) > 0 {
+		// Comparator constraints beside a compatibility line must hold for
+		// the exact release the cache reuses or the official source
+		// resolves: hand the acceptance rule to Acquire so a violating
+		// cached release is skipped (lower compatible releases are still
+		// reused) and the remote resolution picks only satisfying ones.
+		acquireCtx = provision.WithVersionFilter(acquireCtx, func(v string) bool {
+			return versionRangesAccept(req.ranges, v)
+		})
+	}
 	inst, err := provisionAcquire(acquireCtx, layout, spec)
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", tool, req.request, err)
@@ -143,6 +153,9 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 	}
 	if !toolenv.Satisfies(req.request, manifest.Version) {
 		return fail(fmt.Errorf("%s %s: published release version %s does not satisfy the requested version", tool, req.request, manifest.Version))
+	}
+	if !versionRangesAccept(req.ranges, manifest.Version) {
+		return fail(fmt.Errorf("%s %s: published release version %s does not satisfy the declared constraints %s; declare an exact version and retry", tool, req.request, manifest.Version, strings.Join(req.ranges, ", ")))
 	}
 	binDir := toolenv.BinDir(dir)
 	binPath := filepath.Join(binDir, req.entry+exeSuffix())
@@ -181,6 +194,19 @@ func hostToolCompatible(tool toolenv.Tool, hostVersion, requested string) bool {
 	default:
 		return toolenv.Satisfies(requested, hostVersion)
 	}
+}
+
+// versionRangesAccept reports whether a concrete probed, cached or
+// resolved exact version satisfies every declared comparator constraint.
+// An unproven constraint never accepts: the caller then falls through to
+// the next selection point instead of running an unverified release.
+func versionRangesAccept(ranges []string, version string) bool {
+	for _, r := range ranges {
+		if !versionSatisfiesConstraint(version, r) {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveHostEntry returns the absolute executable the command must launch

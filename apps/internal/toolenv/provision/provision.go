@@ -197,7 +197,7 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 	// and store under the exact published token.
 	if compatibilityLineRequest(spec) {
 		requested := spec
-		if cached, ok, err := findCompatibleRelease(parent, requested, runtime.GOOS, runtime.GOARCH); err != nil {
+		if cached, ok, err := findCompatibleRelease(ctx, parent, requested, runtime.GOOS, runtime.GOARCH); err != nil {
 			return nil, false, err
 		} else if ok {
 			spec.Version = cached

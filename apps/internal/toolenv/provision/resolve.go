@@ -63,10 +63,11 @@ func compatibilityLineRequest(spec toolenv.Spec) bool {
 
 // findCompatibleRelease scans published releases of spec.Tool for the
 // host under parent and returns the best release whose exact manifest is
-// valid and satisfies the requested line/version. Invalid, symlinked or
-// unrelated entries are skipped, never reused. A missing parent is simply
-// "no candidate".
-func findCompatibleRelease(parent string, spec toolenv.Spec, goos, goarch string) (string, bool, error) {
+// valid and satisfies the requested line/version. A caller version filter
+// (WithVersionFilter) additionally constrains every candidate. Invalid,
+// symlinked or unrelated entries are skipped, never reused. A missing
+// parent is simply "no candidate".
+func findCompatibleRelease(ctx context.Context, parent string, spec toolenv.Spec, goos, goarch string) (string, bool, error) {
 	entries, err := os.ReadDir(parent)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -89,6 +90,9 @@ func findCompatibleRelease(parent string, spec toolenv.Spec, goos, goarch string
 			continue
 		}
 		if !toolenv.Satisfies(spec.Version, name) {
+			continue
+		}
+		if !acceptsVersion(ctx, name) {
 			continue
 		}
 		candidates = append(candidates, name)

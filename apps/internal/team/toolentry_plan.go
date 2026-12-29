@@ -40,8 +40,9 @@ import (
 
 type toolRequirement struct {
 	tool    toolenv.Tool
-	entry   string // executable name inside the selected bin directory
-	request string // requested exact version or compatibility line
+	entry   string   // executable name inside the selected bin directory
+	request string   // requested exact version or compatibility line
+	ranges  []string // extra comparator constraints on the concrete release
 	primary bool
 }
 
@@ -290,7 +291,7 @@ func (p *toolPlan) chooseVersions() error {
 			}
 			constraints = append(constraints, f.Constraint)
 		}
-		request, err := chooseRequestedVersion(req.tool, constraints)
+		request, ranges, err := chooseRequestedVersion(req.tool, constraints)
 		if err != nil {
 			return err
 		}
@@ -298,6 +299,7 @@ func (p *toolPlan) chooseVersions() error {
 			return fmt.Errorf("%s: declared version %q is not a usable release request", req.tool, request)
 		}
 		req.request = request
+		req.ranges = ranges
 	}
 	return nil
 }

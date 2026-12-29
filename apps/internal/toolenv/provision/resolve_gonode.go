@@ -76,13 +76,15 @@ func resolveNodeVersion(ctx context.Context, spec toolenv.Spec, goos, goarch str
 		return "", supplyFailure(spec, goos, goarch, "official Node.js release metadata is unavailable ("+url+")", err)
 	}
 	var releases []struct {
-		Version string `json:"version"`
-		LTS     any    `json:"lts"`
+		Version string   `json:"version"`
+		LTS     any      `json:"lts"`
+		Files   []string `json:"files"`
 	}
 	if err := json.Unmarshal(data, &releases); err != nil {
 		return "", supplyFailure(spec, goos, goarch, "official Node.js release metadata could not be parsed", err)
 	}
 	best := ""
+	bestAcceptable := ""
 	for _, rel := range releases {
 		token := strings.TrimPrefix(rel.Version, "v")
 		if !toolenv.Satisfies(spec.Version, token) {
@@ -90,14 +92,43 @@ func resolveNodeVersion(ctx context.Context, spec toolenv.Spec, goos, goarch str
 		}
 		// Pre-release or non-numeric dist entries (rc, nightlies) can never
 		// satisfy: Satisfies rejects non-numeric published components.
-		if nodeArtifactName(token, goos, goarch) == "" {
+		artifact := nodeArtifactName(token, goos, goarch)
+		if artifact == "" {
+			continue
+		}
+		// The dist index lists the platform artifacts each release actually
+		// publishes (entries like "linux-x64.tar.gz"): a newer release may
+		// have dropped this platform while older releases on the same line
+		// still publish it. Only a release whose listing contains the
+		// platform archive is a candidate; the full archive name is accepted
+		// too so a renamed listing style cannot hide a published artifact.
+		published := false
+		platformFile := strings.TrimPrefix(artifact, "node-v"+token+"-")
+		for _, f := range rel.Files {
+			if f == platformFile || f == artifact {
+				published = true
+				break
+			}
+		}
+		if !published {
 			continue
 		}
 		if best == "" || comparePublishedVersions(token, best) > 0 {
 			best = token
 		}
+		if !acceptsVersion(ctx, token) {
+			continue
+		}
+		if bestAcceptable == "" || comparePublishedVersions(token, bestAcceptable) > 0 {
+			bestAcceptable = token
+		}
 	}
-	return resolvedLineToken(spec, best, goos, goarch, "no official Node.js release matches this request on this platform")
+	if bestAcceptable == "" && best != "" {
+		// The line has published releases for this platform, but the
+		// caller's declared constraints reject every one of them.
+		return "", fmt.Errorf("node %q on %s/%s: every official release on this line is rejected by the declared version constraints; declare an exact version in .node-version or package.json engines.node and retry", spec.Version, goos, goarch)
+	}
+	return resolvedLineToken(spec, bestAcceptable, goos, goarch, "no official Node.js release matches this request on this platform")
 }
 
 // resolvedLineToken guards the resolver's answer: it must be a real exact

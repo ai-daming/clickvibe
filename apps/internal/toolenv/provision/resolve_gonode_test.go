@@ -34,11 +34,12 @@ func goMetadataBody() string {
 
 func nodeMetadataBody() string {
 	return `[
-  {"version": "v26.13.0", "lts": false},
-  {"version": "v22.14.0", "lts": "Jod"},
-  {"version": "v22.13.1", "lts": "Jod"},
-  {"version": "v22.0.0-rc.1", "lts": false},
-  {"version": "v24.4.0", "lts": false}
+  {"version": "v26.13.0", "lts": false, "files": ["linux-x64.tar.gz", "darwin-arm64.tar.gz"]},
+  {"version": "v22.14.0", "lts": "Jod", "files": ["linux-x64.tar.gz"]},
+  {"version": "v22.13.1", "lts": "Jod", "files": []},
+  {"version": "v22.12.0", "lts": "Jod", "files": ["darwin-arm64.tar.gz"]},
+  {"version": "v22.0.0-rc.1", "lts": false, "files": ["linux-x64.tar.gz"]},
+  {"version": "v24.4.0", "lts": false, "files": ["linux-x64.tar.gz"]}
 ]`
 }
 
@@ -176,4 +177,78 @@ func TestAcquireResolvesShortGoNodeLineThroughCacheOrMetadata(t *testing.T) {
 	if tr2.attempts.Load() != 0 {
 		t.Fatal("reuse of a compatible cached release must not fetch metadata")
 	}
+}
+
+// Review round: the dist index lists the platform artifacts each release
+// actually publishes. A newer release on the line that dropped the host
+// platform must be skipped in favor of an older release that still
+// publishes it; only the exact archive name in the release's files list
+// counts.
+func TestResolveNodeMetadataRequiresPublishedPlatformArtifact(t *testing.T) {
+	tr := &stubTransport{mode: "ok", body: nodeMetadataBody()}
+	stubClient(t, tr)
+	got, err := resolveNodeVersion(context.Background(), toolenv.Spec{Tool: toolenv.Node, Version: "22"}, "darwin", "arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// v22.14.0 dropped darwin-arm64; the highest release on the line that
+	// still publishes it is v22.12.0.
+	if got != "22.12.0" {
+		t.Fatalf("Node line 22 on darwin/arm64 resolved to %q, want 22.12.0 (only release still publishing darwin-arm64)", got)
+	}
+}
+
+// The caller's version constraints (engines.node comparators beside a
+// compatibility line) filter both the best candidate and the fallback:
+// a lower satisfying release is chosen, and when every release on the
+// line is rejected resolution fails asking for an exact version instead
+// of naming a release the caller must refuse.
+func TestResolveNodeMetadataAppliesCallerVersionConstraints(t *testing.T) {
+	tr := &stubTransport{mode: "ok", body: nodeMetadataBody()}
+	stubClient(t, tr)
+	spec := toolenv.Spec{Tool: toolenv.Node, Version: "22"}
+
+	ctx := WithVersionFilter(context.Background(), func(v string) bool {
+		return satisfiesTestConstraint(v, ">=22.13.0")
+	})
+	got, err := resolveNodeVersion(ctx, spec, "linux", "amd64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No release on the line publishes the platform and satisfies <
+	if got != "22.14.0" {
+		t.Fatalf("constrained line 22 resolved to %q, want 22.14.0", got)
+	}
+
+	// No linux-amd64 release on the line satisfies <22.14.0 (v22.13.1
+	// publishes nothing, v22.12.0 dropped the platform): resolution must
+	// fail naming the constraints instead of downloading a rejected
+	// release.
+	ctx = WithVersionFilter(context.Background(), func(v string) bool {
+		return satisfiesTestConstraint(v, "<22.14.0")
+	})
+	_, err = resolveNodeVersion(ctx, spec, "linux", "amd64")
+	if err == nil || !strings.Contains(err.Error(), "constraints") || !strings.Contains(err.Error(), "exact version") {
+		t.Fatalf("all-rejected line error = %v, want constraint/exact-version wording", err)
+	}
+}
+
+func satisfiesTestConstraint(version, constraint string) bool {
+	op := ""
+	c := constraint
+	for _, cand := range []string{">=", "<=", ">", "<", "="} {
+		if strings.HasPrefix(c, cand) {
+			op = cand
+			c = strings.TrimPrefix(c, cand)
+			break
+		}
+	}
+	cmp := comparePublishedVersions(version, c)
+	switch op {
+	case ">=":
+		return cmp >= 0
+	case "<":
+		return cmp < 0
+	}
+	return false
 }

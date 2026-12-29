@@ -9,6 +9,7 @@ package team
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -216,16 +217,16 @@ func TestHostToolCompatibleCompatibilityLines(t *testing.T) {
 func TestChooseRequestedVersionShortTokens(t *testing.T) {
 	// A no-op guard: the helper must keep rejecting non-numeric
 	// declarations for Go instead of silently defaulting.
-	if _, err := chooseRequestedVersion(toolenv.Go, []string{"latest"}); err == nil || !strings.Contains(err.Error(), "go") {
+	if _, _, err := chooseRequestedVersion(toolenv.Go, []string{"latest"}); err == nil || !strings.Contains(err.Error(), "go") {
 		t.Fatalf("non-numeric go declaration error = %v", err)
 	}
-	if v, err := chooseRequestedVersion(toolenv.Go, []string{"v1.27", "1.27"}); err != nil || v != "1.27" {
+	if v, _, err := chooseRequestedVersion(toolenv.Go, []string{"v1.27", "1.27"}); err != nil || v != "1.27" {
 		t.Fatalf("duplicate line spellings = %q, %v", v, err)
 	}
-	if _, err := chooseRequestedVersion(toolenv.Go, []string{"1.26", "1.27"}); err == nil || !strings.Contains(err.Error(), "conflicting") {
+	if _, _, err := chooseRequestedVersion(toolenv.Go, []string{"1.26", "1.27"}); err == nil || !strings.Contains(err.Error(), "conflicting") {
 		t.Fatalf("conflicting go lines error = %v", err)
 	}
-	if v, err := chooseRequestedVersion(toolenv.Node, []string{"22", "22.14"}); err != nil || v != "22.14" {
+	if v, _, err := chooseRequestedVersion(toolenv.Node, []string{"22", "22.14"}); err != nil || v != "22.14" {
 		t.Fatalf("nested node lines = %q, %v", v, err)
 	}
 }
@@ -270,4 +271,156 @@ func TestEntryRealProvisionShortVersionLine(t *testing.T) {
 		t.Fatalf("reuse run selected %q, want the same release entry %q", launch2[0], launch[0])
 	}
 	t.Logf("reuse run selected the same release: %s", launch[0])
+}
+
+// Review round: comparator engines constraints beside a compatibility
+// line are never decided by the line minimum. A provable empty
+// intersection is a conflict; any selectable combination records the
+// ranges so the final concrete release (host, cache reuse, remote) is
+// checked against them.
+func TestEntryNodeLineRangeProvableRules(t *testing.T) {
+	t.Setenv("PATH", "")
+	makePlan := func(t *testing.T, files map[string]string) (*toolPlan, error) {
+		t.Helper()
+		tk, wt, _ := unitToolchainTeam(t, "")
+		for name, body := range files {
+			writeTextFile(t, filepath.Join(wt, filepath.FromSlash(name)), body, 0o644)
+		}
+		return tk.buildToolchainPlan(context.Background(), []string{"node", "x.js"}, wt)
+	}
+	cases := []struct {
+		name      string
+		files     map[string]string
+		wantReq   string
+		wantRange string // non-empty: this constraint must be recorded
+		wantErr   string
+	}{
+		// Line minimum 22.0.0 does not satisfy >=22.14.0, yet releases on
+		// the line do: no false conflict, the range stays a constraint.
+		{"line-partially-above-minimum", map[string]string{".node-version": "22\n", "package.json": `{"engines":{"node":">=22.14.0"}}`}, "22", ">=22.14.0", ""},
+		// Line minimum satisfies <22.15.0, but the highest releases do not:
+		// no early pass, the range stays a constraint.
+		{"line-partially-below-maximum", map[string]string{".node-version": "22\n", "package.json": `{"engines":{"node":"<22.15.0"}}`}, "22", "<22.15.0", ""},
+		// Provable empty intersections stay accurate conflicts. checkenv
+		// names the provably disjoint facts first (its numeric view of the
+		// same rule); chooseRequestedVersion keeps the same verdict as
+		// defense in depth for direct calls (tested below).
+		{"disjoint-lower-bound", map[string]string{".node-version": "22\n", "package.json": `{"engines":{"node":">=23.0.0"}}`}, "", "", ">=23.0.0"},
+		{"disjoint-upper-bound", map[string]string{".node-version": "22\n", "package.json": `{"engines":{"node":"<22.0.0"}}`}, "", "", "<22.0.0"},
+		{"disjoint-equality", map[string]string{".node-version": "22\n", "package.json": `{"engines":{"node":"=23.5.0"}}`}, "", "", "=23.5.0"},
+		// An exact range bound inside the line is not a conflict.
+		{"equality-inside-line", map[string]string{".node-version": "22\n", "package.json": `{"engines":{"node":"=22.5.0"}}`}, "22", "=22.5.0", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := makePlan(t, tc.files)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := p.byTool[toolenv.Node]
+
+			if req.request != tc.wantReq {
+				t.Fatalf("request = %q, want %q", req.request, tc.wantReq)
+			}
+			found := false
+			for _, r := range req.ranges {
+				if r == tc.wantRange {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("ranges = %v, want %q recorded", req.ranges, tc.wantRange)
+			}
+		})
+	}
+}
+
+// The recorded ranges gate the actual selection points: a host release on
+// the declared line but outside a constraint is never reused, one inside
+// them is; the provisioned manifest version must satisfy them too.
+func TestEntryNodeRangeConstrainsConcreteSelection(t *testing.T) {
+	cases := []struct {
+		name       string
+		engines    string
+		hostScript string
+		release    string // exact fixture release the stub publishes
+		wantHost   bool
+		wantErr    string
+	}{
+		{"host-inside-range-reused", ">=22.14.0", `[ "$1" = --version ] && echo v22.24.0`, "", true, ""},
+		{"host-on-line-outside-range-not-reused", ">=22.14.0", `[ "$1" = --version ] && echo v22.13.0`, "22.14.0", false, ""},
+		{"upper-range-blocks-high-host", "<22.15.0", `[ "$1" = --version ] && echo v22.24.0`, "22.14.0", false, ""},
+		{"provisioned-manifest-violating-range-fails", "<22.15.0", "", "22.24.0", false, "declared constraints"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearToolchainTestEnv(t)
+			base := t.TempDir()
+			hostBinDir := filepath.Join(base, "hostbin")
+			if tc.hostScript != "" {
+				writeHostTool(t, hostBinDir, "node", "#!/bin/sh\n"+tc.hostScript+"\n")
+			}
+			t.Setenv("PATH", hostBinDir)
+			cachePath := filepath.Join(base, "go-build")
+			root := ensureToolsLayout(t, cachePath)
+			var gotSpec toolenv.Spec
+			acquired := false
+			stubProvision(t, func(_ context.Context, _ gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
+				acquired = true
+				gotSpec = spec
+				entries := map[string]string{"node": "#!/bin/sh\necho fixture\n"}
+				release := publishFamilyRelease(t, root, spec.Tool, tc.release, entries)
+				return &provision.Installation{Dir: release}, nil
+			})
+			tk, wt, tmp := unitToolchainTeam(t, cachePath)
+			writeTextFile(t, filepath.Join(wt, ".node-version"), "22\n", 0o644)
+			writeTextFile(t, filepath.Join(wt, "package.json"), fmt.Sprintf(`{"engines":{"node":%q}}`, tc.engines), 0o644)
+			launch, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "x.js"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+			_ = launch
+			if tc.wantHost {
+				if err != nil {
+					t.Fatalf("host inside the constraints must be reused: %v", err)
+				}
+				defer closeFn()
+				if acquired {
+					t.Fatal("host inside the constraints must be reused without provisioning")
+				}
+				return
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeFn()
+			if !acquired || gotSpec != (toolenv.Spec{Tool: toolenv.Node, Version: "22"}) {
+				t.Fatalf("expected Acquire of the line 22, got spec=%+v acquired=%v", gotSpec, acquired)
+			}
+		})
+	}
+}
+
+// Defense in depth for direct calls: the same provable-disjoint rule
+// backs the request selection when the checkenv conflict layer has not
+// already rejected the facts.
+func TestChooseRequestedVersionNodeLineRangeDisjoint(t *testing.T) {
+	if _, _, err := chooseRequestedVersion(toolenv.Node, []string{"22", ">=23.0.0"}); err == nil || !strings.Contains(err.Error(), "no common release") {
+		t.Fatalf("disjoint line/range error = %v", err)
+	}
+	if _, _, err := chooseRequestedVersion(toolenv.Node, []string{"22", "<22.0.0"}); err == nil || !strings.Contains(err.Error(), "no common release") {
+		t.Fatalf("disjoint line/range error = %v", err)
+	}
+	if v, ranges, err := chooseRequestedVersion(toolenv.Node, []string{"22", ">=22.14.0"}); err != nil || v != "22" || len(ranges) != 1 || ranges[0] != ">=22.14.0" {
+		t.Fatalf("selectable line/range = %q %v %v", v, ranges, err)
+	}
 }
