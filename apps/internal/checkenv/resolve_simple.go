@@ -15,10 +15,16 @@ import (
 // commands and configured checks: a single bare command, or
 // `cd <literal-path> && <single command>`. It returns the command argv and
 // the effective working directory relative to dir. Any shell quoting,
-// variable, command substitution, pipe, redirect, additional separator or
-// second command yields ok=false. Tokens are plain shell words with no
-// metacharacters; the caller treats a false result as dynamic/unknown.
+// variable, command substitution, pipe, redirect, newline or other command
+// separator, additional separator or second command yields ok=false.
+// Tokens are plain shell words with no metacharacters; the caller treats a
+// false result as dynamic/unknown.
 func ParseSimpleCommand(cmd, dir string) (tokens []string, workdir string, ok bool) {
+	if strings.ContainsAny(cmd, "\r\n") {
+		// A newline is a shell command separator; whitespace collapsing in
+		// the token split below must not merge two commands into one.
+		return nil, "", false
+	}
 	if dir == "" {
 		dir = "."
 	}
@@ -38,7 +44,9 @@ func ParseSimpleCommand(cmd, dir string) (tokens []string, workdir string, ok bo
 		if len(fields) < 4 || fields[2] != "&&" {
 			return nil, "", false
 		}
-		if !safeRelativeLiteralPath(fields[1]) {
+		// "cd -" jumps to $OLDPWD: the effective directory is not the
+		// literal in the command, so it is never a provable relative path.
+		if fields[1] == "-" || !safeRelativeLiteralPath(fields[1]) {
 			return nil, "", false
 		}
 		rest := fields[3:]

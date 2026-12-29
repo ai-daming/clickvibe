@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
@@ -161,13 +162,22 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 }
 
 // hostToolCompatible applies the family's host reuse rule. Go and Node.js
-// keep the existing #1019 baseline rule (same major and at least the
-// requested version); JDK/Python compatibility lines and exact pnpm
-// requests use the shared Satisfies semantic.
+// keep the existing #1019 baseline rule for an exact release request (same
+// major and at least the requested version); a short Go/Node declaration
+// is a compatibility line: a stable host release on the same line and not
+// lower than the line satisfies it. JDK/Python compatibility lines and
+// exact pnpm requests use the shared Satisfies semantic.
 func hostToolCompatible(tool toolenv.Tool, hostVersion, requested string) bool {
 	switch tool {
 	case toolenv.Go, toolenv.Node:
-		return toolEnvDefaultCompatible(hostVersion, requested)
+		hostVersion = toolEnvNormalized(tool, hostVersion)
+		if versionTokenParts(strings.TrimPrefix(requested, "v")) >= 3 {
+			return toolEnvDefaultCompatible(hostVersion, requested)
+		}
+		if _, ok := parseStableVersion(hostVersion); !ok {
+			return false
+		}
+		return toolenv.Satisfies(requested, hostVersion)
 	default:
 		return toolenv.Satisfies(requested, hostVersion)
 	}

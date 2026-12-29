@@ -1783,18 +1783,34 @@ func exactVersion(s string) bool {
 
 // provableEmpty reports whether a dimension's hard facts provably have an
 // empty intersection, and returns every source file either way. Version
-// dimensions: distinct exact pins conflict; an exact pin that violates a
-// simple comparator range (>=, >, <=, <, =) conflicts; ranges alone are
-// not provable. Platform dimensions: disjoint inclusion sets conflict;
-// exclusion lists and unrecognized values keep the uncertainty instead of
-// guessing a verdict.
+// dimensions: distinct version pins conflict only when neither refines
+// the other (a shorter pin is a compatibility line of a longer one); an
+// exact pin that violates a simple comparator range (>=, >, <=, <, =)
+// conflicts; ranges alone are not provable. Platform dimensions: disjoint
+// inclusion sets conflict; exclusion lists and unrecognized values keep
+// the uncertainty instead of guessing a verdict.
+// versionPinRefines reports whether pin a is a compatibility line that
+// pin b satisfies: every component of a matches b ("1.27" refines to
+// "1.27.4").
+func versionPinRefines(a, b []int) bool {
+	if len(a) >= len(b) {
+		return false
+	}
+	for i, v := range a {
+		if b[i] != v {
+			return false
+		}
+	}
+	return true
+}
+
 func provableEmpty(dim string, fs []Fact) ([]string, bool) {
 	var files []string
 	for _, f := range fs {
 		files = append(files, f.Origin.File)
 	}
 	if dim == "version" {
-		exacts := map[string][]int{}
+		var pins [][]int
 		var ranges []verRange
 		for _, f := range fs {
 			v := f.Constraint
@@ -1806,17 +1822,21 @@ func provableEmpty(dim string, fs []Fact) ([]string, bool) {
 			if n == nil {
 				return files, false
 			}
-			exacts[v] = n
+			pins = append(pins, n)
 		}
-		if len(exacts) > 1 {
-			return files, true
-		}
-		if len(exacts) == 1 {
-			for _, n := range exacts {
-				for _, rg := range ranges {
-					if !satisfies(n, rg) {
-						return files, true
-					}
+		// A shorter numeric pin is a compatibility line of a longer one
+		// (go.mod "go 1.27" beside engines "1.27.4", .node-version "22"
+		// beside "22.14.0"): the intersection is the refined line, never
+		// empty. Pins conflict only when neither refines the other.
+		for i := 0; i < len(pins); i++ {
+			for j := i + 1; j < len(pins); j++ {
+				if !versionPinRefines(pins[i], pins[j]) && !versionPinRefines(pins[j], pins[i]) {
+					return files, true
+				}
+			}
+			for _, rg := range ranges {
+				if !satisfies(pins[i], rg) {
+					return files, true
 				}
 			}
 		}

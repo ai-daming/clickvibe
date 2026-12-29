@@ -63,10 +63,13 @@ var nodeHosts = map[string]bool{"nodejs.org": true}
 func officialSource(spec toolenv.Spec) (distSource, error) {
 	switch spec.Tool {
 	case toolenv.Go:
+		if !exactGoReleaseToken(strings.TrimPrefix(spec.Version, "v")) {
+			return distSource{}, fmt.Errorf("go %s: pinned source requires an exact published release token; a compatibility line must be resolved first", spec.Version)
+		}
 		return distSource{
 			hosts: goHosts,
 			artifactName: func(v, goos, goarch string) string {
-				return fmt.Sprintf("go%s.%s-%s.tar.gz", v, goos, goarch)
+				return goArtifactName(v, goos, goarch)
 			},
 			artifactURL: func(artifact string) string {
 				return "https://go.dev/dl/" + artifact
@@ -75,14 +78,13 @@ func officialSource(spec toolenv.Spec) (distSource, error) {
 			checksumSource: "https://go.dev/dl/?mode=json&include=all",
 		}, nil
 	case toolenv.Node:
+		if !exactGoReleaseToken(strings.TrimPrefix(spec.Version, "v")) {
+			return distSource{}, fmt.Errorf("node %s: pinned source requires an exact published release token; a compatibility line must be resolved first", spec.Version)
+		}
 		return distSource{
 			hosts: nodeHosts,
 			artifactName: func(v, goos, goarch string) string {
-				arch := nodeArch(goarch)
-				if arch == "" || nodeOS(goos) == "" {
-					return ""
-				}
-				return fmt.Sprintf("node-v%s-%s-%s.tar.gz", v, nodeOS(goos), arch)
+				return nodeArtifactName(v, goos, goarch)
 			},
 			artifactURL: func(artifact string) string {
 				// artifact is node-v<version>-...; the dist path needs the

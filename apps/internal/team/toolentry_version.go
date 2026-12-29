@@ -23,6 +23,61 @@ func appendUnique(list []string, v string) []string {
 	return append(list, v)
 }
 
+// versionTokenParts counts the dotted numeric components of a version
+// token without a leading v. It returns 0 for anything that is not a
+// plain dotted-numeric token: those are constraint ranges or unproven
+// spellings, never release requests.
+func versionTokenParts(v string) int {
+	parts, ok := numericVersionParts(v)
+	if !ok {
+		return 0
+	}
+	return len(parts)
+}
+
+// isConstraintRange reports whether a declared value is a comparator
+// range (">=20", "<24") rather than a version token.
+func isConstraintRange(v string) bool {
+	for _, cand := range []string{">=", "<=", ">", "<", "="} {
+		if strings.HasPrefix(v, cand) {
+			return true
+		}
+	}
+	return false
+}
+
+// lineMinimum returns the lowest exact release a compatibility line can
+// resolve to ("22" -> "22.0.0", "22.14" -> "22.14.0"), used only for
+// conservative range checks against declared engines.
+func lineMinimum(v string) string {
+	out := v
+	for versionTokenParts(out) < 3 {
+		out += ".0"
+	}
+	return out
+}
+
+// combineVersionLines merges prefix-compatible compatibility lines into
+// the most specific one ("3" beside "3.12" -> "3.12"). Lines on different
+// version lines are a conflict; empty input is a caller error.
+func combineVersionLines(lines []string) (string, error) {
+	if len(lines) == 0 {
+		return "", fmt.Errorf("no compatibility line among the declared versions")
+	}
+	chosen := lines[0]
+	for _, l := range lines[1:] {
+		if l == chosen || strings.HasPrefix(chosen, l+".") {
+			continue
+		}
+		if strings.HasPrefix(l, chosen+".") {
+			chosen = l
+			continue
+		}
+		return "", fmt.Errorf("conflicting declared version lines %s and %s", chosen, l)
+	}
+	return chosen, nil
+}
+
 func chooseRequestedVersion(tool toolenv.Tool, constraints []string) (string, error) {
 	var raw []string
 	for _, c := range constraints {
@@ -31,40 +86,75 @@ func chooseRequestedVersion(tool toolenv.Tool, constraints []string) (string, er
 			raw = appendUnique(raw, c)
 		}
 	}
+	// Go and Node.js declarations are facts from the nearest go.mod go
+	// directive, .node-version and engines.node. A three-part numeric token
+	// names one exact published release; a one- or two-part numeric token
+	// (go.mod "go 1.27", .node-version "22" or "22.14") is a compatibility
+	// line: any stable release on that same line satisfies it. Exact and
+	// line declarations must agree; an exact version wins the request and
+	// lines alone are merged to their most specific member.
 	switch tool {
 	case toolenv.Go:
 		if len(raw) == 0 {
 			return defaultGoVersion, nil
 		}
-		var exact []string
+		var exact, lines []string
 		for _, c := range raw {
-			if isNumericVersionString(c) {
-				exact = appendUnique(exact, strings.TrimPrefix(c, "v"))
+			v := strings.TrimPrefix(c, "v")
+			switch versionTokenParts(v) {
+			case 0:
+				return "", fmt.Errorf("go: declared version %q is not a numeric release token or compatibility line", c)
+			case 1, 2:
+				lines = appendUnique(lines, v)
+			default:
+				exact = appendUnique(exact, v)
 			}
-		}
-		if len(exact) == 1 {
-			return exact[0], nil
 		}
 		if len(exact) > 1 {
 			return "", fmt.Errorf("go: conflicting declared versions %s", strings.Join(exact, ", "))
 		}
-		return "", fmt.Errorf("go: no exact version among declared constraints %q", strings.Join(raw, ", "))
+		if len(exact) == 1 {
+			for _, l := range lines {
+				if !toolenv.Satisfies(l, exact[0]) {
+					return "", fmt.Errorf("go: declared version %s does not satisfy the compatibility line %s", exact[0], l)
+				}
+			}
+			return exact[0], nil
+		}
+		line, err := combineVersionLines(lines)
+		if err != nil {
+			return "", fmt.Errorf("go: %v", err)
+		}
+		return line, nil
 	case toolenv.Node:
 		if len(raw) == 0 {
 			return defaultNodeVersion, nil
 		}
-		var exact, ranges []string
+		var exact, lines, ranges []string
 		for _, c := range raw {
-			if isNumericVersionString(c) {
-				exact = appendUnique(exact, strings.TrimPrefix(c, "v"))
-			} else {
-				ranges = append(ranges, c)
+			v := strings.TrimPrefix(c, "v")
+			if isConstraintRange(v) {
+				ranges = appendUnique(ranges, v)
+				continue
+			}
+			switch versionTokenParts(v) {
+			case 0:
+				return "", fmt.Errorf("node: declared version %q is not a numeric release token, compatibility line or comparator range", c)
+			case 1, 2:
+				lines = appendUnique(lines, v)
+			default:
+				exact = appendUnique(exact, v)
 			}
 		}
 		if len(exact) > 1 {
 			return "", fmt.Errorf("node: conflicting declared versions %s", strings.Join(exact, ", "))
 		}
 		if len(exact) == 1 {
+			for _, l := range lines {
+				if !toolenv.Satisfies(l, exact[0]) {
+					return "", fmt.Errorf("node: declared version %s does not satisfy the compatibility line %s", exact[0], l)
+				}
+			}
 			for _, r := range ranges {
 				if !versionSatisfiesConstraint(exact[0], r) {
 					return "", fmt.Errorf("node: declared version %s does not satisfy constraint %q", exact[0], r)
@@ -72,17 +162,34 @@ func chooseRequestedVersion(tool toolenv.Tool, constraints []string) (string, er
 			}
 			return exact[0], nil
 		}
-		ok := true
+		if len(lines) == 0 {
+			// Range-only declarations: the default stays when every range
+			// accepts it; otherwise no exact release is authorized here.
+			ok := true
+			for _, r := range ranges {
+				if !versionSatisfiesConstraint(defaultNodeVersion, r) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return defaultNodeVersion, nil
+			}
+			return "", fmt.Errorf("node: cannot select an exact release satisfying %q; declare an exact version in .node-version or package.json engines.node", strings.Join(ranges, ", "))
+		}
+		line, err := combineVersionLines(lines)
+		if err != nil {
+			return "", fmt.Errorf("node: %v", err)
+		}
 		for _, r := range ranges {
-			if !versionSatisfiesConstraint(defaultNodeVersion, r) {
-				ok = false
-				break
+			// Conservatively require that even the lowest release of the
+			// line satisfies the range, so the resolved exact release cannot
+			// violate a declared engines.node constraint.
+			if !versionSatisfiesConstraint(lineMinimum(line), r) {
+				return "", fmt.Errorf("node: declared compatibility line %s does not satisfy constraint %q", line, r)
 			}
 		}
-		if ok {
-			return defaultNodeVersion, nil
-		}
-		return "", fmt.Errorf("node: cannot select an exact release satisfying %q; declare an exact version in .node-version or package.json engines.node", strings.Join(ranges, ", "))
+		return line, nil
 	case toolenv.JDK:
 		if len(raw) == 0 {
 			return defaultJDKVersion, nil

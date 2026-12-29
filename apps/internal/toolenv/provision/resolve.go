@@ -25,19 +25,40 @@ import (
 var resolveSpecFor = officialResolveSpec
 
 // officialResolveSpec resolves compatibility lines for the language
-// toolchains from their pinned official release metadata. Go, Node.js and
-// pnpm are already exact and pass through unchanged.
+// toolchains from their pinned official release metadata. pnpm is already
+// exact and passes through unchanged; Go and Node.js resolve short
+// declarations (go.mod "go 1.27", .node-version "22"/"22.14") from their
+// official release listings so no bare-name archive is ever constructed.
 func officialResolveSpec(ctx context.Context, spec toolenv.Spec, goos, goarch string) (string, error) {
 	switch spec.Tool {
 	case toolenv.JDK:
 		return resolveJDKVersion(ctx, spec, goos, goarch)
 	case toolenv.Python:
 		return resolvePythonVersion(ctx, spec, goos, goarch)
-	case toolenv.Go, toolenv.Node, toolenv.Pnpm:
+	case toolenv.Go:
+		return resolveGoVersion(ctx, spec, goos, goarch)
+	case toolenv.Node:
+		return resolveNodeVersion(ctx, spec, goos, goarch)
+	case toolenv.Pnpm:
 		return spec.Version, nil
 	default:
 		return "", fmt.Errorf("resolve %s %s: unsupported tool family", spec.Tool, spec.Version)
 	}
+}
+
+// compatibilityLineRequest reports whether spec asks for a compatibility
+// line rather than one exact release: JDK/Python accept lines by design;
+// Go/Node accept the short numeric declarations their project files use.
+// pnpm is always exact.
+func compatibilityLineRequest(spec toolenv.Spec) bool {
+	switch spec.Tool {
+	case toolenv.JDK, toolenv.Python:
+		return true
+	case toolenv.Go, toolenv.Node:
+		parts, ok := numericParts(strings.TrimPrefix(spec.Version, "v"))
+		return ok && len(parts) < 3
+	}
+	return false
 }
 
 // findCompatibleRelease scans published releases of spec.Tool for the

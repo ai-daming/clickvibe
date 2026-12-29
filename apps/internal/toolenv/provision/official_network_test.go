@@ -483,3 +483,49 @@ func TestOfficialDistributionsNetwork(t *testing.T) {
 	}
 	_ = gocache.ToolsLayout // referenced to keep the import pinned for readers
 }
+
+// TestOfficialLineResolutionNetwork proves the F1 fix against the real
+// official release metadata: short Go/Node compatibility lines resolve to
+// exact published stable release tokens for the host platform, without
+// constructing bare-name archives. Metadata only, no artifact download.
+//
+//	CV_TOOL_SUPPLY_NET=1 go test ./internal/toolenv/provision -run TestOfficialLineResolutionNetwork -v
+func TestOfficialLineResolutionNetwork(t *testing.T) {
+	if os.Getenv("CV_TOOL_SUPPLY_NET") != "1" {
+		t.Skip("official-network acceptance requires CV_TOOL_SUPPLY_NET=1")
+	}
+	log := os.Getenv("CV_TOOL_SUPPLY_LOG")
+	write := func(text string) {
+		if log == "" {
+			return
+		}
+		f, err := os.OpenFile(log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		f.WriteString(text)
+	}
+	t.Run("go", func(t *testing.T) {
+		got, err := resolveGoVersion(context.Background(), toolenv.Spec{Tool: toolenv.Go, Version: "1.27"}, runtime.GOOS, runtime.GOARCH)
+		if err != nil {
+			t.Fatalf("resolve Go line 1.27: %v", err)
+		}
+		if !toolenv.Satisfies("1.27", got) || len(strings.Split(got, ".")) < 3 {
+			t.Fatalf("resolved token %q is not an exact release on line 1.27", got)
+		}
+		write(fmt.Sprintf("tool=go request=1.27 resolved=%s platform=%s\n", got, runtime.GOOS+"/"+runtime.GOARCH))
+	})
+	t.Run("node", func(t *testing.T) {
+		for _, line := range []string{"22", "22.14"} {
+			got, err := resolveNodeVersion(context.Background(), toolenv.Spec{Tool: toolenv.Node, Version: line}, runtime.GOOS, runtime.GOARCH)
+			if err != nil {
+				t.Fatalf("resolve Node line %s: %v", line, err)
+			}
+			if !toolenv.Satisfies(line, got) || len(strings.Split(got, ".")) < 3 {
+				t.Fatalf("resolved token %q is not an exact release on line %s", got, line)
+			}
+			write(fmt.Sprintf("tool=node request=%s resolved=%s platform=%s\n", line, got, runtime.GOOS+"/"+runtime.GOARCH))
+		}
+	})
+}

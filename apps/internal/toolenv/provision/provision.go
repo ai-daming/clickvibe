@@ -190,11 +190,12 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 	if err := verifyRealDirPath(layout.Path, parent); err != nil {
 		return nil, false, fmt.Errorf("acquire %s %s: %w", spec.Tool, spec.Version, err)
 	}
-	// Language toolchains accept compatibility lines ("21", "3", "3.12").
-	// Reuse the highest already published compatible release first with no
+	// Language toolchains accept compatibility lines ("21", "3", "3.12"),
+	// and so do short Go/Node declarations ("1.27", "22", "22.14"). Reuse
+	// the highest already published compatible release first with no
 	// network; otherwise resolve the line against pinned official metadata
 	// and store under the exact published token.
-	if spec.Tool == toolenv.JDK || spec.Tool == toolenv.Python {
+	if compatibilityLineRequest(spec) {
 		requested := spec
 		if cached, ok, err := findCompatibleRelease(parent, requested, runtime.GOOS, runtime.GOARCH); err != nil {
 			return nil, false, err

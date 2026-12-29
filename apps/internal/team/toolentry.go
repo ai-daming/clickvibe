@@ -71,41 +71,6 @@ const probeTimeout = 10 * time.Second
 // tests can replace it; production always uses provision.Acquire.
 var provisionAcquire = provision.Acquire
 
-// toolchainFamilies reports the managed toolchain families a command
-// explicitly names, deduplicated, Go first. Only a bare command name counts:
-// a path-qualified executable is already fixed by the command itself and
-// PATH prepending cannot change it. Unknown commands name nothing.
-func toolchainFamilies(argv []string) []toolenv.Tool {
-	if len(argv) == 0 {
-		return nil
-	}
-	name := toolchainCommandName(argv[0])
-	if name == "" || strings.ContainsAny(name, `:/\`) {
-		return nil
-	}
-	var out []toolenv.Tool
-	seen := map[toolenv.Tool]bool{}
-	add := func(t toolenv.Tool) {
-		if !seen[t] {
-			seen[t] = true
-			out = append(out, t)
-		}
-	}
-	switch name {
-	case "go", "gofmt":
-		add(toolenv.Go)
-	case "node", "nodejs", "npm", "npx", "corepack":
-		add(toolenv.Node)
-	case "java", "javac":
-		add(toolenv.JDK)
-	case "python", "python3":
-		add(toolenv.Python)
-	case "pnpm":
-		add(toolenv.Pnpm)
-	}
-	return out
-}
-
 // toolchainCommandName normalizes an argv[0] command name for family
 // matching: on Windows the trailing .exe is dropped case-insensitively;
 // elsewhere the name is used as written.

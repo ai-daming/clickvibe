@@ -134,6 +134,15 @@ func TestParseSimpleCommandConservative(t *testing.T) {
 		{"npm ci > out.txt", ".", nil, "", false},
 		{`npm ci "quoted"`, ".", nil, "", false},
 		{"", ".", nil, "", false},
+		// F2: a newline is a shell command separator and must be rejected
+		// even though whitespace collapsing would merge the two commands.
+		{"npm --version\nrm -rf out", ".", nil, "", false},
+		{"cd apps/web && npm --version\nnpm ci", ".", nil, "", false},
+		{"cd apps/web\nnpm ci", ".", nil, "", false},
+		// "cd -" jumps to $OLDPWD: the effective directory is not the
+		// literal in the command.
+		{"cd - && npm ci", ".", nil, "", false},
+		{"cd -", ".", nil, "", false},
 	}
 	for _, tc := range cases {
 		tokens, workdir, ok := ParseSimpleCommand(tc.cmd, tc.dir)
