@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -114,6 +115,15 @@ func runGit(t *testing.T, dir string, args ...string) string {
 // lease-scoped upload-pack channel.
 func newVerifyFixture(t *testing.T, issue string) (*verifyFixture, p.PlatformVerifyRequest) {
 	t.Helper()
+	return newVerifyFixtureFiles(t, issue, nil)
+}
+
+// newVerifyFixtureFiles is newVerifyFixture with extra files added to the
+// candidate head commit, so tests can exercise real checkenv declarations
+// (for example .node-version) and checkout-local files on the exact fetched
+// candidate.
+func newVerifyFixtureFiles(t *testing.T, issue string, extra map[string]string) (*verifyFixture, p.PlatformVerifyRequest) {
+	t.Helper()
 	ctx := t.Context()
 	tmp := t.TempDir()
 	bare := filepath.Join(tmp, "bare.git")
@@ -124,18 +134,48 @@ func newVerifyFixture(t *testing.T, issue string) (*verifyFixture, p.PlatformVer
 	}
 	blob := runGit(t, bare, "hash-object", "-w", blobPath)
 	commitEnv := []string{"-c", "user.name=test", "-c", "user.email=test@example.invalid"}
-	mktree := gitexec.Command(ctx, "mktree")
-	mktree.Dir = bare
-	mktree.Stdin = strings.NewReader("100644 blob " + blob + "\tfile.txt\n")
-	treeOut, err := mktree.Output()
-	if err != nil {
-		t.Fatalf("git mktree: %v\n%s", err, treeOut)
+	makeTree := func(entries map[string]string) string {
+		t.Helper()
+		lines := []string{"100644 blob " + blob + "\tfile.txt\n"}
+		names := make([]string, 0, len(entries))
+		for name := range entries {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			f, err := os.CreateTemp(tmp, "extra-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(entries[name]); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			oid := runGit(t, bare, "hash-object", "-w", f.Name())
+			_ = os.Remove(f.Name())
+			lines = append(lines, "100644 blob "+oid+"\t"+name+"\n")
+		}
+		mktree := gitexec.Command(ctx, "mktree")
+		mktree.Dir = bare
+		mktree.Stdin = strings.NewReader(strings.Join(lines, ""))
+		treeOut, err := mktree.Output()
+		if err != nil {
+			t.Fatalf("git mktree: %v\n%s", err, treeOut)
+		}
+		return strings.TrimSpace(string(treeOut))
 	}
-	tree := strings.TrimSpace(string(treeOut))
-	commit := func(msg string) string {
+	baseTree := makeTree(nil)
+	headTree := baseTree
+	if len(extra) > 0 {
+		headTree = makeTree(extra)
+	}
+	commit := func(msg, tree string) string {
 		return runGit(t, bare, append(append(commitEnv, "commit-tree", "-m", msg), tree)...)
 	}
-	baseOID, headOID := commit("base"), commit("head")
+	baseOID, headOID := commit("base", baseTree), commit("head", headTree)
 	if baseOID == headOID {
 		t.Fatalf("distinct commits required, both %s", baseOID)
 	}

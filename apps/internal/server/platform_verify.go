@@ -55,6 +55,31 @@ type verifyRecord struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// platformVerifyNeverLaunched reports whether an accepted receipt verifiably
+// launched none of the requested commands, so an explicit exact replay may
+// open a fresh attempt without replaying any command that already ran or
+// wrote as a side effect. Every command must be untested, and no command may
+// carry the preparation-ran marker: a failed dependency restore started a
+// process that could have had effects even though the requested command
+// itself did not start. Restore evidence has the same force without the
+// marker: a recorded restore outcome means the restore process really ran
+// in the candidate checkout, so a replay may silently re-run it only when
+// it is requested again explicitly, never as an automatic absence.
+func platformVerifyNeverLaunched(r *p.PlatformVerifyReceipt) bool {
+	if r == nil || r.Outcome != p.PlatformVerifyUntested || len(r.Commands) == 0 {
+		return false
+	}
+	for _, c := range r.Commands {
+		if c.Outcome != p.PlatformVerifyUntested {
+			return false
+		}
+		if c.Restore != nil || strings.HasPrefix(c.Cause, p.PlatformVerifyPreparationCause) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) verifyPath(project, requestID string) string {
 	return filepath.Join(s.root, verifyDirName, project, requestID+".json")
 }
@@ -278,22 +303,51 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 		if err := s.verifyStep(existing); err != nil {
 			return p.PlatformVerifyStatus{}, err
 		}
-		// An untested conclusion the bounded wait itself produced — no
-		// matching Runner ever claimed it, or a claimed Runner never
-		// delivered an accepted receipt before the deadline — is a lack of
-		// evidence, not evidence. A replay of the exact same request (the
-		// same unchanged candidate, baseline, requirement, target and
-		// scope) may start a fresh bounded attempt instead of replaying the
-		// old terminal record forever. A record carrying an accepted
-		// receipt, of any outcome, stays final and keeps the
-		// late/duplicate/conflict receipt isolation.
+		// An untested conclusion with no receipt from no matching Runner is
+		// a proven absence: nothing ever matched, so nothing could have run.
+		// An accepted receipt may also reopen only when every requested
+		// command verifiably never launched and no preparation step ran:
+		// a partial receipt keeps its passed command evidence for the
+		// supplementary missing-argv request, a preparation that ran may
+		// have had effects, and a passed or failed receipt keeps its real
+		// execution evidence. A claimed attempt whose Runner never delivered
+		// a receipt (no-result) is an unknown outcome, not a proven absence:
+		// the command may have started and had side effects, so an identical
+		// status requery never releases it for another automatic attempt —
+		// recovery is an explicit new request for the same candidate, which
+		// another Runner may claim, and any late receipt for the old lease
+		// stays stale as before. An explicit replay of the exact same request
+		// (same unchanged candidate, baseline, requirement, target, scope
+		// and commands) may reopen only the proven-absent cases so a fixed
+		// environment or another suitable machine can complete it; late,
+		// duplicate or conflicting receipts still cannot replace the
+		// current attempt's conclusion.
+		untestedWaitMiss := existing.State == p.PlatformVerifyUntested && existing.Receipt == nil &&
+			existing.Reason == p.PlatformVerifyReasonNoMatchingRunner
+		untestedReceipt := existing.State == p.PlatformVerifyUntested &&
+			platformVerifyNeverLaunched(existing.Receipt)
 		if existing.State == p.PlatformVerifyUntested && existing.Receipt == nil &&
-			(existing.Reason == p.PlatformVerifyReasonNoMatchingRunner || existing.Reason == p.PlatformVerifyReasonNoResult) {
+			existing.Reason == p.PlatformVerifyReasonNoResult && !untestedWaitMiss && !untestedReceipt {
+			// An unknown claimed run stays an explicit unknown: note the
+			// declined automatic reopen so the recovery trail names the
+			// reason and the preserved binding, once per requery.
+			verifyUnknownNote(existing)
+		}
+		if untestedWaitMiss || untestedReceipt {
+			// Preserve the prior absence cause in the audit trail before the
+			// fresh attempt replaces it; the accepted receipt itself stays
+			// archived wherever the non-passing result was recorded.
+			prior := existing.Reason
+			if existing.Receipt != nil {
+				prior = existing.Receipt.Cause
+			}
+			verifyReopenNote(existing, prior)
 			before := verifySnapshot(existing)
 			now := s.now()
 			existing.State = p.PlatformVerifyPending
 			existing.Attempt = 0
 			existing.Reason = ""
+			existing.Receipt = nil
 			existing.Lease, existing.LeaseUntil, existing.RunnerID = "", time.Time{}, ""
 			existing.Deadline = req.Deadline(now).UTC()
 			existing.UpdatedAt = now.UTC()
