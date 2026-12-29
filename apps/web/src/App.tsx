@@ -308,7 +308,7 @@ export default function App() {
           onChange={changeView}
         />
       </header>
-      <div hidden={view !== 'workbench'} className={view === 'workbench' ? undefined : 'contents'}>
+      <div hidden={view !== 'workbench'} className={view === 'workbench' ? 'contents' : undefined}>
         <Workspace
           focusIssue={focusIssue}
           initialProject={initialProject}

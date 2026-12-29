@@ -245,4 +245,30 @@ describe('five-entry top bar (#1081)', () => {
     await user.click(topNav().getByRole('tab', { name: '工作台' }))
     expect(topNav().getByRole('tab', { name: '工作台' , selected: true })).toBeTruthy()
   })
+
+  it('keeps the workspace wrapper display contract across entries', async () => {
+    stubConsoleFetch()
+    const user = userEvent.setup()
+    render(<App />)
+    const workspace = () => screen.getByTestId('workspace')
+    const wrapper = () => workspace().parentElement as HTMLElement
+    const workspaceNode = await screen.findByTestId('workspace')
+    // Default landing entry: the wrapper is visible and display: contents so
+    // the workspace .cv-side/.cv-main place themselves in the .cv-app grid.
+    expect(wrapper()).not.toHaveAttribute('hidden')
+    expect(wrapper().className).toBe('contents')
+    // Switching away hides the wrapper with no display class that would
+    // override [hidden] (Tailwind .contents); Workspace stays mounted so its
+    // state survives, and the ops main is the only visible main landmark.
+    await user.click(topNav().getByRole('tab', { name: '留言板' }))
+    expect(wrapper()).toHaveAttribute('hidden')
+    expect(wrapper().className).toBe('')
+    expect(workspace()).toBe(workspaceNode)
+    expect(screen.getAllByRole('main')).toHaveLength(1)
+    // Returning restores the visible display: contents wrapper.
+    await user.click(topNav().getByRole('tab', { name: '工作台' }))
+    expect(wrapper()).not.toHaveAttribute('hidden')
+    expect(wrapper().className).toBe('contents')
+    expect(workspace()).toBe(workspaceNode)
+  })
 })
