@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 dest=${1:-./dist}
 mkdir -p "$dest"
-names="clickvibe-runner clickvibe-server clickvibe-intake clickvibe-backup"
+names="clickvibe-runner clickvibe-server clickvibe-intake clickvibe-backup clickvibe-init"
 suffix=
 if [ "${GOOS-}" = windows ]; then
   suffix=.exe
@@ -37,6 +37,9 @@ version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
 # restarted separately while existing teams keep their descriptors.
 # clickvibe-intake is optional: it only serves pre-issue discussions.
 # clickvibe-backup is the operator's offline backup/restore tool.
+# clickvibe-init is the standalone first-run entry: it prepares nothing by
+# itself but checks and reports the components the chosen services need
+# before any service starts.
 for name in $names; do
   go build -trimpath -ldflags="-s -w -X github.com/ai-daming/clickvibe/apps/internal/buildinfo.Version=$version" -o "$dest/$name$suffix.new" "./cmd/$name"
 done

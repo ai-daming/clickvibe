@@ -20,7 +20,11 @@
 | 执行任务的每台机器 | Runner 需要 Git、可用的模型 CLI、文件写隔离和项目实际使用的检查工具 |
 | 建单前需要讨论需求 | 运行 Intake 和模型 CLI。示例让 Intake 与 Server 在同一台机器，只监听本机。已有可领工单时可省略 |
 
-**选同一版本。** [v1.33.0 发布页](https://github.com/ai-daming/clickvibe/releases/tag/v1.33.0) 提供 Linux x86_64 四个程序和 Apple 芯片 Mac 的 Runner。Windows 四程序、Mac 单机整套或含 Windows 的混合部署，请从同一份 `dev` 源码构建各平台程序。v1.33.0 中的 Windows Runner 仅用于空任务池试点。使用其他版本时，以[该版发布文件](https://github.com/ai-daming/clickvibe/releases)和配套配置为准。
+**选同一版本。** [v1.37.0 发布页](https://github.com/ai-daming/clickvibe/releases/tag/v1.37.0) 提供三个受支持平台的四程序成品：Linux x86_64、Apple 芯片 Mac（darwin-arm64）和 Windows x64（`-windows-amd64.exe`），并附各平台校验文件（`SHA256SUMS`、`SHA256SUMS-darwin-arm64`、`SHA256SUMS-windows-amd64`）、`CONSOLE` 和 `REVISION`。使用其他版本时，以[该版发布文件](https://github.com/ai-daming/clickvibe/releases)和配套配置为准。
+
+**独立初始化入口尚未随任何版本发布。** 截至 v1.37.0，正式包只含 server、runner、intake、backup 四个程序；`clickvibe-init` 需从同一份 `dev` 源码按[从源码构建](#从源码构建)得到（构建脚本会一并产出五个程序），放进运行机同一 `bin` 目录后即可使用。混用版本时初始化入口会按实际程序逐一探测，不要求二者同版。
+
+**已拿到成品的空白机器可直接从初始化入口开始。** 把对应平台的四个程序和 `clickvibe-init` 放进同一目录后运行它（不带参数，当前目录即安装根目录；也可按提示指定安装目录）。它会先识别本目录或 `bin/` 下已有的程序和上一次的选择记录，再按所选服务逐一核对 Git、可写空间、系统架构、模型 CLI 和隔离设施（Linux bubblewrap、macOS sandbox-exec、Windows MXC），并给出缺项和恢复动作。中途退出或下载中断后，在同一目录重新运行即可续办，已完成的步骤保留重验，不覆盖你已装好的工具。各退出码含义：`0` 所需组件就绪；`4` 有组件待处理（按提示复查）；`3` 中途退出（重入续办）；`1`、`5` 分别为运行错误和本版尚未实现的检查项。
 
 以下约定每台机器用一个全新的 `cv-demo` 目录，程序放在它的 `bin` 下，配置文件直接放在 `cv-demo`。所有启动命令都从 `cv-demo` 目录执行。首次试用请用独立的测试账号和仓库，模型与项目检查会执行本地代码，模型调用会消耗额度。
 
@@ -38,7 +42,7 @@ npm --version
 ./build.sh
 ```
 
-[构建脚本](../apps/build.sh)会安装前端依赖、构建并嵌入 Web 控制台，再生成 `dist/clickvibe-{server,runner,intake,backup}`。不需要另开 Web 服务。构建当前平台后，按需在同一 `apps` 目录执行下列目标命令。跨机时记录上面的提交号，其他构建机也检出该提交。
+[构建脚本](../apps/build.sh)会安装前端依赖、构建并嵌入 Web 控制台，再生成 `dist/clickvibe-{server,runner,intake,backup,init}`。不需要另开 Web 服务。构建当前平台后，按需在同一 `apps` 目录执行下列目标命令。跨机时记录上面的提交号，其他构建机也检出该提交。
 
 ```bash
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 ./build.sh ./dist/linux-amd64
