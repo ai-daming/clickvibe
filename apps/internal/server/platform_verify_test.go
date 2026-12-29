@@ -288,8 +288,8 @@ func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 
 // A no-result untested conclusion — a matching Runner claimed it but never
 // delivered an accepted receipt before the deadline — permits a fresh attempt
-// for the same unchanged candidate and request, while an accepted receipt of
-// any outcome stays final against a replayed request (#828 F3).
+// for the same unchanged candidate and request, while a passed or failed
+// accepted receipt stays final against a replayed request (#828 F3).
 func TestPlatformVerifyFreshAttemptAfterExpiredWait(t *testing.T) {
 	t.Parallel()
 	s, _, _, _, binding := verifyFixture(t)

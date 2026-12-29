@@ -43,6 +43,18 @@ func (s *Server) verifyStep(rec *verifyRecord) error {
 	return nil
 }
 
+// verifyReopenNote records why an untested conclusion was reopened for a
+// fresh bounded attempt, preserving the prior absence cause in the audit
+// trail with the bounded, already-redacted fields the protocol allows.
+func verifyReopenNote(rec *verifyRecord, cause string) {
+	args := []any{"project", rec.Request.Binding.Project, "issue", rec.Request.Binding.Issue,
+		"request", rec.Request.RequestID, "prior_attempt", rec.Attempt}
+	if cause != "" {
+		args = append(args, "prior_cause", cause)
+	}
+	slog.Info("platform verify untested conclusion reopened for a fresh attempt", args...)
+}
+
 // verifyNote writes one receipt decision's diagnostic. cause is already a
 // bounded single line (an acknowledgement reason or a validated receipt
 // cause); the receipt's own names carry what it claimed to answer.
