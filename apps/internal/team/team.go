@@ -267,7 +267,8 @@ type team struct {
 	mu             sync.Mutex
 	recMu          sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
 	members        map[string]*member
-	revOrder       []string // reviewer member ids in invitation order
+	archiveErrs    map[string]string // member\x00slash-name -> real artifact publication failure; guarded by mu
+	revOrder       []string          // reviewer member ids in invitation order
 	inbox          map[string][]msg
 	groupLog       []msg           // bounded team-wide talk history, newest last; newcomers read it in their first prompt
 	groupSeq       uint64          // last assigned group post order; guarded by mu
