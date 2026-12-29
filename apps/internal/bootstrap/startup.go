@@ -121,12 +121,19 @@ type serviceStartup struct {
 // startupCommands returns one command per selected service when the run is
 // verified ready, plus the verified directories the startup PATH had to
 // reject; otherwise it returns nil so unverified paths are never presented
-// as usable.
+// as usable. When any verified directory was rejected, every startup
+// command is omitted: an emitted command whose PATH misses a required
+// tool's verified directory would silently fall back to an ambient binary
+// that was never verified, so recovery is reported instead of a usable
+// command.
 func startupCommands(root string, choices Choices, results []CheckResult) ([]serviceStartup, []RejectedToolDir) {
 	if Summarize(results) != RecoveryReady {
 		return nil, nil
 	}
 	dirs, rejected := VerifiedToolDirs(results)
+	if len(rejected) > 0 {
+		return nil, rejected
+	}
 	root = filepath.Clean(root)
 	var out []serviceStartup
 	add := func(service, title, program, config string) {
@@ -202,12 +209,12 @@ func psQuote(s string) string {
 func WriteStartupCommands(w io.Writer, root string, choices Choices, results []CheckResult) {
 	cmds, rejected := startupCommands(root, choices, results)
 	if len(cmds) == 0 {
+		for _, rj := range rejected {
+			fmt.Fprintf(w, "\nNote: %s's verified directory %s %s. Startup commands are withheld, because launching a service without that verified directory on its PATH would silently fall back to an unverified ambient binary. Re-prepare %s from a location without a path-list separator in its path, then re-run this entry.", rj.Component, rj.Dir, rj.Reason, rj.Component)
+		}
 		return
 	}
 	fmt.Fprintln(w, "\nStart the selected services in separate terminal windows (the verified tool PATH is scoped to each service process; credentials and account login stay as in the documented startup steps):")
-	for _, rj := range rejected {
-		fmt.Fprintf(w, "\nNote: %s's verified directory %s was left off the startup PATH: it %s. Re-prepare %s from a location without a path-list separator, then re-run this entry.", rj.Component, rj.Dir, rj.Reason, rj.Component)
-	}
 	for _, c := range cmds {
 		fmt.Fprintf(w, "\n%s:\n", c.Title)
 		if runtime.GOOS == "windows" {

@@ -113,30 +113,32 @@ func TestVerifiedToolDirsRejectsPathListSeparatorsExplicitly(t *testing.T) {
 	}
 }
 
-func TestStartupCommandsReportRejectedSeparatorDirs(t *testing.T) {
+func TestStartupCommandsWithholdAllOnRejectedSeparatorDir(t *testing.T) {
 	root := t.TempDir()
 	choices := Choices{Mode: ModeNew, Services: ServiceSet{Server: true}, Hosting: HostingLocal, ModelCLI: "codex"}
 	results := allReadyWithResolved(t, root)
 	results[3].Resolved = filepath.Join(root, "model:broken", "bin") // model-cli
+
+	// Every startup command is withheld: launching without the model-cli's
+	// verified directory would silently fall back to an unverified ambient
+	// binary, which is never a usable command.
 	cmds, rejected := startupCommands(root, choices, results)
-	if len(cmds) != 1 || len(rejected) != 1 || rejected[0].Component != CompModelCLI {
-		t.Fatalf("cmds=%d rejected=%+v, want server command plus model-cli rejection", len(cmds), rejected)
-	}
-	// The emitted PATH carries the other verified dirs but never the broken one.
-	if strings.Contains(cmds[0].Shell, "model:broken") {
-		t.Fatalf("rejected dir leaked into the emitted command:\n%s", cmds[0].Shell)
+	if len(cmds) != 0 || len(rejected) != 1 || rejected[0].Component != CompModelCLI {
+		t.Fatalf("cmds=%d rejected=%+v, want no commands plus the model-cli rejection", len(cmds), rejected)
 	}
 	var buf bytes.Buffer
 	WriteStartupCommands(&buf, root, choices, results)
 	text := buf.String()
-	if !strings.Contains(text, "Note: model-cli's verified directory") || !strings.Contains(text, "path-list separator") {
-		t.Fatalf("output does not name the rejected directory:\n%s", text)
+	if strings.Contains(text, "Start the selected services") {
+		t.Fatalf("commands emitted despite a rejected required directory:\n%s", text)
 	}
-	// The note names the rejected directory (the customer must know what
-	// was left off), but no PATH assignment ever carries it.
+	if !strings.Contains(text, "Note: model-cli's verified directory") || !strings.Contains(text, "path-list separator") || !strings.Contains(text, "Startup commands are withheld") {
+		t.Fatalf("output does not name the rejected directory and the recovery:\n%s", text)
+	}
+	// No PATH assignment or service command is ever emitted at all.
 	for _, line := range strings.Split(text, "\n") {
-		if strings.Contains(line, "PATH=") && strings.Contains(line, "model:broken") {
-			t.Fatalf("rejected dir leaked into a PATH assignment:\n%s", line)
+		if strings.Contains(line, "PATH=") || strings.Contains(line, "exec ./bin/clickvibe-server") {
+			t.Fatalf("a startup command leaked past the rejection:\n%s", line)
 		}
 	}
 }
