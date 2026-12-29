@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/internal/fsbox"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -38,7 +37,7 @@ func requireRealVerifySandbox(t *testing.T) {
 		// (fsbox.ErrNotEnforced, seen on a restricted CI runner, Issue #1017)
 		// is a real boundary defect: it must fail, not skip, so hosted CI can
 		// never turn an ineffective isolation into a green suite.
-		if errors.Is(err, fsbox.ErrNotEnforced) {
+		if isInertIsolationError(err) {
 			t.Fatalf("filesystem isolation is present but not enforced; live isolation fails, not skips: %v", err)
 		}
 		t.Skipf("filesystem isolation unavailable on this host: %v", err)
