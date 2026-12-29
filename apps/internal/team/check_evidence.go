@@ -117,6 +117,12 @@ type checkToolFact struct {
 	Version string `json:"version"`
 	Source  string `json:"source"`
 	Entry   string `json:"entry"`
+	// Actual is the probed actual version of the selected binary; NPM the
+	// actual version of the selected Node distribution's own companion npm.
+	// The chosen target stays in Version — evidence never reports the
+	// target as the actual.
+	Actual string `json:"actual,omitempty"`
+	NPM    string `json:"npm,omitempty"`
 }
 
 // Check outcome words recorded in the evidence summary and report.
@@ -668,7 +674,7 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	defer toolResult.Close()
 	launchArgv, toolEnv := toolResult.Launch, toolResult.Additions
 	for _, sel := range toolResult.Selections {
-		report.Tools = append(report.Tools, checkToolFact{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Entry: sel.Entry})
+		report.Tools = append(report.Tools, checkToolFact{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Entry: sel.Entry, Actual: sel.ActualVersion, NPM: sel.NPMVersion})
 	}
 	// The additions override ambient keys (PATH, HOME, config, TMPDIR): the
 	// base environment and memberEnv may already carry them, and the command

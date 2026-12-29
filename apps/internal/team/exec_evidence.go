@@ -220,7 +220,7 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	}
 	defer toolResult.Close()
 	for _, sel := range toolResult.Selections {
-		report.Tools = append(report.Tools, checkToolFact{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Entry: sel.Entry})
+		report.Tools = append(report.Tools, checkToolFact{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Entry: sel.Entry, Actual: sel.ActualVersion, NPM: sel.NPMVersion})
 	}
 	launchArgv, toolEnv := toolResult.Launch, toolResult.Additions
 	cmd, waitStarted, err := sandboxCommand(ctx, launchArgv, wt, writableDirs(env), append(overrideEnv(procBaseEnv(), toolEnv), append(overrideEnv(env, toolEnv), toolEnv...)...), false)
