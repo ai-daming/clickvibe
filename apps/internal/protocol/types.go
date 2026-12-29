@@ -686,6 +686,11 @@ type WaitFailure struct {
 	Platform string    `json:"platform,omitempty"`
 	Stage    WaitStage `json:"stage"`
 	Reason   string    `json:"reason"` // bounded, redacted cause, prepared with DiagnosticTail
+	// Capability is the optional single capability whose absence blocked
+	// the run (#1064). Additive: legacy results omit it and keep their
+	// current meaning. It names the gap only — it never carries
+	// credentials and never grants an exemption.
+	Capability *CapabilityRequirement `json:"capability,omitempty"`
 }
 
 const (
