@@ -8,7 +8,11 @@ package server
 // lane head's reads wait behind the same gates as every other pass.
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +30,33 @@ type countingPublish struct {
 func (c *countingPublish) Publish(ctx context.Context, i p.Issue, b, h, a, s string) (p.PR, error) {
 	c.publishes++
 	return c.fixture.Publish(ctx, i, b, h, a, s)
+}
+
+// manualLinkHost counts the recovery pass's reads and serves the host's
+// manual-open page, so a pause detail can carry the actionable entry.
+type manualLinkHost struct {
+	*fixture
+	publishes int
+	reads     int
+	down      int // remaining transient lookup failures
+}
+
+func (m *manualLinkHost) Publish(ctx context.Context, i p.Issue, b, h, a, s string) (p.PR, error) {
+	m.publishes++
+	return m.fixture.Publish(ctx, i, b, h, a, s)
+}
+
+func (m *manualLinkHost) Lookup(ctx context.Context, id, branch string) (p.PR, error) {
+	m.reads++
+	if m.down > 0 {
+		m.down--
+		return p.PR{}, waitErr("github lookup pr: gh: HTTP 503: Service Unavailable")
+	}
+	return m.fixture.Lookup(ctx, id, branch)
+}
+
+func (m *manualLinkHost) CreatePRURL(branch string) string {
+	return "https://example.test/compare/" + branch
 }
 
 // A record whose publish marker predates the write keeps that marker when
@@ -402,45 +433,292 @@ func resumeSeedBranch(t *testing.T, pr p.Project) {
 	gitTest(t, pr.Path, "update-ref", "refs/heads/clickvibe/opaque", seed.head)
 }
 
-// The human resume of a paused publish receipt whose fresh lookup still
-// finds no PR re-drives the publish once, bound to the exact wait chain
-// and candidate (#1100): the read-first publish creates the missing PR —
-// never a second one beside a standing PR — and the flag clears, so no
-// later automatic failure inherits the human's authorization.
-func TestPausedPublishResumeRepublishesStillAbsentReceipt(t *testing.T) {
+// The human resume of a paused publish receipt is strictly read-only
+// (#1100): a fresh lookup that still finds no PR never re-drives the
+// publish — the issue-keyed lookup cannot prove remote absence, and a
+// push could fast-forward a remote branch someone reset. The resume
+// instead opens a fresh bounded chain (immediate read, fresh budget),
+// and the budget spent it pauses again with the host link the human
+// follows to open the PR from the existing candidate by hand.
+func TestPausedPublishResumeNeverWritesOnStillAbsentReceipt(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	f.pr = p.PR{} // the fresh lookup still finds no PR
-	w := &countingPublish{fixture: f}
-	s.hosts[pr.Name] = w
+	h := &manualLinkHost{fixture: f}
+	s.hosts[pr.Name] = h
 	ctx := t.Context()
 	resumeSeedBranch(t, pr)
 	pausedPublishReceipt(t, ctx, pr, "paused")
 	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: "opaque", Action: "resume", RequestID: "resume-pub"}); err != nil {
 		t.Fatal(err)
 	}
-	if w.publishes != 1 {
-		t.Fatalf("the human resume re-drives the missing publish exactly once: %d", w.publishes)
+	if h.publishes != 0 {
+		t.Fatalf("the read-only resume never publishes: %d", h.publishes)
+	}
+	if h.reads != 1 {
+		t.Fatalf("the first resume reads the remote immediately: %d", h.reads)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
-	if d.Wait != nil && d.Wait.Resumed {
-		t.Fatalf("the human authorization does not survive its own re-drive: %+v", d.Wait)
+	if d.Hold != "" || d.Wait == nil || d.Wait.Kind != "publish" || d.Wait.Count != 1 {
+		t.Fatalf("the resume opened a fresh bounded chain, not a re-drive: hold=%q wait=%+v", d.Hold, d.Wait)
 	}
-	if f.records != 1 || f.pr.ID != "pr" || f.pr.Head != seed.head {
-		t.Fatalf("the re-driven publish completed its receipt and review: %+v", f)
+	if d.Delivery == nil || d.Delivery.Pending != "publish" {
+		t.Fatalf("the unknown receipt keeps its pending marker: %+v", d.Delivery)
 	}
-	// A later pass continues the chain by reading — never a second publish.
-	for range 3 {
+	// The fresh chain runs its own bounded schedule and pauses again
+	// with the manual-open entry — never a publish.
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	for n := 2; n <= maxWaitCount+1; n++ {
+		now = d.Wait.Next
 		if _, err := s.Claim(ctx); err != nil {
 			t.Fatal(err)
 		}
+		d = readDecisionOr(t, ctx, pr, "opaque")
+		if h.publishes != 0 {
+			t.Fatalf("pass %d replayed the write: %d", n, h.publishes)
+		}
 	}
-	if w.publishes != 1 {
-		t.Fatalf("the standing PR is never published beside: %d", w.publishes)
+	if d.Hold != "paused" {
+		t.Fatalf("the spent fresh chain pauses again: %+v", d)
+	}
+	if !strings.Contains(d.Detail, "手动发起 PR") || !strings.Contains(d.Detail, "Refs #opaque") ||
+		!strings.Contains(d.Detail, "https://example.test/compare/clickvibe/opaque") {
+		t.Fatalf("the pause carries the host's manual-open entry: %q", d.Detail)
+	}
+}
+
+// actionEntry posts one Web console action through the real connector and
+// server entry without assuming success, so refusal paths stay observable.
+func actionEntry(t *testing.T, h http.Handler, body map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/actions", bytes.NewReader(raw))
+	r.SetBasicAuth("admin", "pass")
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+// pausePublishReceiptViaChain drives a legacy needs_input publish receipt
+// through its bounded confirmed-empty chain into the human pause, so the
+// public entry tests read the exact pause the Server persists.
+func pausePublishReceiptViaChain(t *testing.T, ctx context.Context, s *Server, pr p.Project) {
+	t.Helper()
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	d := decision{Hold: "needs_input", Detail: "Checking PR publication",
+		Delivery: &delivery{Issue: "opaque", Policy: policy(pr), Pending: "publish",
+			PR:     p.PR{ID: "pr", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"},
+			Review: p.Review{Decision: "approve", Digest: digest(p.Issue{ID: "opaque", Title: "work", Body: "goal"}), Head: seed.head, Base: seed.base, Message: "ok"}}}
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= maxWaitCount+1; n++ {
+		if n > 1 {
+			now = d.Wait.Next
+		}
+		if _, err := s.Claim(ctx); err != nil {
+			t.Fatal(err)
+		}
+		d = readDecisionOr(t, ctx, pr, "opaque")
+	}
+	if d.Hold != "paused" || !strings.Contains(d.Detail, "手动发起 PR") {
+		t.Fatalf("the bounded chain must end at the manual-open pause: hold=%q detail=%q", d.Hold, d.Detail)
+	}
+}
+
+// The actual Web action entry drives the read-only resume of a paused
+// publish receipt: the discussion item shows the pause with the host's
+// manual-open link and issue reference, and the click immediately reads the
+// remote without publishing, opening a fresh bounded chain.
+func TestPausedPublishResumeActualActionEntry(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	f.pr = p.PR{}
+	h := &manualLinkHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	pausePublishReceiptViaChain(t, ctx, s, pr)
+	h.reads = 0
+	web := entryConsole(t, s)
+	_, v := entryGet(t, web, "/api/issues/discussion?project=demo&issue=opaque")
+	it := v.Item
+	if it == nil || it.Status != "paused" || !strings.Contains(it.Detail, "手动发起 PR") ||
+		!strings.Contains(it.Detail, "Refs #opaque") ||
+		!strings.Contains(it.Detail, "https://example.test/compare/clickvibe/opaque") {
+		t.Fatalf("the paused item carries the actionable manual-open entry: %+v", it)
+	}
+	res := actionEntry(t, web, map[string]any{
+		"project": "demo", "issue": "opaque", "action": "resume",
+		"expected_status": "paused", "expected_wait_id": "", "head": it.PR.Head,
+		"request_id": "web-resume-1100",
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("the actual resume click must succeed: HTTP %d %s", res.Code, res.Body)
+	}
+	if h.publishes != 0 || h.reads != 1 {
+		t.Fatalf("the resume reads once and never publishes: publishes=%d reads=%d", h.publishes, h.reads)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || d.Wait.Kind != "publish" || d.Wait.Count != 1 {
+		t.Fatalf("the resume opens a fresh bounded chain: hold=%q wait=%+v", d.Hold, d.Wait)
+	}
+	if d.Delivery == nil || d.Delivery.Pending != "publish" {
+		t.Fatalf("the unknown receipt keeps its pending marker: %+v", d.Delivery)
+	}
+	// A second click from the stale paused page — the record has already
+	// moved to its bounded automatic wait — is a definite 409 conflict, not
+	// an unknown outcome, and reads or writes nothing more.
+	stale := actionEntry(t, web, map[string]any{
+		"project": "demo", "issue": "opaque", "action": "resume",
+		"expected_status": "paused", "expected_wait_id": "", "head": it.PR.Head,
+		"request_id": "web-resume-1100-stale",
+	})
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("the old paused-page click conflicts: HTTP %d %s", stale.Code, stale.Body)
+	}
+	if h.publishes != 0 || h.reads != 1 {
+		t.Fatalf("the stale click reads and writes nothing: publishes=%d reads=%d", h.publishes, h.reads)
+	}
+}
+
+// A stale resume click — one served for an earlier pause the record no
+// longer carries — is refused through the real action entry on its wait
+// identity before any read or write (#876): it can never act on the newer
+// pause.
+func TestPausedPublishStaleResumeClickIsRefused(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	f.pr = p.PR{}
+	h := &manualLinkHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	pausedPublishReceipt(t, ctx, pr, "paused")
+	web := entryConsole(t, s)
+	res := actionEntry(t, web, map[string]any{
+		"project": "demo", "issue": "opaque", "action": "resume",
+		"expected_status": "paused", "expected_wait_id": "wait-generation-that-no-longer-exists",
+		"request_id": "web-resume-stale",
+	})
+	if res.Code != http.StatusConflict {
+		t.Fatalf("a stale wait identity refuses the resume as 409: HTTP %d %s", res.Code, res.Body)
+	}
+	if h.publishes != 0 || h.reads != 0 {
+		t.Fatalf("the stale click reads and writes nothing: publishes=%d reads=%d", h.publishes, h.reads)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "paused" || d.Wait == nil || d.Wait.Count != maxWaitCount+1 {
+		t.Fatalf("the newer pause stays untouched: %+v %+v", d.Hold, d.Wait)
+	}
+}
+
+// The first resume after a spent publish chain reads the remote immediately
+// and a transient failure there opens a fresh bounded retry budget instead
+// of inheriting the exhausted wait or pausing at once. No pass publishes.
+func TestPausedPublishResumeTransientLookupGetsFreshBoundedBudget(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	f.pr = p.PR{}
+	h := &manualLinkHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	pausedPublishReceipt(t, ctx, pr, "paused")
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	h.reads, h.down = 0, 1
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: "opaque", Action: "resume", RequestID: "resume-transient"}); err != nil {
+		t.Fatal(err)
+	}
+	if h.publishes != 0 || h.reads != 1 {
+		t.Fatalf("the resume reads immediately and never publishes: publishes=%d reads=%d", h.publishes, h.reads)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || d.Wait.Kind != "publish" || d.Wait.Count != 1 || d.Wait.Rewrite {
+		t.Fatalf("a transient resume failure starts a fresh bounded chain: hold=%q wait=%+v", d.Hold, d.Wait)
+	}
+	if !strings.Contains(d.Wait.Reason, "503") || !now.Before(d.Wait.Next) {
+		t.Fatalf("the transient cause and next retry stay visible: %+v", d.Wait)
+	}
+	if strings.Contains(d.Detail, "手动发起 PR") {
+		t.Fatalf("a transient failure never proves absence or offers manual creation: %q", d.Detail)
+	}
+	// The fresh budget still runs its full bounded schedule: after the
+	// transient test the reachable host reports confirmed absence, and only
+	// the spent fresh chain pauses again with the manual-open entry.
+	for n := 2; n <= maxWaitCount; n++ {
+		now = d.Wait.Next
+		if _, err := s.Claim(ctx); err != nil {
+			t.Fatal(err)
+		}
+		d = readDecisionOr(t, ctx, pr, "opaque")
+		if d.Hold != "" || d.Wait == nil || d.Wait.Count != n {
+			t.Fatalf("fresh retry %d stays in the bounded auto chain: hold=%q wait=%+v", n, d.Hold, d.Wait)
+		}
+		if h.publishes != 0 {
+			t.Fatalf("retry %d replayed the write: %d", n, h.publishes)
+		}
+	}
+	now = d.Wait.Next
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
 	}
 	d = readDecisionOr(t, ctx, pr, "opaque")
-	if d.Hold != "approval" || d.Delivery.Authorized {
-		t.Fatalf("the recovered round rests at its approval hold: %+v", d)
+	if d.Hold != "paused" || !strings.Contains(d.Detail, "手动发起 PR") {
+		t.Fatalf("the spent fresh chain pauses with the manual-open entry: hold=%q detail=%q", d.Hold, d.Detail)
+	}
+	if h.publishes != 0 {
+		t.Fatalf("the fresh chain never publishes: %d", h.publishes)
+	}
+}
+
+// A chain paused on repeated transient lookup failures never prompts the
+// human to create a PR by hand — the failed reads do not prove absence. The
+// pending receipt and its bounded diagnostic stay, and the human can resume
+// to continue the read-only verification.
+func TestPublishPendingTransientLookupPauseNeverPromptsManualCreate(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	f.pr = p.PR{}
+	h := &manualLinkHost{fixture: f, down: maxWaitCount + 1}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	d := decision{Hold: "needs_input", Detail: "Checking PR publication",
+		Delivery: &delivery{Issue: "opaque", Policy: policy(pr), Pending: "publish",
+			PR:     p.PR{ID: "pr", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"},
+			Review: p.Review{Decision: "approve", Digest: digest(p.Issue{ID: "opaque", Title: "work", Body: "goal"}), Head: seed.head, Base: seed.base, Message: "ok"}}}
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= maxWaitCount+1; n++ {
+		if n > 1 {
+			now = d.Wait.Next
+		}
+		if _, err := s.Claim(ctx); err != nil {
+			t.Fatal(err)
+		}
+		d = readDecisionOr(t, ctx, pr, "opaque")
+		if n <= maxWaitCount && (d.Hold == "paused" || d.Wait == nil || d.Wait.Count != n) {
+			t.Fatalf("transient retry %d stays in the bounded chain: hold=%q wait=%+v", n, d.Hold, d.Wait)
+		}
+	}
+	if d.Hold != "paused" || d.Delivery == nil || d.Delivery.Pending != "publish" {
+		t.Fatalf("the transient chain pauses with its receipt kept: %+v", d)
+	}
+	if strings.Contains(d.Detail, "手动发起 PR") || strings.Contains(d.Detail, "https://example.test") {
+		t.Fatalf("an unproven absence never offers manual PR creation: %q", d.Detail)
+	}
+	if !strings.Contains(d.Detail, "503") {
+		t.Fatalf("the transient cause stays diagnosable: %q", d.Detail)
+	}
+	if h.publishes != 0 {
+		t.Fatalf("transient reads never replay the publish: %d", h.publishes)
 	}
 }
 

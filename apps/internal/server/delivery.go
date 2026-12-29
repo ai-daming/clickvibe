@@ -1862,20 +1862,19 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		// and one empty lookup proves nothing — the host's list may omit
 		// items. The receipt is never replayed: the pass re-reads on the
 		// persisted backoff (#1100), and the budget spent it pauses for the
-		// human with a visible recovery entry — never a silent forever
-		// "no action needed" hold. The human's resume of that pause binds
-		// to this exact wait chain: the recovery re-reads the remote first,
-		// an appeared PR confirms the receipt without a second write, and
-		// only a still-absent PR may be re-driven once through the
-		// dedup-safe publish path, bound to the current candidate.
+		// human with the host's own manual-open entry. The resume of that
+		// pause is read-only — the recovery re-reads the remote, an appeared
+		// PR confirms the receipt, a still-absent PR re-enters this same
+		// bounded chain on a fresh budget. The system side never publishes
+		// from this pause: the issue-keyed lookup cannot prove remote
+		// absence, and a push could fast-forward a remote branch someone
+		// reset to an ancestor — the human opens the PR on the host instead,
+		// so the recovery never overwrites changed remote state and never
+		// creates a duplicate beside a PR the filtered lookup missed.
 		if waiting(d, s.now()) {
 			return nil
 		}
-		if w := d.Wait; w != nil && w.Resumed {
-			w.Resumed = false
-			return s.republish(ctx, pr, i, d, actual)
-		}
-		cause := "publish receipt unconfirmed: lookup found no PR"
+		cause := publishReceiptUnconfirmed
 		s.auditWriteUnconfirmed(pr, i, d, "publish", cause)
 		return s.armWait(ctx, pr, i, d, "publish", cause, proofWritten)
 	}

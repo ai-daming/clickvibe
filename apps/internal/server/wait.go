@@ -81,13 +81,6 @@ type extWait struct {
 	// its failures keep counting in this chain; only a genuinely different
 	// candidate opens a fresh one.
 	Cand string `json:"cand,omitempty"`
-	// Resumed marks the human's pause lift of a paused publish receipt
-	// (#1100). The recovery pass it arms re-reads the remote first: an
-	// appeared PR confirms the receipt, and only a still-absent PR may be
-	// re-driven once through the dedup-safe publish path. The flag clears
-	// before that re-drive, so a later automatic failure never inherits the
-	// human's authorization.
-	Resumed bool `json:"resumed,omitempty"`
 	// Fault marks a checks-kind wait armed by a transient external read
 	// failure (the merge gate's own read was lost, a lane read failed)
 	// rather than a genuine hosted-CI pending verdict. Records persisted
@@ -628,6 +621,14 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		cause = s.capabilityWaitSummary(w)
 	}
 	d.Detail = composeWaitLine(w, head, cause, tail)
+	if hint := publishManualOpenHint(pr, s.hosts[pr.Name], d, w, i.ID); hint != "" {
+		// The Item projection bounds its detail with p.Diagnostic (400
+		// runes): keep the manual-open hint inside that same budget so the
+		// host link and its instruction survive the display boundary.
+		if room := waitBudget - len([]rune(d.Detail)) - 1; room > 0 {
+			d.Detail += "。" + tailWithin(hint, room)
+		}
+	}
 	s.auditDelivery(pr, i, d, w.Kind, attemptPaused, d.Detail)
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
