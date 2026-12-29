@@ -52,22 +52,18 @@ func (s *Server) envReverifyAction(ctx context.Context, a p.Action) (p.EnvReveri
 		return p.EnvReverifyResult{}, e
 	}
 	defer s.progressOnSave(pr.Name, i, &d, d.revision)
-	// The exact binding the page saw (#876): a replaced wait identity or a
-	// changed status refuses before any judgement or write.
-	if a.ExpectedWaitID != nil {
-		if e := s.checkWaitIdentity(a, pr, i.ID, &d); e != nil {
-			return p.EnvReverifyResult{}, e
-		}
-	}
-	if a.ExpectedStatus != "" {
-		if status := s.item(pr.Name, i, d).Status; a.ExpectedStatus != status {
-			return p.EnvReverifyResult{}, s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+status)
-		}
+	// The status the page saw refuses a stale page before any judgement.
+	// The wait-identity binding for env_reverify is the opaque generation
+	// token checked per scope in envReverifyLocked (the generic #876 wait
+	// identity does not exist for these waiting forms); the verify scope
+	// keeps its own record binding.
+	if status := s.item(pr.Name, i, d).Status; a.ExpectedStatus != "" && a.ExpectedStatus != status {
+		return p.EnvReverifyResult{}, s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+status)
 	}
 	req := p.EnvReverifyRequest{
 		Project: a.Project, Issue: a.Issue,
 		ExpectedStatus: a.ExpectedStatus, RequestID: a.RequestID,
-		VerifyRequestID: a.VerifyRequestID, Condition: a.Condition,
+		VerifyRequestID: a.VerifyRequestID,
 	}
 	if a.ExpectedWaitID != nil {
 		req.ExpectedWaitID = *a.ExpectedWaitID
@@ -130,13 +126,13 @@ func (s *Server) envReverifyLocked(ctx context.Context, pr p.Project, i p.Issue,
 			s.envReverifyActionRef(req), "工单已在新租约下执行，不能就地复查", "live lease")
 	}
 	if d.Wait != nil && d.Wait.Kind == "env" {
-		if err := s.envReverifyCondition(req, envGapConditionText(d.EnvGap)); err != nil {
+		if err := s.envReverifyToken(req, s.envGapToken(d)); err != nil {
 			return p.EnvReverifyResult{}, err
 		}
 		return s.envReverifyClaimLocked(ctx, pr, i, d)
 	}
 	if d.Hold == "queue" && d.Lane != nil {
-		if err := s.envReverifyCondition(req, queueEnvReason(s, pr.Name, d)); err != nil {
+		if err := s.envReverifyToken(req, queueEnvToken(s, pr.Name, d)); err != nil {
 			return p.EnvReverifyResult{}, err
 		}
 		return s.envReverifyQueueLocked(ctx, pr, i, d, req)
@@ -147,7 +143,7 @@ func (s *Server) envReverifyLocked(ctx context.Context, pr p.Project, i p.Issue,
 	note := s.waitNote(pr.Name, i.ID)
 	pass := s.envNoteFactsPass(ctx, pr, i)
 	if envConditionNote(note.text) {
-		if err := s.envReverifyCondition(req, note.text); err != nil {
+		if err := s.envReverifyToken(req, s.envNoteToken(pr.Name, i.ID)); err != nil {
 			return p.EnvReverifyResult{}, err
 		}
 		if pass {
@@ -221,16 +217,18 @@ func (s *Server) envNoteFactsPass(ctx context.Context, pr p.Project, i p.Issue) 
 	return false
 }
 
-// envReverifyCondition binds the click to the exact bounded reason the
-// offer projected: a replaced reason — a new gap, a rewritten queue note —
-// refuses the stale click instead of clearing the wrong block (ABA).
-func (s *Server) envReverifyCondition(req p.EnvReverifyRequest, live string) error {
+// envReverifyToken binds the click to the exact generation the offer
+// projected: an opaque token over the live binding facts (gap scope and
+// backoff chain, lane round, refusal note stamp). A missing or stale
+// token — a new gap, a re-armed identical reason, a new queue round —
+// refuses the stale page instead of clearing the wrong block.
+func (s *Server) envReverifyToken(req p.EnvReverifyRequest, live string) error {
 	if live == "" {
 		return nil
 	}
-	if req.Condition != live {
+	if req.ExpectedWaitID == "" || req.ExpectedWaitID != live {
 		return s.refuseEffect(s.envReverifyActionRef(req),
-			"环境原因已变化，请刷新后以最新原因为准", "condition mismatch")
+			"工单环境状态已变化或缺少页面绑定，请刷新后重试", "env generation mismatch")
 	}
 	return nil
 }

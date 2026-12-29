@@ -845,9 +845,6 @@ type actionRequest struct {
 	// VerifyRequestID is the env_reverify binding to the exact verify
 	// record the offer showed (#1027); every other action ignores it.
 	VerifyRequestID string `json:"verify_request_id,omitempty"`
-	// Condition echoes the env_reverify offer's bounded reason; the Server
-	// refuses when it no longer matches the live reason (stale page).
-	Condition string `json:"condition,omitempty"`
 	// QuestionID binds a direct option answer to the exact Lead question
 	// whose options the user saw. Absent keeps the ordinary free-form reply.
 	QuestionID optionalString `json:"question_id"`
@@ -924,7 +921,6 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 		a.ExpectedWaitID = &waitID
 	}
 	a.VerifyRequestID = strings.TrimSpace(req.VerifyRequestID)
-	a.Condition = strings.TrimSpace(req.Condition)
 	if req.QuestionID.Set {
 		questionID := strings.TrimSpace(req.QuestionID.Value)
 		if questionID == "" {

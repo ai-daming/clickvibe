@@ -14,6 +14,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -65,8 +68,11 @@ func (s *Server) envBlockForItem(ctx context.Context, project string, i p.Issue,
 			Stage: p.EnvBlockStageClaim, Kind: p.EnvBlockOffline,
 			Detail:      "当前没有在线的执行机器，机器上线并轮询后自动领取。",
 			Recoverable: true,
-			Reverify:    s.envReverifyOffer(project, i, d, it),
-			UpdatedAt:   s.now().UTC(),
+			// The offline re-verify is a read-only inventory re-check: no
+			// generational state exists to bind, so the offer carries no
+			// token and the settlement never mutates anything.
+			Reverify:  s.envReverifyOffer(project, i, d, it, ""),
+			UpdatedAt: s.now().UTC(),
 		}
 	}
 	return nil
@@ -145,8 +151,7 @@ func (s *Server) envNoteBlock(project string, i p.Issue, it *p.Item, d *decision
 		Recoverable: true,
 		UpdatedAt:   s.now().UTC(),
 	}
-	b.Reverify = s.envReverifyOffer(project, i, d, it)
-	b.Reverify.Condition = note
+	b.Reverify = s.envReverifyOffer(project, i, d, it, s.envNoteToken(project, i.ID))
 	return b
 }
 
@@ -217,10 +222,7 @@ func (s *Server) envGapBlock(project string, i p.Issue, it *p.Item, d *decision)
 		return b
 	}
 	b.Recoverable = true
-	b.Reverify = s.envReverifyOffer(project, i, d, it)
-	if g != nil {
-		b.Reverify.Condition = g.Cause
-	}
+	b.Reverify = s.envReverifyOffer(project, i, d, it, s.envGapToken(d))
 	return b
 }
 
@@ -233,6 +235,11 @@ func (s *Server) queueEnvBlock(project string, i p.Issue, it *p.Item, d *decisio
 	var cmds []p.EnvCommand
 	pr := s.projects[project]
 	for _, g := range d.Lane.EnvGaps {
+		// Only records bound to the lane's current candidate describe this
+		// round; a moved candidate's inert record is not this round's fact.
+		if g.Head != d.Lane.Head {
+			continue
+		}
 		conds = append(conds, queueGapCondition(g))
 		cmds = append(cmds, envGapCommands(pr, g.CheckIndex, g.ArgvDigest, g.Stage, g.Cause)...)
 		if len(conds) == 3 {
@@ -265,12 +272,7 @@ func (s *Server) queueEnvBlock(project string, i p.Issue, it *p.Item, d *decisio
 		UpdatedAt:  s.now().UTC(),
 	}
 	b.Recoverable = true
-	b.Reverify = s.envReverifyOffer(project, i, d, it)
-	if detail != "" {
-		// Bind the offer to the exact queue reason the page saw: a changed
-		// note or a new gap generation refuses the stale click.
-		b.Reverify.Condition = detail
-	}
+	b.Reverify = s.envReverifyOffer(project, i, d, it, queueEnvToken(s, project, d))
 	return b
 }
 
@@ -294,17 +296,68 @@ func queueEnvReason(s *Server, project string, d *decision) string {
 }
 
 // envReverifyOffer builds the in-place re-verify affordance bound to the
-// exact waiting instance the page saw: the expected status and, when one
-// exists, the current wait identity. A stale page or a double click
-// refuses on this binding before anything changes.
-func (s *Server) envReverifyOffer(project string, i p.Issue, d *decision, it *p.Item) *p.EnvReverifyOffer {
-	o := &p.EnvReverifyOffer{Action: p.ActionEnvReverify, ExpectedStatus: it.Status}
-	if pr, ok := s.projects[project]; ok {
-		if w := s.currentWaitID(pr, i.ID, d); w != "" {
-			o.ExpectedWaitID = w
-		}
-	}
+// exact waiting instance the page saw: the expected status and an opaque
+// generation token over the live binding facts (the gap record's scope and
+// chain, the lane round, or the recorded refusal note). A stale page or a
+// double click across generations refuses on this token before anything
+// changes — identical reason text alone never re-arms an old page.
+func (s *Server) envReverifyOffer(project string, i p.Issue, d *decision, it *p.Item, token string) *p.EnvReverifyOffer {
+	o := &p.EnvReverifyOffer{Action: p.ActionEnvReverify, ExpectedStatus: it.Status, ExpectedWaitID: token}
 	return o
+}
+
+// envWaitToken hashes the binding facts into one bounded opaque token.
+func envWaitToken(parts ...string) string {
+	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(h[:6])
+}
+
+// envGapToken is the claim-stage generation: the gap record's whole scope
+// plus the backoff chain's own identity, so a re-armed identical reason
+// carries a new token.
+func (s *Server) envGapToken(d *decision) string {
+	if g := d.EnvGap; g != nil {
+		return envWaitToken("gap", g.RunnerID, g.Base, g.Head,
+			strconv.Itoa(g.CheckIndex), g.ArgvDigest, g.Tool, g.Stage, g.Cause,
+			strconv.FormatBool(g.Unconfirmed), extWaitIdent(d.Wait))
+	}
+	return envWaitToken("gapwait", extWaitIdent(d.Wait))
+}
+
+// extWaitIdent is the wait chain's generational identity.
+func extWaitIdent(w *extWait) string {
+	if w == nil {
+		return ""
+	}
+	return w.Kind + "|" + strconv.Itoa(w.Count) + "|" + w.First.UTC().Format(time.RFC3339Nano) +
+		"|" + w.Next.UTC().Format(time.RFC3339Nano)
+}
+
+// envNoteToken is the unclaimed refusal's generation: the bounded reason
+// plus the note's own write stamp, so a later identical-looking refusal
+// from another round never validates an old page.
+func (s *Server) envNoteToken(project, issue string) string {
+	note := s.waitNote(project, issue)
+	return envWaitToken("note", note.text, note.at.UTC().Format(time.RFC3339Nano))
+}
+
+// queueEnvToken is the queue generation: the lane round plus every gap
+// record's scope and the note's write stamp.
+func queueEnvToken(s *Server, project string, d *decision) string {
+	slot := d.Lane
+	parts := []string{"queue", slot.Stage, slot.Claim, slot.Head, slot.Base}
+	ids := make([]string, 0, len(slot.EnvGaps))
+	for id := range slot.EnvGaps {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		g := slot.EnvGaps[id]
+		parts = append(parts, g.RunnerID, strconv.Itoa(g.CheckIndex), g.ArgvDigest,
+			g.Base, g.Head, g.Cause)
+	}
+	parts = append(parts, s.envNoteToken(project, slot.Issue))
+	return envWaitToken(parts...)
 }
 
 // envGapConditions renders one proved gap as a required-vs-actual fact.

@@ -89,10 +89,6 @@ type EnvReverifyOffer struct {
 	// settles that exact record and never a newer or older one. Empty on
 	// the claim/queue stages.
 	VerifyRequestID string `json:"verify_request_id,omitempty"`
-	// Condition echoes the bounded reason the offer projected (claim/queue
-	// offers only): the settlement refuses when the live reason no longer
-	// matches, so a stale page can never clear a different block (ABA).
-	Condition string `json:"condition,omitempty"`
 }
 
 // EnvVerifyBlock carries the platform-verify-specific projection (issue
@@ -148,9 +144,6 @@ type EnvReverifyRequest struct {
 	// platform-verify record (envblock_verify.go). Empty means the request
 	// targets the claim/queue stages.
 	VerifyRequestID string `json:"verify_request_id,omitempty"`
-	// Condition echoes the offer's Condition (claim/queue scope only); the
-	// settlement compares it against the live reason before clearing.
-	Condition string `json:"condition,omitempty"`
 	// RequestID keeps the existing action idempotency: a repeated click
 	// with the same ID never dispatches twice.
 	RequestID string `json:"request_id,omitempty"`

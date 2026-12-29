@@ -404,10 +404,12 @@ func (s *Server) owner(name, id string) string {
 // waitNote is the display-only note a failed claim admission left behind:
 // the redacted one-line reason and, when the failure was a real dependency
 // wait, the raw references the item is actually waiting on (normalized to
-// the blocked_by format once, at write time).
+// the blocked_by format once, at write time). at stamps the write for the
+// env-block generation binding (#1027); it is memory-only like the note.
 type waitNote struct {
 	text       string
 	waitingFor []string
+	at         time.Time
 }
 
 // waitNote returns the whole display note under one lock, so the reason
@@ -421,7 +423,7 @@ func (s *Server) waitNote(name, id string) waitNote {
 
 func (s *Server) setWait(name, id, text string) {
 	s.waitsMu.Lock()
-	s.waits[hash(name, id)] = waitNote{text: text}
+	s.waits[hash(name, id)] = waitNote{text: text, at: s.now()}
 	s.waitsMu.Unlock()
 }
 
@@ -432,7 +434,7 @@ func (s *Server) setWait(name, id, text string) {
 func (s *Server) setBlockedWait(pr p.Project, id, text string, refs []string) {
 	normalized := s.normRefs(pr, refs, id)
 	s.waitsMu.Lock()
-	s.waits[hash(pr.Name, id)] = waitNote{text: text, waitingFor: normalized}
+	s.waits[hash(pr.Name, id)] = waitNote{text: text, waitingFor: normalized, at: s.now()}
 	s.waitsMu.Unlock()
 }
 
