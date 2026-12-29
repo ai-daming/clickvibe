@@ -293,7 +293,7 @@ func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("invoke: %v", err)
 	}
-	for _, want := range []string{"untested", "no-matching-runner", "cmd1"} {
+	for _, want := range []string{"untested", "no-matching-runner", "cmd1", "SSH alias"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("report missing %q:\n%s", want, out)
 		}
