@@ -569,9 +569,11 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 	case result.Status == "ready":
 		e = client.submitGit(work, j, result)
 	case result.EnvMissing != nil:
-		// The task-scoped environment wait shares the bounded reconciliation:
-		// an unknown outcome reads the lease facts back before the single
-		// resend, so a receipt that reached the Server is never replayed.
+		// The task-scoped environment wait shares the bounded delivery: an
+		// unknown outcome is reconciled by fact, never replayed — a live
+		// heartbeat cannot prove the write was never executed, so the scene
+		// stays with the bounded diagnostic and the gap re-proves itself on
+		// the issue's next claim.
 		e = postEnvGapResult(work, client, result)
 	default:
 		e = client.post(work, "result", result, nil)

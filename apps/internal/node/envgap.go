@@ -36,6 +36,15 @@ import (
 // a single bounded, redacted line with its trailing cause preserved.
 const envGapLineLimit = 512
 
+// The gap delivery's own budgets, split so the first attempt can never
+// exhaust the caller's whole window before the diagnostic readback: the
+// result write gets a bounded sub-window and the readback keeps a
+// reserved share regardless of how long the write ran.
+const (
+	envGapPostWindow     = 20 * time.Second
+	envGapReadbackWindow = 10 * time.Second
+)
+
 // prestartGap is one proved pre-start environment gap on an ordinary
 // claim: the stage names the preparation phase (one of the task-only
 // EnvStage values), tool the single missing command's name ("" for the
@@ -124,49 +133,53 @@ func cliToolToken(command string) string {
 // does, and the claim stays uncreated for the next dispatch.
 func clientlessEnvWait(ctx context.Context, c Config, token string, j p.Job, gap *prestartGap) error {
 	result := envGapResult(j, gap)
-	post, cancel := context.WithTimeout(ctx, 30*time.Second)
+	window, cancel := context.WithTimeout(ctx, envGapPostWindow+envGapReadbackWindow)
 	defer cancel()
 	client := NewClient(c.Server, token, j.Claim, filepath.Join(c.Runtime, j.Claim))
-	return postEnvGapResult(post, client, result)
+	return postEnvGapResult(window, client, result)
 }
 
-// postEnvGapResult delivers one task-scoped EnvMissing result through the
-// ordinary authenticated result transport and, when the write's outcome is
-// unknown (a timeout, a disconnect, a 5xx), reconciles before any resend:
-// a read of the live lease facts decides. The lease still alive proves the
-// result was never executed, so exactly one resend is safe; a revoked
-// answer proves this holder no longer owns the lease — the result either
-// settled or a human action superseded it, so nothing is left to write;
-// an expired or unreadable answer stays unknown, the scene is kept, and
-// the bounded diagnostic reports it. A definitive rejection (a 4xx other
-// than 408) and the revoked first answer are never replayed.
+// postEnvGapResult delivers one task-scoped EnvMissing result through
+// the ordinary authenticated result transport. Only a receipt (nil) is
+// success; a definitive refusal (revoked, expired, a 4xx rejection) and
+// an unknown outcome (timeout, disconnect, 5xx) never are.
+//
+// When the write's outcome is unknown, no resend follows. The only
+// runner-visible lease read is the heartbeat, and its fast path renews a
+// live lease without the issue lock or the settlement read, so a live
+// heartbeat cannot prove the result was never executed: finish may
+// already hold the issue lock with the wait persisted and only the
+// release outstanding. A revoked or expired answer proves the holder
+// lost the lease without proving how the write settled. Both answers
+// keep the scene with the bounded diagnostic. The gap re-proves itself:
+// the pre-start preparation retests on every claim, so the issue's next
+// claim re-reports an unapplied gap, and the Server holds the
+// authoritative record for an applied one.
 func postEnvGapResult(ctx context.Context, client *Client, result p.Result) error {
-	err := client.post(ctx, "result", result, nil)
-	if err == nil || errors.Is(err, ErrRevoked) {
+	postCtx, cancelPost := context.WithTimeout(ctx, envGapPostWindow)
+	defer cancelPost()
+	err := client.post(postCtx, "result", result, nil)
+	if err == nil {
 		return nil
 	}
-	if errors.Is(err, errLeaseExpired) {
-		return fmt.Errorf("check project after result submission: %w", err)
+	if errors.Is(err, errLeaseExpired) || errors.Is(err, ErrRevoked) {
+		return err
 	}
 	var rejection *serverFailure
 	if errors.As(err, &rejection) && rejection.WriteRejected() {
-		return fmt.Errorf("check project after result submission: %w", err)
+		return rejection
 	}
-	// The write's outcome is unknown. Read the lease facts back: tick is
-	// the read — live renews, revoked releases, expired refuses to resume
-	// a superseded claim. The revoke of a dead claim is never proof the
-	// result succeeded; only a live lease authorizes the single resend.
-	switch tickErr := client.tick(ctx); {
-	case tickErr == nil:
-		if e := client.post(ctx, "result", result, nil); e != nil && !errors.Is(e, ErrRevoked) {
-			return fmt.Errorf("check project after result submission: %w", e)
-		}
-		return nil
-	case errors.Is(tickErr, ErrRevoked):
-		return nil
-	default:
-		return fmt.Errorf("check project after result submission: %w", err)
+	// The outcome is unknown. The heartbeat readback is diagnostic only —
+	// live, revoked or unreadable, none authorizes a write. It runs in its
+	// own bounded window so a slow or hung first attempt never exhausts
+	// the caller's whole budget before the readback, and its result only
+	// shapes the retained diagnostic.
+	tickCtx, cancelTick := context.WithTimeout(ctx, envGapReadbackWindow)
+	defer cancelTick()
+	if tickErr := client.tick(tickCtx); tickErr == nil {
+		return fmt.Errorf("result receipt unknown and claim still live: %w", err)
 	}
+	return err
 }
 
 // probeTmpDir proves the target directory accepts a real write: the claim
