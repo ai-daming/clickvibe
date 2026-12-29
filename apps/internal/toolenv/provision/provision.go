@@ -1,9 +1,20 @@
-// Package provision delivers official Go and Node.js distributions into
+// Package provision delivers official toolchain distributions into
 // the runner's managed tool cache (see apps/internal/toolenv for the
 // shared contract). Acquire is the fixed entry point for callers: given
 // the managed tool cache layout and a toolenv.Spec it returns an
 // Installation whose Dir holds a published, verified toolchain release,
 // holding the cache's shared lease until Close.
+//
+// Wave boundary for the managed tool families (#1019/#1030): this package
+// currently ships pinned official sources and verifiers only for Go and
+// Node.js. toolenv accepts JDK, Python and pnpm specs so later waves can
+// add those families behind the unchanged Acquire entry; until a family's
+// source lands, Acquire rejects its valid spec with a specific "not
+// provisioned in this wave" error before taking a lease, creating staging
+// or downloading anything. A published release is keyed by its exact
+// published version; resolving a compatibility line ("JDK 21", "Python 3")
+// and reusing any release accepted by toolenv.Satisfies belong to the
+// family's supply implementation.
 //
 // Provisioning guarantees, per issue #1019 and the runner environments
 // design (section 4):
@@ -99,6 +110,14 @@ func (i *Installation) Close() error {
 // tool-cache lease until Close, so the recycle wave's exclusive lease can
 // never reclaim the release while it is in use.
 //
+// spec.Version names the release to store and validate; Node.js accepts
+// an optional leading "v" and is canonicalized before the directory, lock
+// and manifest are chosen. In this wave JDK, Python and pnpm specs return
+// a specific "not provisioned in this wave" error without any download or
+// filesystem preparation. Calls for the same spec/version serialize on a
+// per-release lock and reuse one published copy; different versions never
+// block or overwrite each other.
+//
 // Failure contract: every failure is specific (which step, which URL or
 // file, redacted cause) and leaves any existing published release and the
 // cache untouched. Acquire is safe to retry after any failure, including
@@ -116,7 +135,7 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 		return nil, false, fmt.Errorf("acquire %s %s: %w", spec.Tool, spec.Version, err)
 	}
 	if !spec.Valid() {
-		return nil, false, fmt.Errorf("acquire: invalid tool spec %s/%q: only go and node with a path-safe version are supported", spec.Tool, spec.Version)
+		return nil, false, fmt.Errorf("acquire: invalid tool spec %s/%q: unsupported tool family or unsafe version", spec.Tool, spec.Version)
 	}
 	if spec.Tool == toolenv.Node {
 		// Canonical Node version: the optional leading "v" is dropped so
