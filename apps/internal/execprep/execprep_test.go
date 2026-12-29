@@ -331,11 +331,11 @@ func TestPrepareRequirementSelectsManagedVersion(t *testing.T) {
 			}
 			return nil
 		},
-		Requirement: func(tool toolenv.Tool) (string, bool) {
+		Requirement: func(tool toolenv.Tool, _ string) (Constraint, bool) {
 			if tool == toolenv.Node {
-				return "v22.14.0", true
+				return Constraint{Version: "v22.14.0", Exact: true}, true
 			}
-			return "", false
+			return Constraint{}, false
 		},
 	})
 	if err != nil {
@@ -410,7 +410,11 @@ func TestPrepareRequirementHostCompatibility(t *testing.T) {
 				acquired = true
 				return nil, errors.New("compatible host must be reused")
 			},
-			Requirement: func(toolenv.Tool) (string, bool) { return "22.14.0", true },
+			// A range constraint (>=22.14) keeps a satisfying host exactly
+			// as it is, mirroring what Resolve derives for engines ranges.
+			Requirement: func(_ toolenv.Tool, actual string) (Constraint, bool) {
+				return Constraint{Version: actual, Exact: true}, true
+			},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -420,8 +424,8 @@ func TestPrepareRequirementHostCompatibility(t *testing.T) {
 			t.Fatal("compatible host must not provision")
 		}
 		sel := res.Selections[0]
-		if sel.Version != "22.14.0" || sel.Source != SourceHost {
-			t.Fatalf("selection = %+v, want host 22.14.0", sel)
+		if sel.Version != "22.15.0" || sel.Source != SourceHost {
+			t.Fatalf("selection = %+v, want host 22.15.0", sel)
 		}
 	})
 	t.Run("different-major-provisions-requirement", func(t *testing.T) {
@@ -453,8 +457,13 @@ func TestPrepareRequirementHostCompatibility(t *testing.T) {
 			},
 			Normalize: normalizeExisting(t),
 			Guard:     func([]string, string) error { return nil },
-			Requirement: func(toolenv.Tool) (string, bool) {
-				return "22.14.0", true
+			// A range constraint the host violates provisions the minimal
+			// satisfying release.
+			Requirement: func(_ toolenv.Tool, actual string) (Constraint, bool) {
+				if actual == "22.15.0" {
+					return Constraint{Version: actual, Exact: true}, true
+				}
+				return Constraint{Version: "22.14.0", Exact: false}, true
 			},
 		})
 		if err != nil {
@@ -463,6 +472,47 @@ func TestPrepareRequirementHostCompatibility(t *testing.T) {
 		defer res.Close()
 		if acquired != 1 || res.Selections[0].Source != SourceManaged || res.Selections[0].Version != "22.14.0" {
 			t.Fatalf("acquired=%d selection=%+v, want managed 22.14.0", acquired, res.Selections[0])
+		}
+	})
+	t.Run("exact-pin-refuses-different-host-patch", func(t *testing.T) {
+		binDir := filepath.Join(t.TempDir(), "bin")
+		fakeHostBin(t, binDir, "node", "v22.15.0")
+		t.Setenv("PATH", binDir)
+		base := t.TempDir()
+		cachePath := filepath.Join(base, "go-build")
+		root := ensureToolsLayout(t, cachePath)
+		spec := toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"}
+		release := writeFakeRelease(t, root, spec, "#!/bin/sh\n")
+		wt, tmp := filepath.Join(base, "wt"), filepath.Join(base, "tmp")
+		for _, d := range []string{wt, tmp} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		acquired := 0
+		res, err := Prepare(context.Background(), Request{
+			Argv: []string{"node", "script.js"}, Worktree: wt, Tmp: tmp,
+			Cache: func() (string, string, string) { return cachePath, root, "" },
+			Acquire: func(_ context.Context, _ gocache.Layout, got toolenv.Spec) (*provision.Installation, error) {
+				acquired++
+				if got != spec {
+					t.Fatalf("Acquire spec = %+v, want %+v", got, spec)
+				}
+				return &provision.Installation{Dir: release}, nil
+			},
+			Normalize: normalizeExisting(t),
+			Guard:     func([]string, string) error { return nil },
+			// An exact pin may not reuse a different host patch release.
+			Requirement: func(toolenv.Tool, string) (Constraint, bool) {
+				return Constraint{Version: "22.14.0", Exact: true}, true
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Close()
+		if acquired != 1 || res.Selections[0].Source != SourceManaged || res.Selections[0].Version != "22.14.0" {
+			t.Fatalf("acquired=%d selection=%+v, want managed 22.14.0 for an exact pin", acquired, res.Selections[0])
 		}
 	})
 }
