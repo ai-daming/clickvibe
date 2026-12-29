@@ -51,6 +51,19 @@ func (s *Server) envBlockForItem(ctx context.Context, project string, i p.Issue,
 			return s.envNoteBlock(project, i, it, d, note.text)
 		}
 	}
+	// An unclaimed, dispatchable issue while no machine is online: the
+	// honest fact is the absent fleet — a temporary offline state, never a
+	// run failure. The first poll claims the work automatically; the
+	// in-place re-verify only re-checks the live inventory.
+	if it.Status == "available" && len(s.onlinePlatforms()) == 0 {
+		return &p.EnvBlock{
+			Stage: p.EnvBlockStageClaim, Kind: p.EnvBlockOffline,
+			Detail:      "当前没有在线的执行机器，机器上线并轮询后自动领取。",
+			Recoverable: true,
+			Reverify:    s.envReverifyOffer(project, i, d, it),
+			UpdatedAt:   s.now().UTC(),
+		}
+	}
 	return nil
 }
 

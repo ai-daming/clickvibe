@@ -145,6 +145,21 @@ func (s *Server) envReverifyLocked(ctx context.Context, pr p.Project, i p.Issue,
 			Detail: "已清除过期的环境原因；下一次领取请求将用当前机器与环境重新判断，不重放任何项目脚本。",
 		}, nil
 	}
+	// The temporary-offline display: the re-verify re-reads the live
+	// inventory and never fabricates a clearance — an online machine gets
+	// the work through its own claim poll, not through this action.
+	if status := s.item(pr.Name, i, *d).Status; status == "available" {
+		if len(s.onlinePlatforms()) == 0 {
+			return p.EnvReverifyResult{
+				Accepted: true, State: p.EnvReverifyUnchanged,
+				Detail: "当前仍无在线的执行机器；机器上线轮询后自动领取。",
+			}, nil
+		}
+		return p.EnvReverifyResult{
+			Accepted: true, State: p.EnvReverifyDispatched,
+			Detail: "已有机器在线，下一次领取轮询将自动派发。",
+		}, nil
+	}
 	return p.EnvReverifyResult{}, s.refuseEffect(
 		s.envReverifyActionRef(req), "当前没有可复查的环境阻塞，请刷新后重试", "no env block")
 }
