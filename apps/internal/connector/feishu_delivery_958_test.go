@@ -309,13 +309,18 @@ func TestDelivery958GroupCardGapsAndLinksRedacted(t *testing.T) {
 			t.Fatalf("the disclosed item's identity and own anchors must stay: %q missing from %s", want, raw)
 		}
 	}
-	for _, leak := range []string{"942", "私有项", "priv-local", "private.example", "internal.example", "logs.example"} {
+	for _, leak := range []string{"942", "私有项", "priv-local", "private.example", "internal.example", "logs.example", "实现完成，详见", "staging/preview941", "run/xyz", "全绿"} {
 		if strings.Contains(raw, leak) {
 			t.Fatalf("the group card must not carry %q: %s", leak, raw)
 		}
 	}
-	if !strings.Contains(raw, "链接见其工单会话") {
-		t.Fatalf("redacted embedded links must be stated: %s", raw)
+	// The free-text evidence fields never carry private-record fragments at
+	// all: each is replaced by the connector-authored public statement, not
+	// merely link-stripped.
+	for _, want := range []string{"使用说明仅保留在其工单会话", "测试依据仅保留在其工单会话", "配置要求仅保留在其工单会话"} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("the shared statement %q must replace the private free text: %s", want, raw)
+		}
 	}
 	if !strings.Contains(raw, "未在本会话披露") {
 		t.Fatalf("the disclosure redaction must be stated: %s", raw)

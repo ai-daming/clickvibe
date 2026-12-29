@@ -78,8 +78,10 @@ func (h *feishuHub) fsDeliveryCard(text string) map[string]any {
 // verifySentinelDelivery fact-checks a reserved delivery-summary slot
 // before any resend: a lost or unknown receipt is never answered by
 // resending on the strength of an unverified uuid-dedup assumption. It
-// reads the bounded platform history of the conversation's own chat for a
-// card sent by this very bot in the original topic with the exact card
+// fact-checks the THREAD of the conversation's own topic root — the
+// chat-history listing only returns thread roots, never thread replies —
+// for a card sent by this very bot in the original topic whose body is
+// semantically the card
 // JSON the resend would carry — only meaningful while the facts version is
 // unchanged since the reservation. Outcomes:
 //

@@ -339,12 +339,12 @@ func (c *fsClient) scanChatMessages(ctx context.Context, phase, chatID string, s
 	return "", failf(phase, "核对翻页达到上限(%d)", fsHistoryMaxPages)
 }
 
-// fsSentByThisBot reports whether a history entry was sent by this very bot:
+// fsSenderIsBot reports whether a history entry was sent by this very bot:
 // the original POST carried this app's credentials, so its history entry
 // reports sender_type app and this app id. A group member forwarding the
 // same content stays a user and never matches.
-func (c *fsClient) fsSentByThisBot(m fsHistMsg) bool {
-	return m.SenderType == "app" && m.SenderID == c.appID
+func (c *fsClient) fsSenderIsBot(senderType, senderID string) bool {
+	return senderType == "app" && senderID == c.appID
 }
 
 // findChatMessage scans the bound chat's history for a top-level text
@@ -359,27 +359,10 @@ func (c *fsClient) findChatMessage(ctx context.Context, phase, chatID, want stri
 	}
 	return c.scanChatMessages(ctx, phase, chatID, since, func(m fsHistMsg) bool {
 		return m.MsgType == "text" && m.RootID == "" &&
-			c.fsSentByThisBot(m) &&
+			c.fsSenderIsBot(m.SenderType, m.SenderID) &&
 			// body.content is the JSON string exactly as the send carried it;
 			// the saved body is byte-identical, so compare it directly.
 			m.Content == want
-	})
-}
-
-// findThreadCard scans the bound chat's history for an interactive card
-// (msg_type interactive) in the thread rooted at rootID, sent by this very
-// bot, whose body content matches want — the exact card JSON the send
-// carried. It is the fact-check a lost or unknown receipt needs before any
-// resend: a found id proves the card was delivered and may be bound; a
-// completed scan without a match proves it was not delivered within the
-// window; a page cap or read failure proves nothing.
-func (c *fsClient) findThreadCard(ctx context.Context, phase, chatID, rootID, want string, since time.Time) (string, error) {
-	if !validFsID(rootID) || want == "" {
-		return "", failf(phase, "非法的消息 ID")
-	}
-	return c.scanChatMessages(ctx, phase, chatID, since, func(m fsHistMsg) bool {
-		return m.MsgType == "interactive" && m.RootID == rootID &&
-			c.fsSentByThisBot(m) && m.Content == want
 	})
 }
 

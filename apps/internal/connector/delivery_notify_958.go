@@ -18,47 +18,32 @@ package connector
 // as ordinary clickable links.
 
 import (
-	"regexp"
-	"strings"
-
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// fsLinkPattern matches every URL a bounded evidence free-text field may
-// carry. Evidence fields are private-record projections: their links point
-// into the owner's own workspace (issue, PR, logs), which a shared topic
-// may follow only through the #999 disclosure of the issue itself — never
-// through a copied link inside a summary line.
-var fsLinkPattern = regexp.MustCompile(`https?://\S+`)
+// Shared-destination evidence free-text rule (#999): a shared topic never
+// carries a free-text fragment projected from a private delivery record —
+// whether linked or not. Every free-text evidence field is replaced by a
+// connector-authored, bounded generic statement (provably public wording);
+// only structured safe facts stay: the confirmed state words, the version
+// anchors (gated on the same disclosure as the issue identity) and the
+// model identities. Personal conversations keep the full evidence.
+const fsEvidencePrivateNotice = "仅保留在其工单会话"
 
-// redactEvidenceLinks strips every URL from the bounded free-text evidence
-// fields and replaces it with a non-identifying pointer back to the item's
-// own issue conversation. The checkable anchors (IssueURL/PRURL) stay:
-// they are the delivered round's own version anchors and are gated on the
-// same disclosure as the issue identity; only embedded links inside
-// free-text fields are private material a group card never carries.
-func redactEvidenceLinks(ev []protocol.DeliveryItemEvidence) []protocol.DeliveryItemEvidence {
-	out := make([]protocol.DeliveryItemEvidence, len(ev))
-	copy(out, ev)
-	for i := range out {
-		e := &out[i]
-		e.Description = redactLinks(e.Description)
-		e.HowTo = redactLinks(e.HowTo)
-		e.Config = redactLinks(e.Config)
-		e.Tests = redactLinks(e.Tests)
-		e.Models = redactLinks(e.Models)
-		for j := range e.Unknowns {
-			e.Unknowns[j] = redactLinks(e.Unknowns[j])
-		}
+// redactSharedEvidence rewrites one evidence list in place for a shared
+// destination (the group card renderer and the group snapshot injection
+// both call exactly this function), so a private description, test basis,
+// usage note, configuration requirement or unknown line can never reach a
+// shared topic through either path.
+func redactSharedEvidence(ev []protocol.DeliveryItemEvidence) {
+	for i := range ev {
+		e := &ev[i]
+		e.Description = ""
+		e.Tests = "测试依据" + fsEvidencePrivateNotice
+		e.HowTo = "使用说明" + fsEvidencePrivateNotice
+		e.Config = "配置要求" + fsEvidencePrivateNotice
+		e.Unknowns = nil
 	}
-	return out
-}
-
-func redactLinks(s string) string {
-	if s == "" || !strings.Contains(s, "http") {
-		return s
-	}
-	return fsLinkPattern.ReplaceAllString(s, "（链接见其工单会话）")
 }
 
 // RenderedDelivery is the Web-side presentation of one settled start group's
@@ -104,18 +89,15 @@ func (e *Engine) deliverySummaryText(convID, groupID string) (protocol.DeliveryS
 }
 
 // redactGroupDelivery is the one shared group-chat redaction entry for the
-// #958 delivery facts (#999 boundary): it strips every URL embedded in the
-// bounded free-text evidence fields and replaces the summary's raw gap
-// diagnostics with safe generic statements. The group card renderer and the
-// group snapshot injection (delivery_snapshot_958.go, wired once that wave
-// lands in the baseline) both call exactly this function, so a private
-// link or a gap line naming a LocalID can never reach a shared topic
-// through either path. Personal conversations keep the full evidence.
+// #958 delivery facts (#999 boundary): it rewrites the evidence free text
+// through the one shared rule above and replaces the summary's raw gap
+// diagnostics with safe generic statements. The group card renderer and
+// the group snapshot injection (delivery_snapshot_958.go) both call
+// exactly this rule, so a private fragment or a gap line naming a LocalID
+// can never reach a shared topic through either path. Personal
+// conversations keep the full evidence.
 func redactGroupDelivery(s protocol.DeliverySummary, ev []protocol.DeliveryItemEvidence) (protocol.DeliverySummary, []protocol.DeliveryItemEvidence) {
-	// Even a disclosed item's free-text evidence fields may embed links
-	// into private material; the shared facts keep the fields bounded but
-	// never carry those links raw.
-	ev = redactEvidenceLinks(ev)
+	redactSharedEvidence(ev)
 	// The shared facts carry no raw gap diagnostics: a gap line generated
 	// elsewhere in the settlement may name a LocalID or carry private
 	// material from the owner's own record. Whatever the gaps held, the
