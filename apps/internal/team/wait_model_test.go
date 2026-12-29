@@ -626,3 +626,34 @@ func TestWaitSummaryKeepsTailRootCause(t *testing.T) {
 		t.Fatalf("the wait summary must keep the tail root cause, not just the head: %q", res.Summary)
 	}
 }
+func TestWorkerModelTrustFailureAutoWaits(t *testing.T) {
+	repo, bin, dir := waitFixture(t)
+	base := headSHA(t, repo)
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"implement"}]}}`,
+	})
+	worker := failingModelIn(t, bin, "worker", "Connection error.: self-signed certificate in certificate chain (SELF_SIGNED_CERT_IN_CHAIN)")
+	sink := &memSink{repo: repo}
+	models := protocol.Models{Lead: lead, Worker: worker, Reviewer: []string{"true"}, TimeoutSeconds: 30}
+	job := baseJob(repo)
+	job.Base = base
+	job.Branch = "clickvibe/wait1"
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := Run(ctx, job, models, dir, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Status != "wait" {
+		t.Fatalf("the run must return the dedicated auto-wait result: %+v (err %v)", res, err)
+	}
+	if n := invocations(t, bin, "worker"); n != 1 {
+		t.Fatalf("one failed worker round, not %d", n)
+	}
+	if n := invocations(t, bin, "lead"); n != 1 {
+		t.Fatalf("the Lead must not loop into another round: %d turns", n)
+	}
+	if res.Wait == nil || res.Wait.Stage != protocol.WaitStageModelService || !strings.Contains(res.Wait.Reason, "SELF_SIGNED_CERT_IN_CHAIN") || sink.hasEvent("asked", "") {
+		t.Fatalf("expected model recovery without human question: %+v", res)
+	}
+}

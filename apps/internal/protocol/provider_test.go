@@ -184,3 +184,18 @@ func TestClassifyModelFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestModelTrustEndpointRecovery(t *testing.T) {
+	for msg, want := range map[string]ModelFailureKind{
+		"Connection error.: self-signed certificate in certificate chain (SELF_SIGNED_CERT_IN_CHAIN)": ModelFailureTransient,
+		"unable to get local issuer certificate (UNABLE_TO_GET_ISSUER_CERT_LOCALLY)":                  ModelFailureTransient,
+		"HTTP 401 invalid token: self-signed certificate in certificate chain":                        ModelFailurePermanent,
+		"self-signed certificate in certificate chain\nunknown fatal error":                           ModelFailurePermanent,
+		"certificate has expired": ModelFailurePermanent,
+	} {
+		got := ClassifyModelFailure([]string{"pi", "--provider", "zai-coding-cn"}, msg, time.Now())
+		if got.Kind != want {
+			t.Errorf("%q got %v want %v", msg, got.Kind, want)
+		}
+	}
+}
