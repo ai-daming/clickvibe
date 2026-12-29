@@ -38,35 +38,99 @@ package team
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
-// Default release versions used when the host has no compatible binary.
-// Kept as Team-local aliases for existing callers and tests; the single
-// authoritative values live in execprep.
+// Default release versions used when the host has no compatible binary
+// and the project declares no version. The Go and Node.js defaults alias
+// the single authoritative values in execprep; JDK 21 and Python 3 are
+// the compatibility lines from the Runner environment design (#1030).
+// pnpm has no default and always requires an exact project declaration.
 const (
-	defaultGoVersion   = execprep.DefaultGoVersion
-	defaultNodeVersion = execprep.DefaultNodeVersion
+	defaultGoVersion     = execprep.DefaultGoVersion
+	defaultNodeVersion   = execprep.DefaultNodeVersion
+	defaultJDKVersion    = "21"
+	defaultPythonVersion = "3"
 )
+
+// probeTimeout bounds one host toolchain version/functional probe of the
+// Team families entry (execprep's shared Go/Node probe keeps its own
+// bound).
+const probeTimeout = 10 * time.Second
 
 // provisionAcquire is the supply wave's entry. It is a variable only so
 // tests can replace it; production always uses provision.Acquire.
 var provisionAcquire = provision.Acquire
 
-// toolchainFamilies keeps the existing team test/helper surface on the
-// shared family matcher.
-func toolchainFamilies(argv []string) []toolenv.Tool {
-	return execprep.Families(argv)
+// toolchainCommandName normalizes an argv[0] command name for family
+// matching: on Windows the trailing .exe is dropped case-insensitively;
+// elsewhere the name is used as written.
+func toolchainCommandName(argv0 string) string {
+	if runtime.GOOS == "windows" {
+		return strings.TrimSuffix(strings.ToLower(argv0), ".exe")
+	}
+	return argv0
 }
 
-// toolchainProbeVersion keeps the existing team test/helper surface on the
-// shared host probe.
-func toolchainProbeVersion(ctx context.Context, path, bin string, tool toolenv.Tool) string {
-	return execprep.ProbeVersion(ctx, path, bin, tool)
+// toolchainEntryName maps the requested command name to the executable
+// the command must actually launch. nodejs is the same program as node;
+// python is the Python 3 launcher python3 (the canonical Python release
+// entry); every other family entry (go, gofmt, npm, npx, corepack, java,
+// javac, pnpm) launches under its own name: gofmt must never become go and
+// npm must never become node.
+func toolchainEntryName(tool toolenv.Tool, cmd string) string {
+	if tool == toolenv.Node && cmd == "nodejs" {
+		return "node"
+	}
+	if tool == toolenv.Python {
+		return "python3"
+	}
+	return cmd
+}
+
+// hostFamilyEntry resolves the requested sibling binary of a compatible
+// host family binary (for example gofmt beside the probed go). Only the
+// sibling in the same distribution's bin directory is accepted: another
+// binary found on PATH could be a different, incompatible build, and the
+// task must never silently run it.
+func hostFamilyEntry(host, req string) (string, error) {
+	sibling := filepath.Join(filepath.Dir(host), req+exeSuffix())
+	fi, err := os.Stat(sibling)
+	if err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 {
+		return sibling, nil
+	}
+	return "", fmt.Errorf("host %s at %s has no executable %s beside it; install a complete host toolchain distribution or configure the Runner's go_build_cache", filepath.Base(host), host, req)
+}
+
+// exeSuffix is the executable filename suffix of the host platform.
+func exeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
+}
+
+// toolchainBinary is the probe entry binary of a family.
+func toolchainBinary(tool toolenv.Tool) string {
+	switch tool {
+	case toolenv.Go:
+		return "go"
+	case toolenv.JDK:
+		return "java"
+	case toolenv.Python:
+		return "python3"
+	case toolenv.Pnpm:
+		return "pnpm"
+	}
+	return "node"
 }
 
 // overrideEnv drops every entry of env whose key appears in overrides, so
@@ -91,27 +155,126 @@ func overrideEnv(env, overrides []string) []string {
 	return out
 }
 
-// toolchainEnv resolves the Go/Node execution entry for one task command.
+// toolchainEnv resolves the command execution entry for one task command.
 // env is the environment additions already composed for this run; the
 // returned additions are appended after it. wt is the checkout the command
 // will run in, and extraWritable names additional task-writable directories
 // already decided for this run (the evidence stage dir), so the
 // writable-coverage guard sees the same complete normalized set the
-// sandbox will bind. The returned argv is the launch argv: when a managed
-// family matched, argv[0] is replaced by the resolved absolute binary
-// (host or release), so the probed entry and the executed entry are the
-// same file; the caller's report argv stays the original. The close
+// sandbox will bind. The returned argv is the launch argv: when a bare
+// managed family is the command, argv[0] is replaced by the resolved
+// absolute binary (host or release), so the probed entry and the executed
+// entry are the same file; a shell command string or a relative Gradle
+// Wrapper preserves its actual argv while PATH/JAVA_HOME select the
+// resolved tools. The caller's report argv stays the original. The close
 // function releases every installation acquired here (their shared
 // tool-cache leases) and is always non-nil. An error means the command
 // cannot run with a usable, unambiguous toolchain: nothing is started and
 // nothing was downloaded for a refused family/cache. The typed error is
 // *execprep.MissingError, distinct from a real command exit.
 func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
-	result, err := t.prepareToolchain(ctx, argv, wt, tmp, env, extraWritable, nil, nil)
+	_, launch, additions, closeFn, err := t.planAndResolveToolchain(ctx, argv, wt, tmp, env, extraWritable, nil)
 	if err != nil {
 		return nil, nil, func() {}, err
 	}
-	return result.Launch, result.Additions, result.Close, nil
+	return launch, additions, closeFn, nil
+}
+
+// planAndResolveToolchain builds a plan once and resolves that same plan,
+// returning it with the resolved map populated for callers that map the
+// selection into evidence. No second plan is ever built from the argv.
+func (t *team) planAndResolveToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool) (*toolPlan, []string, []string, func(), error) {
+	plan, err := t.buildToolchainPlanWith(ctx, argv, wt, extra)
+	if err != nil {
+		return nil, nil, nil, func() {}, err
+	}
+	if plan == nil || len(plan.required) == 0 {
+		// No managed family: the command runs untouched, and the launch
+		// argv must stay the complete original argv (including explicit
+		// path-qualified entries) so the sandbox build never sees an
+		// empty argv.
+		return plan, append([]string(nil), argv...), nil, func() {}, nil
+	}
+	launch, additions, closeFn, err := t.resolveToolchainPlan(ctx, plan, argv, wt, tmp, env, extraWritable)
+	if err != nil {
+		return plan, nil, nil, func() {}, err
+	}
+	return plan, launch, additions, closeFn, nil
+}
+
+// resolveToolchainPlan resolves an already-built plan to its launch argv,
+// environment additions and close function, recording each family's
+// resolved tool on the plan for evidence mapping.
+func (t *team) resolveToolchainPlan(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
+	return t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, nil, nil)
+}
+
+// resolveToolchainPlanWith resolves a plan with optional already-selected
+// shared families (preResolved) and their close functions (preCloses). A
+// pre-resolved family is never resolved a second time; its close runs with
+// every installation acquired here under the same all-or-nothing cleanup.
+func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable []string, preResolved map[toolenv.Tool]*resolvedTool, preCloses []func() error) ([]string, []string, func(), error) {
+	closes := append([]func() error(nil), preCloses...)
+	closeAll := func() {
+		for i := len(closes) - 1; i >= 0; i-- {
+			_ = closes[i]()
+		}
+	}
+	resolved := map[toolenv.Tool]*resolvedTool{}
+	for tool, res := range preResolved {
+		resolved[tool] = res
+	}
+	// Node.js is resolved before pnpm so its selected bin directory can lead
+	// PATH for the pnpm launcher and the supply pairing probe.
+	for _, req := range resolveOrder(plan.required) {
+		if _, done := resolved[req.tool]; done {
+			continue
+		}
+		res, rerr := t.resolveCommandTool(ctx, argv, req, resolved, wt, tmp, env, extraWritable)
+		if rerr != nil {
+			if plan.needs(toolenv.Pnpm) && req.tool == toolenv.Node {
+				rerr = fmt.Errorf("pnpm requires a selected Node.js runtime: %w", rerr)
+			}
+			closeAll()
+			return nil, nil, func() {}, rerr
+		}
+		if res.closeFn != nil {
+			closes = append(closes, res.closeFn)
+		}
+		resolved[req.tool] = res
+	}
+	additions := toolchainAdditions(plan, resolved, tmp, env)
+	// Final guard against the real Acquire Dir and the complete normalized
+	// writable set that sandboxPaths derives (including wt and the stage
+	// dir). Any refusal closes every installation acquired for this command.
+	for _, req := range plan.required {
+		res := resolved[req.tool]
+		if res == nil || res.releaseDir == "" {
+			continue
+		}
+		real, nerr := normalizeSandboxDir(res.releaseDir)
+		if nerr != nil {
+			closeAll()
+			return nil, nil, func() {}, fmt.Errorf("managed release %s: %w", res.releaseDir, nerr)
+		}
+		if err := checkReleaseWritable(argv, wt, toolchainEnvWritable(env, additions, tmp, extraWritable), real); err != nil {
+			closeAll()
+			return nil, nil, func() {}, err
+		}
+	}
+	// The selected entry is the launched entry for a bare command: pin
+	// argv[0] to the resolved absolute binary so the sandbox's PATH or
+	// working directory can never resolve the command to a different file
+	// than the one probed here. Shell strings and the preserved Gradle
+	// Wrapper keep their actual argv.
+	launch := append([]string{}, argv...)
+	if len(launch) > 0 && plan.pinTool.Valid() {
+		if res := resolved[plan.pinTool]; res != nil && res.entry != "" {
+			launch[0] = res.entry
+		}
+	}
+	plan.resolved = resolved
+	return launch, additions, closeAll, nil
 }
 
 // prepareToolchain is Team's compatibility adapter onto the shared
@@ -123,7 +286,21 @@ func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, 
 // nil preserves the existing default-release behavior. The result carries
 // the per-command selected tool facts for later evidence binding.
 func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement) (execprep.Result, error) {
-	return execprep.Prepare(ctx, execprep.Request{
+	// Non-Go/Node families (issue #1030): JDK/Python/pnpm and Gradle
+	// Wrapper entries go through the Team plan resolution, which shares
+	// the same cache/guard/supply seams; Go/Node-only commands keep the
+	// shared execprep preparation above, including its actual tool and
+	// companion npm version evidence.
+	if planNeedsTeamFamilies(argv, extra) {
+		return t.preparePlanToolchain(ctx, argv, wt, tmp, env, extraWritable, extra, requirement)
+	}
+	return execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, extraWritable, extra, requirement))
+}
+
+// sharedPrepareRequest builds the shared execution-preparation request for
+// Team with its validated cache, supply, normalization and write-guard seams.
+func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement) execprep.Request {
+	return execprep.Request{
 		Argv:          argv,
 		Worktree:      wt,
 		Tmp:           tmp,
@@ -146,7 +323,7 @@ func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp stri
 			return checkReleaseWritable(argv, wt, toolchainEnvWritable(env, additions, tmp, extraWritable), release)
 		},
 		Requirement: requirement,
-	})
+	}
 }
 
 // toolCacheIssueText returns the bounded, already-redacted reason the

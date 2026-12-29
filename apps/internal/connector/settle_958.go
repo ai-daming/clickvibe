@@ -93,13 +93,11 @@ func summaryVersionLocked(groupID string, at time.Time) string {
 
 // SettleDeliveries runs one settlement pass over one conversation's start
 // groups (#958). Under the lock it picks every group whose submission is
-// done (RoundDone) but whose delivery is not yet settled, and the actual
-// issues whose authoritative fact is still missing, not terminal — or, for
-// a group every known fact of which already reads terminal, every issue
-// once more: a terminal fact is the state at its confirmation time, never
-// an indefinite exemption, so the settle itself re-confirms against the
-// desk before firing (a reopened or changed issue keeps the group
-// unsettled). The desk reads then happen without the state lock; confirmed
+// done (RoundDone) but whose delivery is not yet settled, and reads every
+// one of the group's issues once more: a terminal fact is the state at its
+// confirmation time, never an indefinite exemption, so the settle itself
+// re-confirms against the desk before firing (a reopened or changed issue
+// keeps the group unsettled). The desk reads then happen without the state lock; confirmed
 // facts are merged back strictly per group — one group's Facts never
 // absorbs another start's issues — persisted, and only then is each newly
 // settled group dispatched to the registered notifiers (still outside the
@@ -124,9 +122,18 @@ func (e *Engine) SettleDeliveries(ctx context.Context, convID string) []string {
 	}
 	root := c.Root
 	project := c.Project
-	// Pick unsettled groups and the issues worth reading: an issue whose
-	// fact is already terminal never reads again; a still-live fact re-reads
-	// because real ends (close, cancel) arrive later.
+	// Pick unsettled groups and read every item once per pass: the settle
+	// fires only on this pass's own successful reads (a failed or stale
+	// confirmation never settles), so a group that becomes all-terminal
+	// only after merging this pass's facts — one item already confirmed
+	// terminal by an earlier pass, one real end arriving since — must
+	// re-confirm the earlier fact here too. Picking only the issues whose
+	// fact is missing or still live would leave the settle condition
+	// unsatisfiable on exactly the pass that observed the last end, and no
+	// later trigger would retry it (the #1030 hosted flake: the second
+	// cancel's pass re-read only its own issue and could never settle).
+	// Previously terminal facts are marked for confirmation, so the merge
+	// still honours a reopen recorded before this pass's read.
 	reads := map[string]bool{}   // issue id → needs read
 	confirm := map[string]bool{} // issue id whose terminal fact this pass re-confirms
 	var groupIDs []string        // groups this pass may settle, in order
@@ -138,34 +145,19 @@ func (e *Engine) SettleDeliveries(ctx context.Context, convID string) []string {
 		if rec.Settled {
 			continue
 		}
-		need, allTerminal := false, len(g.Items) > 0
+		need := false
 		for _, it := range g.Items {
 			if it.Withdrawn {
 				continue
 			}
 			if it.IssueID == "" {
-				allTerminal = false
 				continue
 			}
-			f, ok := rec.Facts[it.IssueID]
-			if !ok || !deliveryFactTerminal(f) {
-				reads[it.IssueID] = true
-				need = true
-				allTerminal = false
-			}
-		}
-		if allTerminal {
-			// The group would settle on the known facts: re-read every issue
-			// once so the settle fires on the desk's current truth, not on a
-			// possibly stale terminal fact (reopen / scope change before the
-			// end). Previously confirmed partial facts are kept either way.
-			for _, it := range g.Items {
-				if !it.Withdrawn && it.IssueID != "" {
-					reads[it.IssueID] = true
-					confirm[it.IssueID] = true
-				}
-			}
 			need = true
+			reads[it.IssueID] = true
+			if f, ok := rec.Facts[it.IssueID]; ok && deliveryFactTerminal(f) {
+				confirm[it.IssueID] = true
+			}
 		}
 		if need {
 			groupIDs = append(groupIDs, g.ID)
