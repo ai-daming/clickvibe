@@ -360,7 +360,7 @@ func TestCapabilityWaitFactsTransitionAndNoFallback1064(t *testing.T) {
 	// rewriting the persisted wait evidence.
 	capHeartbeat(t, h, b, capModelCaps(t, "linux/amd64", capReadyLogin("anthropic")))
 	it, _ = s.Item(t.Context(), pr.Name, j.Issue.ID)
-	if !strings.Contains(it.Detail, b) || !strings.Contains(it.Detail, "已就绪") || strings.Contains(it.Detail, "未知") {
+	if !strings.Contains(it.Detail, "已就绪") || strings.Contains(it.Detail, b) || strings.Contains(it.Detail, "未知") {
 		t.Fatalf("ready Runner not shown in current explanation: %q", it.Detail)
 	}
 	d2, _ := readDecision(t.Context(), pr, j.Issue.ID)
@@ -429,7 +429,7 @@ func TestCapabilityWaitUnknownOfflineAndPlatformLimited1064(t *testing.T) {
 	entries := s.onlineCapabilityEntries()
 	req := p.CapabilityRequirement{Kind: p.CapabilityKindModelLogin, ID: "anthropic"}
 	status := capabilityWaitStatus(entries, req, "linux/amd64")
-	if !strings.Contains(status, a) || !strings.Contains(status, "已具备所需能力") || !strings.Contains(status, "不在指定平台 linux/amd64") {
+	if strings.Contains(status, a) || !strings.Contains(status, "已具备所需能力") || !strings.Contains(status, "不在指定平台 linux/amd64") {
 		t.Fatalf("platform-limited status wrong: %q", status)
 	}
 	if strings.Contains(status, "均明确不具备") || strings.Contains(status, "流转无法解决") {
@@ -487,6 +487,13 @@ func TestCapabilityWaitPreservesRequirementAcrossClaimFailures1064(t *testing.T)
 			d, err := readDecision(t.Context(), pr, j.Issue.ID)
 			if err != nil || d.Wait == nil || d.Wait.Capability == nil || d.Wait.Capability.ID != "anthropic" || d.Wait.Platform != "linux/amd64" {
 				t.Fatalf("capability requirement lost after %s: %+v %v", fail, d.Wait, err)
+			}
+			if fail == "transient" {
+				// The persisted cause is this actual claim failure, not the
+				// stale wait reason (#1064).
+				if strings.TrimSpace(d.Wait.Reason) == "" || strings.Contains(d.Wait.Reason, reason) {
+					t.Fatalf("transient claim failure must carry its own diagnosis: %q", d.Wait.Reason)
+				}
 			}
 			// Restore the environment; the due retry is still restricted to
 			// the matching capability before the next lease is admitted.
@@ -736,7 +743,7 @@ func TestCapabilityMissingUnknownAndEntryFlow1064(t *testing.T) {
 		capHeartbeat(t, h, a, capsA)
 		capHeartbeat(t, h, b, capsB)
 		it, _ := s.Item(t.Context(), pr.Name, j.Issue.ID)
-		if !strings.Contains(it.Detail, b) || !strings.Contains(it.Detail, "已就绪") {
+		if !strings.Contains(it.Detail, "已就绪") || strings.Contains(it.Detail, b) {
 			t.Fatalf("entry-ready Runner not shown: %q", it.Detail)
 		}
 		if code, got := capClaimHTTP(t, h, "entry-a", a, "linux/amd64"); code != http.StatusNoContent || got.Claim != "" {
@@ -756,4 +763,90 @@ func sNowLease(t *testing.T, h http.Handler, claim string) (p.Job, error) {
 		return p.Job{}, fmt.Errorf("lease not live: %d %s", w.Code, w.Body.String())
 	}
 	return p.Job{}, nil
+}
+
+func TestCapabilityLegacyCarryExpiresIndependently1064(t *testing.T) {
+	t.Parallel()
+	_, _, _, clock, h := capTestServer(t)
+	a := nodeID("carry")
+	caps := capModelCaps(t, "linux/amd64", capReadyLogin("openai"))
+	capHeartbeat(t, h, a, caps)
+	// A same-process legacy beat inside the carry window keeps the last
+	// real report.
+	if w := capHeartbeatJSON(t, h, "heartbeat", a, startedAt, nil); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	v, _ := capStatusJSON(t, h)
+	if v.Runners[0].Capabilities == nil || !v.Runners[0].Online {
+		t.Fatalf("carry dropped before its expiry point: %+v", v.Runners[0])
+	}
+	// Past the independent expiry point, beats that cannot carry a block
+	// must not extend the old observation: the state returns to unknown
+	// while liveness (platform-only behavior) is untouched.
+	clock.Add(capabilityCarryTTL + time.Second)
+	if w := capHeartbeatJSON(t, h, "heartbeat", a, startedAt, nil); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	v, _ = capStatusJSON(t, h)
+	if v.Runners[0].Capabilities != nil || !v.Runners[0].Online {
+		t.Fatalf("legacy carry extended expired capabilities: %+v", v.Runners[0])
+	}
+	// A fresh real report revives the block and its expiry point again.
+	capHeartbeat(t, h, a, caps)
+	v, _ = capStatusJSON(t, h)
+	if v.Runners[0].Capabilities == nil {
+		t.Fatalf("fresh report did not store capabilities: %+v", v.Runners[0])
+	}
+}
+
+func TestCapabilityWaitDisplayCountsAndExpiredNext1064(t *testing.T) {
+	t.Parallel()
+	s, _, pr, clock, h := capTestServer(t)
+	a := nodeID("ready-one")
+	caps := capModelCaps(t, "linux/amd64", capReadyLogin("anthropic"))
+	capHeartbeat(t, h, a, caps)
+	code, j := capClaimHTTP(t, h, "seed", a, "linux/amd64")
+	if code != http.StatusOK || j.Claim == "" {
+		t.Fatalf("claim: %d %+v", code, j)
+	}
+	res := p.Result{Status: "wait", Summary: "requires anthropic", Wait: &p.WaitFailure{
+		Stage:      p.WaitStagePlatform,
+		Platform:   "linux/amd64",
+		Reason:     "requires anthropic",
+		Capability: &p.CapabilityRequirement{Kind: p.CapabilityKindModelLogin, ID: "anthropic"},
+	}}
+	if w := capResultHTTP(t, h, j.Claim, res); w.Code != http.StatusOK {
+		t.Fatalf("wait: %d %s", w.Code, w.Body.String())
+	}
+	d, err := readDecision(t.Context(), pr, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := d.Wait
+	if w == nil || w.Capability == nil {
+		t.Fatalf("no capability wait: %+v", w)
+	}
+	text := s.capabilityWaitText(w)
+	if strings.Contains(text, a) {
+		t.Fatalf("public wait text must not name Runner IDs: %q", text)
+	}
+	if !strings.Contains(text, "领取条件") || !strings.Contains(text, "实际领取结果") {
+		t.Fatalf("ready wording must stay subject to claim conditions: %q", text)
+	}
+	if !strings.Contains(text, "将于") {
+		t.Fatalf("future retry point must be stated: %q", text)
+	}
+	if summary := s.capabilityWaitSummary(w); strings.Contains(summary, a) {
+		t.Fatalf("audit summary must not name Runner IDs: %q", summary)
+	}
+	// After the retry point has passed, no past instant is presented as a
+	// future retry; the wording states the fact-change path instead.
+	clock.cur = w.Next.Add(time.Second)
+	expired := s.capabilityWaitText(w)
+	if strings.Contains(expired, "将于") || strings.Contains(expired, a) {
+		t.Fatalf("expired wait must not show a past retry time or IDs: %q", expired)
+	}
+	if !strings.Contains(expired, "事实变化") || !strings.Contains(expired, "实际领取结果") {
+		t.Fatalf("expired wait must state the fact-change path: %q", expired)
+	}
 }

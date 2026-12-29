@@ -25,6 +25,12 @@ import (
 // Runners report every 10s, so three missed reports mark the node lost.
 const runnerOfflineAfter = 35 * time.Second
 
+// capabilityCarryTTL bounds how long a legacy heartbeat may keep carrying
+// the last really reported capability block (#1064): the carryover is an
+// observation, not a live fact, so it expires on its own independent point
+// instead of being extended by beats that cannot report capabilities.
+const capabilityCarryTTL = runnerOfflineAfter
+
 // runnerRetention bounds the lost-node history by time, not by count: a
 // record silent beyond it is reclaimable, and only a new arriving ID
 // reclaims such history — a GET never cleans up.
@@ -58,6 +64,12 @@ type runnerRecord struct {
 	platform string
 	snap     p.RunnerSnapshot
 	lastSeen time.Time
+	// capsAt is the independent expiry point of the last really reported
+	// capability block (#1064): a legacy heartbeat shape cannot carry one,
+	// so its same-process carryover expires here instead of being renewed
+	// by every subsequent beat. Only a beat that actually reports a block
+	// refreshes it.
+	capsAt time.Time
 }
 
 // heartbeat records one Runner's self-reported snapshot. It is independent
@@ -147,15 +159,25 @@ func (s *Server) heartbeatReport(snap p.RunnerSnapshot, execToken, adminPassword
 		rec.platform = ""
 	}
 	if capabilityReport {
+		// The capability route always stores exactly what was reported: an
+		// omitted block is the Runner's current unknown report.
 		snap.Capabilities = cloneRunnerCapabilities(snap.Capabilities)
+		if snap.Capabilities != nil {
+			rec.capsAt = now
+		} else {
+			rec.capsAt = time.Time{}
+		}
 	} else if snap.Capabilities != nil {
 		snap.Capabilities = cloneRunnerCapabilities(snap.Capabilities)
-	} else if !restarted {
+		rec.capsAt = now
+	} else if !restarted && now.Sub(rec.capsAt) < capabilityCarryTTL {
 		// The legacy heartbeat shape cannot carry capabilities: keep the
-		// same process's last real report rather than erasing it.
+		// same process's last real report only until its own expiry point,
+		// never renewed by the beats that cannot report it.
 		snap.Capabilities = cloneRunnerCapabilities(rec.snap.Capabilities)
 	} else {
 		snap.Capabilities = nil
+		rec.capsAt = time.Time{}
 	}
 	rec.snap, rec.lastSeen = snap, now
 	s.runners[snap.ID] = rec

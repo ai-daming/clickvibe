@@ -420,9 +420,13 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 			if d.Wait != nil && d.Wait.Capability != nil {
 				// A pending capability requirement is not a transient project
 				// read failure: keep it across the retry schedule so an
-				// incompatible Runner can never take over later.
+				// incompatible Runner can never take over later. The saved
+				// wait reason may describe an earlier fleet snapshot, so the
+				// persisted cause is this actual claim failure, bounded and
+				// redacted — the live registry stays the only dynamic fact
+				// source (#1064).
 				cp := *d.Wait.Capability
-				failure := p.WaitFailure{Stage: p.WaitStagePlatform, Platform: d.Wait.Platform, Capability: &cp, Reason: d.Wait.Reason}
+				failure := p.WaitFailure{Stage: p.WaitStagePlatform, Platform: d.Wait.Platform, Capability: &cp, Reason: tailWithin(Safe(err), waitBudget)}
 				if e := s.armWaitUntil(ctx, pr, i, &d, "claim", failure, proofUnknown, time.Time{}, false, false); e != nil {
 					unlock()
 					return p.Job{}, e

@@ -199,25 +199,6 @@ func capabilityRequirementText(req p.CapabilityRequirement) string {
 	}
 }
 
-func capabilityIDsText(ids []string) string {
-	if len(ids) == 0 {
-		return ""
-	}
-	sort.Strings(ids)
-	ids = slices.Compact(ids)
-	shown := ids
-	suffix := ""
-	if len(shown) > 3 {
-		shown = shown[:3]
-		suffix = fmt.Sprintf(" 等 %d 台", len(ids))
-	}
-	out := shown[0]
-	for _, id := range shown[1:] {
-		out += "、" + id
-	}
-	return out + suffix
-}
-
 func capabilityReasonsText(reasons []string) string {
 	if len(reasons) == 0 {
 		return "能力状态未知"
@@ -283,10 +264,10 @@ func capabilityWaitStatus(entries []onlineCapabilityEntry, req p.CapabilityRequi
 		}
 	}
 	if len(ready) > 0 {
-		return "在线 Runner " + capabilityIDsText(ready) + " 已就绪所需能力，等待由其领取（其他 Runner 不会接手）"
+		return fmt.Sprintf("当前 %d 台在线 Runner 已就绪所需能力；接手仍取决于工单领取条件与实际领取结果，不保证由其领取，其他 Runner 的资格以实际领取结果为准", len(ready))
 	}
 	if platform != "" && len(otherReady) > 0 {
-		return "在线 Runner " + capabilityIDsText(otherReady) + " 已具备所需能力，但不在指定平台 " + platform + "；当前限定该平台，等待目标平台具备所需能力的在线 Runner"
+		return fmt.Sprintf("另有 %d 台其他平台的在线 Runner 已具备所需能力，但不在指定平台 %s；当前限定该平台，等待目标平台符合条件的在线 Runner，以实际领取结果为准", len(otherReady), platform)
 	}
 	if platform == "" {
 		if targetOnline == 0 {
@@ -309,7 +290,7 @@ func capabilityWaitStatus(entries []onlineCapabilityEntry, req p.CapabilityRequi
 	return "目标平台 " + platform + " 当前没有在线 Runner；等待该平台具备所需能力的 Runner 上线"
 }
 
-func composeCapabilityWaitWithStatus(w *extWait, status string, showNext bool) string {
+func composeCapabilityWaitWithStatus(w *extWait, status string, showNext bool, now time.Time) string {
 	head := "等待具备所需能力的在线 Runner 接手，已保留已保存的工作进度："
 	if w.Count > 0 {
 		head = fmt.Sprintf("等待具备所需能力的在线 Runner 接手，已保留已保存的工作进度（第 %d 次）：", w.Count)
@@ -322,14 +303,21 @@ func composeCapabilityWaitWithStatus(w *extWait, status string, showNext bool) s
 	}
 	line := tailWithin(head+req+"；"+status, waitBudget)
 	if showNext && !w.Next.IsZero() {
-		line += "\n将于 " + w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重新核对在线能力并流转。"
+		if !now.IsZero() && now.Before(w.Next) {
+			line += "\n将于 " + w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重新核对在线能力并流转，以实际领取结果为准。"
+		} else {
+			// The retry point has passed (or no clock is available): never
+			// present a past instant as a future retry; state the fact-based
+			// path instead (#1064).
+			line += "\n等待在线能力事实变化，在下一次符合条件的领取时流转，以实际领取结果为准。"
+		}
 	}
 	return line
 }
 
 func staticCapabilityWaitLine(w *extWait, showNext bool) string {
 	status := "当前在线 Runner 能力状态未知，无法确认是否具备所需能力；不判定为缺失，等待在线事实变化"
-	return composeCapabilityWaitWithStatus(w, status, showNext)
+	return composeCapabilityWaitWithStatus(w, status, showNext, time.Time{})
 }
 
 func (s *Server) capabilityWaitDetail(w *extWait) string {
@@ -337,7 +325,7 @@ func (s *Server) capabilityWaitDetail(w *extWait) string {
 		return ""
 	}
 	status := capabilityWaitStatus(s.onlineCapabilityEntries(), *w.Capability, w.Platform)
-	return composeCapabilityWaitWithStatus(w, status, false)
+	return composeCapabilityWaitWithStatus(w, status, false, s.now())
 }
 
 func (s *Server) capabilityWaitText(w *extWait) string {
@@ -345,7 +333,7 @@ func (s *Server) capabilityWaitText(w *extWait) string {
 		return ""
 	}
 	status := capabilityWaitStatus(s.onlineCapabilityEntries(), *w.Capability, w.Platform)
-	return composeCapabilityWaitWithStatus(w, status, true)
+	return composeCapabilityWaitWithStatus(w, status, true, s.now())
 }
 
 func (s *Server) capabilityWaitSummary(w *extWait) string {
