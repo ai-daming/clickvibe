@@ -151,14 +151,33 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 }
 
 func (s *toolSession) memberSessionNote(g *memberSession, cause string) {
-	if s.team.sink != nil {
+	s.team.memberSessionNote(s.logContext(), s.me, g, cause)
+}
+
+func (t *team) memberSessionNote(ctx context.Context, m *member, g *memberSession, cause string) {
+	if t.sink != nil {
 		label := "Worker"
-		if s.me.role == "lead" {
+		if m.role == "lead" {
 			label = "Lead"
 		}
-		s.team.logBestEffort(s.logContext(), s.me.id, s.me.role, "note", "",
+		t.logBestEffort(ctx, m.id, m.role, "note", "",
 			fmt.Sprintf("%s native session g%d (%s): %s", label, g.number, g.cli,
-				s.team.modelCallCause(errors.New(cause))))
+				t.modelCallCause(errors.New(cause))))
+	}
+}
+
+func (t *team) rebuildIdleLeadSession(ctx context.Context, lead *member) {
+	t.mu.Lock()
+	g := lead.nativeSession
+	if g != nil {
+		g.rebuild = true
+		// The bootstrap prompt would otherwise replay the same idle output.
+		lead.hist = nil
+		lead.histGen++
+	}
+	t.mu.Unlock()
+	if g != nil {
+		t.memberSessionNote(ctx, lead, g, "two consecutive idle turns; rebuilding on the next turn")
 	}
 }
 
