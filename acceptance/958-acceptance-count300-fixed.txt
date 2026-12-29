@@ -1,1 +1,0 @@
-ok  	github.com/ai-daming/clickvibe/apps/internal/connector	173.242s

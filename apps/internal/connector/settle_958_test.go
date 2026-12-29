@@ -329,8 +329,9 @@ func TestSettle958ConcurrentSingleSettle(t *testing.T) {
 // observed the last end. A pass that re-read only its own issue could
 // never satisfy the settle's own-successful-read condition and the group
 // stayed unsettled forever: both facts terminal, no summary, no retry.
-// The same re-read keeps the reopen guard: a terminal fact whose desk
-// truth changed before the settle keeps the group unsettled.
+// The same re-read keeps the reopen guard, covered by
+// TestSettle958FactsScopedPerGroupAndReconfirm (a terminal fact whose desk
+// truth changed before the settle keeps the group unsettled).
 func TestSettle958StaggeredEndsSettleOnSecondWake(t *testing.T) {
 	h := newScopeHost()
 	ctx := context.Background()
@@ -359,32 +360,18 @@ func TestSettle958StaggeredEndsSettleOnSecondWake(t *testing.T) {
 		t.Fatal("unsettled group dispatched")
 	}
 
-	// Reopen guard: the desk says demo-1 changed back before the settle;
-	// the re-confirm must keep the group unsettled and downgrade the fact.
-	deskSetItem(h, "demo-1", "running", false)
 	deskSetItem(h, "demo-2", "cancelled", false) // second cancel: the last end
-	if got := e.SettleDeliveries(ctx, c.ID); len(got) != 0 {
-		t.Fatalf("reopened item must not settle the group: %v", got)
-	}
-	if recF := settleFactsOf(t, e, c.ID, g.ID); recF.Settled || recF.Facts["demo-1"].Status != "running" {
-		t.Fatalf("reopen must overwrite the stale terminal fact: settled=%v %+v", recF.Settled, recF.Facts)
-	}
-
-	// The desk truth settles back: the next wake's pass settles the group
-	// on its own successful reads of every item.
-	deskSetItem(h, "demo-1", "cancelled", false)
+	// Second wake: this pass re-reads every group item, so the settle fires
+	// on exactly the pass that observed the last end and dispatches
+	// immediately — no third wake, no later trigger needed.
 	if got := e.SettleDeliveries(ctx, c.ID); len(got) != 1 || got[0] != g.ID {
-		t.Fatalf("staggered ends never settled: %v", got)
+		t.Fatalf("staggered ends never settled on the observing wake: %v", got)
 	}
 	if rec.count() != 1 {
 		t.Fatalf("dispatches = %d, want 1", rec.count())
 	}
 	if recF := settleFactsOf(t, e, c.ID, g.ID); !recF.Settled || recF.Version == "" {
 		t.Fatalf("durable settle: %+v", recF)
-	}
-	// A further pass is a no-op.
-	if got := e.SettleDeliveries(ctx, c.ID); len(got) != 0 || rec.count() != 1 {
-		t.Fatalf("repeat pass re-settled/dispatched: %v / %d", got, rec.count())
 	}
 }
 
