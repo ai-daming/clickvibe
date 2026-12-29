@@ -43,18 +43,21 @@ type Config struct {
 	GoCacheRetainDays int      `json:"go_build_cache_retain_days,omitempty"`
 	Models            p.Models `json:"models"`
 
-	// ToolchainPaths declares local custom development-tool PATH
-	// supplements for the capability probe (#1079), e.g. a private JDK
-	// under ~/tools/jdk-21/bin. CLIPaths declares local custom AI CLI
-	// binaries, e.g. a codex under ~/.local/bin. Each entry is an absolute
-	// path or a home-anchored ~/ path, resolved locally by
-	// ResolveDeclaredPath (probe_paths.go). Both are merged with any
-	// Server-side declarations by later probe waves; their zero-based
-	// order within each slice is the correlation key the probe reports
-	// back (PathObservation.Kind + Index), so reordering the declared
-	// list changes report correlation. The paths themselves stay local:
-	// they are never sent to the Server and never appear in any report.
-	// Wave 1 declares and validates them only; no probing runs yet.
+	// ToolchainPaths declares local custom development-tool directories for
+	// the capability probe (#1079), e.g. a private JDK under
+	// ~/tools/jdk-21/bin: the probe reports which supported development
+	// tools (never an AI CLI identity) and versions resolve there. CLIPaths
+	// declares local custom AI CLI binaries or directories, e.g. a codex
+	// under ~/.local/bin: a known claude/codex/pi binary there resolves
+	// into that CLI's own probe and takes precedence over PATH. Each entry
+	// is an absolute path or a home-anchored ~/ path, resolved locally by
+	// ResolveDeclaredPath (probe_paths.go); an invalid or unresolvable
+	// declaration is reported as unavailable/path-invalid at its index and
+	// never blocks startup or heartbeats. The zero-based order within each
+	// slice is the correlation key the probe reports back
+	// (PathObservation.Kind + Index), so reordering the declared list
+	// changes report correlation. The paths themselves stay local: they are
+	// never sent to the Server and never appear in any report.
 	ToolchainPaths []string `json:"toolchain_paths,omitempty"`
 	CLIPaths       []string `json:"cli_paths,omitempty"`
 

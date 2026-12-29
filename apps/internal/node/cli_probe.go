@@ -58,9 +58,6 @@ const (
 	// cliProbeInterval is how often a fresh pass runs. Slow by design:
 	// CLI installs and logins change on human timescales.
 	cliProbeInterval = time.Minute
-	// cliProbeTotalBound bounds one whole pass; a pass that exceeds it is
-	// abandoned and the previous result stays published.
-	cliProbeTotalBound = 6 * time.Second
 	// cliProbeParallel bounds how many CLI/path commands run at once.
 	cliProbeParallel = 4
 	// maxPathEntries bounds how many directory entries one declared path
@@ -73,9 +70,14 @@ const (
 )
 
 // cliCommandBound bounds one probe command end to end, process start
-// included. A variable only so the timeout tests can tighten it without
-// waiting on the production bound; production never writes it.
-var cliCommandBound = 2 * time.Second
+// included, and cliProbeTotalBound bounds one whole pass (a pass that
+// exceeds it is abandoned and the previous result stays published). Both
+// are variables only so the timeout tests can tighten them without waiting
+// on the production bound; production never writes them.
+var (
+	cliCommandBound    = 2 * time.Second
+	cliProbeTotalBound = 6 * time.Second
+)
 
 // cliProbeResult is one completed probe pass, published atomically and
 // merged into every heartbeat capability block until the next pass lands.
@@ -126,6 +128,14 @@ func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 	var mu sync.Mutex
 	probed := map[string]p.CLIToolObservation{}
 	catalogs := map[string][]string{}
+	record := func(name string, obs p.CLIToolObservation, models []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		probed[name] = obs
+		if models != nil {
+			catalogs[name] = models
+		}
+	}
 	for _, name := range []string{p.CLIToolClaude, p.CLIToolCodex, p.CLIToolPi} {
 		exe, ok := targets[name]
 		if !ok {
@@ -134,7 +144,9 @@ func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 			}
 		}
 		if !ok {
-			probed[name] = p.CLIToolObservation{Name: name, State: p.ObservationUnavailable, Reason: p.CLIReasonNotFound}
+			// The pass only writes the shared result maps through record,
+			// under mu, so a missing CLI and a running probe never race.
+			record(name, p.CLIToolObservation{Name: name, State: p.ObservationUnavailable, Reason: p.CLIReasonNotFound}, nil)
 			continue
 		}
 		wg.Add(1)
@@ -143,9 +155,7 @@ func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			obs, models := probeOneCLI(ctx, name, exe)
-			mu.Lock()
-			probed[name], catalogs[name] = obs, models
-			mu.Unlock()
+			record(name, obs, models)
 		}(name, exe)
 	}
 	wg.Wait()
@@ -160,11 +170,14 @@ func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 	return res
 }
 
-// probeOneCLI probes one resolved CLI executable: a direct bounded
-// `--version` run for the version, the same command under the Runner's real
-// platform sandbox for launchability (#1024), and the composed auth/model
-// metadata hook. The sandbox verdict is authoritative for availability: an
-// available CLI is one the sandbox could actually launch.
+// probeOneCLI probes one resolved CLI executable: one bounded `--version`
+// run inside the Runner's real platform sandbox (#1024) for launchability
+// and the version, plus the composed auth/model metadata hook. The sandbox
+// is the only judge of availability: an available CLI is one the sandbox
+// actually launched, the version comes from that same sandboxed run, and a
+// host-side direct run never substitutes for the sandbox self-check (it
+// would both contradict the sandbox verdict and execute the binary
+// unconfined).
 func probeOneCLI(ctx context.Context, name, exe string) (p.CLIToolObservation, []string) {
 	obs := p.CLIToolObservation{Name: name}
 	scratch, err := os.MkdirTemp("", "cvcliprobe-")
@@ -174,7 +187,6 @@ func probeOneCLI(ctx context.Context, name, exe string) (p.CLIToolObservation, [
 	defer os.RemoveAll(scratch)
 	env := probeEnv(scratch, exe)
 
-	directOut, _, directErr := boundedCommand(ctx, []string{exe, "--version"}, scratch, env)
 	boxed, boxErr := team.SandboxArgvRead([]string{exe, "--version"}, scratch, []string{scratch}, []string{exe})
 	switch {
 	case boxErr != nil:
@@ -189,16 +201,19 @@ func probeOneCLI(ctx context.Context, name, exe string) (p.CLIToolObservation, [
 			obs.State = p.ObservationAvailable
 			obs.Sandbox = &p.SandboxObservation{State: p.ObservationAvailable}
 			// The version is reported only for a CLI the sandbox actually
-			// launched, so a refused binary never carries one.
-			obs.Version = sanitizeVersion(firstNonEmpty(sandboxOut, directOut))
+			// launched, and only from that sandboxed run's own output.
+			obs.Version = sanitizeVersion(sandboxOut)
 		case isDeadline(sandboxErr):
 			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonTimeout
 			obs.Sandbox = &p.SandboxObservation{State: p.ObservationUnavailable, Reason: p.CLIReasonTimeout}
 		case sandboxApplyRefused(sandboxErrText):
-			// The platform denied the boundary itself: the probe cannot
-			// conclude either way and never substitutes a host-side direct
-			// run for the sandbox self-check.
-			obs.State, obs.Reason = p.ObservationUnknown, p.CapabilityReasonProbeFailed
+			// The platform denied applying the isolation boundary itself
+			// (e.g. a nested sandbox_apply denial): on this Runner the CLI
+			// cannot be launched under the boundary, which is exactly the
+			// #1024 conclusion — unavailable with the fixed sandbox reason,
+			// never a host-side direct run standing in for the self-check.
+			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonSandboxRefused
+			obs.Sandbox = &p.SandboxObservation{State: p.ObservationUnavailable, Reason: p.CLIReasonSandboxRefused}
 		default:
 			// Exec-start failure or nonzero exit inside the working
 			// boundary: the sandbox could not launch this CLI (#1024).
@@ -206,16 +221,19 @@ func probeOneCLI(ctx context.Context, name, exe string) (p.CLIToolObservation, [
 			obs.Sandbox = &p.SandboxObservation{State: p.ObservationUnavailable, Reason: p.CLIReasonSandboxRefused}
 		}
 	}
-	if obs.Version == "" && obs.State == p.ObservationAvailable && isDeadline(directErr) {
-		// The sandboxed run passed but even the direct version run hit its
-		// bound: report the timeout cause rather than an empty available
-		// observation.
-		obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonTimeout
-	}
-	auth, models := probeCLIModelMetadata(ctx, name, exe)
+	// The metadata hook gets its own derived bound inside the pass budget,
+	// so a slow CLI's auth/model discovery cannot consume the whole pass or
+	// starve another CLI's probe.
+	metaCtx, cancelMeta := context.WithTimeout(ctx, cliMetadataBound)
+	auth, models := probeCLIModelMetadata(metaCtx, name, exe)
+	cancelMeta()
 	obs.Auth = auth
 	return obs, sanitizeModelNames(models)
 }
+
+// cliMetadataBound bounds one CLI's auth/model metadata call (the hook
+// carries its own, tighter, internal bound too).
+const cliMetadataBound = 2500 * time.Millisecond
 
 // probeCLIPaths walks the declared cli_paths in configuration order: each
 // declaration resolves through ResolveDeclaredPath, an existing binary or
@@ -475,11 +493,4 @@ func validWireModelName(s string) bool {
 		}
 	}
 	return true
-}
-
-func firstNonEmpty(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }

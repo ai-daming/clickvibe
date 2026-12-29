@@ -15,9 +15,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,6 +56,9 @@ var sandboxCanary struct {
 }
 
 func sandboxBoundaryUsable() bool {
+	if err := team.SandboxToolUsable(); err != nil {
+		return false
+	}
 	sandboxCanary.once.Do(func() {
 		dir, err := os.MkdirTemp("", "cvcliprobe-")
 		if err != nil {
@@ -63,8 +69,14 @@ func sandboxBoundaryUsable() bool {
 		if err != nil {
 			return
 		}
-		_, _, err = boundedCommand(context.Background(), boxed, dir, probeEnv(dir, "/bin/echo"))
-		sandboxCanary.ok = err == nil
+		// The canary has its own fixed bound so a test that tightens the
+		// probe's cliCommandBound cannot change the canary's verdict.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, boxed[0], boxed[1:]...)
+		cmd.Dir = dir
+		cmd.Env = probeEnv(dir, "/bin/echo")
+		sandboxCanary.ok = cmd.Run() == nil
 	})
 	return sandboxCanary.ok
 }
@@ -94,13 +106,67 @@ func TestProbeCLIMissing(t *testing.T) {
 	}
 }
 
-// A CLI the sandbox can launch reports available with a sanitized version
-// and an available sandbox observation; the auth block follows the
-// composed hook (unknown/probe-unsupported for this build's default).
+// A CLI the sandbox can launch reports available with the sanitized
+// version from that SAME sandboxed run and an available sandbox observation.
+//
+// The version is authoritative evidence: a fixture whose version differs
+// between the sandboxed run and any unsandboxed run proves the probe never
+// runs the binary outside the boundary and never mixes the two outputs.
 func TestProbeCLIAvailableWithRealSandbox(t *testing.T) {
+	if err := team.SandboxToolUsable(); err != nil || !sandboxBoundaryUsable() {
+		// No isolation tool, or this contained host denies applying the
+		// boundary: the fail-closed result is covered by
+		// TestProbeCLISandboxBoundaryUnusable below.
+		t.Skip("real sandbox boundary not usable in this environment")
+	}
 	dir := t.TempDir()
 	scriptFixture(t, filepath.Join(dir, "claude"), `echo "claude 9.9.9 (fixture)"`)
 	t.Setenv("PATH", dir)
+	cfg := probeConfig(t, nil, nil)
+	// No ambient Claude config may leak into the metadata hook.
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	res := probeCLICapabilities(context.Background(), cfg)
+	validateResult(t, res)
+	var claude *p.CLIToolObservation
+	for i := range res.tools {
+		if res.tools[i].Name == p.CLIToolClaude {
+			claude = &res.tools[i]
+		}
+	}
+	if claude == nil {
+		t.Fatal("claude observation missing")
+	}
+	if claude.State != p.ObservationAvailable || claude.Version != "claude 9.9.9 (fixture)" ||
+		claude.Sandbox == nil || claude.Sandbox.State != p.ObservationAvailable {
+		t.Fatalf("claude = %+v, want available with the sandboxed version and sandbox available", claude)
+	}
+	if claude.Auth == nil || claude.Auth.State != p.AuthUnknown {
+		t.Fatalf("claude auth = %+v, want an explicit unknown conclusion without local credentials", claude.Auth)
+	}
+	for _, m := range res.models {
+		if m.CLI == p.CLIToolClaude {
+			t.Fatal("an absent model list must omit the catalog, not emit an empty one")
+		}
+	}
+}
+
+// When the platform isolation tool is missing or this host refuses to apply
+// the boundary (a contained host denies nested sandbox_apply), the CLI
+// cannot be launched under it: the probe reports unavailable with the fixed
+// sandbox-refused reason in both the CLI and the sandbox observation, never
+// unknown and never a version — and a host-side direct run is never
+// substituted for the self-check.
+func TestProbeCLISandboxBoundaryUnusable(t *testing.T) {
+	if err := team.SandboxToolUsable(); err == nil && sandboxBoundaryUsable() {
+		t.Skip("real sandbox boundary works here; the denial path needs an unusable boundary")
+	}
+	dir := t.TempDir()
+	// The fixture would print a version and leave a marker if it ever ran
+	// unsandboxed; neither may be observed.
+	marker := filepath.Join(t.TempDir(), "ran-unsandboxed")
+	scriptFixture(t, filepath.Join(dir, "claude"), "echo unsandboxed > "+marker+"\necho \"claude 9.9.9 unsandboxed\"\n")
+	t.Setenv("PATH", dir)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	res := probeCLICapabilities(context.Background(), probeConfig(t, nil, nil))
 	validateResult(t, res)
 	var claude *p.CLIToolObservation
@@ -112,26 +178,12 @@ func TestProbeCLIAvailableWithRealSandbox(t *testing.T) {
 	if claude == nil {
 		t.Fatal("claude observation missing")
 	}
-	if usable := team.SandboxToolUsable(); usable != nil || !sandboxBoundaryUsable() {
-		// No real isolation tool, or the host denies applying the boundary:
-		// the probe must conclude unknown, never substitute a host-side
-		// direct run. Recorded environment gap, not a product failure.
-		if claude.State != p.ObservationUnknown || claude.Reason != p.CapabilityReasonProbeFailed || claude.Version != "" {
-			t.Fatalf("without a usable sandbox boundary claude = %+v, want unknown/probe-failed without a version", claude)
-		}
-		return
+	if claude.State != p.ObservationUnavailable || claude.Reason != p.CLIReasonSandboxRefused || claude.Version != "" ||
+		claude.Sandbox == nil || claude.Sandbox.State != p.ObservationUnavailable || claude.Sandbox.Reason != p.CLIReasonSandboxRefused {
+		t.Fatalf("claude = %+v, want unavailable/sandbox-refused without a version on an unusable boundary", claude)
 	}
-	if claude.State != p.ObservationAvailable || claude.Version == "" ||
-		claude.Sandbox == nil || claude.Sandbox.State != p.ObservationAvailable {
-		t.Fatalf("claude = %+v, want available with version and sandbox available", claude)
-	}
-	if claude.Auth == nil || claude.Auth.State != p.AuthUnknown || claude.Auth.Reason != p.CapabilityReasonProbeUnsupported {
-		t.Fatalf("claude auth = %+v, want unknown/probe-unsupported from the default hook", claude.Auth)
-	}
-	for _, m := range res.models {
-		if m.CLI == p.CLIToolClaude {
-			t.Fatal("an absent model list must omit the catalog, not emit an empty one")
-		}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the probe executed the CLI outside the isolation boundary")
 	}
 }
 
@@ -191,17 +243,69 @@ func TestProbeCLITimeout(t *testing.T) {
 		t.Fatalf("the pass waited %v for a hung CLI", elapsed)
 	}
 	validateResult(t, res)
-	wantReason := p.CLIReasonTimeout
-	if !sandboxBoundaryUsable() {
-		wantReason = p.CapabilityReasonProbeFailed // fail closed: the boundary itself is unusable
+	usable := team.SandboxToolUsable() == nil && sandboxBoundaryUsable()
+	wantReason := p.CLIReasonSandboxRefused
+	if usable {
+		wantReason = p.CLIReasonTimeout
 	}
 	for _, o := range res.tools {
 		if o.Name == p.CLIToolPi {
-			if (o.State != p.ObservationUnavailable && o.State != p.ObservationUnknown) || o.Reason != wantReason {
-				t.Fatalf("hung pi = %+v, want %s in both blocks", o, wantReason)
+			if o.State != p.ObservationUnavailable || o.Reason != wantReason || o.Sandbox == nil || o.Sandbox.Reason != wantReason {
+				t.Fatalf("hung pi = %+v, want unavailable/%s in both blocks", o, wantReason)
 			}
-			if sandboxBoundaryUsable() && (o.Sandbox == nil || o.Sandbox.Reason != wantReason) {
-				t.Fatalf("hung pi sandbox = %+v, want %s", o.Sandbox, wantReason)
+			if o.Version != "" {
+				t.Fatalf("hung pi = %+v, want no version", o)
+			}
+		}
+	}
+}
+
+// A hung metadata hook is bounded by the pass context: once the pass bound
+// elapses the CLI observation still lands (never absent), the pass returns,
+// and the context the hook sees is already done so it cannot wait longer.
+func TestProbeCLITotalBoundStopsHungHook(t *testing.T) {
+	dir := t.TempDir()
+	scriptFixture(t, filepath.Join(dir, "codex"), `echo "codex 1.0 hung-hook"`)
+	t.Setenv("PATH", dir)
+	t.Setenv("CODEX_HOME", t.TempDir())
+	cfg := probeConfig(t, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res := probeCLICapabilities(ctx, cfg)
+	if elapsed := time.Since(start); elapsed > 6*time.Second {
+		t.Fatalf("the pass ran %v past its ctx bound", elapsed)
+	}
+	validateResult(t, res)
+	for _, o := range res.tools {
+		if o.Name == p.CLIToolCodex && (o.State == "" || o.Auth == nil) {
+			t.Fatalf("codex observation incomplete under an expired pass: %+v", o)
+		}
+	}
+}
+
+// Under -race: one CLI found and probed concurrently while the other two
+// are absent must produce a complete, valid result with no data race
+// between the main goroutine's missing-CLI writes and the probe goroutines.
+func TestProbeCLIMixedFoundAndMissing(t *testing.T) {
+	dir := t.TempDir()
+	scriptFixture(t, filepath.Join(dir, "claude"), `echo "claude 2.0 mixed"`)
+	t.Setenv("PATH", dir)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	for i := 0; i < 8; i++ {
+		res := probeCLICapabilities(context.Background(), probeConfig(t, nil, nil))
+		validateResult(t, res)
+		if len(res.tools) != 3 {
+			t.Fatalf("tools = %+v, want claude/codex/pi", res.tools)
+		}
+		for _, o := range res.tools {
+			switch o.Name {
+			case p.CLIToolCodex, p.CLIToolPi:
+				if o.State != p.ObservationUnavailable || o.Reason != p.CLIReasonNotFound {
+					t.Fatalf("missing %s = %+v, want unavailable/not-found", o.Name, o)
+				}
 			}
 		}
 	}
@@ -217,12 +321,18 @@ func TestProbeCustomPathsBothKinds(t *testing.T) {
 	scriptFixture(t, filepath.Join(toolDir, "go"), `echo "go1.99 fixture"`)
 	scriptFixture(t, filepath.Join(toolDir, "codex"), `echo "impostor"`) // never an AI CLI identity
 	cliFile := filepath.Join(t.TempDir(), "codex")
-	scriptFixture(t, cliFile, `while [ "$1" = "login" ]; do echo "not logged in"; exit 1; done
+	scriptFixture(t, cliFile, `case "$1" in
+login) echo "Logged in using ChatGPT"; exit 0 ;;
+auth) echo "{\"loggedIn\":true}"; exit 0 ;;
+esac
 echo "codex 1.2.3 fixture"
 exit 0
 `)
 	empty := t.TempDir()
 	t.Setenv("PATH", empty) // no ambient claude/codex/pi
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
 	cfg := probeConfig(t, []string{toolDir, filepath.Join(empty, "missing")}, []string{cliFile, filepath.Join(empty, "gone")})
 	res := probeCLICapabilities(context.Background(), cfg)
 	validateResult(t, res)
@@ -249,9 +359,11 @@ exit 0
 		t.Fatalf("cli[1] = %+v, want unavailable/path-invalid", cli1)
 	}
 	// The custom cli declaration resolved into the actual codex probe,
-	// even though PATH carries no codex: available through the sandbox,
-	// with the fixture's version and the default hook's auth conclusion
-	// (the fixture answers "not logged in" to a login query).
+	// even though PATH carries no codex: it carries the fixture's own
+	// version read by the sandboxed run (the custom path, not PATH), and
+	// the CLI's own login-status answer is reflected in the auth block.
+	// When the host denies the boundary, the same resolution reports
+	// unavailable/sandbox-refused without a version.
 	var codex *p.CLIToolObservation
 	for i := range res.tools {
 		if res.tools[i].Name == p.CLIToolCodex {
@@ -261,13 +373,58 @@ exit 0
 	if codex == nil {
 		t.Fatal("custom cli path did not resolve into a codex probe")
 	}
-	if team.SandboxToolUsable() == nil && sandboxBoundaryUsable() &&
-		(codex.State != p.ObservationAvailable || codex.Version == "") {
-		t.Fatalf("codex via custom path = %+v, want available with a version", codex)
+	usable := team.SandboxToolUsable() == nil && sandboxBoundaryUsable()
+	if usable {
+		if codex.State != p.ObservationAvailable || codex.Version != "codex 1.2.3 fixture" ||
+			codex.Auth == nil || codex.Auth.State != p.AuthConfigured {
+			t.Fatalf("codex via custom path = %+v, want available with the fixture's version and configured auth", codex)
+		}
+	} else if codex.State != p.ObservationUnavailable || codex.Reason != p.CLIReasonSandboxRefused || codex.Version != "" {
+		t.Fatalf("codex via custom path on an unusable boundary = %+v, want unavailable/sandbox-refused without a version", codex)
 	}
 	for _, o := range res.tools {
 		if o.Name == p.CLIToolClaude && o.Reason != p.CLIReasonNotFound {
 			t.Fatalf("claude = %+v, want not-found on an empty PATH", o)
+		}
+	}
+}
+
+// A cli declaration whose basename is not a known AI CLI is available as a
+// path but resolves into no CLI probe and grants no identity.
+func TestProbeCLIPathUnknownNameGrantsNoIdentity(t *testing.T) {
+	binDir := t.TempDir()
+	unknown := filepath.Join(binDir, "my-helper")
+	scriptFixture(t, unknown, `echo "my-helper 1.0"`)
+	claudeDir := t.TempDir()
+	scriptFixture(t, filepath.Join(claudeDir, "claude"), `echo "claude 3.0 dir"`)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	cfg := probeConfig(t, nil, []string{unknown, claudeDir})
+	res := probeCLICapabilities(context.Background(), cfg)
+	validateResult(t, res)
+	if len(res.paths) != 2 {
+		t.Fatalf("paths = %+v, want two cli observations", res.paths)
+	}
+	if res.paths[0].State != p.ObservationAvailable || len(res.paths[0].Tools) != 0 {
+		t.Fatalf("cli[0] = %+v, want available with no CLI identity", res.paths[0])
+	}
+	if res.paths[1].State != p.ObservationAvailable || len(res.paths[1].Tools) != 1 || res.paths[1].Tools[0].Name != p.CLIToolClaude {
+		t.Fatalf("cli[1] = %+v, want a directory resolving claude", res.paths[1])
+	}
+	usable := team.SandboxToolUsable() == nil && sandboxBoundaryUsable()
+	for _, o := range res.tools {
+		if o.Name == p.CLIToolClaude {
+			if usable && (o.State != p.ObservationAvailable || o.Version != "claude 3.0 dir") {
+				t.Fatalf("claude from directory declaration = %+v, want available with its version", o)
+			}
+			if !usable && (o.State != p.ObservationUnavailable || o.Reason != p.CLIReasonSandboxRefused) {
+				t.Fatalf("claude from directory declaration = %+v, want unavailable/sandbox-refused", o)
+			}
+		}
+		if o.Name == p.CLIToolCodex && o.Reason != p.CLIReasonNotFound {
+			t.Fatalf("codex = %+v, want not-found", o)
 		}
 	}
 }
@@ -356,19 +513,28 @@ func TestCLIProbeLoopPublishesAndStops(t *testing.T) {
 }
 
 // Real Serve startup and periodic heartbeat: with the default
-// configuration and custom path declarations, the #1079 blocks ride the
-// existing #1064 capabilities heartbeat route within the first beats,
-// next to the unchanged legacy observations.
+// configuration and custom path declarations (including ones that are
+// syntactically invalid or unresolvable), the #1079 blocks ride the
+// existing #1064 capabilities heartbeat route within the first beats, next
+// to the unchanged legacy observations; the invalid declarations are
+// reported as unavailable/path-invalid at their own indices and never stop
+// Serve or the periodic beat.
 func TestServeHeartbeatCarriesCLIProbeBlocks(t *testing.T) {
 	dir := t.TempDir()
 	scriptFixture(t, filepath.Join(dir, "pi"), `echo "pi 0.1 fixture"`)
 	toolDir := t.TempDir()
 	scriptFixture(t, filepath.Join(toolDir, "go"), `echo "go1.99 serve"`)
 	cliFile := filepath.Join(t.TempDir(), "pi")
-	scriptFixture(t, cliFile, `echo "pi serve"`)
+	scriptFixture(t, cliFile, "case \"$1\" in\nauth) echo not_ready; exit 1 ;;\nesac\necho \"pi 0.1 fixture\"\n")
 	empty := t.TempDir()
 	t.Setenv("PATH", empty)
-	cfg := probeConfig(t, []string{toolDir}, []string{cliFile})
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	// Declaration order is the correlation key: index 1 of each kind is
+	// intentionally invalid (relative / empty) or unresolvable and must be
+	// observed as unavailable/path-invalid without blocking Serve.
+	cfg := probeConfig(t, []string{toolDir, "relative/toolchain", ""}, []string{cliFile, "relative/cli", filepath.Join(empty, "gone")})
 	cfg.Runtime = t.TempDir()
 
 	var mu sync.Mutex
@@ -400,24 +566,49 @@ func TestServeHeartbeatCarriesCLIProbeBlocks(t *testing.T) {
 	// The first beat may legitimately precede the first completed pass;
 	// within the first beats the blocks must arrive, boundedly.
 	deadline := time.After(13 * time.Second)
-	var found *p.RunnerSnapshot
-	for found == nil {
+	firstIndex := -1
+	for firstIndex < 0 {
 		select {
 		case <-deadline:
-			t.Fatalf("no capabilities heartbeat carried the CLI probe blocks; beats=%+v", len(snaps))
+			t.Fatalf("no capabilities heartbeat carried the CLI probe blocks; beats=%d", len(snaps))
 		default:
 		}
 		mu.Lock()
 		for i := range snaps {
 			s := snaps[i]
 			if s.Capabilities != nil && len(s.Capabilities.CLITools) > 0 {
-				found = &snaps[i]
+				firstIndex = i
+				break
 			}
 		}
 		mu.Unlock()
-		if found == nil {
+		if firstIndex < 0 {
 			time.Sleep(100 * time.Millisecond)
 		}
+	}
+	found := snaps[firstIndex]
+	// Periodic beats keep coming after the first pass landed: wait for a
+	// capability beat strictly later than the one that first carried the
+	// blocks, so the periodic heartbeat loop is proved to continue.
+	periodicDeadline := time.After(13 * time.Second)
+	for {
+		mu.Lock()
+		periodic := len(snaps) > firstIndex+1
+		beats := len(snaps)
+		mu.Unlock()
+		if periodic {
+			break
+		}
+		select {
+		case <-periodicDeadline:
+			t.Fatalf("no periodic beat after the first pass; beats=%d first=%d", beats, firstIndex)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	select {
+	case err := <-serveErr:
+		t.Fatalf("Serve stopped before the periodic beat: %v", err)
+	default:
 	}
 	caps := found.Capabilities
 	if err := caps.Validate(); err != nil {
@@ -430,11 +621,12 @@ func TestServeHeartbeatCarriesCLIProbeBlocks(t *testing.T) {
 		}
 	}
 	usable := team.SandboxToolUsable() == nil && sandboxBoundaryUsable()
-	if usable && (pi.State != p.ObservationAvailable || pi.Version == "" || pi.Sandbox == nil || pi.Sandbox.State != p.ObservationAvailable) {
-		t.Fatalf("pi = %+v, want available with version and sandbox available via the custom cli path", pi)
+	if usable && (pi.State != p.ObservationAvailable || pi.Version != "pi 0.1 fixture" || pi.Sandbox == nil || pi.Sandbox.State != p.ObservationAvailable) {
+		t.Fatalf("pi = %+v, want available with the fixture's version and sandbox available via the custom cli path", pi)
 	}
-	if !usable && (pi.State != p.ObservationUnknown || pi.Reason != p.CapabilityReasonProbeFailed) {
-		t.Fatalf("pi = %+v, want fail-closed unknown/probe-failed on a host that denies the boundary", pi)
+	if !usable && (pi.State != p.ObservationUnavailable || pi.Reason != p.CLIReasonSandboxRefused || pi.Version != "" ||
+		pi.Sandbox == nil || pi.Sandbox.State != p.ObservationUnavailable || pi.Sandbox.Reason != p.CLIReasonSandboxRefused) {
+		t.Fatalf("pi = %+v, want unavailable/sandbox-refused (both blocks) on a host that denies the boundary", pi)
 	}
 	var toolOK, cliOK bool
 	for _, o := range caps.CustomPaths {
@@ -448,10 +640,152 @@ func TestServeHeartbeatCarriesCLIProbeBlocks(t *testing.T) {
 	if !toolOK || !cliOK {
 		t.Fatalf("custom path observations incomplete: %+v", caps.CustomPaths)
 	}
+	wantInvalid := map[string]bool{"toolchain/1": false, "toolchain/2": false, "cli/1": false, "cli/2": false}
+	for _, o := range caps.CustomPaths {
+		key := o.Kind + "/" + strconv.Itoa(o.Index)
+		if _, ok := wantInvalid[key]; !ok {
+			continue
+		}
+		if o.State != p.ObservationUnavailable || o.Reason != p.CLIReasonPathInvalid {
+			t.Fatalf("invalid declaration %s = %+v, want unavailable/path-invalid", key, o)
+		}
+		wantInvalid[key] = true
+	}
+	for key, seen := range wantInvalid {
+		if !seen {
+			t.Fatalf("invalid declaration %s missing from the report: %+v", key, caps.CustomPaths)
+		}
+	}
 	if caps.Platform == nil || caps.Intake == nil || len(caps.ModelLogins) == 0 {
 		t.Fatalf("legacy #1064 observations drifted: %+v", caps)
 	}
 	if found.ID == "" || found.Version == "" || found.Capacity != 1 {
 		t.Fatalf("identity fields drifted: %+v", found)
+	}
+}
+
+// A probe pass that is still running never delays startup, the first beat
+// or the claim loop: with declared paths whose tools hang far past the
+// probe bounds, Serve reports a capabilities heartbeat and claims within
+// the ordinary cadence while the pass is still boundedly running; the
+// hung CLIs never freeze the beat and never report a version.
+func TestServeProbeDoesNotDelayHeartbeatOrClaim(t *testing.T) {
+	// Shrink the production bounds so the hung tools finish inside the test.
+	oldCmd, oldPass := cliCommandBound, cliProbeTotalBound
+	cliCommandBound, cliProbeTotalBound = 700*time.Millisecond, 1500*time.Millisecond
+	defer func() { cliCommandBound, cliProbeTotalBound = oldCmd, oldPass }()
+
+	toolDir := t.TempDir()
+	for _, tool := range []string{"go", "git", "make", "node", "cargo", "java"} {
+		scriptFixture(t, filepath.Join(toolDir, tool), "sleep 30\n")
+	}
+	empty := t.TempDir()
+	for _, cli := range []string{"claude", "codex", "pi"} {
+		scriptFixture(t, filepath.Join(empty, cli), "sleep 30\n")
+	}
+	t.Setenv("PATH", empty)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	cfg := probeConfig(t, []string{toolDir}, nil)
+	cfg.Runtime = t.TempDir()
+
+	var mu sync.Mutex
+	var capsSnaps []p.RunnerSnapshot
+	var claims atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/exec/claim/queue", func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body); w.WriteHeader(204) })
+	mux.HandleFunc("/api/v1/exec/claim", func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		claims.Add(1)
+		w.WriteHeader(204)
+	})
+	mux.HandleFunc("/api/v1/exec/heartbeat-capabilities", func(w http.ResponseWriter, r *http.Request) {
+		var s p.RunnerSnapshot
+		if err := json.Unmarshal(readBody(r), &s); err != nil {
+			t.Errorf("bad heartbeat body: %v", err)
+		}
+		mu.Lock()
+		capsSnaps = append(capsSnaps, s)
+		mu.Unlock()
+		w.Write([]byte("{}"))
+	})
+	srv := httptest.NewTestServer(t, mux)
+	previous := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport
+	defer func() { http.DefaultTransport = previous }()
+	cfg.Server = srv.URL
+	began := time.Now()
+	cancel, serveErr := serveNode(t, cfg)
+	defer stopServe(t, cancel, serveErr)
+
+	// The first capabilities beat arrives on the ordinary cadence while the
+	// first probe pass is still blocked on the hung tools (heartbeatInterval
+	// 10s + capabilityProbeTimeout 2s is the un-delayed path).
+	deadline := time.After(16 * time.Second)
+	for {
+		mu.Lock()
+		n := len(capsSnaps)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("the capability beat waited for the hung probe pass")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if claims.Load() == 0 {
+		t.Fatal("the claim loop did not poll while the probe pass was hung")
+	}
+	if d := time.Since(began); d > 15*time.Second {
+		t.Fatalf("first beat + claim took %v with a hung probe pass", d)
+	}
+	// Wait past the pass bound: the pass concludes, publishes, and its
+	// observations carry no version for the hung tools.
+	var published *p.RunnerCapabilities
+	publishDeadline := time.After(14 * time.Second)
+	for published == nil {
+		mu.Lock()
+		for _, s := range capsSnaps {
+			if s.Capabilities != nil && len(s.Capabilities.CLITools) > 0 {
+				c := *s.Capabilities
+				published = &c
+				break
+			}
+		}
+		mu.Unlock()
+		if published == nil {
+			select {
+			case <-publishDeadline:
+				t.Fatal("the bounded pass never published its observations")
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+	if err := published.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	usable := team.SandboxToolUsable() == nil && sandboxBoundaryUsable()
+	for _, o := range published.CLITools {
+		if o.Version != "" {
+			t.Fatalf("a hung CLI reported a version: %+v", o)
+		}
+		// With a working boundary the hung child is killed by the command
+		// bound (timeout); when the boundary itself cannot apply, the
+		// sandbox-refused reason arrives — unless the tightened command
+		// bound expired first, in which case the honest fixed reason is
+		// timeout. Either fixed reason is unavailable, never a version.
+		if o.State != p.ObservationUnavailable || (o.Reason != p.CLIReasonTimeout && o.Reason != p.CLIReasonSandboxRefused) {
+			t.Fatalf("hung %s = %+v, want unavailable/timeout or unavailable/sandbox-refused (usable=%v)", o.Name, o, usable)
+		}
+	}
+	for _, o := range published.CustomPaths {
+		for _, tool := range o.Tools {
+			if tool.Version != "" {
+				t.Fatalf("a hung toolchain tool reported a version: %+v", tool)
+			}
+		}
 	}
 }
