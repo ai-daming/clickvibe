@@ -761,6 +761,11 @@ func TestLaunchJournalProductionCaptureCodexClaudePi(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			repo, bin, dir := launchFixture(t)
+			// Configure the actual executable path even when TMPDIR uses /var.
+			bin, err := filepath.EvalSymlinks(bin)
+			if err != nil {
+				t.Fatal(err)
+			}
 			lead := append(captureCLIFixture(t, bin, tc.cli, []string{line}), configuredCLIArgs(tc.cli, legacy)...)
 			sink := &memSink{repo: repo}
 			adir := t.TempDir()

@@ -36,12 +36,12 @@ func TestSteeringEntryIsInternal(t *testing.T) {
 func TestPiSteeringAdvertise(t *testing.T) {
 	h := Handler{Steer: func() (string, string) { return "", "" }}
 	dir := t.TempDir()
-	args, env, cleanup, err := h.advertise([]string{"pi", "-p"}, dir, "http://127.0.0.1:1/mcp/t")
+	args, env, _, cleanup, err := h.advertise([]string{"pi", "-p"}, dir, "http://127.0.0.1:1/mcp/t")
 	defer cleanup()
 	if err != nil || !slices.Contains(env, "CLICKVIBE_STEER=1") {
 		t.Fatal(args, env, err)
 	}
-	_, env2, cleanup2, err := h.advertise([]string{"codex", "exec"}, dir, "http://127.0.0.1:1/mcp/t")
+	_, env2, _, cleanup2, err := h.advertise([]string{"codex", "exec"}, dir, "http://127.0.0.1:1/mcp/t")
 	defer cleanup2()
 	if err != nil || len(env2) != 0 {
 		t.Fatal(env2, err)

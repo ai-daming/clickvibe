@@ -12,14 +12,14 @@ import (
 func TestOnlyCurrentToolsAreEnabled(t *testing.T) {
 	h := Handler{Definitions: []Definition{{Name: "cv_draft", Schema: json.RawMessage(`{"type":"object"}`)}}}
 	url := "http://127.0.0.1:1/mcp/turn"
-	args, env, cleanup, err := h.advertise([]string{"codex", "exec", "--sandbox", "read-only", "-"}, t.TempDir(), url)
+	args, env, _, cleanup, err := h.advertise([]string{"codex", "exec", "--sandbox", "read-only", "-"}, t.TempDir(), url)
 	defer cleanup()
 	cmd := strings.Join(args, " ")
 	if err != nil || len(env) != 0 || !strings.Contains(cmd, url) || !strings.Contains(cmd, `mcp_servers.clickvibe.tools.cv_draft.approval_mode="approve"`) || !strings.HasSuffix(cmd, "exec --sandbox read-only -") || strings.Contains(cmd, "cv_approve") || strings.Contains(cmd, "default_tools_approval_mode") {
 		t.Fatal(cmd, err)
 	}
 	dir := t.TempDir()
-	args, env, remove, err := h.advertise([]string{"pi", "--tools", "read", "-p"}, dir, url)
+	args, env, _, remove, err := h.advertise([]string{"pi", "--tools", "read", "-p"}, dir, url)
 	defer remove()
 	if err != nil || len(env) != 2 || !strings.HasSuffix(strings.Join(args, " "), "--tools read,cv_draft -p") {
 		t.Fatal(args, err)
@@ -62,7 +62,7 @@ func TestClaudeAdvertise(t *testing.T) {
 	defs := []Definition{{Name: "cv_talk"}, {Name: "cv_approve"}, {Name: "cv_changes"}, {Name: "cv_wait"}}
 	h := Handler{Definitions: defs}
 	dir := t.TempDir()
-	args, env, cleanup, err := h.advertise([]string{"/usr/local/bin/claude", "-p", "hello"}, dir, "http://127.0.0.1:1/mcp/turn")
+	args, env, _, cleanup, err := h.advertise([]string{"/usr/local/bin/claude", "-p", "hello"}, dir, "http://127.0.0.1:1/mcp/turn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestClaudeAdvertiseErrors(t *testing.T) {
 	for _, tt := range tests {
 		h.Definitions[0].Name = tt.tools
 		dir := t.TempDir()
-		_, _, cleanup, err := h.advertise([]string{"claude", "-p"}, dir, "http://127.0.0.1:1/mcp/turn")
+		_, _, _, cleanup, err := h.advertise([]string{"claude", "-p"}, dir, "http://127.0.0.1:1/mcp/turn")
 		if err == nil {
 			t.Errorf("advertise(%q): expected error", tt.tools)
 		}
@@ -150,7 +150,7 @@ func TestClaudeAdvertiseErrors(t *testing.T) {
 	}
 
 	h.Definitions[0].Name = "cv_ok"
-	_, _, cleanup, err := h.advertise([]string{"claude", "-p"}, t.TempDir()+"/missing", "http://127.0.0.1:1/mcp/turn")
+	_, _, _, cleanup, err := h.advertise([]string{"claude", "-p"}, t.TempDir()+"/missing", "http://127.0.0.1:1/mcp/turn")
 	if err == nil {
 		t.Error("advertise with missing dir: expected error")
 	}
