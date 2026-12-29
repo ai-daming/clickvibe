@@ -45,7 +45,7 @@ interface Props {
   /** Every successful discussion read of this detail (initial load and
    *  note-triggered re-reads alike) hands the SAME read result to the host,
    *  so the workspace can merge approval evidence without a second fetch. */
-  onDiscussionRead?: (read: DiscussionRead) => void
+  onDiscussionReadStart?: () => (read: DiscussionRead) => void
   /** Hand a removable quote to the host. target 'original' returns to
    *  the source conversation; 'new' brings it into a new requirements
    *  conversation. */
@@ -114,7 +114,7 @@ export function groupBySession(events: LogEventView[]): { session: string; label
 
 import { readNoteState, updateNoteState } from './team/noteDrafts'
 
-export default function TicketDetail({ project, issue, conversationId, onClose, onAsk, onDiscussionRead }: Props) {
+export default function TicketDetail({ project, issue, conversationId, onClose, onAsk, onDiscussionReadStart }: Props) {
   const [discussion, setDiscussion] = useState<DiscussionRead | null>(null)
   const [logs, setLogs] = useState<LogsRead | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -138,12 +138,13 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
   // The host callback is kept in a ref: its identity may change on every
   // parent render (e.g. an inline arrow in the Workspace), but it must
   // never re-issue the refresh or reset the detail — only project/issue do.
-  const onDiscussionReadRef = useRef(onDiscussionRead)
-  onDiscussionReadRef.current = onDiscussionRead
+  const onDiscussionReadStartRef = useRef(onDiscussionReadStart)
+  onDiscussionReadStartRef.current = onDiscussionReadStart
   useEffect(() => () => { gen.current++ }, [])
 
   const refresh = useCallback(async () => {
     const mine = ++gen.current
+    const publishDiscussion = onDiscussionReadStartRef.current?.()
     const scope = `读取工单详情失败（${project} #${issue}）`
     // Both reads start together; each result lands only while this open is
     // still the live one. One failed read keeps the other fact but is
@@ -158,7 +159,7 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
       setDiscussion(discussionResult.value)
       // The host merges its approval/detail evidence from this same read;
       // it never needs a second discussion fetch for what is shown here.
-      onDiscussionReadRef.current?.(discussionResult.value)
+      publishDiscussion?.(discussionResult.value)
     }
     else failed = discussionResult.reason instanceof Error ? discussionResult.reason.message : String(discussionResult.reason)
     if (logsResult.status === 'fulfilled') setLogs(logsResult.value)

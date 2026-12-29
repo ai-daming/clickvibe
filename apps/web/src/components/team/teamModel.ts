@@ -88,6 +88,7 @@ interface ItemFacts {
   startMissing?: StartMissingReason
   runSeconds?: number
   runStartedAt?: string
+  runUntil?: string
   usage?: UsageSummary
 }
 
@@ -102,6 +103,7 @@ function readItemFacts(item: Item | undefined): ItemFacts {
   }
   if (isCount(item.run_seconds)) facts.runSeconds = item.run_seconds
   if (isRFC3339(item.run_started_at)) facts.runStartedAt = item.run_started_at
+  if (isRFC3339(item.run_until)) facts.runUntil = item.run_until
   if (item.usage !== undefined && item.usage !== null) {
     const parsed = parseUsageSummary(item.usage)
     if (parsed.summary) facts.usage = parsed.summary
@@ -464,6 +466,8 @@ export function buildTeamDetailData({
   if (startMissing) data.startMissing = startMissing
   if (itemFacts.runSeconds !== undefined) data.runSeconds = itemFacts.runSeconds
   if (itemFacts.runStartedAt !== undefined) data.runStartedAt = itemFacts.runStartedAt
+  if (itemFacts.runUntil !== undefined) data.runUntil = itemFacts.runUntil
+  if (runtime?.run_history_incomplete) data.runHistoryIncomplete = true
   if (usage) data.usage = usage
   if (usageDetails !== undefined) data.usageDetails = usageDetails
   if (runtime?.gaps) data.gaps = runtime.gaps

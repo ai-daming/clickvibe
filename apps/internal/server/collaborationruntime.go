@@ -47,7 +47,7 @@ func (s *Server) collaborationRuntime(ctx context.Context, es []p.Event, project
 	// collapses once, and unread originals become bounded gaps.
 	entries, launches, gaps := s.teamUsageFromEvents(ctx, es, project, issue)
 	active := ""
-	if l != nil {
+	if l != nil && !l.Released && now.Before(l.Until) {
 		active = p.RunSession(l.Job.Claim)
 	}
 	report := projectRuntimeStarts(es, d, l, nil, now)
