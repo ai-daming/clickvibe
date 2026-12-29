@@ -77,7 +77,6 @@ func (t *team) queueEnvMissingResult(ctx context.Context, wt string, job protoco
 		return protocol.Result{}, false
 	}
 	m := &protocol.EnvMissing{
-		Claim:         job.Claim,
 		Base:          job.Base,
 		Head:          job.Head,
 		CandidateBase: job.Queue.CandidateBase,

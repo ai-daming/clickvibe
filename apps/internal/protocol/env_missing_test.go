@@ -10,7 +10,6 @@ import (
 
 func validEnvMissing() *EnvMissing {
 	return &EnvMissing{
-		Claim:         "claim-1",
 		Base:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		Head:          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		CandidateBase: "cccccccccccccccccccccccccccccccccccccccc",
@@ -35,7 +34,6 @@ func TestEnvMissingValidAcceptsWellFormedReport(t *testing.T) {
 
 func TestEnvMissingValidRejectsUnprovedShapes(t *testing.T) {
 	cases := map[string]func(m *EnvMissing){
-		"empty claim":          func(m *EnvMissing) { m.Claim = "" },
 		"bad base":             func(m *EnvMissing) { m.Base = "zz" },
 		"bad synth tree":       func(m *EnvMissing) { m.SynthTree = "short" },
 		"negative check index": func(m *EnvMissing) { m.CheckIndex = -1 },
@@ -161,7 +159,7 @@ func TestResultEnvMissingRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(b, &back); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if back.EnvMissing == nil || back.EnvMissing.Claim != "claim-1" || back.EnvMissing.CheckIndex != 2 {
+	if back.EnvMissing == nil || back.EnvMissing.Base != validEnvMissing().Base || back.EnvMissing.CheckIndex != 2 {
 		t.Fatalf("env_missing did not round-trip: %+v", back.EnvMissing)
 	}
 	// Legacy results carry no env_missing field and must decode unchanged.

@@ -74,7 +74,7 @@ func TestQueueVerifyMissingToolWaitsWithEnvMissing(t *testing.T) {
 	if m == nil || !m.Valid() {
 		t.Fatalf("a proved gap must ride a valid EnvMissing report: %+v", m)
 	}
-	if m.Claim != "claim-1" || m.Base != tip || m.Head != cand || m.CandidateBase != candBase {
+	if m.Base != tip || m.Head != cand || m.CandidateBase != candBase {
 		t.Fatalf("report is not bound to the lease: %+v", m)
 	}
 	if m.CheckIndex != 0 || m.ArgvDigest != protocol.EnvMissingArgvDigest([]string{"node", "--version"}) {

@@ -79,12 +79,11 @@ func EnvMissingArgvDigest(argv []string) string {
 
 // EnvMissing is one proved pre-start missing-prerequisite fact from a
 // merge-queue re-verification. Every field is evidence the Server can
-// check against its own records; the zero value is never sent.
+// check against its own records; the zero value is never sent. The
+// machine identity is the lease's authenticated RunnerID on the transport;
+// the Job.Claim is deliberately not duplicated here, because the result is
+// archived as JSON.
 type EnvMissing struct {
-	// Claim is the Job.Claim of the queue lease the run ran under. The
-	// lease's authenticated RunnerID is the machine identity; it is not
-	// duplicated here.
-	Claim string `json:"claim"`
 	// Base is the dispatch baseline and Head the carried candidate head
 	// exactly as the lease stated them. CandidateBase echoes the
 	// directive's reviewed candidate baseline. All three let the Server
@@ -135,7 +134,7 @@ const envMissingFieldLimit = 128
 // unknown stage, a malformed OID or an unknown platform — stays unproved
 // and keeps the conservative handling; it is never repaired by inference.
 func (m *EnvMissing) Valid() bool {
-	if m == nil || m.Claim == "" || len(m.Claim) > envMissingFieldLimit {
+	if m == nil {
 		return false
 	}
 	for _, oid := range []string{m.Base, m.Head, m.CandidateBase, m.Synth, m.SynthTree} {
