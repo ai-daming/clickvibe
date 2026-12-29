@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
@@ -102,11 +103,17 @@ func Families(argv []string) []toolenv.Tool {
 }
 
 // commandName normalizes an argv[0] command name for family matching: on
-// Windows the trailing .exe is dropped case-insensitively; elsewhere the
-// name is used as written.
+// Windows the trailing .exe/.cmd/.bat launcher suffix is dropped
+// case-insensitively; elsewhere the name is used as written.
 func commandName(argv0 string) string {
 	if runtime.GOOS == "windows" {
-		return strings.TrimSuffix(strings.ToLower(argv0), ".exe")
+		lower := strings.ToLower(argv0)
+		for _, suffix := range []string{".exe", ".cmd", ".bat"} {
+			if trimmed, ok := strings.CutSuffix(lower, suffix); ok {
+				return trimmed
+			}
+		}
+		return lower
 	}
 	return argv0
 }
@@ -136,20 +143,11 @@ func familyBinary(tool toolenv.Tool) string {
 // binary found on PATH could be a different, incompatible build, and the
 // task must never silently run it.
 func hostFamilyEntry(host, req string) (string, error) {
-	sibling := filepath.Join(filepath.Dir(host), req+exeSuffix())
-	fi, err := os.Stat(sibling)
-	if err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 {
-		return sibling, nil
+	resolved, err := procenv.ExecutableLookup(req, []string{filepath.Dir(host)})
+	if err == nil {
+		return resolved, nil
 	}
 	return "", fmt.Errorf("host %s at %s has no executable %s beside it; install a complete host toolchain distribution or configure the Runner's go_build_cache", filepath.Base(host), host, req)
-}
-
-// exeSuffix is the executable filename suffix of the host platform.
-func exeSuffix() string {
-	if runtime.GOOS == "windows" {
-		return ".exe"
-	}
-	return ""
 }
 
 // firstArg is the requested command name of an argv ("" when empty).
