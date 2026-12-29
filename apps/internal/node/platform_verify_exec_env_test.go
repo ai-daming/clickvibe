@@ -145,7 +145,7 @@ func TestVerifyCommandRunsCheckoutRelativeTool(t *testing.T) {
 	scratch, env, toolPath := verifyTestEnv(t, work)
 	script := filepath.Join(work, "verifytool")
 	marker := filepath.Join(work, "relative-ran.txt")
-	writeExecutable(t, script, "#!/bin/sh\necho cwd=$PWD >> " + marker + "\n")
+	writeExecutable(t, script, "#!/bin/sh\necho cwd=$PWD >> "+marker+"\n")
 
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "checkout-relative-tool",

@@ -17,14 +17,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/ai-daming/clickvibe/apps/internal/team"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // readOnlyCacheRoot creates a managed tool cache root with its own cleanup:
@@ -48,7 +50,7 @@ func readOnlyCacheRoot(t *testing.T) string {
 			return nil
 		})
 		if err := os.RemoveAll(root); err != nil {
-			t.Logf("managed tool cache cleanup: %v", err)
+			t.Errorf("managed tool cache cleanup: %v", err)
 		}
 	})
 	return root
@@ -145,7 +147,8 @@ func TestPlatformVerifyRealNPMRestoreAndTestFromLocalRegistry(t *testing.T) {
 }`+"\n", srv.URL+"/realreg/-/realreg-1.0.0.tgz", integrity))
 
 	scratch, env, toolPath := verifyTestEnv(t, work)
-	cache, closeCache := verifyToolCache(filepath.Join(readOnlyCacheRoot(t), "go-build"), work, scratch)
+	cacheRoot := readOnlyCacheRoot(t)
+	cache, closeCache := verifyToolCache(filepath.Join(cacheRoot, "go-build"), work, scratch)
 	defer closeCache()
 	cmd := p.PlatformVerifyCommand{
 		Name: "npm-test",
@@ -154,31 +157,24 @@ func TestPlatformVerifyRealNPMRestoreAndTestFromLocalRegistry(t *testing.T) {
 	// The selected toolchain is deterministic per host, not always the host
 	// entry: a host whose node/npm cannot satisfy the derived requirement
 	// is correctly supplied from a provisioned managed release instead.
-	// The expectation is therefore resolved through the very same
-	// production selection path (requirement derivation plus preparation)
-	// before the command runs, and the receipt must carry exactly that
-	// selection — never a hard-coded source.
-	entry := verifyEntryFor(cmd.Argv)
-	requirement, err := execprep.Resolve(t.Context(), work, entry)
-	if err != nil {
-		t.Fatalf("resolve toolchain requirement: %v", err)
+	// The expectation below is derived independently of the selection and
+	// rendering code under test, from concrete host probes and the approved
+	// default release, so the single production entry — the real run that
+	// follows, against the still-cold test cache — is the only code path
+	// that ever provisions or prepares anything here.
+	hostNode, hostErr := procenv.ExecutableLookup("node", toolPath)
+	hostActual, hostNPM := "", ""
+	if hostErr == nil {
+		if abs, absErr := filepath.Abs(hostNode); absErr == nil {
+			hostNode = abs
+		}
+		hostActual = execprep.ProbeVersion(t.Context(), hostNode, "node", toolenv.Node)
+		if hostActual != "" {
+			hostNPM = probeHostNPMVersion(t, filepath.Dir(hostNode))
+		}
 	}
-	extra := team.CheckEntryFamilies(t.Context(), work, entry)
-	expectedPrepared, err := prepareVerifyCommand(t.Context(), work, scratch, env, cmd.Argv, requirement, extra, cache)
-	if err != nil {
-		t.Fatalf("prepare expected toolchain: %v", err)
-	}
-	expectedTools := verifyToolEvidence(expectedPrepared)
-	expectedPrepared.Close()
-	if len(expectedTools) == 0 || expectedTools[0].Tool != "node" {
-		t.Fatalf("production selection did not supply node for npm-test: %+v", expectedTools)
-	}
-	if expectedTools[0].Source != execprep.SourceHost && expectedTools[0].Source != execprep.SourceManaged {
-		t.Fatalf("production selection named an unknown source: %+v", expectedTools[0])
-	}
-	if !filepath.IsAbs(expectedTools[0].Entry) {
-		t.Fatalf("production selection entry is not absolute: %+v", expectedTools[0])
-	}
+	target := execprep.DefaultVersion(toolenv.Node)
+	hostUsable := hostActual != "" && execprep.DefaultCompatible(hostActual, target)
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, cmd, cache, 3*time.Minute)
 	if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
 		t.Fatalf("real npm restore+test did not pass: %+v", res)
@@ -192,21 +188,54 @@ func TestPlatformVerifyRealNPMRestoreAndTestFromLocalRegistry(t *testing.T) {
 		res.Restore.StartedAt.IsZero() || !res.Restore.EndedAt.Before(res.StartedAt) {
 		t.Fatalf("real restore evidence missing or out of order: %+v command window %v..%v", res.Restore, res.StartedAt, res.EndedAt)
 	}
-	if len(res.Tools) != len(expectedTools) {
-		t.Fatalf("receipt tool evidence count differs from the production selection: receipt %+v expected %+v", res.Tools, expectedTools)
+	if len(res.Tools) != 1 || res.Tools[0].Tool != "node" {
+		t.Fatalf("receipt tool evidence is not exactly the node selection: %+v", res.Tools)
 	}
-	for i, want := range expectedTools {
-		got := res.Tools[i]
-		if got.Tool != want.Tool || got.Version != want.Version || got.Actual != want.Actual ||
-			got.NPM != want.NPM || got.Source != want.Source || got.Entry != want.Entry {
-			t.Fatalf("receipt tool evidence %d differs from the deterministic production selection: got %+v want %+v", i, got, want)
+	got := res.Tools[0]
+	if hostUsable {
+		wantEntry, entryErr := procenv.ExecutableLookup("npm", []string{filepath.Dir(hostNode)})
+		if entryErr != nil {
+			t.Fatalf("host node %s has no companion npm beside it: %v", hostNode, entryErr)
+		}
+		if got.Source != execprep.SourceHost {
+			t.Fatalf("compatible host node %s (%s) was not reused: %+v", hostNode, hostActual, got)
+		}
+		if got.Version != target || got.Actual != hostActual || got.NPM != hostNPM {
+			t.Fatalf("host selection lost its concrete version facts: got %+v want version %s actual %s npm %s", got, target, hostActual, hostNPM)
+		}
+		if got.Entry != wantEntry {
+			t.Fatalf("host selection entry is not the companion npm %s: %+v", wantEntry, got)
+		}
+	} else {
+		if got.Source != execprep.SourceManaged {
+			t.Fatalf("host node %s (actual %q) cannot satisfy the default release %s, but the selection did not provision: %+v", hostNode, hostActual, target, got)
+		}
+		if got.Version != target {
+			t.Fatalf("managed selection did not use the default release %s: %+v", target, got)
+		}
+		if got.Actual == "" || got.NPM == "" {
+			t.Fatalf("managed selection lost its release version facts: %+v", got)
+		}
+		if !filepath.IsAbs(got.Entry) || !verifyContains(cacheRoot, got.Entry) || filepath.Base(filepath.Dir(got.Entry)) != "bin" {
+			t.Fatalf("managed selection entry is not the provisioned release's bin npm under %s: %+v", cacheRoot, got)
 		}
 	}
-	if res.Tools[0].Source == execprep.SourceManaged {
-		if res.Tools[0].Version == "" || res.Tools[0].Actual == "" || res.Tools[0].NPM == "" {
-			t.Fatalf("managed selection lost its release version facts: %+v", res.Tools[0])
-		}
-	} else if res.Tools[0].Actual == "" {
-		t.Fatalf("host selection lost its probed actual version: %+v", res.Tools[0])
+}
+
+// probeHostNPMVersion measures one host node distribution's bundled npm the
+// way the evidence must report it: the real `npm --version` output.
+func probeHostNPMVersion(t *testing.T, nodeBinDir string) string {
+	t.Helper()
+	npm, err := procenv.ExecutableLookup("npm", []string{nodeBinDir})
+	if err != nil {
+		t.Fatalf("host node distribution at %s has no npm beside it: %v", nodeBinDir, err)
 	}
+	cmd := exec.Command(npm, "--version")
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(os.Environ(), "PATH="+nodeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("probe host npm %s: %v", npm, err)
+	}
+	return strings.TrimSpace(string(out))
 }
