@@ -33,17 +33,19 @@ import (
 
 // checkMissingError preserves the typed pre-start *execprep.MissingError of
 // one configured formal check through the checks phase's failure return.
-// Error is exactly the missing error's own bounded, redacted single line —
-// the same text the phase always logged — so the archive, the run log and
-// every caller that reads only text are unchanged; index and argv identify
-// the exact configured check for the queue report.
+// Error is exactly the failure line the phase always logged — description,
+// location and the missing error's own bounded, redacted single line — so
+// the archive, the run log and every caller that reads only text are
+// unchanged; index and argv identify the exact configured check for the
+// queue report.
 type checkMissingError struct {
 	missing *execprep.MissingError
+	failure string
 	index   int
 	argv    []string
 }
 
-func (e *checkMissingError) Error() string { return e.missing.Error() }
+func (e *checkMissingError) Error() string { return e.failure }
 func (e *checkMissingError) Unwrap() error { return e.missing }
 
 // queueEnvMissingResult turns one proved pre-start missing-tool fact at a

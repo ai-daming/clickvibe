@@ -1144,7 +1144,7 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			// message and the archived start-failed record stay identical.
 			var missing *execprep.MissingError
 			if errors.As(err, &missing) {
-				return &checkMissingError{missing: missing, index: i, argv: append([]string(nil), argv...)}
+				return &checkMissingError{missing: missing, failure: failure, index: i, argv: append([]string(nil), argv...)}
 			}
 			return errors.New(failure)
 		}
