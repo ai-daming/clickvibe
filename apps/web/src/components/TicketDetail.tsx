@@ -8,6 +8,7 @@ import AttachmentEditor, { type AttachmentSet } from './AttachmentEditor'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { TicketNote } from './team/TicketNote'
 import { TodoReply } from './team/TodoReply'
+import EnvBlockCard from './EnvBlockCard'
 
 // #953: the standalone ticket detail. It reads existing facts only —
 // /api/issues/discussion (goal, status, team questions, comments, PR,
@@ -346,6 +347,17 @@ function DetailBody({
                 </p>
               )}
             </section>
+
+            {/* Issue #1027: the environment block renders only when the Server
+                projected one; absence keeps the original rendering byte-for-byte. */}
+            {item?.env_block && (
+              <EnvBlockCard
+                project={project}
+                issue={issue}
+                block={item.env_block}
+                onRecheck={() => void refresh()}
+              />
+            )}
 
             {item && (question || liveQuestionId(item)) && (
               <section className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="ticket-detail-question">

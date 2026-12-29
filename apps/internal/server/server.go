@@ -119,17 +119,19 @@ type Server struct {
 	// of the per-project decision lock and the keyed issue locks. Lock
 	// order is keyed issue lock, then project compatibility gate, then
 	// repository refresh lock, then leases — never reverse.
-	locks     map[string]*projectLock
-	keyLocks  keyedLocks
-	repoLocks sync.Map // repository path -> *sync.Mutex
-	cursorMu  sync.Mutex
-	cursor    int
-	laneTurn  bool // the last handed-out job was a queue verification
-	waitsMu   sync.Mutex
-	waits     map[string]waitNote // most recent admission failure, display only
-	leases    sync.Mutex
-	active    map[string]*lease
-	archive   sync.Mutex
+	locks      map[string]*projectLock
+	keyLocks   keyedLocks
+	repoLocks  sync.Map // repository path -> *sync.Mutex
+	cursorMu   sync.Mutex
+	cursor     int
+	laneTurn   bool // the last handed-out job was a queue verification
+	waitsMu    sync.Mutex
+	waits      map[string]waitNote // most recent admission failure, display only
+	envMu      sync.Mutex
+	envRunners map[string]envRunnerFact // latest authenticated poll environment per runner, #1027
+	leases     sync.Mutex
+	active     map[string]*lease
+	archive    sync.Mutex
 	// auditMu serializes the durable audit preservation spool and its
 	// recovery; lock order is auditMu -> archive, never the reverse.
 	auditMu sync.Mutex
@@ -236,7 +238,7 @@ type Server struct {
 func (s *Server) EnableConsoleLogin() { s.consoleLogin = true }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}}
+	s := &Server{waits: map[string]waitNote{}, envRunners: map[string]envRunnerFact{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}}
 	// #644: register for the on-demand segment retrieval hook so readers
 	// can fetch an offloaded copy by original identity.
 	tierServers.Store(filepath.Clean(root), s)
@@ -402,10 +404,12 @@ func (s *Server) owner(name, id string) string {
 // waitNote is the display-only note a failed claim admission left behind:
 // the redacted one-line reason and, when the failure was a real dependency
 // wait, the raw references the item is actually waiting on (normalized to
-// the blocked_by format once, at write time).
+// the blocked_by format once, at write time). at stamps the write for the
+// env-block generation binding (#1027); it is memory-only like the note.
 type waitNote struct {
 	text       string
 	waitingFor []string
+	at         time.Time
 }
 
 // waitNote returns the whole display note under one lock, so the reason
@@ -419,7 +423,7 @@ func (s *Server) waitNote(name, id string) waitNote {
 
 func (s *Server) setWait(name, id, text string) {
 	s.waitsMu.Lock()
-	s.waits[hash(name, id)] = waitNote{text: text}
+	s.waits[hash(name, id)] = waitNote{text: text, at: s.now()}
 	s.waitsMu.Unlock()
 }
 
@@ -430,7 +434,7 @@ func (s *Server) setWait(name, id, text string) {
 func (s *Server) setBlockedWait(pr p.Project, id, text string, refs []string) {
 	normalized := s.normRefs(pr, refs, id)
 	s.waitsMu.Lock()
-	s.waits[hash(pr.Name, id)] = waitNote{text: text, waitingFor: normalized}
+	s.waits[hash(pr.Name, id)] = waitNote{text: text, waitingFor: normalized, at: s.now()}
 	s.waitsMu.Unlock()
 }
 
@@ -644,7 +648,11 @@ func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
 	if err != nil {
 		return p.Item{}, err
 	}
-	it, _, _ := s.liveItemWithLease(ctx, name, issue, d)
+	it, d2, l := s.liveItemWithLease(ctx, name, issue, d)
+	// #1027 binding point: the additive environment-block projection, the
+	// same one itemStatusRows attaches for the list — the single-issue desk
+	// query behind GET discussion and the channel item reads carries it too.
+	it.EnvBlock = s.envBlockForItem(ctx, name, issue, &it, &d2, &l)
 	return it, nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
@@ -672,19 +680,16 @@ func (s *Server) displayItemFor(n string, i p.Issue, d decision, l lease) p.Item
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
 	if l.Released {
-		// A released lease inside its window keeps the existing
-		// release-transition visibility: the claim identity still rules the
-		// item out of available, while the stopped run no longer reads as
-		// live running and the released round settles as before, so the
-		// issue never reappears as available on the same refresh.
-		stopped := l
-		stopped.Started = false
-		return s.displayItem(n, i, d, stopped)
+		// A release inside its visibility window keeps the release-transition
+		// rendering — the Team stays, running stays — while the settled round
+		// timing still lands on the item (#1070). Only an expired claim loses
+		// its lease render: the lease has left the Teams, so the issue is
+		// claimable again and must not stay in the running column (#982).
+		it := s.displayItem(n, i, d, l)
+		projectItemRun(&it, d, &l, s.now(), false)
+		return it
 	}
 	if l.Job.Claim != "" && !s.now().Before(l.Until) {
-		// An expired lease no longer owns the issue — it returns to the
-		// unclaimed projection — while its unsettled settled-round timing
-		// still applies (#1070).
 		it := s.displayItem(n, i, d, lease{})
 		projectItemRun(&it, d, &l, s.now(), false)
 		return it
@@ -913,6 +918,10 @@ func (s *Server) itemStatusRows(ctx context.Context, name string) ([]p.Item, []i
 		for _, i := range issues {
 			it, d, l := s.liveItemWithLease(ctx, n, i, records[decisionRef(i.ID)])
 			it.PreEnrollment = historical(i, at)
+			// #1027 binding point: the additive environment-block projection.
+			// A nil result keeps the item exactly as before; the projections
+			// live in envblock_claim.go / envblock_verify.go (downstream).
+			it.EnvBlock = s.envBlockForItem(ctx, n, i, &it, &d, &l)
 			items = append(items, it)
 			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
@@ -1630,6 +1639,11 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return s.recover(ctx, pr, i, &d)
 	}
 	switch a.Action {
+	case p.ActionEnvReverify:
+		// The settled state rides the result-returning entry; the ordinary
+		// switch only needs the error.
+		_, err := s.envReverifyAction(ctx, a)
+		return err
 	case "adopt_body", "reject_body":
 		if d.Proposal == nil {
 			return s.refuseBodyConflict(a, "没有待确认的正文修改提案", "当前没有待确认提案")

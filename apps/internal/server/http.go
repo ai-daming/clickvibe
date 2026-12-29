@@ -131,7 +131,8 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			}
 			if e == nil {
 				var j p.Job
-				ctx = context.WithValue(ctx, claimRunnerKey{}, requestRunner(r, log.secrets))
+				runner := requestRunner(r, log.secrets)
+				ctx = context.WithValue(ctx, claimRunnerKey{}, runner)
 				ctx = claimContext(ctx, r.Header.Get(p.ClaimPlatformHeader))
 				// The optional poll body's environment observation (#1025):
 				// an absent body decodes as null and stays absent; an invalid
@@ -141,6 +142,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 					obs := *poll.EnvObservation
 					ctx = context.WithValue(ctx, claimObservationKey{}, &obs)
 				}
+				// The #1027 projection and in-place re-verify judge the live
+				// machine facts from these authenticated polls: recorded only,
+				// never gating, and bounded by the poll liveness window.
+				s.observeClaimEnv(ctx, runner.id)
 				if op != p.ClaimQueue && r.Header.Get(p.ProgressCapabilityHeader) == p.ProgressFormatV2 {
 					ctx = context.WithValue(ctx, claimProgressFormatKey{}, p.ProgressFormatV2)
 				}
