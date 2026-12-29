@@ -78,8 +78,10 @@ func TestModelSandboxProductionEntryBoundaryLive(t *testing.T) {
   printf 'goroot-list: '; ls "$(dirname "$(dirname "$gopath")")" 2>&1 | head -2
   printf 'goalias: '; go version 2>&1 | head -1
   printf 'scratch: '; (echo written > "$FAKE_BOUNDARY_OUT") 2>&1 || echo denied
-  printf 'usrlocal: '; ls /usr/local 2>&1 | tr '\n' ' '
-  printf '\nusrlocaletc: '; ls /usr/local/etc 2>&1 | head -1
+  printf 'usrlocal-begin\n'
+  LC_ALL=C ls -1 /usr/local 2>/dev/null
+  printf 'usrlocal-end rc=%d\n' "$?"
+  printf 'usrlocaletc: '; ls /usr/local/etc 2>&1 | head -1
 } > "$FAKE_BOUNDARY_RECORD" 2>&1
 cat >/dev/null
 printf 'done'
@@ -148,12 +150,23 @@ printf 'done'
 	}
 	sort.Strings(want)
 	var listed string
-	if i := strings.Index(rec, "usrlocal: "); i >= 0 {
-		listed = rec[i+len("usrlocal: "):]
-		if j := strings.IndexByte(listed, '\n'); j >= 0 {
-			listed = listed[:j]
-		}
+	i := strings.Index(rec, "usrlocal-begin\n")
+	if i < 0 {
+		t.Fatalf("boundary record missing the /usr/local listing marker (empty mask must still emit it):\n%s", rec)
 	}
+	listed = rec[i+len("usrlocal-begin\n"):]
+	j := strings.Index(listed, "usrlocal-end rc=")
+	if j < 0 {
+		t.Fatalf("boundary record missing the /usr/local listing end marker:\n%s", rec)
+	}
+	lsrc := listed[j+len("usrlocal-end rc="):]
+	if k := strings.IndexByte(lsrc, '\n'); k >= 0 {
+		lsrc = lsrc[:k]
+	}
+	if lsrc != "0" {
+		t.Fatalf("sandbox ls /usr/local failed with rc %s:\n%s", lsrc, rec)
+	}
+	listed = listed[:j]
 	got := strings.Fields(listed)
 	if !slices.Equal(got, want) {
 		t.Fatalf("sandbox /usr/local = %q, want exactly the authorized grants %v (empty mask on a host with no tool grant there):\n%s", got, want, rec)
