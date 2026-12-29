@@ -342,6 +342,10 @@ func TestSnippetPersistenceAcrossRestart(t *testing.T) {
 	if err != nil || got.Name != "我的 Go 纪律" || got.Body != "edited body" || got.Version != p.SnippetVersion("edited body") {
 		t.Fatalf("edited default after restart = %+v %v", got, err)
 	}
+	refs, err := s2.SnippetReferences("go-test-discipline")
+	if err != nil || refs.SnippetID != "go-test-discipline" || refs.Version != got.Version || refs.Refs == nil || len(refs.Refs) != 0 {
+		t.Fatalf("restarted references = %+v %v, want version %q", refs, err, got.Version)
+	}
 	if c, err := s2.GetSnippet("custom-two"); err != nil || c.Body != "v2" {
 		t.Fatalf("custom snippet after restart = %+v %v", c, err)
 	}
@@ -506,7 +510,7 @@ func snippetWebHandler(t *testing.T, login bool) (*Server, http.Handler) {
 	return s, s.Handler("exec-secret", "admin", "pass", &deskProbe{})
 }
 
-// TestSnippetHTTPAdminCRUD coversthe management API through the real Server
+// TestSnippetHTTPAdminCRUD covers the management API through the real Server
 // handler: list, create, read, update, delete and references with the
 // verified admin Basic credentials.
 func TestSnippetHTTPAdminCRUD(t *testing.T) {
@@ -622,10 +626,10 @@ func TestSnippetHTTPFailurePaths(t *testing.T) {
 	// token all fail with 401 and leave the library unchanged.
 	before := do("GET", "/api/snippets", "", nil).Body.String()
 	for name, setup := range map[string]func(*http.Request){
-		"no credentials":   nil,
-		"wrong password":   func(r *http.Request) { r.SetBasicAuth("admin", "wrong") },
-		"wrong user":       func(r *http.Request) { r.SetBasicAuth("someone", "pass") },
-		"bearer token":     func(r *http.Request) { r.Header.Set("Authorization", "Bearer exec-secret") },
+		"no credentials": nil,
+		"wrong password": func(r *http.Request) { r.SetBasicAuth("admin", "wrong") },
+		"wrong user":     func(r *http.Request) { r.SetBasicAuth("someone", "pass") },
+		"bearer token":   func(r *http.Request) { r.Header.Set("Authorization", "Bearer exec-secret") },
 	} {
 		req := httptest.NewRequest("POST", "/api/snippets", strings.NewReader(`{"id":"x","name":"n","body":"body"}`))
 		req.Header.Set("Content-Type", "application/json")

@@ -60,7 +60,7 @@ type snippetRecord struct {
 // initialization already happened, so an intentionally empty catalog is
 // distinguishable from a never-initialized one.
 type snippetCatalog struct {
-	Initialized bool                      `json:"initialized"`
+	Initialized bool                     `json:"initialized"`
 	Snippets    map[string]snippetRecord `json:"snippets"`
 }
 
@@ -367,7 +367,8 @@ func (s *Server) SnippetReferences(id string) (p.SnippetReferences, error) {
 	if err != nil {
 		return p.SnippetReferences{}, err
 	}
-	if _, ok := cat.Snippets[id]; !ok {
+	rec, ok := cat.Snippets[id]
+	if !ok {
 		return p.SnippetReferences{}, fmt.Errorf("%w: %q", p.ErrSnippetNotFound, id)
 	}
 	refs := snippetReferenceIDs(id)

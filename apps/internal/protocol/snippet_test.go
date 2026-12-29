@@ -78,13 +78,13 @@ func TestNormalizeSnippetInputValidatesWrite(t *testing.T) {
 	}
 
 	for name, in := range map[string]SnippetInput{
-		"blank body":    {Name: "x", Body: " \n\t "},
-		"empty body":    {Name: "x", Body: ""},
-		"empty name":    {Name: "  ", Body: "body"},
-		"name too long": {Name: strings.Repeat("字", MaxSnippetNameRunes+1), Body: "body"},
-		"desc too long": {Name: "x", Body: "body", Description: strings.Repeat("字", MaxSnippetDescriptionRunes+1)},
-		"tag too long":  {Name: "x", Body: "body", Tags: []string{strings.Repeat("字", MaxSnippetTagRunes+1)}},
-		"too many tags": {Name: "x", Body: "body", Tags: manyTags(MaxSnippetTags + 1)},
+		"blank body":     {Name: "x", Body: " \n\t "},
+		"empty body":     {Name: "x", Body: ""},
+		"empty name":     {Name: "  ", Body: "body"},
+		"name too long":  {Name: strings.Repeat("字", MaxSnippetNameRunes+1), Body: "body"},
+		"desc too long":  {Name: "x", Body: "body", Description: strings.Repeat("字", MaxSnippetDescriptionRunes+1)},
+		"tag too long":   {Name: "x", Body: "body", Tags: []string{strings.Repeat("字", MaxSnippetTagRunes+1)}},
+		"too many tags":  {Name: "x", Body: "body", Tags: manyTags(MaxSnippetTags + 1)},
 		"body too large": {Name: "x", Body: strings.Repeat("a", MaxSnippetBodyBytes+1)},
 	} {
 		if _, err := NormalizeSnippetInput(in); !errors.Is(err, ErrSnippetInvalid) {
