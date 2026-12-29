@@ -343,23 +343,33 @@ const (
 // IdentityOverlay is one project's local decision about a global identity
 // (§2.3). An empty Mode means append. In append mode only PromptAppend and
 // SnippetIDsAppend take effect; in override mode only Prompt and
-// SnippetIDs do. Enabled is the project-local stop: nil inherits, an
-// explicit false hides the identity from this project's teams.
+// SnippetIDs do. Model and Tools are the project-local model preference and
+// tool narrowing, valid in either mode: a nil Model inherits the global
+// preference (a non-nil Model overrides per field, an empty sub-field still
+// inheriting), and nil Tools inherits the global/base tool set while a
+// non-nil slice — even empty — narrows to exactly those names. Enabled is
+// the project-local stop: nil inherits, an explicit false hides the identity
+// from this project's teams.
 type IdentityOverlay struct {
-	Mode             string   `json:"mode,omitempty"`
-	PromptAppend     string   `json:"prompt_append,omitempty"`
-	SnippetIDsAppend []string `json:"snippet_ids_append,omitempty"`
-	Prompt           string   `json:"prompt,omitempty"`
-	SnippetIDs       []string `json:"snippet_ids,omitempty"`
-	Enabled          *bool    `json:"enabled,omitempty"`
+	Mode             string         `json:"mode,omitempty"`
+	PromptAppend     string         `json:"prompt_append,omitempty"`
+	SnippetIDsAppend []string       `json:"snippet_ids_append,omitempty"`
+	Prompt           string         `json:"prompt,omitempty"`
+	SnippetIDs       []string       `json:"snippet_ids,omitempty"`
+	Model            *IdentityModel `json:"model,omitempty"`
+	Tools            []string       `json:"tools"`
+	Enabled          *bool          `json:"enabled,omitempty"`
 }
 
 // EnabledOrTrue reports the project-local enabled state; absent means on.
 func (o IdentityOverlay) EnabledOrTrue() bool { return o.Enabled == nil || *o.Enabled }
 
 // ValidateIdentityOverlay checks one overlay's shape: the mode (when set)
-// is append or override, only the fields of that mode are populated, and
-// every snippet reference is a well-formed ID in the mode's own field.
+// is append or override, only the fields of that mode are populated, every
+// snippet reference is a well-formed ID in the mode's own field, the
+// optional model preference is well-formed and every tool name is a
+// well-formed team tool name. The model and tools fields apply in both
+// modes.
 func ValidateIdentityOverlay(o IdentityOverlay) error {
 	switch o.Mode {
 	case "", IdentityOverlayAppend:
@@ -383,15 +393,36 @@ func ValidateIdentityOverlay(o IdentityOverlay) error {
 	default:
 		return fmt.Errorf("%w: unknown overlay mode %q", ErrIdentityInvalid, o.Mode)
 	}
+	if o.Model != nil {
+		if _, err := o.Model.Normalize(); err != nil {
+			return err
+		}
+	}
+	for _, name := range o.Tools {
+		if !ValidToolName(name) {
+			return fmt.Errorf("%w: invalid tool name %q", ErrIdentityInvalid, name)
+		}
+	}
 	return nil
 }
 
 // NormalizeIdentityOverlay validates one overlay and returns the value to
 // store: the mode is canonicalized (empty → append), snippet references are
-// deduplicated in first-seen order in the mode's own field, and a field
+// deduplicated in first-seen order in the mode's own field, the model
+// preference is trimmed/validated and tools cloned, with nil-vs-explicit-
+// empty Tools preserved exactly as in NormalizeIdentityInput. A field
 // belonging to the other mode is refused rather than silently dropped.
 func NormalizeIdentityOverlay(o IdentityOverlay) (IdentityOverlay, error) {
-	out := IdentityOverlay{Mode: o.Mode, PromptAppend: o.PromptAppend, SnippetIDsAppend: o.SnippetIDsAppend, Prompt: o.Prompt, SnippetIDs: o.SnippetIDs, Enabled: o.Enabled}
+	out := IdentityOverlay{
+		Mode:             o.Mode,
+		PromptAppend:     o.PromptAppend,
+		SnippetIDsAppend: o.SnippetIDsAppend,
+		Prompt:           o.Prompt,
+		SnippetIDs:       o.SnippetIDs,
+		Model:            o.Model.Clone(),
+		Tools:            cloneIdentityTools(o.Tools),
+		Enabled:          o.Enabled,
+	}
 	if out.Mode == "" {
 		out.Mode = IdentityOverlayAppend
 	}
@@ -404,6 +435,13 @@ func NormalizeIdentityOverlay(o IdentityOverlay) (IdentityOverlay, error) {
 	} else {
 		out.SnippetIDsAppend = dedupeIdentityIDs(out.SnippetIDsAppend)
 		out.SnippetIDs = nil
+	}
+	if out.Model != nil {
+		m, err := out.Model.Normalize()
+		if err != nil {
+			return out, err
+		}
+		out.Model = &m
 	}
 	return out, nil
 }

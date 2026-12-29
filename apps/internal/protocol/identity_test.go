@@ -296,6 +296,83 @@ func TestNormalizeIdentityOverlay(t *testing.T) {
 	}
 }
 
+func TestIdentityOverlayModelAndTools(t *testing.T) {
+	// Per-project Model edits the base preference (per field: an empty
+	// sub-field still inherits) and Tools narrows the base tool set; both
+	// apply in append and override modes alike, and Tools keeps nil (inherit)
+	// vs explicit empty (narrow to nothing) across normalization and a
+	// persistence-style JSON round trip.
+	for _, o := range []IdentityOverlay{
+		{Mode: IdentityOverlayAppend, PromptAppend: "+go", Model: &IdentityModel{CLI: IdentityCLIPi, Effort: "high"}},
+		{Mode: IdentityOverlayOverride, Prompt: "own", Model: &IdentityModel{Model: "zai-coding-cn/glm-5.3"}},
+	} {
+		out, err := NormalizeIdentityOverlay(o)
+		if err != nil {
+			t.Fatalf("overlay with model %+v refused: %v", o, err)
+		}
+		if out.Model == nil || out.Model.CLI != o.Model.CLI || out.Model.Model != o.Model.Model || out.Model.Effort != o.Model.Effort {
+			t.Errorf("overlay model not carried: %+v", out.Model)
+		}
+	}
+	if _, err := NormalizeIdentityOverlay(IdentityOverlay{Model: &IdentityModel{Effort: "Max Effort"}}); err == nil {
+		t.Error("malformed overlay model must be refused")
+	}
+	if _, err := NormalizeIdentityOverlay(IdentityOverlay{Tools: []string{"read"}}); err == nil {
+		t.Error("malformed overlay tool name must be refused")
+	}
+	for _, in := range []IdentityOverlay{
+		{Tools: []string{}},
+		{Tools: []string{"cv_team", "cv_talk"}},
+		{},
+	} {
+		out, err := NormalizeIdentityOverlay(in)
+		if err != nil {
+			t.Fatalf("normalize overlay %#v: %v", in.Tools, err)
+		}
+		if in.Tools != nil && out.Tools == nil {
+			t.Fatalf("explicit overlay tools %#v collapsed to nil", in.Tools)
+		}
+		if in.Tools == nil && out.Tools != nil {
+			t.Fatalf("nil overlay tools must stay nil, got %#v", out.Tools)
+		}
+		raw, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back IdentityOverlay
+		if err := json.Unmarshal(stored, &back); err != nil {
+			t.Fatal(err)
+		}
+		if in.Tools == nil {
+			if back.Tools != nil {
+				t.Errorf("nil overlay tools did not survive persistence: %#v (%s)", back.Tools, stored)
+			}
+			continue
+		}
+		if back.Tools == nil || len(back.Tools) != len(in.Tools) {
+			t.Errorf("explicit overlay tools %#v did not survive persistence: %#v (%s)", in.Tools, back.Tools, stored)
+		}
+	}
+	in := IdentityOverlay{Model: &IdentityModel{CLI: IdentityCLICodex}, Tools: []string{"cv_team"}}
+	out, err := NormalizeIdentityOverlay(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Model.CLI = IdentityCLIClaude
+	out.Tools[0] = "cv_talk"
+	if in.Model.CLI != IdentityCLICodex || in.Tools[0] != "cv_team" {
+		t.Errorf("normalized overlay aliases the caller's input: %+v %#v", in.Model, in.Tools)
+	}
+}
+
 func TestEnabledTriState(t *testing.T) {
 	var absent TeamIdentity
 	if err := json.Unmarshal([]byte(`{"id":"lead","name":"x","role":"lead"}`), &absent); err != nil {
