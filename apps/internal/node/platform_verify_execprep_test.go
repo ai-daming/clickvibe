@@ -49,8 +49,16 @@ func prefixVerifyHostNode(t *testing.T, version, marker string) {
 	}
 	script += "exit 9\n"
 	writeExecutable(t, filepath.Join(dir, "node"), script)
+	writeExecutable(t, filepath.Join(dir, "npm"), verifyFakeNPMVersionOnly)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
+
+// verifyFakeNPMVersionOnly answers the companion npm version probe without
+// doing any work, so a complete fake Node distribution stays usable under
+// the shared selection contract.
+const verifyFakeNPMVersionOnly = "#!/bin/sh\n" +
+	"if [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-v\" ]; then echo 11.20.0; exit 0; fi\n" +
+	"exit 42\n"
 
 // writeVerifyFakeRelease publishes a fixture release for spec under root
 // through the real toolenv layout and manifest contract.
@@ -161,6 +169,57 @@ func TestPlatformVerifyMissingPrerequisiteIsUntestedPerCandidate(t *testing.T) {
 	}
 }
 
+// A partial attempt keeps the executed command's real passed evidence while
+// the command whose prerequisite is missing stays explicitly untested; the
+// receipt is all-untested only when no requested command launched, so a
+// partial result is not auto-replayed and the missing argv can be requested
+// separately with the same candidate/platform binding.
+func TestPlatformVerifyPartialMissingKeepsPassedEvidence(t *testing.T) {
+	requireRealVerifySandbox(t)
+	f, req := newVerifyFixtureFiles(t, "issue-partial-missing", map[string]string{
+		".node-version": "22.14.0\n",
+	})
+	req.Commands = []p.PlatformVerifyCommand{
+		{Name: "smoke", Argv: []string{"sh", "-c", "printf ok"}},
+		{Name: "node-check", Argv: []string{"node", "probe.js"}},
+	}
+	prefixVerifyHostNode(t, "v20.0.0", "")
+	stubVerifyProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
+		return nil, errors.New("dependency source unreachable")
+	})
+	cachePath := filepath.Join(t.TempDir(), "go-build")
+	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime"), GoBuildCache: cachePath}
+	r := runVerifyFixture(t, f, req, cfg)
+	if err := r.ValidateFor(req, 1); err != nil {
+		t.Fatalf("receipt does not answer the bound request: %v", err)
+	}
+	if r.Outcome != p.PlatformVerifyUntested {
+		t.Fatalf("outcome = %s, want untested because one command never started: %+v", r.Outcome, r)
+	}
+	if r.Binding != req.Binding || r.Actual.HostOS != runtime.GOOS || r.Actual.HostArch != runtime.GOARCH || r.Entry != p.PlatformVerifyEntry {
+		t.Fatalf("receipt lost platform/platform entry/binding: %+v", r)
+	}
+	passed, missing := r.Commands[0], r.Commands[1]
+	if passed.Outcome != p.PlatformVerifyPassed || passed.ExitCode == nil || *passed.ExitCode != 0 ||
+		passed.StartedAt.IsZero() || passed.EndedAt.Before(passed.StartedAt) {
+		t.Fatalf("executed command lost its passed evidence: %+v", passed)
+	}
+	if missing.Outcome != p.PlatformVerifyUntested || !missing.StartedAt.IsZero() || !missing.EndedAt.IsZero() || missing.ExitCode != nil {
+		t.Fatalf("missing-prerequisite command must stay unexecuted untested: %+v", missing)
+	}
+	for _, want := range []string{verifyMissingPrefix, "node", "22.14.0", "provision stage", "dependency source unreachable"} {
+		if !strings.Contains(missing.Cause, want) {
+			t.Fatalf("missing cause %q misses %q", missing.Cause, want)
+		}
+	}
+	if !r.StartedAt.Equal(passed.StartedAt) || !r.EndedAt.Equal(passed.EndedAt) {
+		t.Fatalf("receipt window must be the executed command's real window: receipt %v..%v command %v..%v", r.StartedAt, r.EndedAt, passed.StartedAt, passed.EndedAt)
+	}
+	if len(r.Gaps) != 1 || !strings.Contains(r.Gaps[0], "missing prerequisite before start") || !strings.Contains(r.Gaps[0], "node-check") {
+		t.Fatalf("partial gaps = %v, want only the missing command gap", r.Gaps)
+	}
+}
+
 // Scenario B: after preparation the provisioned Node release really runs the
 // command in the exact fetched candidate checkout under the attempt's
 // private home and isolation, pinned to the release's own executable — the
@@ -191,7 +250,7 @@ func TestPlatformVerifyProvisionedNodeRunsInCheckout(t *testing.T) {
 	var acquired int
 	stubVerifyProvision(t, func(_ context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
 		acquired++
-		return &provision.Installation{Dir: writeVerifyFakeRelease(t, layout.Path, spec, script, "")}, nil
+		return &provision.Installation{Dir: writeVerifyFakeRelease(t, layout.Path, spec, script, verifyFakeNPMVersionOnly)}, nil
 	})
 	r := runVerifyFixture(t, f, req, cfg)
 	if err := r.ValidateFor(req, 1); err != nil {
@@ -246,7 +305,7 @@ func TestVerifyCommandManagedRunUsesCheckoutCwdAndPrivateHome(t *testing.T) {
 			"  exit 0\n" +
 			"fi\n" +
 			"exit 4\n"
-		releaseDir = writeVerifyFakeRelease(t, layout.Path, spec, script, "")
+		releaseDir = writeVerifyFakeRelease(t, layout.Path, spec, script, verifyFakeNPMVersionOnly)
 		return &provision.Installation{Dir: releaseDir}, nil
 	})
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
@@ -290,7 +349,7 @@ func TestPlatformVerifyManagedCommandFailureKeepsExecutedFailure(t *testing.T) {
 		"echo 'assertion failed: expected 2' >&2\n" +
 		"exit 5\n"
 	stubVerifyProvision(t, func(_ context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		return &provision.Installation{Dir: writeVerifyFakeRelease(t, layout.Path, spec, script, "")}, nil
+		return &provision.Installation{Dir: writeVerifyFakeRelease(t, layout.Path, spec, script, verifyFakeNPMVersionOnly)}, nil
 	})
 	r := runVerifyFixture(t, f, req, cfg)
 	if err := r.ValidateFor(req, 1); err != nil {
