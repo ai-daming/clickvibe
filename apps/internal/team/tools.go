@@ -48,11 +48,11 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 				props[key] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{
 					"type": "object", "additionalProperties": false, "required": []string{"id", "task"},
 					"properties": map[string]any{"id": map[string]string{"type": "string"}, "task": map[string]string{"type": "string"}, "specialist": map[string]string{"type": "string"}}}}
-			case "offset":
+			case "offset", "delegation":
 				props[key] = map[string]any{"type": "integer"}
 			case "limit":
 				props[key] = map[string]any{"type": "integer", "minimum": 1, "maximum": protocol.BoardMaxLimit, "default": protocol.BoardDefaultLimit}
-			case "mine", "pinned":
+			case "mine", "pinned", "archive":
 				props[key] = map[string]any{"type": "boolean"}
 			case "sort":
 				props[key] = map[string]any{
@@ -67,6 +67,14 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 					"type": "array", "minItems": 1, "items": map[string]string{"type": "string"}}}
 			case "carry":
 				props[key] = map[string]any{"type": "boolean"}
+			case "capability":
+				props[key] = map[string]any{"type": "object", "additionalProperties": false,
+					"required": []string{"kind", "id"},
+					"properties": map[string]any{
+						"kind": map[string]any{"type": "string", "enum": []string{protocol.CapabilityKindModelLogin, protocol.CapabilityKindEntry},
+							"description": "model-login for one provider's ready login, entry for one usable entry point"},
+						"id": map[string]string{"type": "string", "description": "restricted provider or entry identifier (lowercase letters, digits, interior hyphens), e.g. zhipu or intake"},
+					}}
 			case "reviewers":
 				props[key] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{
 					"type": "object", "additionalProperties": false, "required": []string{"id"},
@@ -102,7 +110,7 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 		schema, _ := json.Marshal(map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false})
 		defs = append(defs, modeltools.Definition{Name: "cv_" + name, Description: description, Schema: schema})
 	}
-	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Recovered Workers are listed with a selector you can pass as member to inspect prior work. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64. Pass artifact and digest to read the exact archived version, including files published by a previous Team.", "member?", "artifact?", "offset?", "digest?")
+	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Recovered Workers are listed with a selector you can pass as member to inspect prior work. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64. Pass artifact and digest to read the exact archived version, including files published by a previous Team. Pass archive:true to list shared archive publications, including historical members. Filter by member, exact artifact path, session or delegation, and pass next_before as before for more. Each item identifies its publication and any historical review of that version. Pass ref and optional offset to read the referenced bytes.", "member?", "artifact?", "offset?", "digest?", "archive?", "ref?", "session?", "delegation?", "before?")
 	add("talk", "Send a message to a teammate by ID (including lead and review), or to the whole team with to: \"all\". A to:\"all\" post is a group message every non-stopped member sees in its inbox; pass mentions (array of member IDs, e.g. [\"lead\"]) to @ specific members: only mentioned members are woken for a discussion-only reply, and the Lead wakes from cv_wait only when at-marked as \"lead\". A plain group post wakes nobody. A Lead private message can resume a worker's checkout; a group @ never resumes work or delivers changes. mentions only apply to to:\"all\". A message alone never delivers changes.", "to", "message", "mentions?")
 	add("inbox", "Read your new messages.")
 	if board {
@@ -122,12 +130,12 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 	case "lead":
 		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Each assignment needs a unique member ID and a task; a new member may also name an available specialist definition by ID in specialist (members of one specialty are distinguished by their IDs). Use a recovered Worker selector as the id to continue its saved work. Busy workers receive follow-ups in order, continuing serially if the current handoff is sealed. Supply the plan in spec if the project requires it.", "assignments", "spec?")
 		add("stop", "Stop a worker or withdraw a recovered result using its selector. Integrated code stays.", "to", "summary?")
-		add("wait", "Wait for a message or a worker result. For a native Team check that isolated platform verification cannot perform, set platform to the required different goos/goarch and summary to the required check after saving work. This releases the session for preferred reassignment.", "platform?", "summary?")
+		add("wait", "Wait for a message or a worker result. For a native Team check that isolated platform verification cannot perform, set platform to the required different goos/goarch and summary to the required check after saving work. This releases the session for preferred reassignment. For a check that needs a model login or entry the current Runner lacks, instead set capability to {kind,id} (kind model-login or entry, id the restricted provider or entry identifier such as zhipu or intake) with summary naming the required check; platform may stay empty to match any platform that passes the normal gates, or narrow the search to one goos/goarch. The result reports the live online capability view in bounded categories (counts and states, never Runner IDs): a measured match, a verified absence only when every online Runner including this one is known unavailable (fleet-wide only without a platform narrowing), or no verified matching Runner with availability unknown — unknown never claims absence. If this Runner already reports the capability ready for the accepted platform, cv_wait returns an actionable note to use this Runner or narrow to another platform instead of recording a wait. The wait is a durable structured result; ordinary infrastructure gaps never become questions to the human.", "platform?", "summary?", "capability?")
 		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs or recovered Worker selectors, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
 		add("review", "Run checks and independent review, or organize a real review roster. Select finished workers by ID or recovered Worker selector to review now, or omit integrate to wait for all. reviewers invites one or more named reviewers in parallel, and the whole roster is recorded as one atomic invitation event before any session starts, each reviewer with its own member id and independent workspace: kind specialist marks a formal scope review the delivery must satisfy — declare a scope only from the confirmed user request, the project rules, or your own explicit decision to include it in this delivery —, kind consult an advisory opinion that never adds a delivery gate, and an empty kind (or omitting reviewers) is the delivery review that can publish. A roster with no unkinded reviewer records its conclusions but runs no delivery: request a delivery review when the complete candidate should be judged. The same invited reviewer may be re-invited with a different kind for a later review — its expertise stays frozen, its member id can never cross into the worker role, and a formal scope already invited stays in the recorded history until satisfied. object names a shared archived artifact (published through CV_ARTIFACT_DIR) to review instead of the candidate: designs and partial results review without any Git change, bound to the content digest, and never publish — pass integrate [] to review now. Supply or update the plan in spec as needed. After fresh human comments, pass carry=true only when the conversation does not affect delivery and the approved work is unchanged: the standing approval of the unchanged candidate is then repeated without re-running checks or review; with reviewers present the review always runs, and the carry is refused when the recorded history no longer supports delivery on its own — a request that changes delivery needs to be handled before a fresh review.", "integrate?", "summary?", "spec?", "carry?", "object?", "reviewers?")
 		add("reset", "Record a design reset or its progress: when the same business rule fails across entry points and patching the current case is not the fix, open the systematic rework — state the trigger reason, the affected scope and the current progress in summary, and the reset finding itself in findings (severity reset; omit the id for a new finding, restate an existing reset finding by id and keep it open). The record binds the current candidate and blocks every delivery until a formal review settles it; it organizes nobody by itself. Ordinary talk never records one, and the record can never settle the reset it states.", "summary", "findings")
 		add("withdraw_proposal", "Withdraw your pending Issue body proposal when you no longer recommend it. Keeps the current Issue unchanged and continues this turn without asking the human to reject it.")
-		add("needs_input", "Ask only for an unresolved decision, information or authorization the human can supply. Check earlier answers and explain what the reply will unblock. Report infrastructure failures through cv_comment instead of asking for permission to retry. Write in plain business language the human can understand: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default. Converge the question into 1–3 actionable options with your recommendation and the risks and trade-offs; only when deferral is permitted by the agreed acceptance criteria and an external environment limitation genuinely needs a human decision, include the option to ship on existing automated verification and verify after deployment. When the question has explicit answer choices, pass only the real choices in options as an array of strings the human can pick verbatim; omit options for an ordinary free-form question. The run pauses here until a human reply arrives. To change the Issue body itself, pass proposed_title and proposed_body (the complete new text) together with the reason in summary; the Server binds the proposal to the current body version and only applies it after the original proposer explicitly accepts it on their channel. Never claim or accept a body change yourself: only the proposer's explicit confirmation entry counts, and ordinary replies or progress questions never authorize it.", "summary", "options?", "proposed_title?", "proposed_body?")
+		add("needs_input", "Ask only for an unresolved decision, information or authorization the human can supply. Check earlier answers and explain what the reply will unblock. Report infrastructure failures through cv_comment instead of asking for permission to retry. Write in plain business language the human can understand: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default. Converge the question into 1–3 actionable options with your recommendation and the risks and trade-offs; only when deferral is permitted by the agreed acceptance criteria and an external environment limitation genuinely needs a human decision, include the option to ship on existing automated verification and verify after deployment. When the question has explicit answer choices, pass only the real choices in options as an array of strings the human can pick verbatim, and name the one choice you recommend in recommended_option (it must match one option verbatim; omit it for an ordinary free-form question). Options and the recommendation must stay plain, everyday wording a human can act on directly; omit options for an ordinary free-form question. The run pauses here until a human reply arrives. To change the Issue body itself, pass proposed_title and proposed_body (the complete new text) together with the reason in summary; the Server binds the proposal to the current body version and only applies it after the original proposer explicitly accepts it on their channel. Never claim or accept a body change yourself: only the proposer's explicit confirmation entry counts, and ordinary replies or progress questions never authorize it.", "summary", "options?", "recommended_option?", "proposed_title?", "proposed_body?")
 		defs = append(defs, commentTool)
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
 		add("platform_verify", "Request one bounded cross-platform acceptance re-run of the current uploaded candidate on an authorized idle Runner that actually runs the target platform, when this issue explicitly needs multi-platform acceptance this environment cannot provide. goos names the target GOOS (goarch optionally narrows the architecture); commands are concrete acceptance argv vectors, never a shell string and never credentials; scope declares what the run covers. The request binds the exact current candidate, baseline and requirement, waits one bounded window, and reports passed or failed with the actual executing platform, entry and per-command evidence, or an explicit untested, still-running or unknown-echo status — never a fabricated pass. When no matching Runner is available or the end lacks the capability, it reports platform re-verify unavailable and the ordinary review, checks and delivery continue without it. Invoke again with identical arguments to re-query an open request; a changed candidate makes earlier results explicitly non-applicable.", "goos", "goarch?", "commands", "scope")
@@ -427,7 +435,10 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	t, m := s.team, s.me
 	// The snapshot carries only a recognized fixed tool label; the raw
 	// arguments — and an unrecognized name — never leave the team.
-	s.setActivity(protocol.SafeActivity(name))
+	label := protocol.SafeActivity(name)
+	s.setActivity(label)
+	s.prog.setActiveTool("team:call", label)
+	defer s.prog.setActiveTool("team:call", "")
 	// cv_exec streams its dual output into the record's spool while the
 	// command is live, so its attributable identity and sequence are
 	// allocated before the run and pair the record afterwards.
@@ -662,15 +673,36 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 	}
 	if name == "cv_team" {
 		var req struct {
-			Member   string `json:"member"`
-			Artifact string `json:"artifact"`
-			Digest   string `json:"digest"`
-			Offset   *int64 `json:"offset"`
+			Member     string `json:"member"`
+			Artifact   string `json:"artifact"`
+			Digest     string `json:"digest"`
+			Offset     *int64 `json:"offset"`
+			Archive    bool   `json:"archive"`
+			Ref        string `json:"ref"`
+			Session    string `json:"session"`
+			Delegation *int   `json:"delegation"`
+			Before     string `json:"before"`
 		}
 		decoder := json.NewDecoder(bytes.NewReader(args))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&req); err != nil {
 			return "", fmt.Errorf("tool arguments: %w", err)
+		}
+		if req.Archive {
+			if req.Ref != "" || req.Digest != "" || req.Offset != nil {
+				return "", errors.New("archive listing takes only member, artifact path, session, delegation and before filters")
+			}
+			return s.team.listArchivedArtifacts(s.ctx, protocol.ArchivedArtifactQuery{Member: req.Member, Path: req.Artifact,
+				Session: req.Session, Delegation: req.Delegation, Before: req.Before})
+		}
+		if req.Session != "" || req.Delegation != nil || req.Before != "" {
+			return "", errors.New("session, delegation and before filters require archive:true")
+		}
+		if req.Ref != "" {
+			if req.Member != "" || req.Artifact != "" || req.Digest != "" {
+				return "", errors.New("an archive reference takes only an optional byte offset")
+			}
+			return s.team.readArchiveReference(s.ctx, req.Ref, req.Offset)
 		}
 		if req.Digest != "" || (req.Artifact != "" && req.Artifact == s.me.mustObject) {
 			digest := req.Digest
@@ -902,6 +934,11 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 				return "", fmt.Errorf("all is a reserved team name and cannot be a reviewer ID")
 			}
 		}
+		if op.Object != "" {
+			if err := t.validateReviewObjectInput(s.ctx, m, op.Object); err != nil {
+				return "", err
+			}
+		}
 	}
 	s.sealInput() // sealed before the handoff lands: unread pending is not covered
 	// One lifecycle record per recorded handoff: the action and its full
@@ -929,14 +966,28 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 
 func (t *team) roster() string {
 	t.mu.Lock()
+	now := time.Now()
 	lines := []string{fmt.Sprintf("lead (lead), review (reviewer), workers active: %d, capacity: %d", t.active, t.models.MaxWorkers)}
+	for _, id := range []string{"lead", "review"} {
+		if m := t.members[id]; m != nil {
+			state := t.memberStatusLocked(id)
+			if activity := liveActivitySuffix(m, state, now); activity != "" {
+				lines = append(lines, fmt.Sprintf("%s (%s, %s)%s", id, m.role, state, activity))
+			}
+		}
+	}
 	for _, id := range t.order {
 		m := t.members[id]
 		spec := ""
-		if m != nil && m.prof != nil {
-			spec = ", specialist " + m.prof.def.ID
+		state := t.memberStatusLocked(id)
+		activity := ""
+		if m != nil {
+			if m.prof != nil {
+				spec = ", specialist " + m.prof.def.ID
+			}
+			activity = liveActivitySuffix(m, state, now)
 		}
-		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)", id, t.memberStatusLocked(id), spec))
+		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)%s", id, state, spec, activity))
 	}
 	for _, id := range t.revOrder {
 		if id == "review" {
@@ -946,14 +997,15 @@ func (t *team) roster() string {
 		if m == nil {
 			continue
 		}
-		desc := memberState(m, t.busy[id])
+		state := t.memberStatusLocked(id)
+		desc := state
 		if m.prof != nil {
 			desc += ", specialist " + m.prof.def.ID
 		}
 		if m.kind != "" {
 			desc += ", " + m.kind + " review"
 		}
-		lines = append(lines, fmt.Sprintf("%s (reviewer, %s)", id, desc))
+		lines = append(lines, fmt.Sprintf("%s (reviewer, %s)%s", id, desc, liveActivitySuffix(m, state, now)))
 	}
 	lines = append(lines, t.recoveredRosterLocked(false)...)
 	t.mu.Unlock()

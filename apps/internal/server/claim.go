@@ -358,7 +358,42 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey || waiting(&d, s.now()) || s.preferNative(ctx, d.Wait) {
+	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey {
+		unlock()
+		return p.Job{}, nil
+	}
+	// A native handoff (#1062) prefers the platform that reported the wait:
+	// while its platform is online and the wait is still fresh, no machine
+	// claims here. It is an independent gate on the plain wait state and
+	// never extends to environment-gap waits, which keep their own binding.
+	if s.preferNative(ctx, d.Wait) {
+		unlock()
+		return p.Job{}, nil
+	}
+	// The claim gate reads the dispatch baseline once per candidate: the
+	// environment-gap gate (#1024) judges its record against this same
+	// read, and prepare dispatches on it — no second host fetch for the
+	// same candidate. A failed read propagates as a transient claim wait.
+	base, err := s.projectBase(ctx, pr)
+	if err != nil {
+		unlock()
+		return p.Job{}, err
+	}
+	// A proved environment gap (#1024) never holds the issue for every
+	// machine: on a fresh record it skips only the one machine the record
+	// names — by its own affirming observation, or by the environment
+	// chain pacing that machine's repetitions — and every other machine,
+	// every stale record and every changed configuration dispatches
+	// immediately, the live environment wait notwithstanding. An
+	// unconfirmed handoff is settled paused and reaches the gate only
+	// defensively: while a record is live, only the machine holding the
+	// scene may take the issue.
+	gapLive := d.Wait != nil && d.Wait.Kind == "env"
+	if s.taskEnvGapSkip(ctx, pr, i.ID, &d, base) {
+		unlock()
+		return p.Job{}, nil
+	}
+	if waiting(&d, s.now()) && !gapLive {
 		unlock()
 		return p.Job{}, nil
 	}
@@ -374,7 +409,7 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	job, err := s.claimCandidate(ctx, pr, i, d, open, at, expiredKey)
+	job, err := s.claimCandidate(ctx, pr, i, d, open, at, expiredKey, base)
 	if errors.Is(err, errProgressCapability) {
 		unlock()
 		return p.Job{}, nil
@@ -382,6 +417,23 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	s.clearWait(pr.Name, i.ID)
 	if err != nil {
 		if p.IsTransient(err) {
+			if d.Wait != nil && d.Wait.Capability != nil {
+				// A pending capability requirement is not a transient project
+				// read failure: keep it across the retry schedule so an
+				// incompatible Runner can never take over later. The saved
+				// wait reason may describe an earlier fleet snapshot, so the
+				// persisted cause is this actual claim failure, bounded and
+				// redacted — the live registry stays the only dynamic fact
+				// source (#1064).
+				cp := *d.Wait.Capability
+				failure := p.WaitFailure{Stage: p.WaitStagePlatform, Platform: d.Wait.Platform, Capability: &cp, Reason: tailWithin(Safe(err), waitBudget)}
+				if e := s.armWaitUntil(ctx, pr, i, &d, "claim", failure, proofUnknown, time.Time{}, false, false); e != nil {
+					unlock()
+					return p.Job{}, e
+				}
+				unlock()
+				return p.Job{}, nil
+			}
 			if e := s.armWait(ctx, pr, i, &d, "claim", Safe(err), proofUnknown); e != nil {
 				unlock()
 				return p.Job{}, e
@@ -395,7 +447,7 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 			refs = blocked.refs
 		}
 		s.setBlockedWait(pr, i.ID, Safe(err), refs)
-		if d.Wait != nil {
+		if d.Wait != nil && d.Wait.Capability == nil {
 			d.Wait = nil
 			if e := d.save(ctx, pr, i.ID); e != nil {
 				unlock()
@@ -416,7 +468,7 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	// The lock is still held: admit under the continuous authority. A lost
 	// admission drops the prepared job locally — this claim never created
 	// a lease — and the scan continues with the next candidate.
-	if err := s.admitPrepared(ctx, job, rev, expiredKey); err != nil {
+	if err := s.admitPrepared(ctx, job, rev, expiredKey, base); err != nil {
 		unlock()
 		if errors.Is(err, errClaimLost) {
 			return p.Job{}, nil
@@ -427,7 +479,7 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	return job, nil
 }
 
-func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d decision, open map[string]bool, at time.Time, expiredKey string) (p.Job, error) {
+func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d decision, open map[string]bool, at time.Time, expiredKey, base string) (p.Job, error) {
 	// Defer a non-prefetched native read until the fresh check. A listed
 	// blocker, on the other hand, rules the row out without any remote call.
 	if i.OpenBlockers != nil {
@@ -471,7 +523,7 @@ func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d 
 	if err := s.checkBlockers(ctx, pr, fresh); err != nil {
 		return p.Job{}, err
 	}
-	return s.prepare(ctx, pr, fresh, d)
+	return s.prepare(ctx, pr, fresh, d, base)
 }
 
 // admitClaim creates the lease for one handed-out job. Caller holds the
@@ -506,7 +558,7 @@ var errClaimLost = errors.New("claim lost the issue to another writer")
 // between the tier check and the table write with ErrStale. On
 // errClaimLost the caller drops the job without any rollback, because
 // this claim never created a lease.
-func (s *Server) admitPrepared(ctx context.Context, j p.Job, rev, expiredKey string) error {
+func (s *Server) admitPrepared(ctx context.Context, j p.Job, rev, expiredKey, base string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -514,7 +566,19 @@ func (s *Server) admitPrepared(ctx context.Context, j p.Job, rev, expiredKey str
 	if err != nil {
 		return err
 	}
-	if d.revision != rev || d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") || waiting(&d, s.now()) {
+	// A proved environment gap (#1024) never voids another machine's
+	// prepared admission: on a fresh record the environment backoff holds
+	// only the machine the record names, and that machine never reaches
+	// admission while its pacing wait is live. Any other waiting state
+	// loses the claim exactly as before.
+	if d.revision != rev || d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") || (waiting(&d, s.now()) && !s.taskEnvGapFrees(ctx, j.Project, j.Issue.ID, &d, base)) {
+		return errClaimLost
+	}
+	// Repeat the capability handoff predicate after the slow baseline,
+	// progress and host reads, immediately before the lease write: a
+	// Runner that went offline or whose live capability changed while the
+	// claim was being prepared must not receive the lease.
+	if d.Wait != nil && d.Wait.Capability != nil && !s.claimerMeetsCapability(ctx, *d.Wait.Capability, d.Wait.Platform) {
 		return errClaimLost
 	}
 	if expiredKey == "" {

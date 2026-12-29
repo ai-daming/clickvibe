@@ -23,13 +23,27 @@ type checkSecret struct {
 	repl []byte
 }
 
-// archiveControlEnv identifies controls whose values are not credentials.
-// A check subprocess may still filter them out, for example to prevent Git
-// from invoking the host's editor. Genuine credentials can have any value.
+// archiveControlEnv identifies non-secret controls and CI metadata whose
+// values are not credentials. A check subprocess still filters them out (for
+// example to prevent Git from invoking the host's editor or leaking CI state),
+// while keeping ordinary words such as "true", "false", "main", "push", or
+// "branch" out of the exact-secret replacement table. Any unlisted GITHUB_*
+// variable (such as GITHUB_TOKEN) stays an exact secret.
 func archiveControlEnv(key string) bool {
 	key = envKey(key)
 	switch key {
-	case "GITHUB_ACTIONS", "GITHUB_REF_PROTECTED", "GITHUB_RUN_NUMBER", "GIT_EDITOR":
+	case "GIT_EDITOR",
+		"GITHUB_ACTION", "GITHUB_ACTION_PATH", "GITHUB_ACTION_REPOSITORY",
+		"GITHUB_ACTIONS", "GITHUB_ACTOR", "GITHUB_ACTOR_ID", "GITHUB_API_URL",
+		"GITHUB_BASE_REF", "GITHUB_ENV", "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH",
+		"GITHUB_GRAPHQL_URL", "GITHUB_HEAD_REF", "GITHUB_JOB", "GITHUB_OUTPUT",
+		"GITHUB_PATH", "GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_REF_PROTECTED",
+		"GITHUB_REF_TYPE", "GITHUB_REPOSITORY", "GITHUB_REPOSITORY_ID",
+		"GITHUB_REPOSITORY_OWNER", "GITHUB_REPOSITORY_OWNER_ID",
+		"GITHUB_RETENTION_DAYS", "GITHUB_RUN_ATTEMPT", "GITHUB_RUN_ID",
+		"GITHUB_RUN_NUMBER", "GITHUB_SERVER_URL", "GITHUB_SHA", "GITHUB_STATE",
+		"GITHUB_STEP_SUMMARY", "GITHUB_TRIGGERING_ACTOR", "GITHUB_WORKFLOW",
+		"GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA", "GITHUB_WORKSPACE":
 		return true
 	}
 	// Git passes scoped config through paired KEY_n / VALUE_n variables.

@@ -17,16 +17,17 @@ import (
 type Message struct {
 	// ID is the connector's stable identity for this original message; Intake
 	// uses it to key each model call record to the message it came from.
-	ID           string       `json:"id,omitempty"`
-	Seq          int64        `json:"seq,omitempty"`
-	DraftVersion int          `json:"draft_version,omitempty"`
-	At           time.Time    `json:"at"`
-	Role         string       `json:"role"` // user, assistant or private Server notification
-	Text         string       `json:"text"`
-	RequestID    string       `json:"request_id,omitempty"` // links a local attachment to its desk comment round or identifies its Lead question
-	QuestionID   string       `json:"question_id,omitempty"`
-	Options      []string     `json:"options,omitempty"`
-	Attachments  []Attachment `json:"attachments,omitempty"`
+	ID                string       `json:"id,omitempty"`
+	Seq               int64        `json:"seq,omitempty"`
+	DraftVersion      int          `json:"draft_version,omitempty"`
+	At                time.Time    `json:"at"`
+	Role              string       `json:"role"` // user, assistant or private Server notification
+	Text              string       `json:"text"`
+	RequestID         string       `json:"request_id,omitempty"` // links a local attachment to its desk comment round or identifies its Lead question
+	QuestionID        string       `json:"question_id,omitempty"`
+	Options           []string     `json:"options,omitempty"`
+	RecommendedOption string       `json:"recommended_option,omitempty"` // the one option the question recommends (#1065); empty means no recommendation
+	Attachments       []Attachment `json:"attachments,omitempty"`
 	// Record is the exact ticket-record identity this message quoted
 	// (#953), validated by the connector against the desk before the
 	// message was accepted. The quoted content itself travels inside Text;

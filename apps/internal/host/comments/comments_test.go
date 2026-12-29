@@ -85,6 +85,72 @@ func TestCommentMarkerRoundTripsQuestionMetadata(t *testing.T) {
 	}
 }
 
+// The recommended option (#1065) travels inside the same trailing marker and
+// survives the round trip verbatim, including text with the marker terminator;
+// a comment without one keeps the exact payload it had before the field existed.
+func TestCommentMarkerRoundTripsRecommendedOption(t *testing.T) {
+	c := protocol.Comment{
+		Role: "lead", RequestID: "req-q1", Text: "请选择切换方式",
+		Options:           []string{"允许自动切换", "先不切换"},
+		RecommendedOption: "允许自动切换",
+	}
+	body := Encode(c)
+	prefix := "**Lead**\n\n请选择切换方式\n\n<!-- cv:req-q1:"
+	if !strings.HasPrefix(body, prefix) {
+		t.Fatalf("original body or role header changed: %q", body)
+	}
+	got := Decode(protocol.Comment{ID: "c1", Author: "ghost", Text: body}, true)
+	if !slices.Equal(got.Options, c.Options) || got.RecommendedOption != c.RecommendedOption || got.QuestionID != "" {
+		t.Fatalf("recommendation lost: got options %q recommendation %q, want %q %q",
+			got.Options, got.RecommendedOption, c.Options, c.RecommendedOption)
+	}
+	if got.Text != c.Text {
+		t.Fatalf("body changed: got %q, want %q", got.Text, c.Text)
+	}
+
+	// A recommendation whose text carries the marker terminator still stays
+	// inside the hidden marker.
+	tricky := protocol.Comment{Role: "lead", RequestID: "req-q2", Text: "选一个",
+		Options:           []string{"含 --> 结束符", "普通"},
+		RecommendedOption: "含 --> 结束符"}
+	trickyBody := Encode(tricky)
+	if strings.Count(trickyBody, "<!-- cv:") != 1 || strings.Count(trickyBody[strings.Index(trickyBody, "<!-- cv:"):], "-->") != 1 {
+		t.Fatalf("recommendation leaked out of the trailing marker: %q", trickyBody)
+	}
+	if got := Decode(protocol.Comment{ID: "c2", Text: trickyBody}, true); got.RecommendedOption != tricky.RecommendedOption {
+		t.Fatalf("recommendation with marker text = %q, want %q", got.RecommendedOption, tricky.RecommendedOption)
+	}
+
+	// A reader that does not own the comment never decodes the recommendation.
+	foreign := Decode(protocol.Comment{ID: "c3", Author: "alice", Text: body}, false)
+	if foreign.RecommendedOption != "" || foreign.Options != nil {
+		t.Fatalf("foreign comment decoded machine metadata: %+v", foreign)
+	}
+}
+
+// A question written before recommended_option existed has no recommendation
+// and keeps decoding as before; a comment with no recommendation emits the
+// same marker bytes as before the field existed.
+func TestCommentMarkerLegacyRecommendedOptionAbsent(t *testing.T) {
+	legacy := protocol.Comment{Role: "lead", RequestID: "req-q1", Text: "选哪个？", Options: []string{"A", "B"}, QuestionID: "req-q1"}
+	body := Encode(legacy)
+	got := Decode(protocol.Comment{ID: "c1", Text: body}, true)
+	if got.RecommendedOption != "" || !slices.Equal(got.Options, legacy.Options) || got.QuestionID != legacy.QuestionID {
+		t.Fatalf("legacy comment gained a recommendation: %+v", got)
+	}
+
+	// The encoded marker for a question without a recommendation carries no
+	// recommended_option key, so an older reader/older bytes stay identical.
+	marker := body[strings.LastIndex(body, ":")+1 : len(body)-len(" -->")]
+	payload, err := base64.RawURLEncoding.DecodeString(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(payload), "recommended_option") {
+		t.Fatalf("payload encoded an empty recommendation: %s", payload)
+	}
+}
+
 // Records written before Options and QuestionID existed keep the legacy
 // marker format and decode unchanged; comments without the new fields keep
 // emitting that legacy marker so older readers still recognise them.
@@ -177,6 +243,23 @@ func TestWriteDeduplicatesQuestionMetadata(t *testing.T) {
 			name:     "question ID retry conflicts with legacy record",
 			existing: base,
 			c:        protocol.Comment{Role: "user", RequestID: "req-1", Text: "方案 A", QuestionID: "req-q1"},
+			wantErr:  "different content",
+		},
+		{
+			name:     "identical recommendation is already applied",
+			existing: protocol.Comment{Role: "lead", RequestID: "req-1", Text: "选哪个？", Options: []string{"A", "B"}, RecommendedOption: "A"},
+			c:        protocol.Comment{Role: "lead", RequestID: "req-1", Text: "选哪个？", Options: []string{"A", "B"}, RecommendedOption: "A"},
+		},
+		{
+			name:     "different recommendation conflicts",
+			existing: protocol.Comment{Role: "lead", RequestID: "req-1", Text: "选哪个？", Options: []string{"A", "B"}, RecommendedOption: "A"},
+			c:        protocol.Comment{Role: "lead", RequestID: "req-1", Text: "选哪个？", Options: []string{"A", "B"}, RecommendedOption: "B"},
+			wantErr:  "different content",
+		},
+		{
+			name:     "recommendation retry conflicts with legacy record",
+			existing: protocol.Comment{Role: "lead", RequestID: "req-1", Text: "选哪个？", Options: []string{"A", "B"}},
+			c:        protocol.Comment{Role: "lead", RequestID: "req-1", Text: "选哪个？", Options: []string{"A", "B"}, RecommendedOption: "A"},
 			wantErr:  "different content",
 		},
 	}
@@ -375,7 +458,9 @@ func TestWriteQuestionMetadataFailurePaths(t *testing.T) {
 		badQuestion.QuestionID = string([]byte{0xff})
 		badOption := c
 		badOption.Options = []string{"ok", string([]byte{0xff})}
-		for _, bad := range []protocol.Comment{badQuestion, badOption} {
+		badRecommendation := c
+		badRecommendation.RecommendedOption = string([]byte{0xff})
+		for _, bad := range []protocol.Comment{badQuestion, badOption, badRecommendation} {
 			reads, writes := 0, 0
 			err := Write(bad, func() ([]protocol.Comment, error) {
 				reads++

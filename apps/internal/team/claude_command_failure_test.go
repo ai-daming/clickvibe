@@ -254,7 +254,8 @@ func TestClaudeSessionExplicitStreamJSONKeepsRawStdoutWithJournal(t *testing.T) 
 	tm, _, _ := journalTeam(t)
 	tm.launch = newDurableJournal(tm)
 	m := tm.members["api"]
-	m.wt = t.TempDir()
+	// Keep the stand-in's stream fixtures inside its sandboxed worktree.
+	m.wt = filepath.Dir(bin)
 	m.argv = zhipuArgv("--output-format", "stream-json", "--verbose")
 	m.argv[0] = bin
 	want := strings.Join(lines, "\n") + "\n"

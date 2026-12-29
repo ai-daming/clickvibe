@@ -73,6 +73,19 @@ func resultWaitID(d *decision) string {
 	if w := proposalWaitID(d); w != "" {
 		return w
 	}
+	return persistedQuestionWaitID(d)
+}
+
+// persistedQuestionWaitID names the verified persisted ordinary Lead
+// question of a needs_input hold: a stored fact bound to this hold whose
+// wait identity the finish proved to be the active ask. An open body
+// proposal's ask and its auto-wait flag are deliberately excluded: the
+// proposal is decided through its own body decision, never by a clicked
+// option, so an option answer must never bind to that wait identity.
+func persistedQuestionWaitID(d *decision) string {
+	if d.Hold != "needs_input" {
+		return ""
+	}
 	if storedResultCurrent(d) && d.Result.Kind == p.ResultNeedsInput && d.Result.WaitID != "" && d.ResultQuestionWait {
 		return d.Result.WaitID
 	}

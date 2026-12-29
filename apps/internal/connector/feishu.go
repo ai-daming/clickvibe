@@ -722,6 +722,10 @@ func (h *feishuHub) process(job fsJob) {
 			}
 			h.eng.mu.Unlock()
 		}
+		// #1065: the refreshed card resolves the persisted question's choices
+		// itself (sendCard → resolveCardChoices): choices re-offer only while
+		// the same needs_input hold is still current — an answered hold reads
+		// back moved on and keeps the legacy free-input card.
 		h.actions(ctx, root, "feishu-"+job.MsgID, *turn.Item)
 	}
 	// A converged discussion round adds the round-bound「开始开发」card;

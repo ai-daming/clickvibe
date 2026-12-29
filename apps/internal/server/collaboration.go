@@ -355,7 +355,8 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 		http.Error(w, obs.HTTPError(w, err.Error()), http.StatusUnprocessableEntity)
 		return
 	}
-	l, running := s.activeLease(project, issue)
+	key, l := s.issueLease(project, issue, true)
+	running := key != ""
 	report := collaborationReport{Project: project, Issue: issue}
 	if running {
 		if l.Job.Claim != "" {
@@ -375,7 +376,7 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 	// uses. The live snapshot (only when a lease holds the issue) is the
 	// only current-model source; nothing running leaves last-reported only.
 	var lp *lease
-	if running {
+	if l.Job.Claim != "" {
 		lp = &l
 	}
 	report.Runtime = s.collaborationRuntime(r.Context(), es, project, issue, &d, lp, report.Snapshot, report.Members, s.now())

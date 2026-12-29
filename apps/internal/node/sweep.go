@@ -387,9 +387,20 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 	// journal handoff below then carries them to the recorded artifact
 	// store, so the facts stay queryable after the workspace is gone;
 	// a claim whose store is not recorded keeps everything instead.
-	team.PreserveClaimScenes(dir, func(text string) {
+	// A capture that cannot prove itself complete — a record that failed
+	// to write, an incomplete body, an unreadable worktree — fails the
+	// whole reclaim closed: the originals stay and a later sweep retries
+	// the capture from scratch, so a partial scene is never traded for
+	// the only copy of the workspace.
+	if !team.PreserveClaimScenes(dir, func(text string) {
 		note(sweepNote(dir, label, "%s", text))
-	})
+	}) {
+		lock.Close()
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "scene preservation of %s incomplete, keeping the directory", label)
+		note(out.lastFail)
+		return out
+	}
 	// Unarchived pending events outlive the team: the drain owns them,
 	// and a restart or an upload failure must not lose spooled log
 	// events to the sweep. The directory listing decides, so an I/O

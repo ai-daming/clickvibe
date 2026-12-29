@@ -38,19 +38,22 @@ type devProgress struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu            sync.Mutex
-	pending       *protocol.ProgressCommitMeta
-	pendingKey    string
-	pendingGuards map[protocol.WorkerSource]workerProgressRound
-	lastSavedKey  string
-	runningKey    string
-	started       chan struct{} // closed when the loop begins the next save attempt
-	running       bool
-	reporting     bool
-	sealing       bool
-	timedOut      bool
-	wake          chan struct{}
-	done          chan struct{}
+	mu             sync.Mutex
+	pending        *protocol.ProgressCommitMeta
+	pendingKey     string
+	pendingGuards  map[protocol.WorkerSource]workerProgressRound
+	lastSavedKey   string
+	lastSavedHead  string                      // the exact resume head whose save the Server confirmed
+	lastSaveFailed bool                        // the latest completed save attempt never got its receipt
+	lastAttempt    protocol.ProgressCommitMeta // the newest snapshot a save was attempted for
+	runningKey     string
+	started        chan struct{} // closed when the loop begins the next save attempt
+	running        bool
+	reporting      bool
+	sealing        bool
+	timedOut       bool
+	wake           chan struct{}
+	done           chan struct{}
 }
 
 func newDevProgress(parent context.Context, t *team, saver protocol.ProgressSaver, repo, expect string) *devProgress {
@@ -182,6 +185,7 @@ func (p *devProgress) run() {
 		if !skip {
 			p.running = true
 			p.runningKey = key
+			p.lastAttempt = meta
 		}
 		p.mu.Unlock()
 
@@ -197,6 +201,10 @@ func (p *devProgress) run() {
 		p.runningKey = ""
 		if err == nil {
 			p.lastSavedKey = key
+			p.lastSavedHead = meta.ResumeHead()
+			p.lastSaveFailed = false
+		} else {
+			p.lastSaveFailed = true
 		}
 		timedOut := p.timedOut
 		p.reporting = true
@@ -414,11 +422,141 @@ func (t *team) finishProgress(validClaim bool) {
 	}
 }
 
-// loadSavedProgress reads the latest saved development progress for this
-// issue through the optional saver seam. A known progress block whose real
-// candidate cannot be read back is a startup failure: the run never falls
-// back to an empty or formal starting point and never overwrites the
-// existing saved progress.
+// confirmedProgressHead reports the handoff head a task-scoped
+// environment report may carry after the saver finalized. Only the
+// Server's own confirmation counts: the exact candidate whose save the
+// compare-and-swap confirmed, or — when this run never requested a new
+// snapshot — the lease's own head, which the Server already holds. A
+// save that was attempted but whose receipt never came back confirms
+// nothing: a clean or pinned worktree can never substitute for the
+// receipt, so the head stays empty and the caller preserves the actual
+// local scene.
+func (t *team) confirmedProgressHead() (string, bool) {
+	t.progressMu.Lock()
+	p := t.progress
+	t.progressMu.Unlock()
+	if p == nil {
+		return t.job.Head, true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lastSaveFailed || p.timedOut || p.pending != nil || p.running {
+		return "", false
+	}
+	if p.lastSavedHead != "" {
+		return p.lastSavedHead, true
+	}
+	return t.job.Head, true
+}
+
+// reconcileProgressHandoff reconciles a save whose receipt never came
+// back. The Server's own progress facts are queried first: LoadProgress
+// reads the real ref through the Git channel, and a ref that already
+// names this run's candidate is a receipt lost in transit — confirmed
+// without any further write. Only when the read-back provably names
+// something else does the exact snapshot get one idempotent re-send
+// through the same compare-and-swap (the transport itself reconciles an
+// ambiguous outcome by reading the ref back before deciding); a final
+// read-back decides. A read-back that fails is unknown, never "different":
+// it never triggers a write. Nothing newer may still be pending, running
+// or timed out, or the scene is kept instead. Anything still unconfirmed
+// keeps the head empty: the caller preserves the local scene and claims
+// no automatic recovery.
+func (t *team) reconcileProgressHandoff() (string, bool) {
+	if head, ok := t.confirmedProgressHead(); ok {
+		return head, true
+	}
+	t.progressMu.Lock()
+	p := t.progress
+	t.progressMu.Unlock()
+	if p == nil {
+		return "", false
+	}
+	p.mu.Lock()
+	meta := p.lastAttempt
+	saver, repo := p.saver, p.repo
+	// A newer snapshot is still queued, running, or its finalization gave
+	// up: this run's older attempt must never speak for — or race into —
+	// the ref while a newer snapshot could still land. The conservative
+	// path keeps the scene.
+	busy := p.pending != nil || p.running || p.timedOut
+	p.mu.Unlock()
+	if saver == nil || busy || (meta.Candidate == "" && len(meta.Workers) == 0 && len(meta.Sources) == 0) {
+		return "", false
+	}
+	state := t.progressRefState(saver, repo, meta)
+	switch state {
+	case progressRefAttempt:
+		return t.confirmProgressAttempt(p, meta), true
+	case progressRefOther:
+		// The ref provably names a different snapshot: one idempotent re-send
+		// through the saver, whose own exact compare-and-swap proves the old
+		// value before any retry and never overwrites a newer snapshot. A
+		// failed or unknown read-back — and any write that failed while the
+		// ref state stayed unknown — confirms nothing; the head stays empty.
+		sctx, scancel := context.WithTimeout(context.Background(), progressSaveTimeout)
+		defer scancel()
+		if err := saver.SaveProgress(sctx, repo, meta, ""); err != nil {
+			return "", false
+		}
+		if t.progressRefState(saver, repo, meta) != progressRefAttempt {
+			return "", false
+		}
+		return t.confirmProgressAttempt(p, meta), true
+	default:
+		// Unknown: the read itself failed and proves nothing. Never write
+		// on an unknown ref state.
+		return "", false
+	}
+}
+
+// confirmProgressAttempt records the confirmed attempt in the saver's
+// bookkeeping and reports its resume head. Called only after the Server's
+// own ref provably names this exact snapshot.
+func (t *team) confirmProgressAttempt(p *devProgress, meta protocol.ProgressCommitMeta) string {
+	p.mu.Lock()
+	p.lastSavedKey = protocol.ProgressCommitMessage(meta)
+	p.lastSavedHead = meta.ResumeHead()
+	p.lastSaveFailed = false
+	p.mu.Unlock()
+	return meta.ResumeHead()
+}
+
+// progressRefState is the read-back's three-valued verdict: the ref
+// provably names exactly this run's attempted snapshot (every field —
+// candidate, base, target, digest, start, sources, workers — must match;
+// a partial match like candidate-plus-digest alone can never confirm a
+// different full snapshot that happens to share them), provably names a
+// different snapshot, or is unknown because the read itself failed — a
+// timeout or transport error proves nothing about the ref and must never
+// be treated as "different".
+type progressRefState int
+
+const (
+	progressRefUnknown progressRefState = iota
+	progressRefAttempt
+	progressRefOther
+)
+
+func progressRefNamesAttempt(saved, meta protocol.ProgressCommitMeta) bool {
+	return saved.Candidate == meta.Candidate && saved.Base == meta.Base &&
+		saved.Target == meta.Target && saved.Digest == meta.Digest &&
+		saved.Start == meta.Start && slices.Equal(saved.Sources, meta.Sources) &&
+		slices.Equal(saved.Workers, meta.Workers)
+}
+
+func (t *team) progressRefState(saver protocol.ProgressSaver, repo string, meta protocol.ProgressCommitMeta) progressRefState {
+	lctx, lcancel := context.WithTimeout(context.Background(), protocol.GitTransferTimeout)
+	defer lcancel()
+	saved, _, err := saver.LoadProgress(lctx, repo)
+	if err != nil {
+		return progressRefUnknown
+	}
+	if !progressRefNamesAttempt(saved, meta) {
+		return progressRefOther
+	}
+	return progressRefAttempt
+}
 func (t *team) loadSavedProgress(ctx, parent context.Context) (protocol.ProgressCommitMeta, string, error) {
 	fail := func(err error, cause string) (protocol.ProgressCommitMeta, string, error) {
 		diag := protocol.DiagnosticTail(t.failureCauseText(cause))

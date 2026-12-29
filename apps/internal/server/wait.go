@@ -19,6 +19,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -49,14 +50,18 @@ const (
 // record carries no claim, no credential and no candidate-secret — only
 // what a query about "why is this waiting" needs.
 type extWait struct {
-	Platform      string      `json:"platform,omitempty"`
-	Kind          string      `json:"kind"`            // checks, merge, publish, review, remote, claim, queue, model
-	Stage         p.WaitStage `json:"stage,omitempty"` // Failure stage, independent of the retry schedule
-	Reason        string      `json:"reason,omitempty"`
-	Count         int         `json:"count"`
-	First         time.Time   `json:"first"`
-	Next          time.Time   `json:"next"`
-	ExplicitUntil time.Time   `json:"explicit_until,omitempty"`
+	Platform string      `json:"platform,omitempty"`
+	Kind     string      `json:"kind"`            // checks, merge, publish, review, remote, claim, queue, model
+	Stage    p.WaitStage `json:"stage,omitempty"` // Failure stage, independent of the retry schedule
+	Reason   string      `json:"reason,omitempty"`
+	// Capability is the optional single capability requirement of a
+	// platform-stage handoff (#1064). Additive: legacy records omit it and
+	// keep their existing platform-only wait behavior.
+	Capability    *p.CapabilityRequirement `json:"capability,omitempty"`
+	Count         int                      `json:"count"`
+	First         time.Time                `json:"first"`
+	Next          time.Time                `json:"next"`
+	ExplicitUntil time.Time                `json:"explicit_until,omitempty"`
 	// HandoffLimited records that the handoff lookup did not establish
 	// eligibility. The release uses its saved detail even after reloading
 	// the decision. Fresh reads use current issue facts instead.
@@ -100,14 +105,44 @@ func (w *extWait) isCI() bool {
 	return w.Kind == "checks" && !w.Fault
 }
 
-func resultWaitFailure(r p.Result) p.WaitFailure {
+// renderEnvWaitLine renders the proved environment gap's wait (#1024):
+// the gap is verified, nothing failed, and the line names what changes
+// the issue to move again.
+func renderEnvWaitLine(w *extWait, next string) string {
+	head := "已核实的执行环境缺项，等待环境恢复、其他机器领取或配置变化（第 " + strconv.Itoa(w.Count) + " 次）："
+	line := composeWaitLine(w, head, waitCause(w), "")
+	if next != "" {
+		line += "\n将于 " + next + " 自动重试。"
+	}
+	return line
+}
+
+func resultWaitFailure(r p.Result) (p.WaitFailure, error) {
 	if r.Wait == nil {
-		return p.WaitFailure{Reason: r.Summary}
+		return p.WaitFailure{Reason: r.Summary}, nil
 	}
 	failure := *r.Wait
+	if failure.Capability != nil {
+		if failure.Stage != p.WaitStagePlatform {
+			return p.WaitFailure{}, errors.New("wait: capability handoff requires the platform stage")
+		}
+		if err := failure.Capability.Validate(); err != nil {
+			return p.WaitFailure{}, errors.New("wait: invalid capability requirement")
+		}
+		if failure.Platform != "" {
+			plat, ok := p.ParseRunnerPlatform(failure.Platform)
+			if !ok {
+				return p.WaitFailure{}, errors.New("wait: invalid platform for capability handoff")
+			}
+			failure.Platform = plat.String()
+		}
+		cp := *failure.Capability
+		failure.Capability = &cp
+		return failure, nil
+	}
 	if failure.Stage == p.WaitStagePlatform {
 		if _, ok := p.ParseRunnerPlatform(failure.Platform); ok {
-			return failure
+			return failure, nil
 		}
 	}
 	failure.Platform = ""
@@ -116,7 +151,7 @@ func resultWaitFailure(r p.Result) p.WaitFailure {
 	default:
 		failure.Stage = "unknown"
 	}
-	return failure
+	return failure, nil
 }
 
 // waitBackoff is the delay before retry number n. Every first retry waits
@@ -160,11 +195,17 @@ func waitLine(w *extWait) string {
 }
 
 func renderWaitLine(w *extWait, showNext bool) string {
+	if w.Capability != nil {
+		return staticCapabilityWaitLine(w, showNext)
+	}
 	var next string
 	if showNext && !w.Next.IsZero() {
 		next = w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")
 	}
 	if !w.isCI() {
+		if w.Kind == "env" {
+			return renderEnvWaitLine(w, next)
+		}
 		head := fmt.Sprintf("外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 %d 次）：", w.Count)
 		if w.Stage == p.WaitStagePlatform {
 			head = "已进入自动重试，优先由 " + w.Platform + " 环境接手，未匹配时重新检查可用环境。"
@@ -255,22 +296,46 @@ func waitUnknownEligibilityLine(w *extWait) string {
 // issue's current admission fact. A fresh read decides; a failed read
 // stays unknown — never a confirmed exclusion, never a guaranteed
 // recovery. The whole line stays within the wait budget.
-func waitEligibilityDetail(pr p.Project, fresh p.Issue, w *extWait, lookupErr error) string {
+func (s *Server) waitCauseFor(w *extWait) string {
+	if w != nil && w.Capability != nil {
+		return s.capabilityWaitSummary(w)
+	}
+	return waitCause(w)
+}
+
+func (s *Server) waitAdmissionLine(w *extWait, why string) string {
+	head := "已记录自动退避，但当前" + why + "，不符合领取条件，退避到期不会自动重新领取："
+	tail := "当前限制解除且其他领取条件满足后，以实际领取结果为准。"
+	return composeWaitLine(w, head, s.waitCauseFor(w), tail)
+}
+
+func (s *Server) waitEligibilityDetail(pr p.Project, fresh p.Issue, w *extWait, lookupErr error) string {
 	if lookupErr == nil {
 		if fresh.Closed {
-			return composeWaitLine(w, "工单已关闭，不会自动重新领取：", waitCause(w), "")
+			return composeWaitLine(w, "工单已关闭，不会自动重新领取：", s.waitCauseFor(w), "")
 		}
 		if v := exclusionLabel(fresh); v != "" {
-			return waitAdmissionLine(w, "已带排除标签 "+v)
+			return s.waitAdmissionLine(w, "已带排除标签 "+v)
 		}
 		if pr.RequiredLabel != "" && !hasRequiredLabel(pr, fresh) {
-			return waitAdmissionLine(w, "缺少所需标签 "+pr.RequiredLabel)
+			return s.waitAdmissionLine(w, "缺少所需标签 "+pr.RequiredLabel)
 		}
 		if len(fresh.OpenBlockers) != 0 {
 			refs := tailWithin(p.Diagnostic(strings.Join(fresh.OpenBlockers, "、")), waitBudget/4)
-			return waitAdmissionLine(w, "有未解除的原生阻塞工单 "+refs)
+			return s.waitAdmissionLine(w, "有未解除的原生阻塞工单 "+refs)
+		}
+		if w.Capability != nil {
+			return s.capabilityWaitDetail(w)
 		}
 		return waitLine(w)
+	}
+	return s.waitUnknownEligibilityLine(w)
+}
+
+func (s *Server) waitUnknownEligibilityLine(w *extWait) string {
+	if w != nil && w.Capability != nil {
+		head := "外部服务暂时不可用，已自动退避（第 " + strconv.Itoa(w.Count) + " 次）；领取资格暂时无法确认，到期重试以实际领取结果为准："
+		return composeWaitLine(w, head, s.waitCauseFor(w), "")
 	}
 	return waitUnknownEligibilityLine(w)
 }
@@ -318,7 +383,7 @@ func (s *Server) armCIApprovalWait(ctx context.Context, pr p.Project, i p.Issue,
 // delivery audit (#793). The schedule the backoff armed stays untouched —
 // only the user-facing explanation tracks the current admission.
 func (s *Server) annotateWaitEligibility(ctx context.Context, pr p.Project, i p.Issue, d *decision, fresh p.Issue, gerr error) error {
-	detail := waitEligibilityDetail(pr, fresh, d.Wait, gerr)
+	detail := s.waitEligibilityDetail(pr, fresh, d.Wait, gerr)
 	if gerr != nil {
 		s.auditDelivery(pr, i, d, d.Wait.Kind, attemptWaiting, "领取资格暂时无法确认，按未知处理，不误报排除也不保证恢复："+p.Diagnostic(gerr.Error()))
 	} else {
@@ -346,12 +411,16 @@ func (s *Server) releaseItem(n string, i p.Issue, d *decision) p.Item {
 	return it
 }
 
-func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool) error {
-	now := s.now().UTC()
-	// Arming a wait ends the executing round: fold the live/expired lease's
-	// elapsed time into the same persisted wait transition.
-	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), now)
-	w := d.Wait
+// computedWait derives the next wait record without saving it. It is the
+// single chain/count/backoff calculation shared by armWaitUntil and the
+// one-save unconfirmed pause. It returns the prepared record, whether the
+// explicit retry branch applies, and whether the budget is spent (pause).
+func computedWait(d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool, now time.Time) (*extWait, bool, bool) {
+	var w *extWait
+	if d.Wait != nil {
+		cp := *d.Wait
+		w = &cp
+	}
 	switch {
 	case w == nil, w.Progress:
 		// A first failure, or the first failure after a completed stage:
@@ -362,12 +431,23 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	case proof == proofWritten:
 		w.Rewrite = false
 	}
+	// A proved environment gap (#1024) opens its own backoff chain: the
+	// env kind never inherits the ordinary failure count it interrupts,
+	// and a later ordinary failure never inherits the env chain's count —
+	// entering or leaving the env kind restarts the count at zero.
 	wasCI := w.isCI()
+	wasEnv := !wasCI && w.Kind == "env"
 	if approval {
 		w.Approval = true
 	}
 	w.Progress = false
 	w.Kind, w.Stage, w.Platform = kind, failure.Stage, failure.Platform
+	if failure.Capability != nil {
+		cp := *failure.Capability
+		w.Capability = &cp
+	} else {
+		w.Capability = nil
+	}
 	reason := failure.Reason
 	if isLegacyRunnerWait(w) {
 		reason = fitLegacyWaitDiagnostic(reason, waitBudget)
@@ -386,28 +466,43 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		}
 	} else if wasCI {
 		w.CIPolls, w.Count = w.Count, 0
+	} else if !wasCI && wasEnv != (kind == "env") {
+		w.Count = 0
 	}
 	w.Count++
 	if w.Count > limit {
-		return s.pauseWait(ctx, pr, i, d, w)
+		return w, false, true
 	}
 	if !retryAt.IsZero() && retryAt.After(now) && retryAt.Sub(now) <= maxExplicitWaitWindow {
 		next := retryAt.Add(retryAtBuffer).UTC()
 		if next.Sub(w.First) > maxExplicitWaitWindow+time.Minute {
-			return s.pauseWait(ctx, pr, i, d, w)
+			return w, false, true
 		}
 		w.Next = next
 		w.ExplicitUntil = next
-		d.Wait = w
-		d.Detail = waitLine(w)
-		head := "第 " + strconv.Itoa(w.Count) + " 次等待，将于 " + next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
-		s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, reason, ""))
-		return d.save(ctx, pr, i.ID)
+		return w, true, false
 	}
 	w.ExplicitUntil = time.Time{}
 	w.Next = now.Add(waitBackoff(w.Count, kind))
+	return w, false, false
+}
+
+func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool) error {
+	now := s.now().UTC()
+	// Arming a wait ends the executing round: fold the live/expired lease's
+	// elapsed time into the same persisted wait transition.
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), now)
+	w, explicit, pause := computedWait(d, kind, failure, proof, retryAt, fault, approval, now)
+	if pause {
+		return s.pauseWait(ctx, pr, i, d, w)
+	}
 	d.Wait = w
-	d.Detail = waitLine(w)
+	d.Detail = s.waitDetailFor(w)
+	if explicit {
+		head := "第 " + strconv.Itoa(w.Count) + " 次等待，将于 " + w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
+		s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, s.waitAuditCauseFor(w, w.Reason), ""))
+		return d.save(ctx, pr, i.ID)
+	}
 	head := "第 " + strconv.Itoa(w.Count) + " 次自动退避，将于 " + w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
 	switch proof {
 	case proofPreWrite:
@@ -415,7 +510,7 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	case proofWritten:
 		head += "写入已发出，回执未确认："
 	}
-	s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, reason, ""))
+	s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, s.waitAuditCauseFor(w, w.Reason), ""))
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -476,6 +571,10 @@ func fitLegacyWaitDiagnostic(reason string, budget int) string {
 }
 
 func manualWaitPauseLine(w *extWait, note string) string {
+	return composeManualWaitPauseLine(w, note, w.Reason)
+}
+
+func composeManualWaitPauseLine(w *extWait, note, cause string) string {
 	head := "已人工暂停自动等待："
 	if w.isCI() {
 		head += "托管 CI 检查："
@@ -486,7 +585,15 @@ func manualWaitPauseLine(w *extWait, note string) string {
 		// long note. The original action remains in the action audit.
 		tail = "。暂停备注：" + tailWithin(note, waitBudget/2) + tail
 	}
-	return composeWaitLine(w, head, w.Reason, tail)
+	return composeWaitLine(w, head, cause, tail)
+}
+
+func (s *Server) manualWaitPauseLine(w *extWait, note string) string {
+	cause := w.Reason
+	if w.Capability != nil {
+		cause = s.capabilityWaitSummary(w)
+	}
+	return composeManualWaitPauseLine(w, note, cause)
 }
 
 // pauseWait releases an exhausted wait's lane position and keeps the
@@ -509,7 +616,11 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	d.clearResult()
 	head := fmt.Sprintf("自动等待 %d 次后仍未恢复，已暂停等待人工处理：", w.Count)
 	tail := "。可通过恢复入口继续（系统会先核对实际远端状态再继续交付链，不重复已完成的写入），或取消任务。"
-	d.Detail = composeWaitLine(w, head, w.Reason, tail)
+	cause := w.Reason
+	if w.Capability != nil {
+		cause = s.capabilityWaitSummary(w)
+	}
+	d.Detail = composeWaitLine(w, head, cause, tail)
 	s.auditDelivery(pr, i, d, w.Kind, attemptPaused, d.Detail)
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)

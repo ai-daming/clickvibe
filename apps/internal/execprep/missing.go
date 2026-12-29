@@ -117,10 +117,18 @@ func (e *MissingError) CurrentlyMissingTool() bool {
 // path-qualified executable is already fixed by the command itself and
 // PATH prepending cannot change it. Unknown commands name nothing.
 func Families(argv []string) []toolenv.Tool {
+	return FamiliesForOS(argv, runtime.GOOS)
+}
+
+// FamiliesForOS reports the managed toolchain families a command
+// explicitly names using an explicit runtime GOOS vocabulary. The Server
+// uses it to judge a report against the Runner's observed platform rather
+// than the Server host's own runtime.
+func FamiliesForOS(argv []string, goos string) []toolenv.Tool {
 	if len(argv) == 0 {
 		return nil
 	}
-	name := commandName(argv[0])
+	name := commandNameForOS(argv[0], goos)
 	if name == "" || strings.ContainsAny(name, `:/\`) {
 		return nil
 	}
@@ -145,7 +153,11 @@ func Families(argv []string) []toolenv.Tool {
 // Windows the trailing .exe/.cmd/.bat launcher suffix is dropped
 // case-insensitively; elsewhere the name is used as written.
 func commandName(argv0 string) string {
-	if runtime.GOOS == "windows" {
+	return commandNameForOS(argv0, runtime.GOOS)
+}
+
+func commandNameForOS(argv0, goos string) string {
+	if goos == "windows" {
 		lower := strings.ToLower(argv0)
 		for _, suffix := range []string{".exe", ".cmd", ".bat"} {
 			if trimmed, ok := strings.CutSuffix(lower, suffix); ok {

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { ArrowLeft, X } from 'lucide-react'
-import { apiGet } from '../api/client'
+import { apiGet, discussionQuery } from '../api/client'
 import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../api/types'
 import { chatIssueStatus, currentQuestionText, itemWaitId } from './chatIssueState'
 import { liveQuestionId, replyWaitId } from '../lib/intervention'
+import { recommendedLabel, recommendedOf } from '../lib/recommended'
+import { boundChoices as boundChoicesOf, replyChoiceTarget } from '../lib/questionChoices'
 import AttachmentEditor, { type AttachmentSet } from './AttachmentEditor'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { TicketNote } from './team/TicketNote'
 import { TodoReply } from './team/TodoReply'
+import EnvBlockCard from './EnvBlockCard'
 
 // #953: the standalone ticket detail. It reads existing facts only —
 // /api/issues/discussion (goal, status, team questions, comments, PR,
@@ -45,7 +48,7 @@ interface Props {
   /** Every successful discussion read of this detail (initial load and
    *  note-triggered re-reads alike) hands the SAME read result to the host,
    *  so the workspace can merge approval evidence without a second fetch. */
-  onDiscussionRead?: (read: DiscussionRead) => void
+  onDiscussionReadStart?: () => (read: DiscussionRead) => void
   /** Hand a removable quote to the host. target 'original' returns to
    *  the source conversation; 'new' brings it into a new requirements
    *  conversation. */
@@ -63,10 +66,6 @@ interface LogsRead {
 
 interface LogsResponse {
   events?: LogEventView[]
-}
-
-function discussionQuery(project: string, issue: string): string {
-  return `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`
 }
 
 function logsQuery(project: string, issue: string): string {
@@ -114,7 +113,7 @@ export function groupBySession(events: LogEventView[]): { session: string; label
 
 import { readNoteState, updateNoteState } from './team/noteDrafts'
 
-export default function TicketDetail({ project, issue, conversationId, onClose, onAsk, onDiscussionRead }: Props) {
+export default function TicketDetail({ project, issue, conversationId, onClose, onAsk, onDiscussionReadStart }: Props) {
   const [discussion, setDiscussion] = useState<DiscussionRead | null>(null)
   const [logs, setLogs] = useState<LogsRead | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -138,12 +137,13 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
   // The host callback is kept in a ref: its identity may change on every
   // parent render (e.g. an inline arrow in the Workspace), but it must
   // never re-issue the refresh or reset the detail — only project/issue do.
-  const onDiscussionReadRef = useRef(onDiscussionRead)
-  onDiscussionReadRef.current = onDiscussionRead
+  const onDiscussionReadStartRef = useRef(onDiscussionReadStart)
+  onDiscussionReadStartRef.current = onDiscussionReadStart
   useEffect(() => () => { gen.current++ }, [])
 
   const refresh = useCallback(async () => {
     const mine = ++gen.current
+    const publishDiscussion = onDiscussionReadStartRef.current?.()
     const scope = `读取工单详情失败（${project} #${issue}）`
     // Both reads start together; each result lands only while this open is
     // still the live one. One failed read keeps the other fact but is
@@ -158,7 +158,7 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
       setDiscussion(discussionResult.value)
       // The host merges its approval/detail evidence from this same read;
       // it never needs a second discussion fetch for what is shown here.
-      onDiscussionReadRef.current?.(discussionResult.value)
+      publishDiscussion?.(discussionResult.value)
     }
     else failed = discussionResult.reason instanceof Error ? discussionResult.reason.message : String(discussionResult.reason)
     if (logsResult.status === 'fulfilled') setLogs(logsResult.value)
@@ -273,6 +273,15 @@ function DetailBody({
   const messages = discussion?.messages ?? []
   const question = currentQuestionText(item, messages)
   const replyTarget = item ? replyWaitId(item) : ''
+  // #1065: the one-click choices shown beside the reply box are the options
+  // of the Lead message bound to the replyable question identity — shared
+  // confirmation via replyChoiceTarget covers both the running live question
+  // and a truly persisted needs_input hold (whose verified wait identity is
+  // the original Lead comment's request id, so the click binds question_id ==
+  // expected_wait_id to exactly the shown question). A stale or unbound
+  // message never lends its options; legacy holds keep free input.
+  const choiceTarget = replyChoiceTarget(item)
+  const choices = choiceTarget ? boundChoicesOf(messages, choiceTarget) : undefined
   const prUrl = safePRUrl(item?.pr)
   const issueUrl = safeHttpUrl(item?.issue.url)
   const leadQuestions = messages.filter(
@@ -346,6 +355,17 @@ function DetailBody({
               )}
             </section>
 
+            {/* Issue #1027: the environment block renders only when the Server
+                projected one; absence keeps the original rendering byte-for-byte. */}
+            {item?.env_block && (
+              <EnvBlockCard
+                project={project}
+                issue={issue}
+                block={item.env_block}
+                onRecheck={() => void refresh()}
+              />
+            )}
+
             {item && (question || liveQuestionId(item)) && (
               <section className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="ticket-detail-question">
                 <h3 className="text-base font-semibold">团队问题</h3>
@@ -376,9 +396,11 @@ function DetailBody({
                     <TodoReply
                       project={project}
                       issue={issue}
-                      questionId={item.question_id || ''}
+                      questionId={choiceTarget?.questionId || item.question_id || ''}
                       waitId={replyTarget}
                       expectedStatus={item.status}
+                      options={choices?.options}
+                      recommendedOption={choices?.recommended}
                       onSent={() => void refresh()}
                     />
                   </div>
@@ -394,7 +416,18 @@ function DetailBody({
                     <li key={message.id || `${message.at}:${index}`}>
                       <p>{message.text}</p>
                       {message.options && message.options.length > 0 && (
-                        <p className="mt-1 text-xs text-inkMuted">选项：{message.options.join(' / ')}</p>
+                        <p className="mt-1 text-xs text-inkMuted">
+                          选项：
+                          {message.options.map((option, optionIndex) => {
+                            const recommended = recommendedOf(message, message.options ?? [])
+                            return (
+                              <span key={optionIndex}>
+                                {optionIndex > 0 ? ' / ' : ''}
+                                {option === recommended ? `${recommendedLabel} · ${option}` : option}
+                              </span>
+                            )
+                          })}
+                        </p>
                       )}
                     </li>
                   ))}
