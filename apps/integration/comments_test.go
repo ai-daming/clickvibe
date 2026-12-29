@@ -2,6 +2,7 @@ package integration
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,14 +21,44 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/server"
 )
+
+// deliverySummarySignal wraps the concrete *server.Server (not the
+// protocol.Desk interface) so every optional capability the Connector
+// checks for — IntakeArchive, the decision-event source, the deferred
+// message hook — stays promoted from the real Server; only PreserveAudit
+// is observed. It signals after the real Server call returned an archived
+// result for the exact delivered-summary fact, so the signal marks a
+// completed audit write rather than mere filesystem visibility.
+type deliverySummarySignal struct {
+	*server.Server
+	project     string
+	summarySent chan struct{}
+}
+
+func (s *deliverySummarySignal) PreserveAudit(ctx context.Context, e p.Event) p.AuditWriteResult {
+	res := s.Server.PreserveAudit(ctx, e)
+	if res.Outcome == p.AuditArchived && e.Project == s.project && e.Issue == "" &&
+		e.Audit != nil && e.Audit.Entry == "delivery_summary_send" &&
+		e.Audit.Outcome == "sent" && e.Audit.MessageID == "om_reply" &&
+		strings.HasPrefix(e.Audit.Effect, "deliverysummary=") {
+		select {
+		case s.summarySent <- struct{}{}:
+		default:
+		}
+	}
+	return res
+}
 
 // Only Feishu and model responses are simulated. Use a real project and the
 // public web, webhook and claim endpoints throughout the conversation.
 func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 	pr := repo(t)
 	pr.Manual = true
-	desk, _ := open(t, pr, t.TempDir())
+	archive := t.TempDir()
+	real, _ := open(t, pr, archive)
+	desk := &deliverySummarySignal{Server: real, project: pr.Name, summarySent: make(chan struct{}, 1)}
 	replies := make(chan string, 16)
 	var downloads, progressPosts atomic.Int32
 	progress := make(chan string, 16)
@@ -432,6 +463,22 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	expectProgress(it.Progress.Pulse)
 	if b, err := os.ReadFile(calls); err != nil || strings.Count(string(b), "called") != 2 {
 		t.Fatal("expected only pre-issue intake and creation verification", err, string(b))
+	}
+	// #958: the delivery summary settles asynchronously on its own
+	// goroutine after the issue closes. Wait for the real
+	// Server.PreserveAudit call to finish archiving the exact sent summary
+	// fact — the wrapper signals only after that call returns, so the
+	// complete archive write (including the index update after the JSON
+	// rename) is done before the test returns. After that callback the
+	// settle path only updates in-memory delivery slots and card refs
+	// (DataDir is empty); no further archive write follows. The summary
+	// card itself may interleave with the approval-result receives above;
+	// the archived sent fact — not the reply channel — is the authoritative
+	// delivery confirmation.
+	select {
+	case <-desk.summarySent:
+	case <-time.After(15 * time.Second):
+		t.Fatal("confirmed delivery summary was never archived")
 	}
 }
 
