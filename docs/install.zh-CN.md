@@ -22,33 +22,79 @@
 
 **选同一版本。** [v1.37.0 发布页](https://github.com/ai-daming/clickvibe/releases/tag/v1.37.0) 提供三个受支持平台的四程序成品：Linux x86_64、Apple 芯片 Mac（darwin-arm64）和 Windows x64（`-windows-amd64.exe`），并附各平台校验文件（`SHA256SUMS`、`SHA256SUMS-darwin-arm64`、`SHA256SUMS-windows-amd64`）、`CONSOLE` 和 `REVISION`。使用其他版本时，以[该版发布文件](https://github.com/ai-daming/clickvibe/releases)和配套配置为准。
 
-**独立初始化入口尚未随任何版本发布。** 截至 v1.37.0，正式包只含 server、runner、intake、backup 四个程序；`clickvibe-init` 需从同一份 `dev` 源码按[从源码构建](#从源码构建)得到（构建脚本会一并产出五个程序），放进运行机同一 `bin` 目录后即可使用。混用版本时初始化入口会按实际程序逐一探测，不要求二者同版。发布者可按下文「组装发布包」把它纳入后续成品包。
+**独立初始化入口尚未随任何版本发布。** 截至 v1.37.0，正式包只含 server、runner、intake、backup 四个程序；`clickvibe-init` 需从同一份 `dev` 源码按[从源码构建](#从源码构建)得到（构建脚本会一并产出五个程序），与其他程序放在同一个 `bin` 目录。各程序请使用同一版本的发布文件；混用不同版本的程序未经验证。发布者可按下文「组装发布包」把它纳入后续成品包。
 
-**已拿到成品的空白机器可直接从初始化入口开始。** 把对应平台的四个程序和 `clickvibe-init` 放进同一目录后运行它（不带参数，当前目录即安装根目录；也可按提示指定安装目录）。请从已打开的终端运行，让提示和结果留在窗口中可见：Linux 或 macOS 在程序目录执行 `./clickvibe-init`；Windows 在已打开的桌面终端进入程序目录后，PowerShell 执行 `.\clickvibe-init.exe`，cmd 执行 `clickvibe-init.exe`，不要双击可执行文件。它会先识别本目录或 `bin/` 下已有的程序和上一次的选择记录，再按所选服务逐一核对 Git、可写空间、系统架构、模型 CLI 和隔离设施（Linux bubblewrap、macOS sandbox-exec、Windows MXC），并给出缺项和恢复动作。发现缺项时会询问是否现在准备；默认跳过（直接回车或回答 `n`），只有明确回答 `y` 或 `yes` 才执行准备。中途退出或下载中断后，在同一目录重新运行即可续办，已完成的步骤保留重验，不覆盖你已装好的工具。各退出码含义：`0` 所需组件就绪；`4` 有组件待处理（按提示复查）；`3` 中途退出（重入续办）；`1`、`5` 分别为运行错误和本版尚未实现的检查项。
+**已拿到程序的空白机器可直接从初始化入口开始。** 把对应平台的程序按原名放进安装根目录的 `bin` 下（与本指南通篇相同的目录布局），在安装根目录不带参数运行入口（默认安装根目录即当前目录；也可按提示指定其他目录）。请从已打开的终端运行，让提示和结果留在窗口中可见：Linux 或 macOS 在安装根目录执行 `./bin/clickvibe-init`；Windows 在安装根目录的已打开桌面终端中，PowerShell 执行 `.\bin\clickvibe-init.exe`，cmd 执行 `bin\clickvibe-init.exe`，不要双击可执行文件。它会先识别根目录或 `bin/` 下已有的程序和上一次的选择记录，再按所选服务逐一核对 Git、可写空间、系统架构、模型 CLI 和隔离设施（Linux bubblewrap、macOS sandbox-exec、Windows MXC），并给出缺项和恢复动作。发现缺项时会询问是否现在准备；默认跳过（直接回车或回答 `n`），只有明确回答 `y` 或 `yes` 才执行准备。中途退出或下载中断后，在同一目录重新运行即可续办，已完成的步骤保留重验，不覆盖你已装好的工具。各退出码含义：`0` 所需组件就绪；`4` 有组件待处理（按提示复查）；`3` 中途退出（重入续办）；`1`、`5` 分别为运行错误和本版尚未实现的检查项。
 
 以下约定每台机器用一个全新的 `cv-demo` 目录，程序放在它的 `bin` 下，配置文件直接放在 `cv-demo`。所有启动命令都从 `cv-demo` 目录执行。首次试用请用独立的测试账号和仓库，模型与项目检查会执行本地代码，模型调用会消耗额度。
 
-### 获取并校验成品包（无需构建）
+### 下载并安装成品包（无需构建）
 
-发布者提供已含 `clickvibe-init` 的成品包时，无需源码或构建。把对应平台的五个程序和该平台校验文件下载到同一个空目录：
+发布者提供成品包时，运行机无需源码或构建。把对应平台的四个程序文件、Linux 的共享 `CONSOLE` 和 `REVISION` 文件以及该平台校验清单下载到同一个空目录：
 
-| 平台 | 下载文件 | 使用前校验 |
+| 平台 | 下载文件 | 校验清单 |
 | --- | --- | --- |
-| Linux x86_64 | 五个以 `-linux-amd64` 结尾的文件，以及 `SHA256SUMS`、`CONSOLE`、`REVISION` | `sha256sum -c SHA256SUMS` |
-| macOS arm64 | 五个以 `-darwin-arm64` 结尾的文件，以及 `SHA256SUMS-darwin-arm64` | `shasum -a 256 -c SHA256SUMS-darwin-arm64` |
-| Windows x64 | 五个以 `-windows-amd64.exe` 结尾的 `.exe`，以及 `SHA256SUMS-windows-amd64` | 下方 PowerShell 检查 |
+| Linux x86_64 | 四个 `-linux-amd64` 文件，以及 `CONSOLE`、`REVISION` 和 `SHA256SUMS` | `SHA256SUMS` |
+| macOS arm64 | 四个 `-darwin-arm64` 文件，以及 `SHA256SUMS-darwin-arm64` | `SHA256SUMS-darwin-arm64` |
+| Windows x64 | 四个 `-windows-amd64.exe` 文件，以及 `SHA256SUMS-windows-amd64` | `SHA256SUMS-windows-amd64` |
 
-Windows 运行前先按清单逐项核对；清单每行为 SHA-256 摘要和文件名：
+在下载目录运行下面对应平台的命令块。任一下载文件缺失、清单行格式错误或校验值为空、下载文件没有对应的清单行、校验值不匹配，命令块都会失败且不改动任何文件；全部通过后才把每个程序以原名复制进安装根目录的 `bin`，遇到已存在的同名文件拒绝覆盖。
+
+**Linux x86_64**
+
+```bash
+(
+  set -e
+  sha256sum -c SHA256SUMS
+  for role in server runner intake backup; do
+    src="clickvibe-$role-v1.37.0-linux-amd64"
+    if [ ! -e "$src" ]; then echo "missing download: $src" >&2; exit 1; fi
+    grep -Eqx "[0-9a-f]{64}  $src" SHA256SUMS || { echo "no checksum line for $src" >&2; exit 1; }
+    dest="$HOME/cv-demo/bin/clickvibe-$role"
+    if [ -e "$dest" ]; then echo "refusing to overwrite $dest" >&2; exit 1; fi
+    install -m 755 "$src" "$dest"
+  done
+)
+```
+
+**macOS arm64**
+
+```bash
+(
+  set -e
+  shasum -a 256 -c SHA256SUMS-darwin-arm64
+  for role in server runner intake backup; do
+    src="clickvibe-$role-v1.37.0-darwin-arm64"
+    if [ ! -e "$src" ]; then echo "missing download: $src" >&2; exit 1; fi
+    grep -Eqx "[0-9a-f]{64}  $src" SHA256SUMS-darwin-arm64 || { echo "no checksum line for $src" >&2; exit 1; }
+    dest="$HOME/cv-demo/bin/clickvibe-$role"
+    if [ -e "$dest" ]; then echo "refusing to overwrite $dest" >&2; exit 1; fi
+    install -m 755 "$src" "$dest"
+  done
+)
+```
+
+**Windows x64（PowerShell）**
 
 ```powershell
-# 在下载目录运行
-Get-Content .\SHA256SUMS-windows-amd64 | ForEach-Object {
-  $hash, $name = $_.Trim() -split '\s+', 2
-  if ((Get-FileHash -Algorithm SHA256 -LiteralPath $name).Hash -ne $hash) { throw "校验失败：$name" }
+# 在下载目录运行，任一步失败即停止
+$roles = 'server', 'runner', 'intake', 'backup'
+$bin = "$HOME\cv-demo\bin"
+New-Item -ItemType Directory -Path $bin -Force | Out-Null
+foreach ($role in $roles) {
+    $src = "clickvibe-$role-v1.37.0-windows-amd64.exe"
+    if (-not (Test-Path -LiteralPath $src)) { throw "missing download: $src" }
+    $lines = Select-String -LiteralPath 'SHA256SUMS-windows-amd64' -Pattern ('^[0-9a-f]{64}\s+' + [regex]::Escape($src) + '$')
+    if ($lines.Count -ne 1) { throw "expected exactly one checksum line for $src" }
+    $hash, $name = $lines[0].Line.Trim() -split '\s+', 2
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $name).Hash -ne $hash) { throw "校验失败：$name" }
+    $dest = Join-Path $bin "clickvibe-$role.exe"
+    if (Test-Path -LiteralPath $dest) { throw "拒绝覆盖已存在的 $dest" }
+    Copy-Item -LiteralPath $src -Destination $dest
 }
 ```
 
-任一项失败就停止。全部通过后在该目录运行 `clickvibe-init`（Windows 按上文在已打开的桌面终端运行）。已发布的 v1.37.0 只含四个程序，尚不含 `clickvibe-init`；在正式发布包含它之前，请按[从源码构建](#从源码构建)取得，或使用发布者按下文组装的成品包。
+任一步失败就停止。角色程序就位后，把 `clickvibe-init` 放进同一个 `bin` 目录——正式版包含它之前从同一份源码构建（[从源码构建](#从源码构建)），或使用发布者提供的含它的成品包——然后在安装根目录 `~/cv-demo`（Windows 为 `C:\Users\<你>\cv-demo`）按上文运行入口。已发布的 v1.37.0 资产只含四个程序，不含 `clickvibe-init`。
 
 ### 从源码构建
 
@@ -96,7 +142,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 ./build.sh ./dist/windows-amd64
    sha256sum -c SHA256SUMS-windows-amd64
    ```
 
-4. 把全部资产和校验清单随同一标签一起上传；顾客按上文「获取并校验成品包」核对时也会覆盖初始化入口。
+4. 把全部资产和校验清单随同一标签一起上传；顾客按上文「下载并安装成品包」核对时也会覆盖初始化入口。
 
 ## Linux
 
@@ -113,17 +159,7 @@ mkdir -p "$HOME/cv-demo/bin"
 上面的 `bwrap` 检查应以状态码 0 结束。失败时先看[Ubuntu 隔离排障](operations.zh-CN.md)，不要关闭隔离或改用 root 启动 Runner。
 
 - **源码构建**。在构建机的 `apps` 目录执行 `cp dist/clickvibe-* "$HOME/cv-demo/bin/"`（本机构建），或复制目标平台的程序到运行机的 `~/cv-demo/bin`。
-- **Linux x86_64 正式包**。从 [v1.37.0](https://github.com/ai-daming/clickvibe/releases/tag/v1.37.0) 把四个以 `-linux-amd64` 结尾的文件、`CONSOLE`、`REVISION`、`SHA256SUMS` 下载到同一个空目录。在下载目录运行下列命令，校验失败就停止。（v1.37.0 发布包不含 `clickvibe-init`，需要初始化入口时从同一份源码构建后复制。）
-
-```bash
-(
-  set -e
-  sha256sum -c SHA256SUMS
-  for role in server runner intake backup; do
-    install -m 755 "clickvibe-$role-v1.37.0-linux-amd64" "$HOME/cv-demo/bin/clickvibe-$role"
-  done
-)
-```
+- **Linux x86_64 正式包**。按[下载并安装成品包](#下载并安装成品包无需构建)操作：核对 v1.37.0 资产并把各角色装入 `~/cv-demo/bin`。（v1.37.0 发布包不含 `clickvibe-init`，需要初始化入口时从同一份源码构建后复制。）
 
 继续[配置本地项目](#配置本地项目)。需要长期运行时再参考 [Ubuntu 安装目录与迁移](../apps/README.md#ubuntu-安装目录与迁移)和[运维指南](operations.zh-CN.md)。
 
@@ -143,15 +179,21 @@ mkdir -p "$HOME/cv-demo/bin"
 **Mac 只做远端 Runner**。若 `uname -m` 输出 `arm64`，且 Server 使用 v1.37.0，从[对应发布页](https://github.com/ai-daming/clickvibe/releases/tag/v1.37.0)下载下面的程序和校验文件。在下载目录执行，成功后转到[跨机部署](#跨机部署)。其他版本或 Intel Mac 可用对应源码在本机构建。
 
 ```bash
-shasum -a 256 -c SHA256SUMS-darwin-arm64 &&
-  install -m 755 clickvibe-runner-v1.37.0-darwin-arm64 "$HOME/cv-demo/bin/clickvibe-runner"
+(
+  set -e
+  shasum -a 256 -c SHA256SUMS-darwin-arm64
+  grep -Eqx "[0-9a-f]{64}  clickvibe-runner-v1.37.0-darwin-arm64" SHA256SUMS-darwin-arm64 || { echo "no checksum line for the Runner asset" >&2; exit 1; }
+  dest="$HOME/cv-demo/bin/clickvibe-runner"
+  if [ -e "$dest" ]; then echo "refusing to overwrite $dest" >&2; exit 1; fi
+  install -m 755 clickvibe-runner-v1.37.0-darwin-arm64 "$dest"
+)
 ```
 
 ## Windows
 
 适用于 **Windows 11 x64、普通用户已登录桌面、本地 NTFS**。在桌面打开 PowerShell。通过 SSH 进入的非交互环境可能导致隔离内的 Node.js 初始化失败。无人登录服务、注销和锁屏重启不在本次验收范围。
 
-若拿到含 `clickvibe-init.exe` 的成品包，先按上文「获取并校验成品包」核对校验值，然后在已打开的桌面终端进入程序目录运行：PowerShell 执行 `.\clickvibe-init.exe`，cmd 执行 `clickvibe-init.exe`。保持终端打开以查看提示和结果，不要双击可执行文件。
+若拿到含 `clickvibe-init.exe` 的成品包，先按[下载并安装成品包](#下载并安装成品包无需构建)的 Windows 块装入各角色，把 `clickvibe-init.exe` 放进同一个 `bin`，然后在安装根目录的已打开桌面终端运行：PowerShell 执行 `.\bin\clickvibe-init.exe`，cmd 执行 `bin\clickvibe-init.exe`。保持终端打开以查看提示和结果，不要双击可执行文件。
 
 1. 安装 [Git for Windows](https://gitforwindows.org/)。若按下面的 npm 方式安装 MXC，再安装 [Node.js](https://nodejs.org/)。安装后重新打开 PowerShell。
 2. 运行下列命令。将[从源码构建](#从源码构建)得到的 `dist/windows-amd64` 中五个 `.exe` 程序（含 `clickvibe-init.exe`）复制到下面的 `bin`，同时取回 `apps/examples` 中需要的 JSON 示例。仅接入远端时只复制 Runner 和它的配置示例。

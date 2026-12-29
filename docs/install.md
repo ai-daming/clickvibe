@@ -22,33 +22,79 @@ For a first trial, use one computer and a new directory. If you already have a S
 
 **Use matching versions.** The [v1.37.0 release](https://github.com/ai-daming/clickvibe/releases/tag/v1.37.0) ships all four binaries for each supported platform: Linux x86_64, Apple silicon Macs (`darwin-arm64`) and Windows x64 (`-windows-amd64.exe`), with per-platform checksum files (`SHA256SUMS`, `SHA256SUMS-darwin-arm64`, `SHA256SUMS-windows-amd64`) plus `CONSOLE` and `REVISION`. For other versions, check the [release assets](https://github.com/ai-daming/clickvibe/releases) and use configuration examples from the matching version.
 
-**The standalone init entry is not published in any release yet.** As of v1.37.0 the release assets contain only server, runner, intake and backup. Build `clickvibe-init` from the same `dev` source with the [build script](#build-from-source), which produces all five programs, and put it next to them in the run host's `bin` directory. Mixed versions are fine: the entry probes the actual binaries it finds. A publisher can include it in a later finished package as described in [Assemble a release package](#assemble-a-release-package-publisher).
+**The standalone init entry is not published in any release yet.** As of v1.37.0 the release assets contain only server, runner, intake and backup. Build `clickvibe-init` from the same `dev` source with the [build script](#build-from-source), which produces all five programs, and put it in the same `bin` directory as the other programs. Use one release's binaries together; running programs from different releases is unverified. A publisher can include the entry in a later finished package as described in [Assemble a release package](#assemble-a-release-package-publisher).
 
-**A blank machine that already has the binaries can start from the init entry.** Put the four matching-platform binaries plus `clickvibe-init` in one directory and run it with no arguments (the current directory is the default install root; you can also name another directory when prompted). Run it from an already open terminal so prompts and results remain visible: on Linux or macOS from the program directory run `./clickvibe-init`; on Windows from the program directory in an already open desktop terminal run `.\clickvibe-init.exe` in PowerShell or `clickvibe-init.exe` in cmd, rather than double-clicking the executable. It first recognizes programs already in this directory or `bin/` and any earlier choice record, then verifies, per chosen service, Git, writable space, system architecture, the model CLI and the isolation facility (bubblewrap on Linux, sandbox-exec on macOS, MXC on Windows), reporting each missing component with its recovery step. If components are missing, it asks whether to prepare them now; the default is to skip (press Enter or answer `n`), and preparation runs only on an explicit `y` or `yes`. After an interruption or a failed download, re-run the entry from the same directory to resume: completed steps are re-verified, and tools you installed yourself are never overwritten. Exit codes: `0` all required components ready; `4` some components need action (see the hints); `3` exited early (re-run to resume); `1` and `5` are a runtime error and checks not yet implemented in this build.
+**A blank machine that already has the binaries can start from the init entry.** Put the matching-platform programs in the install root's `bin` directory under their plain names — the same layout used throughout this guide — and run the entry from the install root with no arguments (the install root is the default; you can also name another directory when prompted). Run it from an already open terminal so prompts and results remain visible: on Linux or macOS run `./bin/clickvibe-init` from the install root; on Windows run `.\bin\clickvibe-init.exe` in PowerShell or `bin\clickvibe-init.exe` in cmd from the install root, rather than double-clicking the executable. It first recognizes programs already in the root or `bin/` and any earlier choice record, then verifies, per chosen service, Git, writable space, system architecture, the model CLI and the isolation facility (bubblewrap on Linux, sandbox-exec on macOS, MXC on Windows), reporting each missing component with its recovery step. If components are missing, it asks whether to prepare them now; the default is to skip (press Enter or answer `n`), and preparation runs only on an explicit `y` or `yes`. After an interruption or a failed download, re-run the entry from the same directory to resume: completed steps are re-verified, and tools you installed yourself are never overwritten. Exit codes: `0` all required components ready; `4` some components need action (see the hints); `3` exited early (re-run to resume); `1` and `5` are a runtime error and checks not yet implemented in this build.
 
 Create a fresh `cv-demo` directory on each machine. Put executables in its `bin` subdirectory and configuration files directly in `cv-demo`. Run the startup commands from `cv-demo`. Use a separate test account and repository for your first trial. Model tools and checks can execute local code, and model calls consume quota.
 
-### Get and verify a finished package (no build)
+### Download and install a finished package (no build)
 
-When the publisher provides a finished package that includes `clickvibe-init`, no source checkout or build is needed. Download the five binaries for your platform and its checksum manifest into one empty directory:
+When the publisher provides a finished package, no source checkout or build is needed on the run host. Download the four program files for your platform, the shared `CONSOLE` and `REVISION` files (Linux) and that platform's checksum manifest into one empty directory:
 
-| Platform | Files to download | Verify before use |
+| Platform | Assets to download | Manifest |
 | --- | --- | --- |
-| Linux x86_64 | the five files ending in `-linux-amd64`, plus `SHA256SUMS`, `CONSOLE` and `REVISION` | `sha256sum -c SHA256SUMS` |
-| macOS arm64 | the five files ending in `-darwin-arm64`, plus `SHA256SUMS-darwin-arm64` | `shasum -a 256 -c SHA256SUMS-darwin-arm64` |
-| Windows x64 | the five `.exe` files ending in `-windows-amd64.exe`, plus `SHA256SUMS-windows-amd64` | PowerShell check below |
+| Linux x86_64 | the four `-linux-amd64` files, plus `CONSOLE`, `REVISION` and `SHA256SUMS` | `SHA256SUMS` |
+| macOS arm64 | the four `-darwin-arm64` files, plus `SHA256SUMS-darwin-arm64` | `SHA256SUMS-darwin-arm64` |
+| Windows x64 | the four `-windows-amd64.exe` files, plus `SHA256SUMS-windows-amd64` | `SHA256SUMS-windows-amd64` |
 
-On Windows, verify every listed file before running anything. Each manifest line is a SHA-256 digest followed by the asset filename:
+Run the platform block below in the download directory. Each block fails and changes nothing when a downloaded file is missing, when a manifest line is malformed or has an empty checksum, when a downloaded file has no manifest line, or when a checksum does not match. It then copies each program into the install root's `bin` directory under its plain name, refusing to overwrite an existing file.
+
+**Linux x86_64**
+
+```bash
+(
+  set -e
+  sha256sum -c SHA256SUMS
+  for role in server runner intake backup; do
+    src="clickvibe-$role-v1.37.0-linux-amd64"
+    if [ ! -e "$src" ]; then echo "missing download: $src" >&2; exit 1; fi
+    grep -Eqx "[0-9a-f]{64}  $src" SHA256SUMS || { echo "no checksum line for $src" >&2; exit 1; }
+    dest="$HOME/cv-demo/bin/clickvibe-$role"
+    if [ -e "$dest" ]; then echo "refusing to overwrite $dest" >&2; exit 1; fi
+    install -m 755 "$src" "$dest"
+  done
+)
+```
+
+**macOS arm64**
+
+```bash
+(
+  set -e
+  shasum -a 256 -c SHA256SUMS-darwin-arm64
+  for role in server runner intake backup; do
+    src="clickvibe-$role-v1.37.0-darwin-arm64"
+    if [ ! -e "$src" ]; then echo "missing download: $src" >&2; exit 1; fi
+    grep -Eqx "[0-9a-f]{64}  $src" SHA256SUMS-darwin-arm64 || { echo "no checksum line for $src" >&2; exit 1; }
+    dest="$HOME/cv-demo/bin/clickvibe-$role"
+    if [ -e "$dest" ]; then echo "refusing to overwrite $dest" >&2; exit 1; fi
+    install -m 755 "$src" "$dest"
+  done
+)
+```
+
+**Windows x64 (PowerShell)**
 
 ```powershell
-# Run in the download directory
-Get-Content .\SHA256SUMS-windows-amd64 | ForEach-Object {
-  $hash, $name = $_.Trim() -split '\s+', 2
-  if ((Get-FileHash -Algorithm SHA256 -LiteralPath $name).Hash -ne $hash) { throw "Checksum mismatch: $name" }
+# Run in the download directory. Stop on any failure.
+$roles = 'server', 'runner', 'intake', 'backup'
+$bin = "$HOME\cv-demo\bin"
+New-Item -ItemType Directory -Path $bin -Force | Out-Null
+foreach ($role in $roles) {
+    $src = "clickvibe-$role-v1.37.0-windows-amd64.exe"
+    if (-not (Test-Path -LiteralPath $src)) { throw "missing download: $src" }
+    $lines = Select-String -LiteralPath 'SHA256SUMS-windows-amd64' -Pattern ('^[0-9a-f]{64}\s+' + [regex]::Escape($src) + '$')
+    if ($lines.Count -ne 1) { throw "expected exactly one checksum line for $src" }
+    $hash, $name = $lines[0].Line.Trim() -split '\s+', 2
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $name).Hash -ne $hash) { throw "Checksum mismatch: $name" }
+    $dest = Join-Path $bin "clickvibe-$role.exe"
+    if (Test-Path -LiteralPath $dest) { throw "refusing to overwrite $dest" }
+    Copy-Item -LiteralPath $src -Destination $dest
 }
 ```
 
-Stop if any check fails. Then run `clickvibe-init` from that directory as described above. The published v1.37.0 assets contain only the four programs and no `clickvibe-init`; until a release includes it, use [Build from source](#build-from-source) or a publisher-provided package assembled as below.
+Stop at the first failure. When the roles are in place, put `clickvibe-init` in the same `bin` directory — build it from the same source ([Build from source](#build-from-source)) until a release includes it, or use a publisher package that contains it — then run the entry from the install root `~/cv-demo` (`C:\Users\<you>\cv-demo` on Windows) as described above. The published v1.37.0 assets contain only the four programs and no `clickvibe-init`.
 
 ### Build from source
 
@@ -96,7 +142,7 @@ Copy just the programs for the destination machine. On `dev` builds, run each pr
    sha256sum -c SHA256SUMS-windows-amd64
    ```
 
-4. Upload all assets and manifests together for the tag. The customer's [verification steps](#get-and-verify-a-finished-package-no-build) then cover the initializer as well.
+4. Upload all assets and manifests together for the tag. The customer's [download and install steps](#download-and-install-a-finished-package-no-build) then cover the initializer as well.
 
 ## Linux
 
@@ -113,17 +159,7 @@ mkdir -p "$HOME/cv-demo/bin"
 The `bwrap` probe should exit with status 0. If it fails, see [Ubuntu isolation troubleshooting](operations.md). Keep isolation enabled and run the Runner as a regular user.
 
 - **Local build.** From `apps`, run `cp dist/clickvibe-* "$HOME/cv-demo/bin/"` for the native build. If you built elsewhere, copy the appropriate target binaries to `~/cv-demo/bin` on the Linux host.
-- **Linux x86_64 release.** Download the four files ending in `-linux-amd64` plus `CONSOLE`, `REVISION` and `SHA256SUMS` from [v1.37.0](https://github.com/ai-daming/clickvibe/releases/tag/v1.37.0) into one empty directory. Run these commands there. Stop if verification fails. (The v1.37.0 release does not contain `clickvibe-init`; copy it from the same source build when you want the init entry.)
-
-```bash
-(
-  set -e
-  sha256sum -c SHA256SUMS
-  for role in server runner intake backup; do
-    install -m 755 "clickvibe-$role-v1.37.0-linux-amd64" "$HOME/cv-demo/bin/clickvibe-$role"
-  done
-)
-```
+- **Linux x86_64 release.** Follow [Download and install a finished package](#download-and-install-a-finished-package-no-build): it verifies the v1.37.0 assets and installs the roles into `~/cv-demo/bin`. (The v1.37.0 release does not contain `clickvibe-init`; build it from the same source when you want the init entry.)
 
 Continue to [Configure a local project](#configure-a-local-project). For a long-running installation, see the [Ubuntu directory layout and migration notes in Chinese](../apps/README.md#ubuntu-安装目录与迁移) and the [operations guide](operations.md).
 
@@ -143,15 +179,21 @@ mkdir -p "$HOME/cv-demo/bin"
 **Mac as a remote Runner only.** If `uname -m` prints `arm64` and Server runs v1.37.0, download the binary and checksum file below from the [matching release](https://github.com/ai-daming/clickvibe/releases/tag/v1.37.0). Run these commands in the download directory. On success, [connect the remote Runner](#connect-a-remote-runner). For other versions or an Intel Mac, build locally from the matching source.
 
 ```bash
-shasum -a 256 -c SHA256SUMS-darwin-arm64 &&
-  install -m 755 clickvibe-runner-v1.37.0-darwin-arm64 "$HOME/cv-demo/bin/clickvibe-runner"
+(
+  set -e
+  shasum -a 256 -c SHA256SUMS-darwin-arm64
+  grep -Eqx "[0-9a-f]{64}  clickvibe-runner-v1.37.0-darwin-arm64" SHA256SUMS-darwin-arm64 || { echo "no checksum line for the Runner asset" >&2; exit 1; }
+  dest="$HOME/cv-demo/bin/clickvibe-runner"
+  if [ -e "$dest" ]; then echo "refusing to overwrite $dest" >&2; exit 1; fi
+  install -m 755 clickvibe-runner-v1.37.0-darwin-arm64 "$dest"
+)
 ```
 
 ## Windows
 
 Use **Windows 11 x64, a signed-in standard user and local NTFS storage**. Open PowerShell on the desktop. Node.js inside the isolated environment may fail to initialize in a noninteractive SSH session. Operation as an unattended service, through sign-out, screen lock or reboot remains unverified.
 
-If you have a finished package containing `clickvibe-init.exe`, verify its checksums first (see [Get and verify a finished package](#get-and-verify-a-finished-package-no-build)), then run it from an already open desktop terminal in the program directory: `.\clickvibe-init.exe` in PowerShell or `clickvibe-init.exe` in cmd. Keep the terminal open to read its prompts and results instead of double-clicking the executable.
+If you have a finished package containing `clickvibe-init.exe`, install the roles with the Windows block in [Download and install a finished package](#download-and-install-a-finished-package-no-build), place `clickvibe-init.exe` in the same `bin`, then run it from the install root in an already open desktop terminal: `.\bin\clickvibe-init.exe` in PowerShell or `bin\clickvibe-init.exe` in cmd. Keep the terminal open to read its prompts and results instead of double-clicking the executable.
 
 1. Install [Git for Windows](https://gitforwindows.org/). Install [Node.js](https://nodejs.org/) if you use npm to install MXC below. Reopen PowerShell.
 2. Run the commands below. Copy the five `.exe` programs from the [build host's](#build-from-source) `dist/windows-amd64` directory into `bin`. Bring the required JSON examples from `apps/examples`. For a remote Runner, copy just the Runner and its configuration example.
