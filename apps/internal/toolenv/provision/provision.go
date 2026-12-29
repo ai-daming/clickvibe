@@ -5,28 +5,32 @@
 // Installation whose Dir holds a published, verified toolchain release,
 // holding the cache's shared lease until Close.
 //
-// Wave boundary for the managed tool families (#1019/#1030): this package
-// currently ships pinned official sources and verifiers only for Go and
-// Node.js. toolenv accepts JDK, Python and pnpm specs so later waves can
-// add those families behind the unchanged Acquire entry; until a family's
-// source lands, Acquire rejects its valid spec with a specific "not
-// provisioned in this wave" error before taking a lease, creating staging
-// or downloading anything. A published release is keyed by its exact
-// published version; resolving a compatibility line ("JDK 21", "Python 3")
-// and reusing any release accepted by toolenv.Satisfies belong to the
-// family's supply implementation.
+// Managed families (#1019/#1030): Go, Node.js, JDK, Python and pnpm all
+// share the same Acquire entry, manifest/lock/lease/staging/publish flow
+// and read-only published layout. A published release is keyed by one
+// exact published version token. Go/Node keep their exact versions; pnpm
+// is requested at an exact version; JDK and Python accept a compatibility
+// line ("21", "3", "3.12") as well as an exact token: an already
+// published release accepted by toolenv.Satisfies is reused first, and
+// otherwise the pinned official release metadata resolves the request to
+// one exact stable release that is stored under that exact version.
 //
-// Provisioning guarantees, per issue #1019 and the runner environments
-// design (section 4):
+// Provisioning guarantees, per issues #1019/#1030 and the runner
+// environments design (section 4):
 //
-//   - Official HTTPS sources only: Go artifacts come from go.dev (with
-//     controlled redirects to dl.google.com), Node.js artifacts from
-//     nodejs.org. No mirrors, no install scripts, no system-component
-//     installation, and no repository- or caller-controlled URLs.
-//   - The official checksum is verified before anything is extracted,
-//     and the running binary is probed for its version and platform
-//     before publication. A failed or interrupted preparation never
-//     publishes partial content and never touches an existing release.
+//   - Official HTTPS sources only: Go from go.dev (controlled redirects
+//     to dl.google.com), Node.js from nodejs.org, JDK from Adoptium
+//     Temurin's official metadata and GitHub release assets, Python from
+//     python-build-standalone's official GitHub release assets, and pnpm
+//     from registry.npmjs.org. No mirrors, no install scripts, no
+//     system-component installation, and no repository- or caller-
+//     controlled URLs.
+//   - The official checksum/integrity is verified before anything is
+//     extracted, and the running tool is functionally probed before
+//     publication (Go/Node version+platform, JDK full javac compile+java
+//     run, Python script execution, pnpm executed under a Node.js runtime).
+//     A failed or interrupted preparation never publishes partial content
+//     and never touches an existing release.
 //   - Publishers of the same tool/version serialise on a per-release
 //     exclusive lock inside the cache; concurrent acquirers of the same
 //     spec reuse the single published copy, while different versions
@@ -110,11 +114,13 @@ func (i *Installation) Close() error {
 // tool-cache lease until Close, so the recycle wave's exclusive lease can
 // never reclaim the release while it is in use.
 //
-// spec.Version names the release to store and validate; Node.js accepts
-// an optional leading "v" and is canonicalized before the directory, lock
-// and manifest are chosen. In this wave JDK, Python and pnpm specs return
-// a specific "not provisioned in this wave" error without any download or
-// filesystem preparation. Calls for the same spec/version serialize on a
+// spec.Version names one release to store and validate; Node.js accepts an
+// optional leading "v" and is canonicalized before the directory, lock and
+// manifest are chosen. pnpm requires an exact version. JDK and Python
+// accept a compatibility line or exact version and return an Installation
+// whose Dir/manifest name the exact published release token (callers read
+// the manifest and validate that exact token, then check Satisfies against
+// their requested line). Calls for the same exact release serialize on a
 // per-release lock and reuse one published copy; different versions never
 // block or overwrite each other.
 //
@@ -148,11 +154,10 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 		return nil, false, errors.New("acquire requires the managed tool cache layout (gocache.ResolveTools), an unmanaged layout has no lease or ownership marker")
 	}
 	if runtime.GOOS == "windows" {
-		return nil, false, fmt.Errorf("acquire %s %s: windows hosts are not provisioned in this wave; supported hosts are linux and darwin", spec.Tool, spec.Version)
+		return nil, false, fmt.Errorf("acquire %s %s on %s/%s: windows hosts are not provisioned; supported hosts are linux and darwin on amd64/arm64", spec.Tool, spec.Version, runtime.GOOS, runtime.GOARCH)
 	}
-	src, err := sourceFor(spec)
-	if err != nil {
-		return nil, false, err
+	if spec.Tool == toolenv.Pnpm && !exactPnpmVersion(spec.Version) {
+		return nil, false, exactPnpmError(spec, runtime.GOOS, runtime.GOARCH)
 	}
 
 	// The shared lease is held for the whole Acquire (and, via the
@@ -181,8 +186,32 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 	// parent must be a real directory: a swapped-in symlink anywhere in
 	// between would carry lock, staging and release files outside the
 	// managed cache.
-	if err := verifyRealDirPath(layout.Path, filepath.Dir(inst.Dir)); err != nil {
+	parent := filepath.Dir(inst.Dir)
+	if err := verifyRealDirPath(layout.Path, parent); err != nil {
 		return nil, false, fmt.Errorf("acquire %s %s: %w", spec.Tool, spec.Version, err)
+	}
+	// Language toolchains accept compatibility lines ("21", "3", "3.12").
+	// Reuse the highest already published compatible release first with no
+	// network; otherwise resolve the line against pinned official metadata
+	// and store under the exact published token.
+	if spec.Tool == toolenv.JDK || spec.Tool == toolenv.Python {
+		requested := spec
+		if cached, ok, err := findCompatibleRelease(parent, requested, runtime.GOOS, runtime.GOARCH); err != nil {
+			return nil, false, err
+		} else if ok {
+			spec.Version = cached
+			inst.Dir = toolenv.HostDir(layout.Path, spec)
+		} else {
+			exact, err := resolveSpecFor(ctx, requested, runtime.GOOS, runtime.GOARCH)
+			if err != nil {
+				return nil, false, err
+			}
+			if err := ensureResolvedCompatible(requested, exact, runtime.GOOS, runtime.GOARCH); err != nil {
+				return nil, false, err
+			}
+			spec.Version = exact
+			inst.Dir = toolenv.HostDir(layout.Path, spec)
+		}
 	}
 	lock, err := acquireReleaseLock(ctx, inst.Dir, spec, lockWaitTimeout)
 	if err != nil {
@@ -216,6 +245,10 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 		return nil, false, fmt.Errorf("acquire %s %s: refusing to overwrite existing release directory %s: %w", spec.Tool, spec.Version, inst.Dir, err)
 	}
 
+	src, err := sourceFor(spec)
+	if err != nil {
+		return nil, false, fmt.Errorf("acquire %s %s on %s/%s: %w", spec.Tool, spec.Version, runtime.GOOS, runtime.GOARCH, err)
+	}
 	fresh, perr := prepare(ctx, layout.Path, inst.Dir, spec, src)
 	if perr != nil {
 		return nil, false, perr
@@ -248,32 +281,40 @@ func prepare(ctx context.Context, root, releaseDir string, spec toolenv.Spec, sr
 		_ = forceRemoveAll(staged)
 	}()
 
+	contextErr := func(step string, err error) error {
+		return fmt.Errorf("acquire %s %s on %s/%s: %s: %w; existing releases are preserved, check the source/platform condition and retry", spec.Tool, spec.Version, runtime.GOOS, runtime.GOARCH, step, err)
+	}
 	artifactName := src.artifactName(spec.Version, runtime.GOOS, runtime.GOARCH)
 	if artifactName == "" {
-		return false, fmt.Errorf("acquire %s %s: no official %s distribution is published for %s/%s", spec.Tool, spec.Version, spec.Tool, runtime.GOOS, runtime.GOARCH)
+		return false, fmt.Errorf("acquire %s %s on %s/%s: no official %s distribution is published for this platform; use a supported linux/darwin amd64/arm64 host or install a compatible host toolchain", spec.Tool, spec.Version, runtime.GOOS, runtime.GOARCH, spec.Tool)
 	}
 	wantSum, err := src.checksum(ctx, artifactName)
 	if err != nil {
-		return false, err
+		return false, contextErr("resolve official checksum", err)
 	}
 	fetch := src.fetch
 	if fetch == nil {
 		fetch = src.fetchHTTP
 	}
 	if err := fetch(ctx, src.artifactURL(artifactName), filepath.Join(staged, "distribution.archive"), maxArtifactBytes); err != nil {
-		return false, err
+		return false, contextErr("download official distribution", err)
 	}
 	if err := verifySum(filepath.Join(staged, "distribution.archive"), wantSum, src.checksumSource); err != nil {
-		return false, err
+		return false, contextErr("verify official checksum", err)
 	}
 	if err := extractArchive(filepath.Join(staged, "distribution.archive"), staged); err != nil {
-		return false, err
+		return false, contextErr("extract official distribution", err)
 	}
 	if err := os.Remove(filepath.Join(staged, "distribution.archive")); err != nil {
 		return false, fmt.Errorf("acquire %s %s: remove downloaded archive: %w", spec.Tool, spec.Version, err)
 	}
+	if src.postExtract != nil {
+		if err := src.postExtract(staged, spec); err != nil {
+			return false, contextErr("prepare staged release layout", err)
+		}
+	}
 	if err := probeFn(ctx, staged, spec, runtime.GOOS, runtime.GOARCH); err != nil {
-		return false, err
+		return false, contextErr("verify staged toolchain functionally", err)
 	}
 	if err := toolenv.WriteManifest(staged, toolenv.Manifest{Tool: spec.Tool, Version: spec.Version, OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil {
 		return false, fmt.Errorf("acquire %s %s: %w", spec.Tool, spec.Version, err)
