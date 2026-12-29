@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // Explicit read grants for isolated launches (#1016). The macOS boundary
@@ -24,9 +26,34 @@ import (
 // executable's exact file. The managed CLI state
 // is writable to the model, so the grants are derived only from the
 // selected host source and the shared manifest — never from the state
-// directory's own contents. Native CLI package dependencies and the
-// trusted clone's object store are independent of those identity grants.
-// No PATH directory or personal home is granted wholesale.
+// directory's own contents; the state's actual links may only narrow that
+// authorization (an entry absent from the state), and a state link that
+// resolves to anything other than its expected host entry refuses the
+// launch. Config entries are granted as exact real files only: a manifest
+// entry that resolves to a directory is refused, because directory grants
+// come solely from the independently authorized resource directories and
+// caches (#1015) that already travel in the writable set. Native CLI
+// package dependencies and the trusted clone's object store are independent
+// of those identity grants. For a native
+// model CLI launch whose resolved entry provably lies inside the
+// initializer's published managed npm prefix layout, one further exact
+// grant applies: the entry's own verified dependency payload — the
+// global node_modules of the one managed prefix the resolved entry was
+// installed into, proven by the prefix completion record and pinned
+// package identity (single source: apps/internal/toolenv/modelcli.go).
+// The payload is the whole node_modules, not only the pinned package,
+// because npm hoists required and optional dependencies the CLI resolves
+// at runtime (Codex's and Claude's platform binaries are siblings, Pi
+// hoists dozens of transitive packages). Without it a Node launcher would
+// start under the entry-file grant and fail on its first require() of a
+// hoisted dependency or a vendored native sibling binary. A host or user
+// CLI install without that record
+// keeps the entry-file-only grant it had before. Nothing else is granted:
+// no tool installation directory or prefix, no ambient PATH
+// directory, no shebang-interpreter or runtime-library grant (the
+// selected interpreter's own grant comes from the tool selection,
+// #1021), no host-home,
+// root or sibling-directory grant, and no scan of personal folders.
 
 // sandboxLaunchReadGrants returns the read grants one isolated launch
 // legitimately needs. An error means the selected program could not be
@@ -59,6 +86,12 @@ func sandboxLaunchReadGrants(argv []string, dir string, env []string, identity b
 	}
 	if identity {
 		if name := nativeCLIFor(argv); name != "" {
+			// The entry's own verified managed npm payload (#1023): read-only,
+			// the exact package directory, only when the published-layout
+			// proof holds; anything else keeps the entry-file-only grant.
+			if payload := toolenv.ModelCLIPayloadDir(name, exe); payload != "" {
+				grants = append(grants, payload)
+			}
 			idGrants, err := cliIdentityReadGrants(name, envEntryValue(env, keyForCLI(name)))
 			if err != nil {
 				return nil, err

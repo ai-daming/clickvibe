@@ -71,11 +71,15 @@ import (
 // inside the Node.js distribution and follows the Node.js entry.
 type Tool string
 
-// Supported tool families.
+// Supported tool families. Go and Node are the runner toolchains; Git and
+// GH are the standalone initialization entry's managed clients, published
+// through the same verified-release contract.
 const (
 	// Go and Node.js are the #1019 families.
 	Go   Tool = "go"
 	Node Tool = "node"
+	Git Tool = "git"
+	GH  Tool = "gh"
 	// JDK and Python are the #1030 language toolchains. They are
 	// requested as compatibility lines ("21", "3") or exact versions and
 	// fulfilled by one exact published release (Satisfies). A published
@@ -92,7 +96,7 @@ const (
 // Valid reports whether t is a supported tool family.
 func (t Tool) Valid() bool {
 	switch t {
-	case Go, Node, JDK, Python, Pnpm:
+	case Go, Node, Git, GH, JDK, Python, Pnpm:
 		return true
 	}
 	return false

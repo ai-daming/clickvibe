@@ -92,7 +92,7 @@ func TestExtractRejectsEscapingEntries(t *testing.T) {
 			}
 			outside := filepath.Join(filepath.Dir(dst), "outside")
 			t.Cleanup(func() { _ = os.RemoveAll(outside) })
-			err := extractArchive(archive, dst)
+			err := extractArchive(archive, dst, false)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("extract must refuse with %q, got %v", tc.want, err)
 			}
@@ -112,7 +112,7 @@ func TestExtractAcceptsInnerSymlink(t *testing.T) {
 	if err := os.WriteFile(archive, body, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := extractArchive(archive, dst); err != nil {
+	if err := extractArchive(archive, dst, false); err != nil {
 		t.Fatal(err)
 	}
 	// The link resolves inside dst and the published tree keeps it.
@@ -271,7 +271,7 @@ func TestExtractRequiresSingleWrapperDirectory(t *testing.T) {
 				t.Fatal(err)
 			}
 			dst := t.TempDir()
-			err := extractArchive(archive, dst)
+			err := extractArchive(archive, dst, false)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("extract must refuse with %q, got %v", tc.want, err)
 			}
@@ -304,7 +304,7 @@ func TestExtractStripsWrapperAndKeepsInnerLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := t.TempDir()
-	if err := extractArchive(archive, dst); err != nil {
+	if err := extractArchive(archive, dst, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []string{"bin/go", "VERSION", "bin/gofmt"} {
