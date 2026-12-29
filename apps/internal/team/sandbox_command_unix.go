@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"runtime"
 	"slices"
 )
 
@@ -49,6 +50,11 @@ func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writ
 		return nil, nil, fmt.Errorf("filesystem isolation: Codex App Server must run inside the Runner sandbox")
 	}
 	managedCodex(boxed, argv)
+	// Execute the exact file granted on Darwin. Resolving the original
+	// symlink again inside the sandbox would require private path access.
+	if runtime.GOOS == "darwin" && len(readable) > 0 && len(boxed) > len(argv) {
+		boxed[len(boxed)-len(argv)] = readable[0]
+	}
 	cmd := newCommand(ctx, boxed, dir, env)
 	cmd.Env = env
 	return cmd, func() error { return nil }, nil
