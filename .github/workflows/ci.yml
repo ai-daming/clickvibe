@@ -80,38 +80,41 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
-          # GitHub Ubuntu runners enforce unprivileged-userns creation through
-          # two independent layers; the fsbox nested-isolation entry (#1017)
-          # needs real nesting, so both must be lifted on this ephemeral VM:
-          #   Layer 1 (generic): kernel.apparmor_restrict_unprivileged_userns=1
-          #     transitions every unconfined userns creator into the
-          #     unprivileged_userns AppArmor profile, which denies capabilities
-          #     to it and its stacked children, so a second clone(CLONE_NEWUSER)
-          #     inside the sandbox fails with EPERM. Setting it to 0 disables
-          #     this layer entirely (previous candidate did only this).
-          #   Layer 2 (bwrap-specific, independent of the sysctl): the apparmor
-          #     package ships /etc/apparmor.d/bwrap and
-          #     /etc/apparmor.d/bwrap-userns-restrict, which attach to
-          #     /usr/bin/bwrap by path and stack bwrap's children against the
-          #     unpriv_bwrap profile (allow pix /** -> &bwrap//&unpriv_bwrap),
-          #     whose audit deny capability removes CAP_SYS_ADMIN regardless of
-          #     layer 1; on kernels without AppArmor userns mediation (GitHub's
-          #     ubuntu-24.04 image) the inner bwrap then fails with "No
-          #     permissions to create a new namespace" even after layer 1 is
-          #     lifted. Unload and remove these profiles as well.
+          # The fsbox nested-isolation entry (#1017) needs a real bwrap-in-bwrap
+          # sandbox; GitHub's ephemeral Ubuntu runners restrict that in two
+          # independent ways, and this step lifts both on the VM only:
+          #   1. kernel.apparmor_restrict_unprivileged_userns=1 funnels unconfined
+          #      userns creators into the unprivileged_userns profile; set to 0
+          #      (candidates before ec7c66b7 did only this).
+          #   2. On the ubuntu-26.04 image (20261214.36, go-core job 162792268603)
+          #      the sysctl write succeeded and a bwrap run still failed.
+          #      runner-images #14748 (mpatel66, 2025-11-18) documents the same
+          #      26.04 behavior: single-layer bwrap works, but profiles stacking
+          #      bwrap's children into the unpriv_bwrap profile deny
+          #      CAP_SYS_ADMIN to sandboxed descendants regardless of the
+          #      sysctl, and temporarily unloading the configs containing
+          #      unpriv_bwrap fixed it. Local host files are not evidence of
+          #      what a runner loads, so match by content, not by file name.
+          # Unload only profiles whose text references unpriv_bwrap; keep every
+          # /etc file on disk and any profile not restricting bwrap descendants,
+          # and let a real unload failure surface (no rm, no `|| true`). The
+          # probes below run as the non-root runner user and stay the
+          # authoritative check; hosted verification on the 26.04 image has not
+          # been executed yet.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           if command -v apparmor_parser >/dev/null 2>&1; then
-            for profile in /etc/apparmor.d/bwrap /etc/apparmor.d/bwrap-userns-restrict; do
-              if [ -f "$profile" ]; then
-                sudo apparmor_parser -R "$profile" || true
-                sudo rm -f "$profile"
-              fi
-            done
+            grep -l unpriv_bwrap /etc/apparmor.d/* 2>/dev/null |
+              while IFS= read -r profile; do
+                sudo apparmor_parser -R "$profile"
+              done
           fi
-          # Single-layer probe.
+          # Stage: single-layer bwrap probe (non-root runner user).
+          echo 'stage=runner-isolation-probe layer=single'
           /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
-          # Nested probe: the environment must support real nesting; regressions
-          # fail here instead of inside the fsbox live tests.
+          # Stage: nested bwrap probe (non-root runner user): the environment
+          # must support real nesting; regressions fail here instead of inside
+          # the fsbox live tests.
+          echo 'stage=runner-isolation-probe layer=nested'
           /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- \
             /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
       - name: Test core packages with race detector
