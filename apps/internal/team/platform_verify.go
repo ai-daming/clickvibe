@@ -341,6 +341,9 @@ func platformVerifyReport(req protocol.PlatformVerifyRequest, st protocol.Platfo
 	if r := st.Receipt; r != nil && r.Cause != "" {
 		fmt.Fprintf(&b, "Cause: %s\n", r.Cause)
 	}
+	if st.State == protocol.PlatformVerifyUntested && st.Reason == protocol.PlatformVerifyReasonNoMatchingRunner {
+		b.WriteString("No eligible Runner claimed this request. This protocol matches platform and capacity, not device names. A Runner name or SSH alias cannot route the request. Check existing host observations before seeking new information.\n")
+	}
 	fmt.Fprintf(&b, "Scope: %s\n", req.Scope)
 	if len(st.Untested) > 0 {
 		fmt.Fprintf(&b, "Untested: %s\n", strings.Join(st.Untested, ", "))

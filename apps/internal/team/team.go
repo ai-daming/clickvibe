@@ -736,6 +736,9 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		}
 		t.refreshProposal(ctx, lead)
 		in := t.drain("lead")
+		if fact := hostObservation(filepath.Dir(dir), t.job, t.feedbackHuman, time.Now()); fact != "" {
+			in = append(in, msg{From: "system", Text: fact})
+		}
 		out, err := t.call(ctx, lead, in, "", "", false)
 		if err != nil {
 			if protocol.IsTransient(err) {
