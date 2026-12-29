@@ -42,23 +42,26 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
-// Default release versions used when the host has no compatible binary.
-// These match the versions approved for the current Runner environment
-// manifest (apps/go.mod and .node-version).
+// Default release versions used when the host has no compatible binary and
+// the project declares no version: Go and Node.js match the versions
+// approved for the current Runner environment manifest (apps/go.mod and
+// .node-version); JDK 21 and Python 3 are the compatibility lines from the
+// Runner environment design. pnpm has no default and always requires an
+// exact project declaration.
 const (
-	defaultGoVersion   = "1.27.4"
-	defaultNodeVersion = "26.13.0"
+	defaultGoVersion     = "1.27.4"
+	defaultNodeVersion   = "26.13.0"
+	defaultJDKVersion    = "21"
+	defaultPythonVersion = "3"
 )
 
 // probeTimeout bounds the host toolchain version probe.
@@ -93,6 +96,12 @@ func toolchainFamilies(argv []string) []toolenv.Tool {
 		add(toolenv.Go)
 	case "node", "nodejs", "npm", "npx", "corepack":
 		add(toolenv.Node)
+	case "java", "javac":
+		add(toolenv.JDK)
+	case "python", "python3":
+		add(toolenv.Python)
+	case "pnpm":
+		add(toolenv.Pnpm)
 	}
 	return out
 }
@@ -109,11 +118,16 @@ func toolchainCommandName(argv0 string) string {
 
 // toolchainEntryName maps the requested command name to the executable
 // the command must actually launch. nodejs is the same program as node;
-// every other family entry (go, gofmt, npm, npx, corepack) launches under
-// its own name: gofmt must never become go and npm must never become node.
+// python is the Python 3 launcher python3 (the canonical Python release
+// entry); every other family entry (go, gofmt, npm, npx, corepack, java,
+// javac, pnpm) launches under its own name: gofmt must never become go and
+// npm must never become node.
 func toolchainEntryName(tool toolenv.Tool, cmd string) string {
 	if tool == toolenv.Node && cmd == "nodejs" {
 		return "node"
+	}
+	if tool == toolenv.Python {
+		return "python3"
 	}
 	return cmd
 }
@@ -142,8 +156,15 @@ func exeSuffix() string {
 
 // toolchainBinary is the probe entry binary of a family.
 func toolchainBinary(tool toolenv.Tool) string {
-	if tool == toolenv.Go {
+	switch tool {
+	case toolenv.Go:
 		return "go"
+	case toolenv.JDK:
+		return "java"
+	case toolenv.Python:
+		return "python3"
+	case toolenv.Pnpm:
+		return "pnpm"
 	}
 	return "node"
 }
@@ -170,77 +191,86 @@ func overrideEnv(env, overrides []string) []string {
 	return out
 }
 
-// toolchainEnv resolves the Go/Node execution entry for one task command.
+// toolchainEnv resolves the command execution entry for one task command.
 // env is the environment additions already composed for this run; the
 // returned additions are appended after it. wt is the checkout the command
 // will run in, and extraWritable names additional task-writable directories
 // already decided for this run (the evidence stage dir), so the
 // writable-coverage guard sees the same complete normalized set the
-// sandbox will bind. The returned argv is the launch argv: when a managed
-// family matched, argv[0] is replaced by the resolved absolute binary
-// (host or release), so the probed entry and the executed entry are the
-// same file; the caller's report argv stays the original. The close
+// sandbox will bind. The returned argv is the launch argv: when a bare
+// managed family is the command, argv[0] is replaced by the resolved
+// absolute binary (host or release), so the probed entry and the executed
+// entry are the same file; a shell command string or a relative Gradle
+// Wrapper preserves its actual argv while PATH/JAVA_HOME select the
+// resolved tools. The caller's report argv stays the original. The close
 // function releases every installation acquired here (their shared
 // tool-cache leases) and is always non-nil. An error means the command
 // cannot run with a usable, unambiguous toolchain: nothing is started and
 // nothing was downloaded for a refused family/cache.
 func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
-	var additions []string
+	plan, err := t.buildToolchainPlan(ctx, argv, wt)
+	if err != nil {
+		return nil, nil, func() {}, err
+	}
+	if plan == nil || len(plan.required) == 0 {
+		// No managed family: the command runs untouched, and the launch
+		// argv must stay the complete original argv (including explicit
+		// path-qualified entries) so the sandbox build never sees an
+		// empty argv.
+		return append([]string(nil), argv...), nil, func() {}, nil
+	}
 	var closes []func() error
 	closeAll := func() {
 		for i := len(closes) - 1; i >= 0; i-- {
 			_ = closes[i]()
 		}
 	}
-	families := toolchainFamilies(argv)
-	if len(families) == 0 {
-		// No managed family: the command runs untouched, and the launch
-		// argv must stay the complete original argv (including explicit
-		// path-qualified entries) so the sandbox build never sees an
-		// empty argv.
-		return argv, nil, func() {}, nil
-	}
-	// Only argv[0] names a family, so at most one entry exists.
-	entry := ""
-	var releases []string
-	for _, tool := range families {
-		bin, add, release, closeFn, err := t.resolveToolchain(ctx, argv, wt, tool, tmp, env, extraWritable)
-		if err != nil {
-			if closeFn != nil {
-				_ = closeFn()
+	resolved := map[toolenv.Tool]*resolvedTool{}
+	// Node.js is resolved before pnpm so its selected bin directory can lead
+	// PATH for the pnpm launcher and the supply pairing probe.
+	for _, req := range resolveOrder(plan.required) {
+		res, rerr := t.resolveCommandTool(ctx, argv, req, resolved, wt, tmp, env, extraWritable)
+		if rerr != nil {
+			if plan.needs(toolenv.Pnpm) && req.tool == toolenv.Node {
+				rerr = fmt.Errorf("pnpm requires a selected Node.js runtime: %w", rerr)
 			}
 			closeAll()
-			return nil, nil, func() {}, err
+			return nil, nil, func() {}, rerr
 		}
-		if closeFn != nil {
-			closes = append(closes, closeFn)
+		if res.closeFn != nil {
+			closes = append(closes, res.closeFn)
 		}
-		additions = append(additions, add...)
-		entry = bin
-		if release != "" {
-			releases = append(releases, release)
-		}
+		resolved[req.tool] = res
 	}
+	additions := toolchainAdditions(plan, resolved, tmp, env)
 	// Final guard against the real Acquire Dir and the complete normalized
 	// writable set that sandboxPaths derives (including wt and the stage
 	// dir). Any refusal closes every installation acquired for this command.
-	for _, release := range releases {
-		real, err := normalizeSandboxDir(release)
-		if err != nil {
+	for _, req := range plan.required {
+		res := resolved[req.tool]
+		if res == nil || res.releaseDir == "" {
+			continue
+		}
+		real, nerr := normalizeSandboxDir(res.releaseDir)
+		if nerr != nil {
 			closeAll()
-			return nil, nil, func() {}, fmt.Errorf("managed release %s: %w", release, err)
+			return nil, nil, func() {}, fmt.Errorf("managed release %s: %w", res.releaseDir, nerr)
 		}
 		if err := checkReleaseWritable(argv, wt, toolchainEnvWritable(env, additions, tmp, extraWritable), real); err != nil {
 			closeAll()
 			return nil, nil, func() {}, err
 		}
 	}
-	// The selected entry is the launched entry: pin argv[0] to the resolved
-	// absolute binary so the sandbox's PATH or working directory can never
-	// resolve the command to a different file than the one probed here.
+	// The selected entry is the launched entry for a bare command: pin
+	// argv[0] to the resolved absolute binary so the sandbox's PATH or
+	// working directory can never resolve the command to a different file
+	// than the one probed here. Shell strings and the preserved Gradle
+	// Wrapper keep their actual argv.
 	launch := append([]string{}, argv...)
-	if entry != "" {
-		launch[0] = entry
+	if len(launch) > 0 && plan.pinTool.Valid() {
+		if res := resolved[plan.pinTool]; res != nil && res.entry != "" {
+			launch[0] = res.entry
+		}
 	}
 	return launch, additions, closeAll, nil
 }
@@ -251,111 +281,6 @@ func (t *team) toolCacheIssueText() string {
 	t.cacheMu.Lock()
 	defer t.cacheMu.Unlock()
 	return t.toolCacheIssue
-}
-
-// resolveToolchain resolves one family to its absolute entry binary and
-// environment additions. Host wins when it is present and compatible; the
-// managed release is provisioned when the host is absent or clearly
-// incompatible. The returned entry is always the exact file that must
-// launch: the probed host binary or the release binary.
-func (t *team) resolveToolchain(ctx context.Context, argv []string, wt string, tool toolenv.Tool, tmp string, env, extraWritable []string) (string, []string, string, func() error, error) {
-	// bin is the family binary whose version is probed; req is the
-	// executable the requested command must actually launch (gofmt, npm,
-	// ...). They differ exactly for the family entries that are not the
-	// probe entry, and req always replaces argv[0].
-	bin := toolchainBinary(tool)
-	req := toolchainEntryName(tool, toolchainCommandName(argv[0]))
-	target := toolEnvDefaultVersion(tool)
-	spec := toolenv.Spec{Tool: tool, Version: target}
-	if !spec.Valid() {
-		return "", nil, "", nil, fmt.Errorf("%s: release version %q is not usable", tool, target)
-	}
-	if host, hostErr := exec.LookPath(bin); hostErr == nil {
-		// Pin the probe to an absolute path: a relative PATH entry resolves
-		// against the Runner's own working directory, which the sandboxed
-		// launch does not share.
-		if abs, absErr := filepath.Abs(host); absErr == nil {
-			host = abs
-		}
-		hostVersion := toolchainProbeVersion(ctx, host, bin, tool)
-		if toolEnvDefaultCompatible(hostVersion, target) {
-			// The host binary matching the requested command is the entry,
-			// not the probed family binary: gofmt must not become go.
-			entry := host
-			if req != bin {
-				resolved, entryErr := hostFamilyEntry(host, req)
-				if entryErr != nil {
-					return "", nil, "", nil, entryErr
-				}
-				entry = resolved
-			}
-			// Go still may not download a different toolchain past the
-			// selected one.
-			if tool == toolenv.Go {
-				return entry, []string{"GOTOOLCHAIN=local"}, "", nil, nil
-			}
-			return entry, nil, "", nil, nil
-		}
-	}
-	// No usable host binary (or a clearly incompatible one): provision.
-	if t.cachePath == "" {
-		return "", nil, "", nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin)
-	}
-	root := t.resolveSharedToolCache()
-	if root == "" {
-		if reason := t.toolCacheIssueText(); reason != "" {
-			return "", nil, "", nil, fmt.Errorf("%s: managed tool cache unavailable: %s", tool, reason)
-		}
-		return "", nil, "", nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin)
-	}
-	layout := gocache.ToolsLayout(t.cachePath)
-	if layout.Path != root {
-		return "", nil, "", nil, fmt.Errorf("%s: managed tool cache %s does not match the validated layout", tool, root)
-	}
-	// Check the planned release path before Acquire so an accidentally
-	// writable release/ancestor refuses before any download starts. The
-	// same check runs again on the real Acquire Dir before the command runs.
-	planned := toolenv.HostDir(root, spec)
-	plannedReal, err := canonicalPlannedDir(planned)
-	if err != nil {
-		return "", nil, "", nil, fmt.Errorf("%s %s: inspect managed release path: %w", tool, spec.Version, err)
-	}
-	if err := checkReleaseWritable(argv, wt, toolchainEnvWritable(env, nil, tmp, extraWritable), plannedReal); err != nil {
-		return "", nil, "", nil, err
-	}
-	inst, err := provisionAcquire(ctx, layout, spec)
-	if err != nil {
-		return "", nil, "", nil, fmt.Errorf("%s %s: %w", tool, spec.Version, err)
-	}
-	dir := inst.Dir
-	fail := func(err error) (string, []string, string, func() error, error) {
-		_ = inst.Close()
-		return "", nil, "", nil, err
-	}
-	if err := toolenv.Validate(dir, spec, runtime.GOOS, runtime.GOARCH); err != nil {
-		return fail(fmt.Errorf("%s %s: %w", tool, spec.Version, err))
-	}
-	// The release entry must be the executable the command actually
-	// requested (npm, gofmt, ...). When the release has no such entry,
-	// state the concrete prerequisite instead of silently running the
-	// host's own, possibly incompatible binary.
-	binPath := filepath.Join(toolenv.BinDir(dir), req+exeSuffix())
-	if fi, err := os.Stat(binPath); err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
-		return fail(fmt.Errorf("%s %s: provisioned release has no executable %s (%s) for the requested command %q; acquire a distribution shipping %s or use a compatible host toolchain", tool, spec.Version, req+exeSuffix(), binPath, argv[0], req))
-	}
-	_, private := toolchainPrivateEnv(tool, tmp)
-	add := []string{
-		"PATH=" + toolchainPath(toolenv.BinDir(dir), toolEnvPath(env)),
-	}
-	add = append(add, private...)
-	realDir, err := normalizeSandboxDir(dir)
-	if err != nil {
-		return fail(fmt.Errorf("managed release %s: %w", dir, err))
-	}
-	if err := checkReleaseWritable(argv, wt, toolchainEnvWritable(env, add, tmp, extraWritable), realDir); err != nil {
-		return fail(err)
-	}
-	return binPath, add, dir, inst.Close, nil
 }
 
 // checkReleaseWritable compares a canonical release directory with the

@@ -17,6 +17,11 @@ import (
 //   - nearest ancestor .node-version / .python-version constrains the
 //     matching interpreter family;
 //   - nearest ancestor go.mod's go directive constrains `go`;
+//   - nearest ancestor .java-version and literal build.gradle Java
+//     compatibility declarations constrain the JDK for java/javac and
+//     Gradle Wrapper entries; a literal Gradle Exec task invoking Python
+//     that processResources depends on constrains Python for the wrapper
+//     task graph entry that reaches processResources;
 //   - nearest ancestor package.json's engines (node, os, cpu) and
 //     packageManager constrain the matching package-manager entry. A
 //     packageManager for one manager never applies to another manager's
@@ -198,6 +203,10 @@ func (r *resolver) resolveArgv(e Entry, argv []string, dir string) {
 		r.goEntry(e, dir)
 	case "python", "python3":
 		r.pythonEntry(e, prog, dir)
+	case "java", "javac":
+		r.javaEntry(e, dir)
+	case "gradle", "gradlew":
+		r.gradleEntry(e, argv, dir)
 	case "bash", "sh":
 		switch {
 		case len(argv) > 2 && argv[1] == "-c":
@@ -210,18 +219,18 @@ func (r *resolver) resolveArgv(e Entry, argv []string, dir string) {
 	}
 }
 
-// shDashC resolves a `sh -c '<command>'` entry when the command is the
-// common deterministic form `cd <literal-path> && <tool ...>`: the
-// sub-directory is unambiguous, so the remaining argv is resolved in it.
-// Anything else (variables, pipes, multiple statements) is dynamic cwd —
-// an explicit unknown, never a guess.
+// shDashC resolves a `sh -c '<command>'` entry only when the command is
+// one of the conservative static forms parsed by ParseSimpleCommand: a
+// single bare command, or `cd <literal-path> && <single command>`. Anything
+// else (variables, pipes, command substitution, compound statements) is
+// dynamic cwd — an explicit unknown, never a guess.
 func (r *resolver) shDashC(e Entry, cmd, dir string) {
-	tokens := strings.Fields(cmd)
-	if len(tokens) >= 4 && tokens[0] == "cd" && tokens[2] == "&&" && simplePath(tokens[1]) {
-		r.resolveArgv(e, tokens[3:], path.Join(dir, tokens[1]))
+	tokens, workdir, ok := ParseSimpleCommand(cmd, dir)
+	if !ok {
+		r.addUnknown(e, "-c", UnknownUnparsed, "")
 		return
 	}
-	r.addUnknown(e, "-c", UnknownUnparsed, "")
+	r.resolveArgv(e, tokens, workdir)
 }
 
 // simplePath reports whether p is a plain literal path: alphanumerics and

@@ -171,12 +171,34 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		finish(outcome, ctxCause, false, nil, "", nil)
 	}
 
+	// Explicit toolchain entry (#1030): the worker execution entry uses the
+	// same real-argv/effective-cwd resolution and lease/read-only release
+	// guard as configured project checks. Commands that name no managed
+	// tool are returned untouched.
+	tmpDir := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "TMPDIR="); ok && v != "" {
+			tmpDir = v
+			break
+		}
+	}
+	if tmpDir == "" && t.dir != "" {
+		tmpDir = filepath.Join(t.dir, "tmp", "@checks")
+	}
+	launchArgv, toolEnv, closeTools, terr := t.toolchainEnv(ctx, argv, wt, tmpDir, env, nil)
+	if terr != nil {
+		startFailure(terr)
+		return "", final(), gaps.snapshot(), terr
+	}
+	defer closeTools()
+	env = append(overrideEnv(env, toolEnv), toolEnv...)
+
 	// Identical isolation and environment to runIsolatedNotify: the
 	// constructed launch is built once by the platform boundary from the
 	// authorized argv, workspace and filtered environment — one-shot, no
 	// endpoint, no duplex input. A construction failure is reported as the
 	// boundary built it, and the command is never run unwrapped.
-	cmd, waitStarted, err := sandboxCommand(ctx, argv, wt, writableDirs(env), append(procBaseEnv(), env...), false)
+	cmd, waitStarted, err := sandboxCommand(ctx, launchArgv, wt, writableDirs(env), append(overrideEnv(procBaseEnv(), toolEnv), env...), false)
 	if err != nil {
 		startFailure(err)
 		return "", final(), gaps.snapshot(), err
@@ -184,7 +206,7 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	// Diagnostics keep the constructed command's own label: the wrapper on
 	// Unix, the authorized tool on Windows — winproc's private parameters
 	// never reach a cause.
-	wrapper := filepath.Base(diagArgvOf(cmd, argv)[0])
+	wrapper := filepath.Base(diagArgvOf(cmd, launchArgv)[0])
 
 	cmd.Stdin = strings.NewReader("")
 	// Both streams observe the raw bytes (count, watchdog tap) and stream
