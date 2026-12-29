@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -191,7 +192,28 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 			break
 		}
 	}
-	toolResult, terr := t.prepareToolchain(ctx, argv, wt, toolTmp, env, nil, nil)
+	if toolTmp == "" {
+		// The member's own private environment tree memberEnv composes; a
+		// provisioned run's private HOME/config/temp must live under it even
+		// when the caller passed no explicit TMPDIR.
+		toolTmp = filepath.Join(t.dir, "tmp", ident.Member)
+	}
+	// Fresh per-invocation requirement (#1021): each Shell request derives
+	// its own toolchain requirement from the current copy at the moment it
+	// runs — a declaration changed since the previous invocation is seen by
+	// the very next safe command — through the same shared contract the
+	// configured checks use. The entry is not a configured check, so it
+	// carries a sentinel index and the exact live argv; the user-provided
+	// argv stays the reported command. A typed provably-unsatisfiable
+	// derivation refuses the start; every other resolution problem is
+	// fail-open with the default releases.
+	requirement, requirementErr := checkEntryRequirement(ctx, wt, checkenv.Entry{Index: -1, Argv: append([]string(nil), argv...), Dir: "."})
+	if requirementErr != nil {
+		err := fmt.Errorf("toolchain requirement: %s", t.checkDiagnostic(requirementErr.Error()))
+		startFailure(err)
+		return "", final(), gaps.snapshot(), err
+	}
+	toolResult, terr := t.prepareToolchain(ctx, argv, wt, toolTmp, env, nil, requirement)
 	if terr != nil {
 		startFailure(terr)
 		return "", final(), gaps.snapshot(), terr

@@ -369,3 +369,95 @@ func TestCheckPreflightDirOutsideCheckoutRefused(t *testing.T) {
 		t.Fatalf("nothing may start for a refused preflight: %+v", build.calls)
 	}
 }
+
+// TestExecShellRequirementSeesFreshDeclaration: a member shell command
+// (cv_exec) derives its toolchain requirement fresh from the current copy on
+// every invocation. One invocation writes the marker; the declaration then
+// changes; the later invocation runs the newly selected release while the
+// marker proves each command actually executed exactly once — no replay of
+// the first run and no stale selection.
+func TestExecShellRequirementSeesFreshDeclaration(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("this fixture drives the Unix sandbox boundary helpers")
+	}
+	clearToolchainTestEnv(t)
+	t.Setenv("PATH", "")
+	base := t.TempDir()
+	cachePath := filepath.Join(base, "go-build")
+	root := ensureToolsLayout(t, cachePath)
+	v1 := toolenv.Spec{Tool: toolenv.Node, Version: "26.9.9"}
+	v2 := toolenv.Spec{Tool: toolenv.Node, Version: "26.8.8"}
+	r1 := writeFakeRelease(t, root, v1, "#!/bin/sh\nexec /bin/sh \"$@\"\n")
+	r2 := writeFakeRelease(t, root, v2, "#!/bin/sh\nexec /bin/sh \"$@\"\n")
+	stubProvision(t, func(ctx context.Context, layout gocache.Layout, got toolenv.Spec) (*provision.Installation, error) {
+		switch got {
+		case v1:
+			return &provision.Installation{Dir: r1}, nil
+		case v2:
+			return &provision.Installation{Dir: r2}, nil
+		}
+		t.Fatalf("Acquire spec = %+v, want one of the declared pins", got)
+		return nil, nil
+	})
+	tk := &team{dir: filepath.Join(base, "claim"), cachePath: cachePath, sink: &memSink{}}
+	wt := filepath.Join(base, "work")
+	if err := os.MkdirAll(tk.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer tk.releaseCacheLease()
+	// The requirement is derived from the copy's live .node-version on every
+	// invocation — the shared contract stubbed at its seam; the file is the
+	// declaration the real derivation reads.
+	pin := "26.9.9"
+	stubCheckRequirement(t, func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
+		data, err := os.ReadFile(filepath.Join(wt, ".node-version"))
+		if err != nil {
+			t.Fatalf("read .node-version: %v", err)
+		}
+		v := strings.TrimSpace(string(data))
+		return func(tool toolenv.Tool, actual string) (execprep.Constraint, bool) {
+			if tool == toolenv.Node {
+				return execprep.Constraint{Version: v, Exact: true}, true
+			}
+			return execprep.Constraint{}, false
+		}, nil
+	})
+	env, err := tk.memberEnv(&member{id: "dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(wt, "marker.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho run >> marker\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, ".node-version"), []byte(pin+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argv := []string{"node", "marker.sh"}
+	// Invocation 1: creates the marker under the first pin's release.
+	if _, _, _, err := tk.runExecEvidence(context.Background(), argv, wt, env, nil, EvidenceIdent{Member: "dev"}, strings.Join(argv, " "), nil, nil); err != nil {
+		t.Fatalf("first shell invocation failed: %v", err)
+	}
+	marker := filepath.Join(wt, "marker")
+	data, err := os.ReadFile(marker)
+	if err != nil || strings.Count(string(data), "run\n") != 1 {
+		t.Fatalf("first invocation must create the marker exactly once: %q %v", data, err)
+	}
+	// Intervening declaration change: the copy now pins the other release.
+	pin = "26.8.8"
+	if err := os.WriteFile(filepath.Join(wt, ".node-version"), []byte(pin+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Invocation 2: the fresh derivation must select the new release; the
+	// marker gains its own single line — the first run was not replayed.
+	if _, _, _, err := tk.runExecEvidence(context.Background(), argv, wt, env, nil, EvidenceIdent{Member: "dev"}, strings.Join(argv, " "), nil, nil); err != nil {
+		t.Fatalf("second shell invocation failed: %v", err)
+	}
+	data, err = os.ReadFile(marker)
+	if err != nil || strings.Count(string(data), "run\n") != 2 {
+		t.Fatalf("marker must record exactly the two real executions: %q %v", data, err)
+	}
+}
