@@ -7,10 +7,10 @@ import (
 	"context"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
@@ -33,55 +33,23 @@ func normalizeVersion(tool toolenv.Tool, version string) string {
 	return v
 }
 
-// parseStableVersion accepts exactly the stable three-part numeric form
-// Go and Node.js print for releases. Pre-release or development markers do
-// not parse and are never treated as a compatible default host release.
-func parseStableVersion(v string) ([3]int, bool) {
-	var out [3]int
-	parts := strings.Split(v, ".")
-	if len(parts) != 3 {
-		return out, false
-	}
-	for i, part := range parts {
-		if part == "" {
-			return out, false
-		}
-		for _, r := range part {
-			if r < '0' || r > '9' {
-				return out, false
-			}
-		}
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			return out, false
-		}
-		out[i] = n
-	}
-	return out, true
-}
-
 // DefaultCompatible reports whether a stable host release may be reused
 // for the requested target version: same major version and not lower than
 // the target, matching the approved default compatibility rule. A next
 // major version or a pre-release is not assumed compatible.
 func DefaultCompatible(host, target string) bool {
-	h, ok := parseStableVersion(normalizeVersion(toolenv.Go, host))
+	h, ok := checkenv.ParseStableVersion(normalizeVersion(toolenv.Go, host))
 	if !ok {
 		return false
 	}
-	w, ok := parseStableVersion(normalizeVersion(toolenv.Node, target))
+	w, ok := checkenv.ParseStableVersion(normalizeVersion(toolenv.Node, target))
 	if !ok {
 		return false
 	}
 	if h[0] != w[0] {
 		return false
 	}
-	for i := 0; i < 3; i++ {
-		if h[i] != w[i] {
-			return h[i] > w[i]
-		}
-	}
-	return true
+	return checkenv.CompareVersions(h, w) >= 0
 }
 
 // ProbeVersion probes a host binary's reported version with a bounded

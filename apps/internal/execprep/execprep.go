@@ -1,25 +1,28 @@
 // Package execprep is the shared execution preparation contract (Issue
-// #1021, wave 1). It extracts the managed Go and Node.js tool selection
-// and supply core from the team entry so Team checks and other platform
-// entries (for example Node platform verification) resolve one command's
-// toolchain through the same code path instead of duplicating version
-// choice, cache/lease handling or supply.
+// #1021). It extracts the managed Go and Node.js tool selection and supply
+// core from the team entry so Team checks and other platform entries (for
+// example Node platform verification) resolve one command's toolchain
+// through the same code path instead of duplicating version choice,
+// cache/lease handling or supply.
 //
-// The contract is caller-supplied at the three places that genuinely
-// differ per entry point:
+// The contract is caller-supplied at the places that genuinely differ per
+// entry point:
 //
-//   - Requirements: the caller derives one command entry's hard Go/Node
-//     version facts from the current copy's checkenv snapshot with
-//     Resolve and passes the result as Requirement; absent a
-//     requirement the built-in default release applies. The caller derives
-//     it from the current copy's checkenv snapshot for this exact command;
-//     nothing is persisted or reused across candidates. Version choice is
-//     never re-implemented by the caller.
+//   - Requirements: the caller derives one command entry's hard Go/Node/npm
+//     version facts from the current copy's checkenv snapshot with Resolve
+//     and passes the result as Requirement; absent a requirement the
+//     built-in default release applies. Nothing is persisted or reused
+//     across candidates.
+//   - Extra families: a caller that has proven a wrapped, shell or model
+//     entry needs another family (for example `sh -c 'npm ci'`) supplies
+//     it through Request.ExtraFamilies. Extra families add prepared tools
+//     and environment but never rewrite the original wrapper argv[0].
 //   - Environment: the caller passes the environment additions already
-//     composed for the run (Request.Env) plus the task-writable
-//     directories it already decided for this run (Request.ExtraWritable,
-//     e.g. an evidence stage dir). The prepared additions are appended
-//     after the caller's.
+//     composed for the run (Request.Env) plus the task-writable directories
+//     it already decided for this run (Request.ExtraWritable, e.g. an
+//     evidence stage dir). Host tools are selected only from authorized
+//     controlled PATH directories; prepared additions are appended after the
+//     caller's and PATH additions accumulate across multiple families.
 //   - Sandbox read/write guard: the caller owns the sandbox boundary, so
 //     it supplies a Guard that compares a canonical managed release
 //     directory against the fully normalized writable set its sandbox
@@ -35,25 +38,26 @@
 // consumes its validated root. A refused or unconfigured cache never
 // starts a download.
 //
-// A successful Result carries the launch argv (argv[0] replaced by the
-// resolved absolute binary, so the probed entry and the executed entry
-// are the same file), the environment additions in append order, the
-// per-command selected tool facts, and a close function releasing every
-// installation acquired for this command. An error is always a typed
-// *MissingError: a bounded, pre-start missing-prerequisite report naming
-// the command, the family, the target version, the stage and the actual
-// gap — never a real command exit, because nothing was started.
+// A successful Result carries the launch argv (only a bare argv[0] naming
+// a managed family is replaced by its resolved absolute binary), the
+// environment additions in append order, the per-command selected tool
+// facts including the probed actual Go/Node and companion npm versions,
+// and a close function releasing every installation acquired for this
+// command. An error is always a typed *MissingError: a bounded, pre-start
+// missing-prerequisite report naming the command, the family, the target
+// version, the stage and the actual gap — never a real command exit,
+// because nothing was started.
 package execprep
 
 import (
 	"context"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
@@ -69,6 +73,7 @@ const (
 	StageProvision    = "provision"     // Acquire failed before a release existed
 	StageValidate     = "validate"      // the acquired release failed validation
 	StageReleaseEntry = "release-entry" // the release ships no executable for the requested command
+	StageNPM          = "npm"           // the selected Node distribution's bundled npm cannot satisfy/verify hard npm constraints
 )
 
 // CacheSource is the caller's managed shared tool cache: path is the
@@ -100,13 +105,20 @@ type Requirement func(tool toolenv.Tool, actual string) (Constraint, bool)
 // Request is one command's execution preparation.
 type Request struct {
 	// Argv is the command exactly as it will run. Only a bare argv[0]
-	// naming a managed family is prepared; path-qualified entries and
-	// unknown commands are returned untouched.
+	// naming a managed family is prepared and pinned; path-qualified
+	// entries and unknown commands are returned untouched.
 	Argv []string
+	// ExtraFamilies names additional families the caller has proven this
+	// command needs beyond argv[0]'s own family (for example a shell or
+	// model wrapper that runs npm/node/go). Extra families are deduplicated
+	// with argv[0]'s family, add prepared tools/environment/selections, and
+	// never replace argv[0] or any wrapper arguments.
+	ExtraFamilies []toolenv.Tool
 	// Worktree is the checkout the command will run in.
 	Worktree string
 	// Tmp is the task's private temporary directory: a provisioned run's
-	// private HOME/config/temp tree lives under it.
+	// private HOME/config/temp tree lives under it, and companion npm
+	// probes run in a neutral directory under it.
 	Tmp string
 	// Env is the environment additions already composed for this run; the
 	// prepared additions are appended after it.
@@ -136,12 +148,14 @@ type Request struct {
 
 // Selection is one family's selected tool fact for the command.
 type Selection struct {
-	Tool    toolenv.Tool // the managed family
-	Version string       // the canonical target release version the choice was made against (Node leading "v" removed)
-	Source  string       // "host" (compatible host binary reused) or "managed" (provisioned release)
-	Entry   string       // the absolute binary that must actually launch
-	Release string       // the managed release directory, "" for a host entry
-	Env     []string     // this family's environment additions
+	Tool          toolenv.Tool // the managed family
+	Version       string       // the canonical target release version the choice was made against (Node leading "v" removed)
+	ActualVersion string       // actual version probed from the selected Go/Node binary ("" when it could not be verified)
+	NPMVersion    string       // actual version reported by the selected Node distribution's own companion npm ("" for Go or when unavailable)
+	Source        string       // "host" (compatible host binary reused) or "managed" (provisioned release)
+	Entry         string       // the absolute binary that must actually launch
+	Release       string       // the managed release directory, "" for a host entry
+	Env           []string     // this family's environment additions
 }
 
 // Selection sources.
@@ -153,8 +167,9 @@ const (
 // Result is a prepared command.
 type Result struct {
 	// Launch is the argv to launch: argv[0] replaced by the resolved
-	// absolute binary when a managed family matched, otherwise the
-	// complete original argv. The caller's report argv stays Request.Argv.
+	// absolute binary only when the bare argv[0] itself named a managed
+	// family; otherwise the complete original argv (including wrapper
+	// arguments). The caller's report argv stays Request.Argv.
 	Launch []string
 	// Additions are the environment additions to append after Request.Env.
 	Additions []string
@@ -174,7 +189,10 @@ func Prepare(ctx context.Context, req Request) (Result, error) {
 	if req.Acquire == nil {
 		req.Acquire = provision.Acquire
 	}
-	families := Families(req.Argv)
+	families, err := requestedFamilies(req)
+	if err != nil {
+		return Result{}, err
+	}
 	if len(families) == 0 {
 		// No managed family: the command runs untouched, and the launch
 		// argv must stay the complete original argv (including explicit
@@ -182,19 +200,23 @@ func Prepare(ctx context.Context, req Request) (Result, error) {
 		// argv.
 		return Result{Launch: append([]string{}, req.Argv...), Close: func() {}}, nil
 	}
-	// Only argv[0] names a family, so at most one entry exists.
+	// Only a bare argv[0] naming a family is pinned; extra families and
+	// wrapped entries keep the original wrapper/argv intact.
+	pinFamily := toolenv.Tool("")
+	if argvFamilies := Families(req.Argv); len(argvFamilies) == 1 {
+		pinFamily = argvFamilies[0]
+	}
 	var additions []string
 	var closes []func() error
 	var selections []Selection
-	selectionsByRelease := map[string]Selection{}
-	entry := ""
+	launchEntry := ""
 	closeAll := func() {
 		for i := len(closes) - 1; i >= 0; i-- {
 			_ = closes[i]()
 		}
 	}
 	for _, tool := range families {
-		sel, closeFn, err := resolveFamily(ctx, req, tool)
+		sel, closeFn, err := resolveFamily(ctx, req, tool, additions)
 		if err != nil {
 			if closeFn != nil {
 				_ = closeFn()
@@ -205,10 +227,9 @@ func Prepare(ctx context.Context, req Request) (Result, error) {
 		if closeFn != nil {
 			closes = append(closes, closeFn)
 		}
-		additions = append(additions, sel.Env...)
-		entry = sel.Entry
-		if sel.Release != "" {
-			selectionsByRelease[sel.Release] = sel
+		additions = mergeAdditions(additions, sel.Env)
+		if tool == pinFamily {
+			launchEntry = sel.Entry
 		}
 		selections = append(selections, sel)
 	}
@@ -220,58 +241,100 @@ func Prepare(ctx context.Context, req Request) (Result, error) {
 		if sel.Release == "" {
 			continue
 		}
+		if req.Normalize == nil {
+			closeAll()
+			return Result{}, &MissingError{Tool: sel.Tool, Version: sel.Version, Stage: StageReleasePath, Command: firstArg(req.Argv), Err: fmt.Errorf("%s %s: no sandbox normalization provided for managed release %s", sel.Tool, sel.Version, sel.Release)}
+		}
 		real, err := req.Normalize(sel.Release)
 		if err != nil {
 			closeAll()
 			return Result{}, &MissingError{Tool: sel.Tool, Version: sel.Version, Stage: StageReleasePath, Command: firstArg(req.Argv), Err: fmt.Errorf("managed release %s: %w", sel.Release, err)}
+		}
+		if req.Guard == nil {
+			closeAll()
+			return Result{}, &MissingError{Tool: sel.Tool, Version: sel.Version, Stage: StageWriteGuard, Command: firstArg(req.Argv), Err: fmt.Errorf("%s %s: no sandbox write guard provided", sel.Tool, sel.Version)}
 		}
 		if err := req.Guard(additions, real); err != nil {
 			closeAll()
 			return Result{}, &MissingError{Tool: sel.Tool, Version: sel.Version, Stage: StageWriteGuard, Command: firstArg(req.Argv), Err: err}
 		}
 	}
-	// The selected entry is the launched entry: pin argv[0] to the
-	// resolved absolute binary so the sandbox's PATH or working directory
-	// can never resolve the command to a different file than the one
-	// probed here.
+	// The selected entry of the bare argv[0] family is the launched entry:
+	// pin argv[0] to the resolved absolute binary so the sandbox's PATH or
+	// working directory can never resolve the command to a different file
+	// than the one probed here.
 	launch := append([]string{}, req.Argv...)
-	if entry != "" {
-		launch[0] = entry
+	if launchEntry != "" && len(launch) > 0 {
+		launch[0] = launchEntry
 	}
 	return Result{Launch: launch, Additions: additions, Selections: selections, Close: closeAll}, nil
 }
 
+// requestedFamilies combines the bare argv[0] family (if any) with the
+// caller-proven extra families, validating the latter and keeping the
+// deterministic Go-then-Node order.
+func requestedFamilies(req Request) ([]toolenv.Tool, error) {
+	wanted := map[toolenv.Tool]bool{}
+	for _, t := range Families(req.Argv) {
+		wanted[t] = true
+	}
+	for _, t := range req.ExtraFamilies {
+		if !t.Valid() {
+			return nil, &MissingError{Tool: t, Stage: StageSpec, Command: firstArg(req.Argv), Err: fmt.Errorf("%s: requested extra family is not a managed Go/Node family", t)}
+		}
+		wanted[t] = true
+	}
+	var out []toolenv.Tool
+	for _, t := range []toolenv.Tool{toolenv.Go, toolenv.Node} {
+		if wanted[t] {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
 // resolveFamily resolves one family to its selected tool fact. Host wins
-// when it is present and compatible; the managed release is provisioned
-// when the host is absent or clearly incompatible. The selection's Entry
-// is always the exact file that must launch: the probed host binary or
-// the release binary.
-func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool) (Selection, func() error, error) {
+// when it is present in authorized controlled PATH directories and
+// compatible; the managed release is provisioned when the host is absent or
+// clearly incompatible. The selection's Entry is always the exact file that
+// must launch: the probed host binary or the release binary.
+func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdditions []string) (Selection, func() error, error) {
 	// bin is the family binary whose version is probed; the requested
 	// command must actually launch the requested entry (gofmt, npm, ...).
 	// They differ exactly for the family entries that are not the probe
-	// entry, and the requested entry always replaces argv[0].
+	// entry, and the requested entry always replaces argv[0] only for its
+	// own bare family.
 	bin := familyBinary(tool)
 	command := firstArg(req.Argv)
-	exe := entryName(tool, commandName(command))
-	// Probe the host first: a worktree-derived range constraint decides
-	// host reuse against the actual probed version, not against the
-	// default release.
+	// Only a bare argv[0] naming this family requests that exact entry
+	// (gofmt, npm, nodejs, ...). Extra families for a wrapper/model entry
+	// prepare the family's own binary and never reinterpret the wrapper's
+	// argv[0] as an executable inside the extra distribution.
+	requested := bin
+	if argvFamilies := Families(req.Argv); len(argvFamilies) == 1 && argvFamilies[0] == tool {
+		requested = commandName(command)
+	}
+	exe := entryName(tool, requested)
+	// Host selection searches only authorized controlled directories: the
+	// caller's explicit PATH if supplied, otherwise the host PATH filtered
+	// like procenv.ControlledPath (absolute, non-working-directory entries),
+	// never raw exec.LookPath.
 	host, hostVersion := "", ""
-	if found, hostErr := exec.LookPath(bin); hostErr == nil {
-		// Pin the probe to an absolute path: a relative PATH entry resolves
-		// against the caller's own working directory, which the sandboxed
-		// launch does not share.
-		host = found
-		if abs, absErr := filepath.Abs(host); absErr == nil {
-			host = abs
+	if found, err := procenv.ExecutableLookup(bin, controlledPathDirs(req.Worktree, req.Env)); err == nil {
+		if abs, absErr := filepath.Abs(found); absErr == nil {
+			found = abs
 		}
+		host = found
 		hostVersion = ProbeVersion(ctx, host, bin, tool)
 	}
 	target, exact := DefaultVersion(tool), false
+	var npmConstraints []string
 	if req.Requirement != nil {
-		if c, ok := req.Requirement(tool, hostVersion); ok && c.Version != "" {
-			target, exact = c.Version, c.Exact
+		if c, ok := req.Requirement(tool, hostVersion); ok {
+			if c.Version != "" {
+				target, exact = c.Version, c.Exact
+			}
+			npmConstraints = append([]string(nil), c.NPMConstraints...)
 		}
 	}
 	target = canonicalVersion(tool, target)
@@ -282,47 +345,106 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool) (Selecti
 	if !spec.Valid() {
 		return fail(StageSpec, fmt.Errorf("%s: release version %q is not usable", tool, target))
 	}
+	hostCompatible := false
+	hostNPMVersion := ""
+	hostNPMMismatch := ""
+	hostNPMRejected := false
 	if host != "" {
 		// An exact constraint keeps the host only when its probed actual is
 		// the requested release itself; otherwise the shared compatibility
 		// rule applies (same major, not lower than the target).
-		hostCompatible := (exact && hostVersion != "" &&
+		hostCompatible = (exact && hostVersion != "" &&
 			normalizeVersion(tool, hostVersion) == target) ||
 			(!exact && DefaultCompatible(hostVersion, target))
-		if hostCompatible {
-			// The host binary matching the requested command is the entry,
-			// not the probed family binary: gofmt must not become go.
-			hostEntry := host
-			if exe != bin {
-				resolved, entryErr := hostFamilyEntry(host, exe)
-				if entryErr != nil {
-					return fail(StageHostEntry, entryErr)
+		if hostCompatible && tool == toolenv.Node && len(npmConstraints) > 0 {
+			v, probeErr := probeNPMVersion(ctx, req, filepath.Dir(host))
+			switch {
+			case probeErr != nil:
+				hostCompatible = false
+				hostNPMRejected = true
+				hostNPMMismatch = fmt.Sprintf("host Node %s at %s: bundled npm could not be verified: %v", hostVersion, host, probeErr)
+			default:
+				if cerr := npmConstraintError(npmConstraints, v); cerr != nil {
+					hostCompatible = false
+					hostNPMRejected = true
+					hostNPMMismatch = fmt.Sprintf("host Node %s at %s: %v", hostVersion, host, cerr)
+				} else {
+					hostNPMVersion = v
 				}
-				hostEntry = resolved
 			}
-			// Go still may not download a different toolchain past the
-			// selected one.
-			var add []string
-			if tool == toolenv.Go {
-				add = []string{"GOTOOLCHAIN=local"}
-			}
-			return Selection{Tool: tool, Version: target, Source: SourceHost, Entry: hostEntry, Env: add}, nil, nil
 		}
 	}
-	// No usable host binary (or a clearly incompatible one): provision
-	// through the caller's managed shared tool cache.
+	if hostCompatible {
+		// The host binary matching the requested command is the entry,
+		// not the probed family binary: gofmt must not become go.
+		hostEntry := host
+		if exe != bin {
+			resolved, entryErr := hostFamilyEntry(host, exe)
+			if entryErr != nil {
+				return fail(StageHostEntry, entryErr)
+			}
+			hostEntry = resolved
+		}
+		// Go still may not download a different toolchain past the
+		// selected one.
+		var add []string
+		if tool == toolenv.Go {
+			add = []string{"GOTOOLCHAIN=local"}
+		}
+		npmVersion := ""
+		if tool == toolenv.Node {
+			if len(npmConstraints) > 0 {
+				npmVersion = hostNPMVersion
+			} else {
+				npmVersion = setNPMEvidence(ctx, req, tool, filepath.Dir(host))
+			}
+		}
+		return Selection{
+			Tool: tool, Version: target, ActualVersion: hostVersion, NPMVersion: npmVersion,
+			Source: SourceHost, Entry: hostEntry, Env: add,
+		}, nil, nil
+	}
+	if hostNPMRejected {
+		// The host Node satisfied the Node range, so Requirement(actual)
+		// returned the host actual as the target; now that the host is
+		// rejected by its bundled npm, recompute the release target as if
+		// no host were available (the compatible default or the minimal
+		// release in range) before provisioning.
+		if req.Requirement != nil {
+			if c, ok := req.Requirement(tool, ""); ok {
+				if c.Version != "" {
+					target = c.Version
+				}
+				npmConstraints = append([]string(nil), c.NPMConstraints...)
+			}
+		}
+		target = canonicalVersion(tool, target)
+		spec = toolenv.Spec{Tool: tool, Version: target}
+		if !spec.Valid() {
+			return fail(StageSpec, fmt.Errorf("%s: release version %q is not usable", tool, target))
+		}
+	}
+	// No usable host binary (or a clearly incompatible one, or a host whose
+	// bundled npm cannot satisfy hard npm constraints): provision through
+	// the caller's managed shared tool cache.
 	cachePath, root, issue := "", "", ""
 	if req.Cache != nil {
 		cachePath, root, issue = req.Cache()
 	}
+	cacheGap := func(err error) (Selection, func() error, error) {
+		if hostNPMMismatch != "" {
+			err = fmt.Errorf("%w; %s", err, hostNPMMismatch)
+		}
+		return fail(StageCache, err)
+	}
 	if cachePath == "" {
-		return fail(StageCache, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin))
+		return cacheGap(fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin))
 	}
 	if root == "" {
 		if issue != "" {
-			return fail(StageCache, fmt.Errorf("%s: managed tool cache unavailable: %s", tool, issue))
+			return cacheGap(fmt.Errorf("%s: managed tool cache unavailable: %s", tool, issue))
 		}
-		return fail(StageCache, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin))
+		return cacheGap(fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin))
 	}
 	layout := gocache.ToolsLayout(cachePath)
 	if layout.Path != root {
@@ -362,14 +484,69 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool) (Selecti
 	// requested (npm, gofmt, ...). When the release has no such entry,
 	// state the concrete prerequisite instead of silently running the
 	// host's own, possibly incompatible binary.
-	binPath := filepath.Join(toolenv.BinDir(dir), exe+exeSuffix())
-	if fi, statErr := os.Stat(binPath); statErr != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
-		return acquired(StageReleaseEntry, fmt.Errorf("%s %s: provisioned release has no executable %s (%s) for the requested command %q; acquire a distribution shipping %s or use a compatible host toolchain", tool, spec.Version, exe+exeSuffix(), binPath, command, exe))
+	binDir := toolenv.BinDir(dir)
+	entry, entryErr := procenv.ExecutableLookup(exe, []string{binDir})
+	if entryErr != nil {
+		return acquired(StageReleaseEntry, fmt.Errorf("%s %s: provisioned release has no executable %s in %s for the requested command %q; acquire a distribution shipping %s or use a compatible host toolchain", tool, spec.Version, exe, binDir, command, exe))
+	}
+	actualVersion := ""
+	if famBin, famErr := procenv.ExecutableLookup(familyBinary(tool), []string{binDir}); famErr == nil {
+		actualVersion = ProbeVersion(ctx, famBin, familyBinary(tool), tool)
+	}
+	npmVersion := ""
+	if tool == toolenv.Node {
+		v, probeErr := probeNPMVersion(ctx, req, binDir)
+		npmVersion = v
+		if len(npmConstraints) > 0 {
+			if probeErr != nil {
+				cause := fmt.Errorf("%s %s: hard npm constraints %s cannot be verified: bundled npm unavailable in the selected Node distribution: %v", tool, spec.Version, quoteConstraints(npmConstraints), probeErr)
+				if hostNPMMismatch != "" {
+					cause = fmt.Errorf("%w; %s", cause, hostNPMMismatch)
+				}
+				return acquired(StageNPM, cause)
+			}
+			if cerr := npmConstraintError(npmConstraints, npmVersion); cerr != nil {
+				cause := fmt.Errorf("%s %s: %v; the existing Node supplier bundles npm inside each Node release and cannot satisfy this npm constraint separately", tool, spec.Version, cerr)
+				if hostNPMMismatch != "" {
+					cause = fmt.Errorf("%w; %s", cause, hostNPMMismatch)
+				}
+				return acquired(StageNPM, cause)
+			}
+		}
 	}
 	_, private := privateEnv(tool, req.Tmp)
+	basePath := managedEnvPath(req, priorAdditions)
 	add := []string{
-		"PATH=" + prependPath(toolenv.BinDir(dir), envPath(req.Env)),
+		"PATH=" + prependPath(binDir, basePath),
 	}
 	add = append(add, private...)
-	return Selection{Tool: tool, Version: target, Source: SourceManaged, Entry: binPath, Release: dir, Env: add}, inst.Close, nil
+	return Selection{
+		Tool: tool, Version: target, ActualVersion: actualVersion, NPMVersion: npmVersion,
+		Source: SourceManaged, Entry: entry, Release: dir, Env: add,
+	}, inst.Close, nil
+}
+
+// mergeAdditions merges one family's environment additions into the total
+// in append order: a later family overrides the same key (PATH is cumulative
+// in its own value already), so the OS takes one authoritative value.
+func mergeAdditions(total, add []string) []string {
+	if len(add) == 0 {
+		return total
+	}
+	out := append([]string{}, total...)
+	for _, kv := range add {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && k != "" {
+			filtered := out[:0]
+			for _, old := range out {
+				if ok2, _, cut := strings.Cut(old, "="); cut && ok2 == k {
+					continue
+				}
+				filtered = append(filtered, old)
+			}
+			out = filtered
+		}
+		out = append(out, kv)
+	}
+	return out
 }
