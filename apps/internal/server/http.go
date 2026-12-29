@@ -71,6 +71,9 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		case p.ExecBundlePath:
 			s.execGitBundle(w, r, key)
 			return
+		case p.ExecVerifyPath:
+			s.execVerify(w, r)
+			return
 		}
 		if r.Method != "POST" {
 			http.Error(w, "POST required", 405)
