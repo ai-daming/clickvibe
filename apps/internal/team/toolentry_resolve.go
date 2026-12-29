@@ -1,0 +1,299 @@
+package team
+
+// Resolution of a planned tool family to an authorized host executable or
+// a verified managed release (#1030). Host tools are reused only after a
+// bounded functional/version probe and the same compatibility rule as
+// their family; otherwise provision.Acquire obtains a verified release
+// from the shared managed tool cache. Every failure names the tool and
+// version/condition, leaves other versions untouched, and releases any
+// leases acquired for the failed command.
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
+)
+
+// withPnpmNodeRuntime is provision.WithNodeRuntime; a variable only so
+// entry tests can observe the exact selected Node path handed to the pnpm
+// supply pairing. Production always uses provision.WithNodeRuntime.
+var withPnpmNodeRuntime = provision.WithNodeRuntime
+
+type resolvedTool struct {
+	tool       toolenv.Tool
+	releaseDir string // non-empty for a managed release (holds the lease)
+	binDir     string
+	entry      string // absolute executable for the requested command
+	javaHome   string // JDK home for JAVA_HOME
+	closeFn    func() error
+}
+
+// resolveCommandTool resolves one planned tool to its absolute entry and
+// environment root. resolved holds tools already selected for this command
+// (Node is resolved before Pnpm so its bin directory can lead PATH).
+func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolRequirement, resolved map[toolenv.Tool]*resolvedTool, wt, tmp string, env, extraWritable []string) (*resolvedTool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tool := req.tool
+	probeBin := toolchainBinary(tool)
+	spec := toolenv.Spec{Tool: tool, Version: req.request}
+	if !spec.Valid() {
+		return nil, fmt.Errorf("%s: release request %q is not usable", tool, req.request)
+	}
+
+	var hostPartial error
+	if host, hostErr := exec.LookPath(probeBin); hostErr == nil {
+		if abs, absErr := filepath.Abs(host); absErr == nil {
+			host = abs
+		}
+		probeEnv := os.Environ()
+		if tool == toolenv.Pnpm {
+			node := resolved[toolenv.Node]
+			if node == nil {
+				return nil, fmt.Errorf("pnpm: the selected Node.js runtime is unavailable for the pnpm probe")
+			}
+			// The pnpm launcher runs under the selected Node; probe the host
+			// pnpm with that Node leading PATH so the pairing is verified.
+			path := toolchainPath(node.binDir, toolEnvPath(nil))
+			probeEnv = append(overrideEnv(probeEnv, []string{"PATH=" + path}), "PATH="+path)
+		}
+		hostVersion := toolchainProbeVersionEnv(ctx, host, probeBin, tool, probeEnv)
+		if hostVersion != "" && hostToolCompatible(tool, hostVersion, req.request) {
+			res, err := resolveHostEntry(host, probeBin, req.entry, tool)
+			if err == nil {
+				return res, nil
+			}
+			if tool == toolenv.JDK {
+				// A host JRE is not a usable JDK: keep going so a managed
+				// complete JDK can satisfy the compilation requirement.
+				hostPartial = err
+			} else {
+				// A compatible host lacking a required sibling (for example
+				// node without npm) is a concrete prerequisite failure, not
+				// a reason to silently use a partial host distribution.
+				return nil, err
+			}
+		}
+	}
+
+	// No usable compatible host: provision through the shared managed cache.
+	if t.cachePath == "" {
+		if hostPartial != nil {
+			return nil, fmt.Errorf("%s: %v; install a complete host JDK or configure the Runner's go_build_cache", tool, hostPartial)
+		}
+		return nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, probeBin)
+	}
+	root := t.resolveSharedToolCache()
+	if root == "" {
+		if reason := t.toolCacheIssueText(); reason != "" {
+			return nil, fmt.Errorf("%s: managed tool cache unavailable: %s", tool, reason)
+		}
+		return nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, probeBin)
+	}
+	layout := gocache.ToolsLayout(t.cachePath)
+	if layout.Path != root {
+		return nil, fmt.Errorf("%s: managed tool cache %s does not match the validated layout", tool, root)
+	}
+	if err := t.guardPlannedRelease(root, argv, tool, req.request, wt, tmp, env, extraWritable); err != nil {
+		return nil, err
+	}
+	acquireCtx := ctx
+	if tool == toolenv.Pnpm {
+		// The pnpm functional probe and the task launcher must use the same
+		// already-selected Node.js runtime: pass that exact absolute Node
+		// executable (host probed path or managed release bin/node), never
+		// a bare name or an incidental PATH lookup.
+		node := resolved[toolenv.Node]
+		if node == nil || node.entry == "" {
+			return nil, fmt.Errorf("pnpm %s: the selected Node.js runtime is unavailable for the pnpm supply pairing", req.request)
+		}
+		acquireCtx = withPnpmNodeRuntime(ctx, node.entry)
+	}
+	inst, err := provisionAcquire(acquireCtx, layout, spec)
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", tool, req.request, err)
+	}
+	fail := func(err error) (*resolvedTool, error) {
+		_ = inst.Close()
+		return nil, err
+	}
+	dir := inst.Dir
+	manifest, err := toolenv.ReadManifest(dir)
+	if err != nil {
+		return fail(fmt.Errorf("%s %s: %w", tool, req.request, err))
+	}
+	if manifest.Tool != tool {
+		return fail(fmt.Errorf("%s %s: published release manifest names tool %q", tool, req.request, manifest.Tool))
+	}
+	if base := filepath.Base(filepath.Clean(dir)); base != manifest.Version {
+		return fail(fmt.Errorf("%s %s: published release directory %s does not match manifest version %s", tool, req.request, base, manifest.Version))
+	}
+	exactSpec := toolenv.Spec{Tool: manifest.Tool, Version: manifest.Version}
+	if err := toolenv.Validate(dir, exactSpec, runtime.GOOS, runtime.GOARCH); err != nil {
+		return fail(fmt.Errorf("%s %s: %w", tool, req.request, err))
+	}
+	if !toolenv.Satisfies(req.request, manifest.Version) {
+		return fail(fmt.Errorf("%s %s: published release version %s does not satisfy the requested version", tool, req.request, manifest.Version))
+	}
+	binDir := toolenv.BinDir(dir)
+	binPath := filepath.Join(binDir, req.entry+exeSuffix())
+	if err := checkReleaseEntry(binPath, req.entry, argv, tool, manifest.Version); err != nil {
+		return fail(err)
+	}
+	if tool == toolenv.JDK {
+		if err := requireFullJDK(dir, manifest.Version); err != nil {
+			return fail(err)
+		}
+	}
+	res := &resolvedTool{tool: tool, releaseDir: dir, binDir: binDir, entry: binPath, closeFn: inst.Close}
+	if tool == toolenv.JDK {
+		res.javaHome = dir
+	}
+	return res, nil
+}
+
+// hostToolCompatible applies the family's host reuse rule. Go and Node.js
+// keep the existing #1019 baseline rule (same major and at least the
+// requested version); JDK/Python compatibility lines and exact pnpm
+// requests use the shared Satisfies semantic.
+func hostToolCompatible(tool toolenv.Tool, hostVersion, requested string) bool {
+	switch tool {
+	case toolenv.Go, toolenv.Node:
+		return toolEnvDefaultCompatible(hostVersion, requested)
+	default:
+		return toolenv.Satisfies(requested, hostVersion)
+	}
+}
+
+// resolveHostEntry returns the absolute executable the command must launch
+// from a compatible host distribution and verifies the family's required
+// sibling executables live beside the probed binary.
+func resolveHostEntry(host, probeBin, entryName string, tool toolenv.Tool) (*resolvedTool, error) {
+	entry := host
+	if entryName != probeBin {
+		resolved, err := hostFamilyEntry(host, entryName)
+		if err != nil {
+			return nil, err
+		}
+		entry = resolved
+	}
+	switch tool {
+	case toolenv.JDK:
+		// A full JDK always has both java and javac beside each other; a
+		// JRE-only host never satisfies compilation.
+		if _, err := hostFamilyEntry(host, "javac"); err != nil {
+			return nil, fmt.Errorf("host JDK at %s is missing javac: %w", host, err)
+		}
+		if entryName == "javac" {
+			resolved, err := hostFamilyEntry(host, "javac")
+			if err != nil {
+				return nil, err
+			}
+			entry = resolved
+		}
+	}
+	res := &resolvedTool{tool: tool, binDir: filepath.Dir(host), entry: entry}
+	if tool == toolenv.JDK {
+		res.javaHome = jdkHomeFromBinary(host)
+	}
+	return res, nil
+}
+
+// checkReleaseEntry verifies one executable exists in a published release
+// and states the concrete prerequisite when it does not.
+func checkReleaseEntry(binPath, req string, argv []string, tool toolenv.Tool, version string) error {
+	fi, err := os.Stat(binPath)
+	if err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 {
+		return nil
+	}
+	return fmt.Errorf("%s %s: provisioned release has no executable %s (%s) for the requested command %q; acquire a distribution shipping %s or use a compatible host toolchain",
+		tool, version, req+exeSuffix(), binPath, argv[0], req)
+}
+
+// requireFullJDK rejects a release that lacks either java or javac, even
+// when the requested command happened to be java: a JRE alone does not
+// satisfy the JDK compilation requirement.
+func requireFullJDK(dir, version string) error {
+	binDir := toolenv.BinDir(dir)
+	for _, name := range []string{"java", "javac"} {
+		p := filepath.Join(binDir, name+exeSuffix())
+		fi, err := os.Stat(p)
+		if err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
+			return fmt.Errorf("jdk %s: provisioned release has no executable %s (%s); only a complete JDK with java and javac satisfies the compilation requirement, not a JRE; acquire a complete JDK or use a compatible host JDK",
+				version, name+exeSuffix(), p)
+		}
+	}
+	return nil
+}
+
+// guardPlannedRelease refuses a planned release path covered by the
+// task-writable set before any download starts. For an exact release this
+// is the exact planned directory; for a compatibility line it also checks
+// every already-published compatible release directory so a writable
+// existing release is refused before Acquire is called.
+func (t *team) guardPlannedRelease(root string, argv []string, tool toolenv.Tool, request, wt, tmp string, env, extraWritable []string) error {
+	writable := toolchainEnvWritable(env, nil, tmp, extraWritable)
+	candidates := plannedReleaseDirs(root, tool, request)
+	if len(candidates) == 0 {
+		return nil
+	}
+	for _, planned := range candidates {
+		plannedReal, err := canonicalPlannedDir(planned)
+		if err != nil {
+			return fmt.Errorf("%s %s: inspect managed release path: %w", tool, request, err)
+		}
+		if err := checkReleaseWritable(argv, wt, writable, plannedReal); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// plannedReleaseDirs returns the exact planned release path plus every
+// existing published release under the family directory that satisfies
+// the request, so compatibility-line reuse obeys the same pre-Acquire
+// writable guard as an exact release.
+func plannedReleaseDirs(root string, tool toolenv.Tool, request string) []string {
+	spec := toolenv.Spec{Tool: tool, Version: request}
+	var out []string
+	out = append(out, toolenv.HostDir(root, spec))
+	familyDir := filepath.Join(root, gocache.ToolchainTopDir, string(tool), runtime.GOOS+"-"+runtime.GOARCH)
+	entries, err := os.ReadDir(familyDir)
+	if err != nil {
+		return out
+	}
+	for _, e := range entries {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		if toolenv.Satisfies(request, e.Name()) {
+			out = appendUnique(out, filepath.Join(familyDir, e.Name()))
+		}
+	}
+	return out
+}
+
+// resolveOrder processes every non-pnpm tool first so the selected Node.js
+// runtime is always published/known before pnpm is acquired or probed.
+func resolveOrder(reqs []*toolRequirement) []*toolRequirement {
+	var out []*toolRequirement
+	for _, r := range reqs {
+		if r.tool != toolenv.Pnpm {
+			out = append(out, r)
+		}
+	}
+	for _, r := range reqs {
+		if r.tool == toolenv.Pnpm {
+			out = append(out, r)
+		}
+	}
+	return out
+}

@@ -1,9 +1,9 @@
 package team
 
 // Environment composition and host-version probing helpers for the managed
-// Go and Node.js toolchain entry (Issue #1019, wave 2). Keeping the
-// task-private HOME/config/temp wiring and the bounded host probe beside
-// each other makes the isolation boundary easy to audit.
+// toolchain entry (Issues #1019 and #1030). Keeping the task-private
+// HOME/config/temp wiring and the bounded host probe beside each other
+// makes the isolation boundary easy to audit.
 
 import (
 	"context"
@@ -17,12 +17,21 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
-// toolEnvDefaultVersion is the built-in default release for a family.
+// toolEnvDefaultVersion is the built-in default release for Go/Node and
+// the default compatibility line for JDK/Python; pnpm has no default and
+// always requires an exact project declaration.
 func toolEnvDefaultVersion(tool toolenv.Tool) string {
-	if tool == toolenv.Go {
+	switch tool {
+	case toolenv.Go:
 		return defaultGoVersion
+	case toolenv.Node:
+		return defaultNodeVersion
+	case toolenv.JDK:
+		return defaultJDKVersion
+	case toolenv.Python:
+		return defaultPythonVersion
 	}
-	return defaultNodeVersion
+	return ""
 }
 
 // toolchainPrivateEnv is the environment for a provisioned run: a private
@@ -31,6 +40,13 @@ func toolEnvDefaultVersion(tool toolenv.Tool) string {
 // tree. Dependency cache variables from memberEnv (GOMODCACHE, GOCACHE,
 // npm_config_cache, ...) are deliberately not overridden.
 func toolchainPrivateEnv(tool toolenv.Tool, tmp string) (string, []string) {
+	return toolchainPrivateEnvTools([]toolenv.Tool{tool}, tmp)
+}
+
+// toolchainPrivateEnvTools composes one private task environment for all
+// selected tool families without duplicating the shared HOME/XDG/TMPDIR
+// entries when a command needs more than one managed release.
+func toolchainPrivateEnvTools(tools []toolenv.Tool, tmp string) (string, []string) {
 	home := toolEnvPrivateHome(tmp)
 	config := filepath.Join(home, ".config")
 	add := []string{
@@ -41,23 +57,30 @@ func toolchainPrivateEnv(tool toolenv.Tool, tmp string) (string, []string) {
 		"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
 		"XDG_STATE_HOME=" + filepath.Join(home, ".local", "state"),
 	}
-	switch tool {
-	case toolenv.Go:
-		add = append(add,
-			"GOTOOLCHAIN=local",
-			"GOENV="+filepath.Join(config, "go", "env"),
-			"GOPATH="+filepath.Join(home, "go"),
-			"GOBIN="+filepath.Join(home, "go", "bin"),
-			"GOTMPDIR="+tmp,
-		)
-	case toolenv.Node:
-		add = append(add,
-			"NPM_CONFIG_USERCONFIG="+filepath.Join(home, ".npmrc"),
-			"npm_config_userconfig="+filepath.Join(home, ".npmrc"),
-			"NPM_CONFIG_PREFIX="+filepath.Join(home, ".npm-global"),
-			"npm_config_prefix="+filepath.Join(home, ".npm-global"),
-			"COREPACK_HOME="+filepath.Join(home, ".cache", "node", "corepack"),
-		)
+	seen := map[toolenv.Tool]bool{}
+	for _, tool := range tools {
+		if seen[tool] {
+			continue
+		}
+		seen[tool] = true
+		switch tool {
+		case toolenv.Go:
+			add = append(add,
+				"GOTOOLCHAIN=local",
+				"GOENV="+filepath.Join(config, "go", "env"),
+				"GOPATH="+filepath.Join(home, "go"),
+				"GOBIN="+filepath.Join(home, "go", "bin"),
+				"GOTMPDIR="+tmp,
+			)
+		case toolenv.Node:
+			add = append(add,
+				"NPM_CONFIG_USERCONFIG="+filepath.Join(home, ".npmrc"),
+				"npm_config_userconfig="+filepath.Join(home, ".npmrc"),
+				"NPM_CONFIG_PREFIX="+filepath.Join(home, ".npm-global"),
+				"npm_config_prefix="+filepath.Join(home, ".npm-global"),
+				"COREPACK_HOME="+filepath.Join(home, ".cache", "node", "corepack"),
+			)
+		}
 	}
 	return home, add
 }
@@ -125,17 +148,21 @@ func toolEnvPrivateHome(tmp string) string {
 	return home
 }
 
-// toolEnvNormalized normalizes a probed version for
-// comparison: leading "go"/"v" markers are stripped, so "1.27.5",
-// "go1.27.5" and "v22.14.0"/"22.14.0" compare by their version cores.
+// toolEnvNormalized normalizes a probed version for comparison: leading
+// "go"/"Python "/"v" markers are stripped, so "1.27.5", "go1.27.5",
+// "v22.14.0"/"22.14.0" and "Python 3.14.4"/"3.14.4" compare by their
+// version cores.
 func toolEnvNormalized(tool toolenv.Tool, version string) string {
 	v := strings.TrimSpace(version)
 	if tool == toolenv.Go {
 		v = strings.TrimPrefix(v, "go version go")
 		v = strings.TrimPrefix(v, "go")
 	}
+	if tool == toolenv.Python {
+		v = strings.TrimPrefix(v, "Python ")
+	}
 	v = strings.TrimPrefix(v, "v")
-	if i := strings.IndexAny(v, " \t"); i >= 0 {
+	if i := strings.IndexAny(v, " \t\r\n"); i >= 0 {
 		v = v[:i]
 	}
 	return v
@@ -195,26 +222,95 @@ func toolEnvDefaultCompatible(host, target string) bool {
 // bounded timeout bound to the caller's context. An empty string means the
 // probe failed: the host version could not be verified as compatible.
 func toolchainProbeVersion(ctx context.Context, path, bin string, tool toolenv.Tool) string {
+	return toolchainProbeVersionEnv(ctx, path, bin, tool, nil)
+}
+
+// toolchainProbeVersionEnv probes a host binary with an explicit base
+// environment (nil keeps the current process environment). It supports
+// the functional/version probes of every managed family:
+//   - Go: go version with GOTOOLCHAIN/GOENV/GOWORK/GO111MODULE pinned to
+//     local/off so a probe never triggers an implicit toolchain download;
+//   - Node.js: node --version;
+//   - JDK: java -version (stderr/stdout, including "openjdk version");
+//   - Python: python3 --version;
+//   - pnpm: pnpm --version under the caller's selected-Node PATH.
+func toolchainProbeVersionEnv(ctx context.Context, path, bin string, tool toolenv.Tool, baseEnv []string) string {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
+	env := append([]string(nil), baseEnv...)
+	if baseEnv == nil {
+		env = os.Environ()
+	}
 	arg := "version"
-	env := os.Environ()
-	if bin == "node" {
+	switch tool {
+	case toolenv.Node:
 		arg = "--version"
-	} else {
-		// The Go probe must never trigger an implicit toolchain download
-		// from the caller's cwd, go env file or workspace.
+	case toolenv.JDK:
+		arg = "-version"
+	case toolenv.Python, toolenv.Pnpm:
+		arg = "--version"
+	default:
+		// Go probe must never trigger an implicit toolchain download from
+		// the caller's cwd, go env file or workspace.
 		overrides := []string{"GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GO111MODULE=off"}
 		env = append(overrideEnv(env, overrides), overrides...)
 	}
 	cmd := exec.CommandContext(pctx, path, arg)
 	cmd.Env = env
-	out, err := cmd.Output()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return ""
 	}
-	return toolEnvNormalized(tool, strings.TrimSpace(string(out)))
+	text := strings.TrimSpace(string(out))
+	switch tool {
+	case toolenv.JDK:
+		return parseJDKVersion(text)
+	case toolenv.Pnpm:
+		// pnpm prints one bare version line.
+		if i := strings.IndexAny(text, "\r\n"); i >= 0 {
+			text = text[:i]
+		}
+		return strings.TrimSpace(text)
+	}
+	return toolEnvNormalized(tool, text)
+}
+
+// parseJDKVersion extracts the version from java -version output such as
+// `openjdk version "21.0.5" 2025-04-15` or `java version "1.8.0_392"`.
+func parseJDKVersion(out string) string {
+	if i := strings.Index(out, `version "`); i >= 0 {
+		rest := out[i+len(`version "`):]
+		if j := strings.IndexByte(rest, '"'); j >= 0 {
+			return strings.TrimSpace(rest[:j])
+		}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		for i, f := range fields {
+			if f == "version" && i+1 < len(fields) {
+				return strings.Trim(strings.TrimSpace(fields[i+1]), `"`)
+			}
+		}
+		if len(fields) >= 2 && (fields[0] == "javac" || fields[0] == "java") {
+			return strings.Trim(fields[1], `"`)
+		}
+	}
+	return ""
+}
+
+// jdkHomeFromBinary derives JAVA_HOME from a probed java executable. A
+// symlinked host launcher is resolved first so the real JDK home is used.
+func jdkHomeFromBinary(binary string) string {
+	real := binary
+	if r, err := filepath.EvalSymlinks(binary); err == nil {
+		real = r
+	}
+	dir := filepath.Dir(real)
+	if filepath.Base(dir) == "bin" {
+		return filepath.Dir(dir)
+	}
+	return dir
 }
