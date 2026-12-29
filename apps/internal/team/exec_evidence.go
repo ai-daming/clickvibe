@@ -229,6 +229,12 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		report.Tools = append(report.Tools, checkToolFact{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Entry: sel.Entry, Actual: sel.ActualVersion, NPM: sel.NPMVersion})
 	}
 	launchArgv, toolEnv := toolResult.Launch, toolResult.Additions
+	// The selected tools' validated release directories / exact host entry
+	// files travel as explicit read grants to the boundary (#1021); a
+	// wrapper-dispatched go/node/npm inside the shell must be able to exec
+	// and load under the macOS default-deny read boundary. Nothing
+	// writable is added.
+	ctx = withToolReadGrants(ctx, toolResult.Selections)
 	cmd, waitStarted, err := sandboxCommand(ctx, launchArgv, wt, writableDirs(env), append(overrideEnv(procBaseEnv(), toolEnv), append(overrideEnv(env, toolEnv), toolEnv...)...), false)
 	if err != nil {
 		startFailure(err)

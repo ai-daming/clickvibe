@@ -123,7 +123,8 @@ func (t *team) runLockedInstallPreflight(build isolatedCommand, ctx context.Cont
 	installEnv := append(overrideEnv(checkBaseEnv(), toolResult.Additions), append(env, toolResult.Additions...)...)
 	installEnv = append(installEnv, stageEnv...)
 	started := time.Now()
-	cmd, waitStarted, err := build(ctx, toolResult.Launch, dir, writable, installEnv, false)
+	// The preflight's own selected tools are explicit read grants too (#1021).
+	cmd, waitStarted, err := build(withToolReadGrants(ctx, toolResult.Selections), toolResult.Launch, dir, writable, installEnv, false)
 	if err != nil {
 		pf.Outcome = CheckStartFailed
 		pf.Cause = t.checkDiagnostic(err.Error())

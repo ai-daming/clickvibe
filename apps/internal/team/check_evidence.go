@@ -697,7 +697,11 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	// outcome — command, exit status, tool facts — is recorded in this run's
 	// evidence. A failed preflight fails the check before it starts; the
 	// install's own exit failure is never reported as an environment success.
-	if err := t.runLockedInstallPreflight(build, ctx, checkenvEntry(meta.Index, argv), wt, filepath.Join(t.dir, "tmp", "@checks"), env, stageWritable, writable, stageEnv, meta.Requirement, &report); err != nil {
+	// The selected tools' validated release directories / exact host entry
+	// files travel as explicit read grants to the boundary (#1021), for the
+	// preflight and the check alike; nothing writable is added.
+	checkCtx := withToolReadGrants(ctx, toolResult.Selections)
+	if err := t.runLockedInstallPreflight(build, checkCtx, checkenvEntry(meta.Index, argv), wt, filepath.Join(t.dir, "tmp", "@checks"), env, stageWritable, writable, stageEnv, meta.Requirement, &report); err != nil {
 		if meta.Tests != nil {
 			meta.Tests.Gaps = append(meta.Tests.Gaps, "check did not start: "+t.checkDiagnostic(err.Error()))
 		}
@@ -705,7 +709,7 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		finish(CheckFailed, t.checkDiagnostic("locked dependency preflight failed before the check started: "+err.Error()), false, nil, "", nil)
 		return "", errors.New(t.checkDiagnostic("locked dependency preflight failed: " + err.Error()))
 	}
-	cmd, waitStarted, err := build(ctx, launchArgv, wt, writable, append(overrideEnv(checkBaseEnv(), toolEnv), append(env, stageEnv...)...), false)
+	cmd, waitStarted, err := build(checkCtx, launchArgv, wt, writable, append(overrideEnv(checkBaseEnv(), toolEnv), append(env, stageEnv...)...), false)
 	if err != nil {
 		startFailure(err)
 		return "", err

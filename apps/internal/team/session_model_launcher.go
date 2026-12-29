@@ -5,14 +5,18 @@ package team
 // binaries, so a bare-binary-only toolchain entry would leave the launch
 // unresolved under an empty or incompatible runtime PATH. The recognition
 // here is bounded, static and conservative: the resolved launcher file's
-// first line must be a shebang whose interpreter is node. Anything else —
-// a native binary, a shell wrapper, an unreadable file — is recognized as
-// nothing and the launch runs exactly as before. The recognized Node
-// family is prepared through the shared contract as an extra family with
-// the built-in default release: model identity uses the model's own
-// toolchain choice, never the project's declared versions, and the
-// original argv stays the launch and report argv (a shebang launcher is
-// path-qualified, so nothing is ever pinned).
+// first line must be a proven env/PATH Node shebang — the interpreter is
+// `env` resolved to an absolute path and its final argument is exactly
+// `node` — because only that form dispatches node through the launch's own
+// PATH, where the managed family can supply it. Anything else is recognized
+// as nothing and the launch runs exactly as before: a native binary, a
+// shell wrapper, or an absolute/direct interpreter shebang (the kernel
+// execs that interpreter itself, so no managed PATH can replace it and no
+// family is claimed). The recognized Node family is prepared through the
+// shared contract as an extra family with the built-in default release:
+// model identity uses the model's own toolchain choice, never the project's
+// declared versions, and the original argv stays the launch and report
+// argv (a shebang launcher is path-qualified, so nothing is ever pinned).
 
 import (
 	"os"
@@ -26,9 +30,10 @@ import (
 
 // modelLauncherFamilies reports the managed families one trusted model CLI
 // launch provably needs beyond its own argv: exactly the Node family when
-// the resolved launcher file is a Node shebang launcher. env is the launch
-// environment composed so far; its PATH (or the host PATH) resolves a bare
-// program name the same way the exec will.
+// the resolved launcher file is a proven env/PATH Node shebang launcher.
+// env is the launch environment composed so far; its PATH (when the key is
+// present, even empty) resolves a bare program name the same way the exec
+// will. An explicitly empty PATH never falls back to the ambient one.
 func modelLauncherFamilies(argv []string, dir string, env []string) []toolenv.Tool {
 	// A shebang is a Unix launch mechanism; Windows model launches keep
 	// their existing behavior unchanged.
@@ -44,33 +49,42 @@ func modelLauncherFamilies(argv []string, dir string, env []string) []toolenv.To
 		if strings.ContainsRune(prog, '/') {
 			path = filepath.Join(dir, prog)
 		} else {
-			raw := ""
-			for _, kv := range env {
-				if v, ok := strings.CutPrefix(kv, "PATH="); ok {
-					raw = v
-					break
-				}
-			}
-			if raw == "" {
+			// The same trusted executable lookup the sandbox grant flow
+			// uses: only the run's own PATH is searched, and an explicitly
+			// empty PATH stays empty (no ambient fallback).
+			raw, have := envEntry(env, "PATH")
+			if !have {
 				raw = os.Getenv("PATH")
 			}
-			var dirs []string
-			if raw != "" {
-				dirs = filepath.SplitList(raw)
-			}
-			found, err := procenv.ExecutableLookup(prog, dirs)
+			found, err := procenv.ExecutableLookup(prog, filepath.SplitList(raw))
 			if err != nil {
 				return nil
 			}
 			path = found
 		}
 	}
-	// Bounded static read: the shebang line only.
+	// The same executable rule the exec applies: a regular executable file
+	// only. A directory, a special file or an unreadable path is recognized
+	// as nothing, and the bounded shebang read never opens anything else.
+	if _, err := procenv.ExecutableLookup(path, nil); err != nil {
+		return nil
+	}
+	return shebangNodeFamily(path)
+}
+
+// shebangNodeFamily reads only the first line of a proven regular
+// executable and reports the Node family exactly when it is a proven
+// env/PATH Node shebang: an absolute `env` interpreter whose final argument
+// is exactly `node` (an optional `-S` split flag is accepted). A direct
+// interpreter shebang (`#!/some/path/node`) runs that interpreter itself,
+// so it is never claimed as a managed-family launch.
+func shebangNodeFamily(path string) []toolenv.Tool {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
+	// Bounded static read: the shebang line only, from a regular executable.
 	buf := make([]byte, 256)
 	n, _ := f.Read(buf)
 	line := string(buf[:n])
@@ -81,10 +95,28 @@ func modelLauncherFamilies(argv []string, dir string, env []string) []toolenv.To
 		return nil
 	}
 	fields := strings.Fields(strings.TrimSpace(strings.TrimPrefix(line, "#!")))
-	if len(fields) == 0 || filepath.Base(fields[len(fields)-1]) != "node" {
+	if len(fields) < 2 || !filepath.IsAbs(fields[0]) || filepath.Base(fields[0]) != "env" {
+		return nil
+	}
+	args := fields[1:]
+	if len(args) == 2 && (args[0] == "-S" || args[0] == "--split-string") {
+		args = args[1:]
+	}
+	if len(args) != 1 || args[0] != "node" {
 		return nil
 	}
 	return []toolenv.Tool{toolenv.Node}
+}
+
+// envEntry returns one environment variable's value and whether its key is
+// present at all — an explicitly empty value is present and authoritative.
+func envEntry(env []string, key string) (string, bool) {
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, key+"="); ok {
+			return v, true
+		}
+	}
+	return "", false
 }
 
 // modelToolAdditions keeps only the launch-dispatch additions of a model

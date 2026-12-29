@@ -20,9 +20,11 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
+	"slices"
 )
 
 // TestPrepareToolchainWrappedShellExtraFamily proves a wrapper shell entry
@@ -186,5 +188,70 @@ func TestShellEntryWrappedProgram(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("go family not prepared: %+v", res.Selections)
+	}
+}
+
+// TestModelLauncherRecognitionProvenEnvNodeOnly proves the recognition
+// accepts only a proven env/PATH Node shebang: a shell wrapper naming node
+// (`#!/bin/sh node`) and an absolute direct interpreter (`#!/some/node`)
+// are recognized as nothing — the kernel execs those forms themselves, so
+// no managed PATH interpreter can replace them — while `env -S node` stays
+// a proven PATH dispatch. A bare program name under an explicitly empty
+// PATH never falls back to the ambient PATH.
+func TestModelLauncherRecognitionProvenEnvNodeOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shebang launchers are a Unix launch mechanism")
+	}
+	dir := t.TempDir()
+	write := func(name, line string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(line+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	shellNode := write("sh-node", "#!/bin/sh node")
+	if got := modelLauncherFamilies([]string{shellNode}, dir, []string{"PATH="}); got != nil {
+		t.Fatalf("#!/bin/sh node recognized as %v, want none", got)
+	}
+	direct := write("direct-node", "#!/usr/local/model/node-hardcoded")
+	if got := modelLauncherFamilies([]string{direct}, dir, []string{"PATH="}); got != nil {
+		t.Fatalf("direct interpreter recognized as %v, want none", got)
+	}
+	envSplit := write("env-split", "#!/usr/bin/env -S node")
+	families := modelLauncherFamilies([]string{envSplit}, dir, []string{"PATH="})
+	if len(families) != 1 || families[0] != toolenv.Node {
+		t.Fatalf("env -S node = %v, want [node]", families)
+	}
+	// An explicitly empty PATH stays empty: the ambient PATH must not be
+	// consulted even when the program exists there.
+	if real, err := exec.LookPath("node"); err == nil {
+		if got := modelLauncherFamilies([]string{filepath.Base(real)}, dir, []string{"PATH="}); got != nil {
+			t.Fatalf("empty PATH fell back to ambient for %v", got)
+		}
+	}
+	// A path-qualified relative launcher keeps its existing resolution.
+	write("env-node", "#!/usr/bin/env node")
+	if got := modelLauncherFamilies([]string{"./env-node"}, dir, []string{"PATH="}); len(got) != 1 || got[0] != toolenv.Node {
+		t.Fatalf("./env-node = %v, want [node]", got)
+	}
+}
+
+// TestToolReadGrantsContextCarriage proves the context carries exactly the
+// selected tools' validated release directories / exact host entry files,
+// grants nothing without selections, and drops duplicates.
+func TestToolReadGrantsContextCarriage(t *testing.T) {
+	if got := toolReadGrants(context.Background()); got != nil {
+		t.Fatalf("empty context = %v, want none", got)
+	}
+	ctx := withToolReadGrants(context.Background(), []execprep.Selection{
+		{Tool: toolenv.Node, Release: "/tools/node-v1", Entry: "/tools/node-v1/bin/node"},
+		{Tool: toolenv.Go, Entry: "/usr/local/go/bin/go"},
+		{Tool: toolenv.Node, Release: "/tools/node-v1", Entry: "/tools/node-v1/bin/node"},
+	})
+	got := toolReadGrants(ctx)
+	want := []string{"/tools/node-v1", "/usr/local/go/bin/go"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("toolReadGrants = %v, want %v", got, want)
 	}
 }

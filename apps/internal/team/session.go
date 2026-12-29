@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
+	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 func (s *toolSession) handler() modeltools.Handler {
@@ -188,6 +189,14 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		return operation{}, "", fmt.Errorf("model toolchain: %s", cause)
 	}
 	defer toolResult.Close()
+	// Actual tool evidence (#1021): the launch record carries the managed
+	// toolchain facts the shared preparation selected — never paths, env
+	// values or credentials.
+	if span != nil && len(toolResult.Selections) > 0 {
+		for _, sel := range toolResult.Selections {
+			span.tools = append(span.tools, protocol.LaunchTool{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Actual: sel.ActualVersion, NPM: sel.NPMVersion})
+		}
+	}
 	args = toolResult.Launch
 	toolAdd := toolResult.Additions
 	// The model identity keeps its own private auth HOME/config, temporary
@@ -196,6 +205,13 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// tool environment (#1021).
 	toolAdd = modelToolAdditions(toolAdd)
 	env = append(overrideEnv(env, toolAdd), toolAdd...)
+	// The selected tools' validated release directories / exact host entry
+	// files travel as explicit read grants to the sandbox boundary (#1021):
+	// a shebang interpreter or wrapper-dispatched runtime can otherwise not
+	// exec or load under the macOS default-deny read boundary. Nothing
+	// writable is added, and a native argv[0] entry stays granted exactly
+	// as before by the launch's own executable grant.
+	launchCtx := withToolReadGrants(s.ctx, toolResult.Selections)
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in
@@ -224,7 +240,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	var threadID string
 	stdout, err := func() (string, error) {
 		if dpx != nil {
-			_, err := runModelIsolatedMode(s.ctx, args, argv, dir, "", env, ep.Env, extractor, spanCapture(span), notify, nil, dpx.send, s.readOnlyDir)
+			_, err := runModelIsolatedMode(launchCtx, args, argv, dir, "", env, ep.Env, extractor, spanCapture(span), notify, nil, dpx.send, s.readOnlyDir)
 			extractor.flushLine()
 			return "", dpx.complete(argv, err)
 		}
@@ -260,7 +276,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 				}
 			}
 		}
-		return runModelIsolatedMode(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
+		return runModelIsolatedMode(launchCtx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
 			// Streaming stdout/stderr is progress: the member watchdog observes
 			// the process itself, not only its tool calls, so a chatty CLI that
 			// is still working is never killed.
