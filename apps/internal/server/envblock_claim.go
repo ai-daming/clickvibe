@@ -42,6 +42,21 @@ func (s *Server) envBlockForItem(ctx context.Context, project string, i p.Issue,
 	if d.Wait != nil && d.Wait.Kind == "env" {
 		return s.envGapBlock(project, i, it, d)
 	}
+	// A typed transient external read failure — the queue head's acceptance
+	// read was lost (kind "queue", armed only through the typed
+	// p.IsTransient gates), the claim scan's own dependency read was lost
+	// (kind "claim"), or the merge gate's hosted-CI read was lost (kind
+	// "checks" with the Fault flag) — is a network fact, never a proved
+	// environment gap: it is shown as network_error so the page keeps 实际
+	// 网络错误和缺项分离. Every arm here came through the protocol's typed
+	// transient classification at the observing source, never through
+	// wording; the existing backoff owns the recovery, so no re-verify
+	// offer is attached.
+	if d.Wait != nil {
+		if stage := envNetworkWaitStage(d.Wait); stage != "" {
+			return s.envNetworkBlock(stage, d.Wait, d.Hold)
+		}
+	}
 	if d.Hold == "queue" && d.Lane != nil {
 		return s.queueEnvBlock(project, i, it, d)
 	}
@@ -76,6 +91,41 @@ func (s *Server) envBlockForItem(ctx context.Context, project string, i p.Issue,
 		}
 	}
 	return nil
+}
+
+// envNetworkWaitStage names the EnvBlock stage a persisted wait projects
+// as a typed transient external read failure, or "" when the wait is
+// something else — a genuine hosted-CI pending verdict, a model wait, the
+// proved env gap, the delivery chain's own write-stage waits — that keeps
+// its existing rendering byte-for-byte.
+func envNetworkWaitStage(w *extWait) string {
+	switch {
+	case w.Kind == "queue":
+		return p.EnvBlockStageQueue
+	case w.Kind == "claim", w.Kind == "checks" && w.Fault:
+		return p.EnvBlockStageClaim
+	}
+	return ""
+}
+
+// envNetworkBlock projects one typed transient external read failure. The
+// reason is the bounded redacted cause the arm already recorded; a spent
+// retry budget's human pause keeps the fact but drops the recoverable
+// mark — the resume entry, not an automatic retry, owns that state.
+func (s *Server) envNetworkBlock(stage string, w *extWait, hold string) *p.EnvBlock {
+	b := &p.EnvBlock{
+		Stage:     stage,
+		Kind:      p.EnvBlockNetwork,
+		Detail:    w.Reason,
+		UpdatedAt: w.First,
+	}
+	if b.UpdatedAt.IsZero() {
+		b.UpdatedAt = w.Next
+	}
+	if hold != "paused" {
+		b.Recoverable = true
+	}
+	return b
 }
 
 // envConditionNote reports whether a display note is an environment
