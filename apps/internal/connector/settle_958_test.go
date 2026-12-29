@@ -320,6 +320,61 @@ func TestSettle958ConcurrentSingleSettle(t *testing.T) {
 	}
 }
 
+// TestSettle958StaggeredEndsSettleOnSecondWake pins the hosted flake's
+// root cause (#1030, run 52438441770): a two-item group settles one item
+// terminal in a first pass (the first cancel's decision wake); the second
+// end then arrives through its own wake. That second pass re-confirms
+// every group item — including the issue whose terminal fact an earlier
+// pass already recorded — so the settle fires exactly on the pass that
+// observed the last end. A pass that re-read only its own issue could
+// never satisfy the settle's own-successful-read condition and the group
+// stayed unsettled forever: both facts terminal, no summary, no retry.
+// The same re-read keeps the reopen guard, covered by
+// TestSettle958FactsScopedPerGroupAndReconfirm (a terminal fact whose desk
+// truth changed before the settle keeps the group unsettled).
+func TestSettle958StaggeredEndsSettleOnSecondWake(t *testing.T) {
+	h := newScopeHost()
+	ctx := context.Background()
+	e := stubEngineDesk(t, h, readyStub(false, ""), "")
+	deskSetItem(h, "demo-1", "cancelled", false) // first cancel: real end
+	deskSetItem(h, "demo-2", "running", false)    // second item still live
+	g := StartGroup{ID: "sg-E", Round: "rnd-e", Revision: 1, Phase: RoundDone, UpdatedAt: time.Unix(1700000003, 0).UTC(),
+		Items: []ScopeItemOutcome{
+			{LocalID: "e1", Key: "e1", State: p.DeskItemReleased, IssueID: "demo-1"},
+			{LocalID: "e2", Key: "e2", State: p.DeskItemReleased, IssueID: "demo-2"},
+		}}
+	c := settleConv(t, e, []StartGroup{g})
+
+	rec := &recordingNotifier{}
+	e.AddDeliveryNotifier(rec)
+
+	// First wake: one pass confirms demo-1's terminal fact and keeps the
+	// group unsettled (demo-2 still runs).
+	if got := e.SettleDeliveries(ctx, c.ID); len(got) != 0 {
+		t.Fatalf("partially ended group settled: %v", got)
+	}
+	if recF := settleFactsOf(t, e, c.ID, g.ID); recF.Settled || recF.Facts["demo-1"].Status != "cancelled" {
+		t.Fatalf("first pass fact: settled=%v %+v", recF.Settled, recF.Facts)
+	}
+	if rec.count() != 0 {
+		t.Fatal("unsettled group dispatched")
+	}
+
+	deskSetItem(h, "demo-2", "cancelled", false) // second cancel: the last end
+	// Second wake: this pass re-reads every group item, so the settle fires
+	// on exactly the pass that observed the last end and dispatches
+	// immediately — no third wake, no later trigger needed.
+	if got := e.SettleDeliveries(ctx, c.ID); len(got) != 1 || got[0] != g.ID {
+		t.Fatalf("staggered ends never settled on the observing wake: %v", got)
+	}
+	if rec.count() != 1 {
+		t.Fatalf("dispatches = %d, want 1", rec.count())
+	}
+	if recF := settleFactsOf(t, e, c.ID, g.ID); !recF.Settled || recF.Version == "" {
+		t.Fatalf("durable settle: %+v", recF)
+	}
+}
+
 // TestSettle958RestartRecovery: the settle facts persist across a restart;
 // already-closed issues settle at first read (已结单沿用); a lost send
 // (failing notifier at settle time) is recovered by the same version —

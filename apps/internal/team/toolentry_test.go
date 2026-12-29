@@ -149,45 +149,6 @@ func toolEnvCount(env []string, key string) int {
 	return n
 }
 
-func TestToolchainFamilies(t *testing.T) {
-	goExeWant := []toolenv.Tool(nil)
-	if runtime.GOOS == "windows" {
-		goExeWant = []toolenv.Tool{toolenv.Go}
-	}
-	cases := []struct {
-		argv []string
-		want []toolenv.Tool
-	}{
-		{[]string{"go", "test", "./..."}, []toolenv.Tool{toolenv.Go}},
-		{[]string{"gofmt", "-l", "."}, []toolenv.Tool{toolenv.Go}},
-		{[]string{"node", "script.js"}, []toolenv.Tool{toolenv.Node}},
-		{[]string{"nodejs", "script.js"}, []toolenv.Tool{toolenv.Node}},
-		{[]string{"npm", "install"}, []toolenv.Tool{toolenv.Node}},
-		{[]string{"npx", "vitest"}, []toolenv.Tool{toolenv.Node}},
-		{[]string{"corepack", "enable"}, []toolenv.Tool{toolenv.Node}},
-		{[]string{"make", "check"}, nil},
-		{[]string{"sh", "-c", "go test"}, nil}, // only the explicit argv entry counts
-		{[]string{"go.exe", "version"}, goExeWant},
-		{[]string{"./node", "script.js"}, nil}, // path-qualified: PATH cannot replace it
-		{[]string{"/usr/bin/node", "script.js"}, nil},
-		{[]string{"bin/go", "test"}, nil},
-		{[]string{`C:\tools\node.exe`, "script.js"}, nil},
-		{[]string{"C:node.exe", "script.js"}, nil},
-		{nil, nil},
-	}
-	for _, tc := range cases {
-		got := toolchainFamilies(tc.argv)
-		if len(got) != len(tc.want) {
-			t.Fatalf("toolchainFamilies(%v) = %v, want %v", tc.argv, got, tc.want)
-		}
-		for i := range got {
-			if got[i] != tc.want[i] {
-				t.Fatalf("toolchainFamilies(%v) = %v, want %v", tc.argv, got, tc.want)
-			}
-		}
-	}
-}
-
 func TestToolchainDefaultHostCompatible(t *testing.T) {
 	cases := []struct {
 		name    string

@@ -15,9 +15,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/fsbox"
@@ -74,8 +78,10 @@ func TestModelSandboxProductionEntryBoundaryLive(t *testing.T) {
   printf 'goroot-list: '; ls "$(dirname "$(dirname "$gopath")")" 2>&1 | head -2
   printf 'goalias: '; go version 2>&1 | head -1
   printf 'scratch: '; (echo written > "$FAKE_BOUNDARY_OUT") 2>&1 || echo denied
-  printf 'usrlocal: '; ls /usr/local 2>&1 | tr '\n' ' '
-  printf '\nusrlocaletc: '; ls /usr/local/etc 2>&1 | head -1
+  printf 'usrlocal-begin\n'
+  LC_ALL=C ls -1 /usr/local 2>/dev/null
+  printf 'usrlocal-end rc=%d\n' "$?"
+  printf 'usrlocaletc: '; ls /usr/local/etc 2>&1 | head -1
 } > "$FAKE_BOUNDARY_RECORD" 2>&1
 cat >/dev/null
 printf 'done'
@@ -107,13 +113,66 @@ printf 'done'
 		{"fd3", "fd3: present"},
 		{"goalias", "go version go1."},
 		{"scratch", "scratch: "},
-		{"usrlocal", "usrlocal: bin lib"},
-		{"usrlocaletc", "usrlocaletc: ls: cannot access"},
 	}
 	for _, c := range checks {
 		if !strings.Contains(rec, c.want) {
 			t.Fatalf("boundary record missing %s (%q):\n%s", c.name, c.want, rec)
 		}
+	}
+	// The sandbox /usr/local is the automatic host-tool mask: an empty
+	// synthetic directory that shows exactly the authorized tool grants
+	// discovered under it and nothing else of the host. The expected
+	// content is therefore computed from the same authoritative grant
+	// discovery the production entry composes (the controlled PATH and
+	// LinuxToolMounts), never assumed from this host's layout — a host
+	// with no recognized tool under /usr/local (the hosted CI image, go
+	// from /opt) must show an empty mask, a workstation with tool grants
+	// there must show exactly those entries, and every ungranted host
+	// entry stays invisible either way.
+	toolPath := procenv.ControlledPath(scratch, nil, filepath.SplitList(os.Getenv("PATH")))
+	exe, err := procenv.ExecutableLookup(script, toolPath)
+	if err != nil {
+		t.Fatalf("controlled lookup of the probe CLI: %v", err)
+	}
+	grants, err := procenv.LinuxToolMounts(exe, scratch, toolPath, nil, true)
+	if err != nil {
+		t.Fatalf("sandbox tool grant discovery: %v", err)
+	}
+	wantUsrLocal := map[string]bool{}
+	for _, m := range grants.Mounts {
+		if strings.HasPrefix(m.Box, "/usr/local/") {
+			wantUsrLocal[strings.SplitN(m.Box[len("/usr/local/"):], "/", 2)[0]] = true
+		}
+	}
+	want := make([]string, 0, len(wantUsrLocal))
+	for e := range wantUsrLocal {
+		want = append(want, e)
+	}
+	sort.Strings(want)
+	var listed string
+	i := strings.Index(rec, "usrlocal-begin\n")
+	if i < 0 {
+		t.Fatalf("boundary record missing the /usr/local listing marker (empty mask must still emit it):\n%s", rec)
+	}
+	listed = rec[i+len("usrlocal-begin\n"):]
+	j := strings.Index(listed, "usrlocal-end rc=")
+	if j < 0 {
+		t.Fatalf("boundary record missing the /usr/local listing end marker:\n%s", rec)
+	}
+	lsrc := listed[j+len("usrlocal-end rc="):]
+	if k := strings.IndexByte(lsrc, '\n'); k >= 0 {
+		lsrc = lsrc[:k]
+	}
+	if lsrc != "0" {
+		t.Fatalf("sandbox ls /usr/local failed with rc %s:\n%s", lsrc, rec)
+	}
+	listed = listed[:j]
+	got := strings.Fields(listed)
+	if !slices.Equal(got, want) {
+		t.Fatalf("sandbox /usr/local = %q, want exactly the authorized grants %v (empty mask on a host with no tool grant there):\n%s", got, want, rec)
+	}
+	if !wantUsrLocal["etc"] && !strings.Contains(rec, "usrlocaletc: ls: cannot access") {
+		t.Fatalf("masked /usr/local/etc readable without a grant:\n%s", rec)
 	}
 	if strings.Contains(rec, "TOPSECRET") {
 		t.Fatalf("the secret crossed the boundary:\n%s", rec)
