@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -270,7 +272,15 @@ func TestRunSecondsReleaseAfterExpiryTruncatesAtUntil(t *testing.T) {
 	if err := s.started(j.Claim); err != nil {
 		t.Fatal(err)
 	}
+	open, err := s.Item(ctx, "demo", j.Issue.ID)
+	if err != nil || open.RunUntil == nil || !open.RunUntil.Equal(base.Add(ttl)) {
+		t.Fatalf("live clock lacks lease boundary: %+v %v", open, err)
+	}
 	s.now = runClock(base.Add(10 * time.Minute))
+	stopped, err := s.Item(ctx, "demo", j.Issue.ID)
+	if err != nil || stopped.RunStartedAt != nil || stopped.RunUntil != nil || stopped.RunSeconds != int(ttl/time.Second) {
+		t.Fatalf("expired clock before settlement: %+v %v", stopped, err)
+	}
 	if err := s.Act(ctx, p.Action{Project: "demo", Issue: j.Issue.ID, Action: "pause"}); err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +300,10 @@ func TestRunSecondsSurvivesRestartAndResumesOpenRound(t *testing.T) {
 	s.now = runClock(base)
 	ctx := t.Context()
 
-	j, _ := ready(t, s)
+	j, err := s.Claim(context.WithValue(ctx, claimRunnerKey{}, runnerIdentity{id: "first-runner"}))
+	if err != nil || j.Claim == "" {
+		t.Fatalf("first runner claim: %+v %v", j, err)
+	}
 	if err := s.started(j.Claim); err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +323,10 @@ func TestRunSecondsSurvivesRestartAndResumesOpenRound(t *testing.T) {
 	if err := s2.Act(ctx, p.Action{Project: "demo", Issue: j.Issue.ID, Action: "resume"}); err != nil {
 		t.Fatal(err)
 	}
-	j2, _ := ready(t, s2)
+	j2, err := s2.Claim(context.WithValue(ctx, claimRunnerKey{}, runnerIdentity{id: "second-runner"}))
+	if err != nil || j2.Claim == "" || j2.Claim == j.Claim {
+		t.Fatalf("second runner claim: %+v %v", j2, err)
+	}
 	if err := s2.started(j2.Claim); err != nil {
 		t.Fatal(err)
 	}
@@ -332,6 +348,13 @@ func TestRunSecondsSurvivesRestartAndResumesOpenRound(t *testing.T) {
 	d, err := readDecision(ctx, restarted.projects["demo"], j.Issue.ID)
 	if err != nil || d.RunSeconds != 420 {
 		t.Fatalf("round across restart settled %d, want 420 (%v)", d.RunSeconds, err)
+	}
+	want := []settledRun{
+		{Session: p.RunSession(j.Claim), Seconds: 300},
+		{Session: p.RunSession(j2.Claim), Seconds: 120},
+	}
+	if !slices.Equal(d.RunRounds, want) {
+		t.Fatalf("persisted runner rounds = %+v, want %+v", d.RunRounds, want)
 	}
 }
 
@@ -400,7 +423,8 @@ func TestRunSecondsSettlesOncePerLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, err = readDecision(ctx, s.projects["demo"], j.Issue.ID)
-	if err != nil || d.RunSeconds != 300 {
+	want := []settledRun{{Session: p.RunSession(j.Claim), Seconds: 300}}
+	if err != nil || d.RunSeconds != 300 || !slices.Equal(d.RunRounds, want) {
 		t.Fatalf("same round token double-counted: %d (%v)", d.RunSeconds, err)
 	}
 }
@@ -453,7 +477,8 @@ func TestRunSecondsRestartLateRenewalResumesWithFreshToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, err = readDecision(ctx, pr, j.Issue.ID)
-	if err != nil || d.RunSeconds != 300 {
+	want := []settledRun{{Session: p.RunSession(j.Claim), Seconds: 300}}
+	if err != nil || d.RunSeconds != 300 || !slices.Equal(d.RunRounds, want) {
 		t.Fatalf("continued round settled %d, want 300 (%v)", d.RunSeconds, err)
 	}
 }

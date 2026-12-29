@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import OpsOverview from './components/ops/OpsOverview'
 import type { Item } from './api/types'
 import { jsonResponse, makeItem } from './test/helpers'
@@ -51,6 +51,49 @@ async function toggleGraph() {
 }
 
 describe('OpsOverview graph team entry (#844 rework)', () => {
+  it('shares the issue clock between the graph and dialog, retaining it on refresh failure', async () => {
+    const now = Date.parse('2026-03-01T02:03:00Z')
+    vi.spyOn(Date, 'now').mockReturnValue(now)
+    let fail = false
+    let current = item('a', {
+      run_seconds: 600,
+      run_started_at: '2026-03-01T02:02:00Z',
+      run_until: '2026-03-01T02:04:00Z',
+    })
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      switch (path.split('?')[0]) {
+        case '/api/items': return fail ? jsonResponse({}, 503) : jsonResponse({ items: [current] })
+        case '/api/logs/collaboration':
+          return jsonResponse({
+            ...collab('demo', 'a'),
+            runtime: { runs: [{ session: 'historical' }, { session: 'measured', seconds: 0 }] },
+          })
+        case '/api/status': return jsonResponse({ projects: ['demo'] })
+        default: throw new Error(`unexpected fetch: ${path}`)
+      }
+    }))
+    mount()
+    await toggleGraph()
+    const node = await screen.findByTestId('graph-node-demo#a')
+    expect(node).toHaveTextContent('时长 11m')
+    fireEvent.click(screen.getByTestId('node-team-button-demo#a'))
+    const summary = await screen.findByTestId('team-dialog-summary')
+    await waitFor(() => expect(summary).toHaveTextContent('11 分钟'))
+    const dialog = screen.getByTestId('team-dialog')
+    expect(within(dialog).getByText(/时长 未记录/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/时长 0 秒/)).toBeInTheDocument()
+
+    current = item('a', { question_id: 'ask', run_seconds: 660 })
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(node).toHaveTextContent('等待你答复'))
+    vi.mocked(Date.now).mockReturnValue(now + 120_000)
+    fail = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.getByTestId('graph-error')).toHaveTextContent('上次结果'))
+    expect(node).toHaveTextContent('时长 11m')
+    expect(summary).toHaveTextContent('11 分钟')
+  })
+
   it('opens the team dialog in place from a node card without navigating or moving the selection', async () => {
     const fetchMock = vi.fn(async (path: string) => {
       const base = path.split('?')[0]

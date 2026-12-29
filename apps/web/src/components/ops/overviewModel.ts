@@ -1,4 +1,5 @@
 import type { Item } from '../../api/types'
+import { nonNegativeSeconds } from '../../lib/issueRunClock'
 import { statusText } from '../../lib/derive'
 import { interventionAutoWait, interventionKinds } from '../../lib/intervention'
 import { MEMBER_STATE_NAMES, ROLE_NAMES, knownName } from './runtimeModel'
@@ -169,34 +170,7 @@ export function itemStatusLabel(it: Item): string {
 
 // ---- #677 running clock ----
 
-function nonNegativeSeconds(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0
-}
-
-function parseInstant(v: unknown): number | null {
-  if (typeof v !== 'string' || v === '') return null
-  const t = Date.parse(v)
-  return Number.isFinite(t) ? t : null
-}
-
-/** Accumulated executing seconds for this item at instant `now` (ms). The
- *  server's run_seconds is authoritative history; run_started_at is the
- *  only allowed live extrapolation. Missing or malformed fields fall back
- *  to plain run_seconds — never negative, never NaN. */
-export function runSecondsAt(it: Item, now: number): number {
-  const base = nonNegativeSeconds(it.run_seconds)
-  const start = parseInstant(it.run_started_at)
-  if (start === null) return base
-  const delta = Number.isFinite(now) ? Math.floor((now - start) / 1000) : 0
-  return base + Math.max(0, delta)
-}
-
-/** True when a running card has enough authoritative data for a run clock:
- *  either persisted seconds or a parseable current-round start. Legacy rows
- *  with neither hide the clock instead of showing a fabricated value. */
-export function hasRunClock(it: Item): boolean {
-  return nonNegativeSeconds(it.run_seconds) > 0 || parseInstant(it.run_started_at) !== null
-}
+export { hasRunClock, runSecondsAt } from '../../lib/issueRunClock'
 
 /** Human run time: `<1m`, `24m`, `1h 05m`. Invalid/negative values degrade
  *  to `<1m` rather than NaN. */
