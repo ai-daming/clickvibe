@@ -77,8 +77,12 @@ func TestVerifyEnvBlockProjectAndRecover(t *testing.T) {
 		t.Fatalf("reverify offer missing: %+v", blk)
 	}
 	if blk.Reverify.ExpectedStatus != p.PlatformVerifyUntested ||
-		blk.Reverify.VerifyRequestID != req.RequestID {
+		blk.Reverify.VerifyRequestID != req.RequestID ||
+		blk.Reverify.ExpectedWaitID != "1" {
 		t.Fatalf("offer binding: %+v", blk.Reverify)
+	}
+	if blk.Verify.Outcome != p.EnvVerifyOutcomeAvailable {
+		t.Fatalf("outcome: %q", blk.Verify.Outcome)
 	}
 	if blk.Verify.Platform != "linux/arm64" {
 		t.Fatalf("verify sub-block platform: %+v", blk.Verify)
@@ -99,12 +103,19 @@ func TestVerifyEnvBlockProjectAndRecover(t *testing.T) {
 	}
 
 	// Recovery: the in-place click reopens the proven absence, then an
-	// independent Runner claims and passes; the block is gone.
+	// independent Runner claims and passes; the block is gone. While the
+	// fresh wait runs, the page shows the re-verify in progress — the
+	// newer generation, no second offer, the old reason gone.
 	res, _, err := s.envReverifyVerify(ctx, p.EnvReverifyRequest{Project: "demo",
 		Issue: binding.Issue, VerifyRequestID: req.RequestID,
-		ExpectedStatus: p.PlatformVerifyUntested})
+		ExpectedStatus: p.PlatformVerifyUntested, ExpectedWaitID: "1"})
 	if err != nil || res.State != p.EnvReverifyDispatched {
 		t.Fatalf("reverify click: %v %+v", err, res)
+	}
+	if blk := s.verifyEnvBlock(ctx, "demo", binding.Issue); blk == nil ||
+		blk.Verify.Outcome != p.EnvVerifyOutcomePending || blk.Reverify != nil ||
+		!strings.Contains(blk.Detail, "复查") {
+		t.Fatalf("in-progress block: %+v", blk)
 	}
 	w, c := verifyClaimPoll(s, "linux", "arm64", "0123456789abcdef")
 	if w.Code != http.StatusOK {
@@ -363,5 +374,226 @@ func TestVerifyReceiptUntestedNoReopen(t *testing.T) {
 	}
 	if res.State != p.EnvReverifyInvariant {
 		t.Fatalf("receipt-backed record settled %q", res.State)
+	}
+}
+
+// TestVerifyEnvBlockCurrentSelection covers the current-record selection:
+// a blocked record is never hidden by another current platform's passed
+// result, and an old candidate's late-updated record never covers the
+// record bound to the currently installed progress — the projection
+// follows the origin Team's live claim and the binding's candidate,
+// baseline and requirement match, not the mutable UpdatedAt.
+func TestVerifyEnvBlockCurrentSelection(t *testing.T) {
+	s, _, pr, j, binding := verifyFixture(t)
+	key := j.Claim
+	ctx := context.Background()
+
+	// Platform A: a current record that passed — it must not hide the
+	// other current platform's blocked record below.
+	passReq := verifyRequest(binding, p.PlatformTarget{HostOS: "linux", HostArch: "amd64"})
+	passReq.RequestID = "pv-pass-a"
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, passReq, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatalf("verify request: %d %s", w.Code, w.Body.String())
+	}
+	w, c := verifyClaimPoll(s, "linux", "amd64", "0123456789abcde2")
+	if w.Code != http.StatusOK || c.Lease == "" {
+		t.Fatalf("claim poll: %d %+v", w.Code, c)
+	}
+	if w, _ := verifyPost(t, s, p.PlatformVerifyReceiptPath,
+		verifyReceiptResult(passReq, c.Attempt, p.PlatformVerifyPassed),
+		p.PlatformVerifyLeaseHeader, c.Lease); w.Code != http.StatusOK {
+		t.Fatalf("receipt: %d %s", w.Code, w.Body.String())
+	}
+
+	// Platform B: a current record that ended untested with no Runner.
+	blockReq, _ := verifyUntestedNoRunner(t, s, key, binding, "pv-block-b")
+
+	blk := s.verifyEnvBlock(ctx, "demo", binding.Issue)
+	if blk == nil || blk.Reverify == nil || blk.Reverify.VerifyRequestID != blockReq.RequestID {
+		t.Fatalf("a passed platform must not hide the blocked one: %+v", blk)
+	}
+
+	// An old candidate's record: its binding pins the superseded head, yet
+	// its UpdatedAt is the newest. The projection must follow the record
+	// bound to the currently installed progress instead.
+	s.verify.mu.Lock()
+	s.verify.records["demo"][blockReq.RequestID].UpdatedAt = s.now().Add(time.Hour)
+	s.verify.mu.Unlock()
+	head2 := gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", seed.head, "-m", "next candidate sel")
+	writeProgress(t, ctx, pr, binding.Issue, head2, seed.base, binding.Digest, seed.head)
+	jp2, err := readJobProgress(ctx, pr.Path, binding.Issue)
+	if err != nil || jp2 == nil {
+		t.Fatalf("read progress: %v", err)
+	}
+	binding2, err := p.PlatformVerifyBindingFor(j, *jp2)
+	if err != nil {
+		t.Fatalf("binding2: %v", err)
+	}
+	curReq, _ := verifyUntestedNoRunner(t, s, key, binding2, "pv-cur")
+	// pv-cur is now the newest by UpdatedAt; make the stale record newer
+	// still, so UpdatedAt alone would pick the wrong one.
+	s.verify.mu.Lock()
+	s.verify.records["demo"][blockReq.RequestID].UpdatedAt = s.now().Add(2 * time.Hour)
+	s.verify.mu.Unlock()
+
+	blk = s.verifyEnvBlock(ctx, "demo", binding.Issue)
+	if blk == nil || blk.Reverify == nil || blk.Reverify.VerifyRequestID != curReq.RequestID {
+		t.Fatalf("projection must follow the record bound to current work, not UpdatedAt: %+v", blk)
+	}
+	// A scope naming the old candidate's record settles exactly that
+	// record — and only it: its binding no longer matches the installed
+	// progress, so the settlement refuses it without touching the current
+	// record.
+	res, _, err := s.envReverifyVerify(ctx, p.EnvReverifyRequest{Project: "demo",
+		Issue: binding.Issue, VerifyRequestID: blockReq.RequestID,
+		ExpectedStatus: p.PlatformVerifyUntested, ExpectedWaitID: "1"})
+	if err != nil || res.State != p.EnvReverifyInvariant {
+		t.Fatalf("old-scope click on a stale binding: %v %s", err, res.State)
+	}
+	s.verify.mu.Lock()
+	defer s.verify.mu.Unlock()
+	if s.verify.records["demo"][curReq.RequestID].State != p.PlatformVerifyUntested {
+		t.Fatal("old record's settlement touched the current record")
+	}
+}
+
+// TestVerifyEnvReverifyGenerationBinding covers the wait-generation
+// binding: after untested→pending→untested, a page from the earlier
+// generation can only learn the newer state — it can never start another
+// attempt, even though its ExpectedStatus matches the record's state
+// again.
+func TestVerifyEnvReverifyGenerationBinding(t *testing.T) {
+	s, _, _, j, binding := verifyFixture(t)
+	key := j.Claim
+	ctx := context.Background()
+	req, _ := verifyUntestedNoRunner(t, s, key, binding, "pv-gen")
+
+	// First generation's page dispatches a fresh attempt.
+	res, _, err := s.envReverifyVerify(ctx, p.EnvReverifyRequest{Project: "demo",
+		Issue: binding.Issue, VerifyRequestID: req.RequestID,
+		ExpectedStatus: p.PlatformVerifyUntested, ExpectedWaitID: "1"})
+	if err != nil || res.State != p.EnvReverifyDispatched {
+		t.Fatalf("first click: %v %s", err, res.State)
+	}
+	// That attempt also ends untested: the cycle untested→pending→untested
+	// is complete, the record's generation has moved to 2.
+	verifyExpire(t, s, req.RequestID)
+	s.verify.mu.Lock()
+	gen := s.verify.records["demo"][req.RequestID].Generation
+	s.verify.mu.Unlock()
+	if gen != 2 {
+		t.Fatalf("generation after reopen cycle: %d", gen)
+	}
+
+	// The old page clicks again: same status it saw (untested), a fresh
+	// HTTP request id, but the earlier wait generation. It must not start
+	// another attempt and must not change the record.
+	res, _, err = s.envReverifyVerify(ctx, p.EnvReverifyRequest{Project: "demo",
+		Issue: binding.Issue, VerifyRequestID: req.RequestID,
+		ExpectedStatus: p.PlatformVerifyUntested, ExpectedWaitID: "1"})
+	if err != nil || res.State != p.EnvReverifyInvariant {
+		t.Fatalf("old-generation click: %v %s", err, res.State)
+	}
+	s.verify.mu.Lock()
+	deadline := s.verify.records["demo"][req.RequestID].Deadline
+	s.verify.mu.Unlock()
+	res, _, err = s.envReverifyVerify(ctx, p.EnvReverifyRequest{Project: "demo",
+		Issue: binding.Issue, VerifyRequestID: req.RequestID,
+		ExpectedStatus: p.PlatformVerifyUntested, ExpectedWaitID: "2"})
+	if err != nil || res.State != p.EnvReverifyDispatched {
+		t.Fatalf("current-generation click: %v %s", err, res.State)
+	}
+	s.verify.mu.Lock()
+	rec := s.verify.records["demo"][req.RequestID]
+	changed := rec.Generation == 3 && rec.Deadline.After(deadline)
+	s.verify.mu.Unlock()
+	if !changed {
+		t.Fatal("current-generation click did not open a fresh attempt")
+	}
+
+	// After that attempt passes, the old generation's page learns the
+	// conclusion instead of disturbing anything: a true duplicate only
+	// ever returns the original receipt's outcome or no change.
+	_, c := verifyClaimPoll(s, "linux", "arm64", "0123456789abcde3")
+	if c.Lease == "" {
+		t.Fatalf("empty claim: %+v", c)
+	}
+	if w, _ := verifyPost(t, s, p.PlatformVerifyReceiptPath,
+		verifyReceiptResult(req, c.Attempt, p.PlatformVerifyPassed),
+		p.PlatformVerifyLeaseHeader, c.Lease); w.Code != http.StatusOK {
+		t.Fatalf("receipt: %d %s", w.Code, w.Body.String())
+	}
+	res, _, err = s.envReverifyVerify(ctx, p.EnvReverifyRequest{Project: "demo",
+		Issue: binding.Issue, VerifyRequestID: req.RequestID,
+		ExpectedStatus: p.PlatformVerifyUntested, ExpectedWaitID: "1"})
+	if err != nil || res.State != p.EnvReverifyInvariant || !strings.Contains(res.Detail, "通过") {
+		t.Fatalf("old-generation click after pass: %v %s %+v", err, res.State, res)
+	}
+}
+
+// TestVerifyEnvBlockRedaction covers the no-leak rule: a command argv and
+// a receipt cause carrying credential patterns or private paths are
+// redacted in the projection — the raw secrets never reach the page.
+func TestVerifyEnvBlockRedaction(t *testing.T) {
+	s, _, _, j, binding := verifyFixture(t)
+	key := j.Claim
+	ctx := context.Background()
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: "linux", HostArch: "arm64"})
+	req.RequestID = "pv-redact"
+	req.Commands[0].Argv = []string{"git", "clone",
+		"https://alice:hunter2@example.com/team/repo.git",
+		"/home/alice/.clickvibe/worktrees/demo"}
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatalf("verify request: %d %s", w.Code, w.Body.String())
+	}
+	// A receipt whose cause carries a token: the cause reaches the page
+	// only through the shared redactor.
+	w, c := verifyClaimPoll(s, "linux", "arm64", "0123456789abcde4")
+	if w.Code != http.StatusOK || c.Lease == "" {
+		t.Fatalf("claim poll: %d %+v", w.Code, c)
+	}
+	rcp := verifyReceiptResult(req, c.Attempt, p.PlatformVerifyUntested)
+	rcp.StartedAt, rcp.EndedAt = time.Time{}, time.Time{}
+	rcp.Cause = "checkout failed with token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234 for /Users/alice/secrets.env"
+	w, _ = verifyPost(t, s, p.PlatformVerifyReceiptPath, rcp, p.PlatformVerifyLeaseHeader, c.Lease)
+	if w.Code != http.StatusOK {
+		t.Fatalf("receipt: %d %s", w.Code, w.Body.String())
+	}
+	verifyExpireNoReceipt(t, s, req.RequestID)
+
+	blk := s.verifyEnvBlock(ctx, "demo", binding.Issue)
+	if blk == nil {
+		t.Fatal("expected a block")
+	}
+	raw, _ := json.Marshal(blk)
+	for _, secret := range []string{"hunter2", "ghp_ABCDEF", "/home/alice", "/Users/alice"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("projection leaked %q: %s", secret, raw)
+		}
+	}
+	if !strings.Contains(string(raw), "[redacted]") || !strings.Contains(string(raw), "[path]") {
+		t.Fatalf("projection kept no redaction markers: %s", raw)
+	}
+	// The original record keeps the exact request: redaction is display
+	// only, the verify API behavior is unchanged.
+	s.verify.mu.Lock()
+	stored := s.verify.records["demo"][req.RequestID].Request.Commands[0].Argv
+	s.verify.mu.Unlock()
+	if !equalArgv(stored, req.Commands[0].Argv) {
+		t.Fatalf("stored argv mutated: %v", stored)
+	}
+}
+
+// verifyExpireNoReceipt ends a claimed-but-unanswered wait through the
+// same normalization every reader uses, leaving the no-result conclusion.
+func verifyExpireNoReceipt(t *testing.T, s *Server, requestID string) {
+	t.Helper()
+	s.verify.mu.Lock()
+	defer s.verify.mu.Unlock()
+	rec := s.verify.records["demo"][requestID]
+	rec.LeaseUntil = s.now().Add(-time.Second)
+	rec.Deadline = s.now().Add(-time.Second)
+	if err := s.verifyStep(rec); err != nil {
+		t.Fatalf("expire: %v", err)
 	}
 }
