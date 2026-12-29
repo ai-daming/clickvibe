@@ -47,6 +47,23 @@ type cardFake struct {
 	// rootWithoutThread makes the message detail answer thread_id "" for
 	// every root: the thread cannot be addressed.
 	rootWithoutThread bool
+	// rootChatID, when set, is the chat_id the message detail reports for
+	// the root (the real interface field the fact-check validates the
+	// root's conversation against). Empty: the field is omitted.
+	rootChatID string
+	// forcePageSize, when > 0, caps the listing's server-side page size
+	// below the client's request, so one listing turns into several real
+	// pages the client must follow through page_token.
+	forcePageSize int
+	// hasMoreNoToken makes the listing report has_more=true without a
+	// page_token: an answer that proves nothing about completeness.
+	hasMoreNoToken bool
+	// stripSender makes the thread listing omit the sender identity on
+	// every entry: a suspect entry no send-side proof can rest on.
+	stripSender bool
+	// blankMessageID makes the thread listing report an empty message_id
+	// on every entry.
+	blankMessageID bool
 	// threadQ and chatQ record the query of every history listing request
 	// in order: "thread" entries from thread-container reads, "chat"
 	// entries from chat-container reads.
@@ -156,12 +173,22 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 			// A thread id is a distinct platform id, never the message id.
 			threadID = "ot_" + r.PathValue("id")
 		}
-		fmt.Fprintf(w, `{"code":0,"data":{"items":[{"message_id":%q,"thread_id":%q}]}}`, r.PathValue("id"), threadID)
+		f.mu.Lock()
+		chatID := f.rootChatID
+		f.mu.Unlock()
+		if chatID == "" {
+			fmt.Fprintf(w, `{"code":0,"data":{"items":[{"message_id":%q,"thread_id":%q}]}}`, r.PathValue("id"), threadID)
+			return
+		}
+		fmt.Fprintf(w, `{"code":0,"data":{"items":[{"message_id":%q,"thread_id":%q,"chat_id":%q}]}}`,
+			r.PathValue("id"), threadID, chatID)
 	})
 	mux.HandleFunc("GET /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		f.mu.Lock()
 		denied, corrupt, more := f.histDenied, f.corruptCreateTime, f.forceHasMore
+		hasMoreNoToken, stripSender, blankID := f.hasMoreNoToken, f.stripSender, f.blankMessageID
+		forceCap := f.forcePageSize
 		switch q.Get("container_id_type") {
 		case "thread":
 			f.threadQ = append(f.threadQ, q)
@@ -200,6 +227,19 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 			} `json:"data"`
 		}
 		out := resp{}
+		out.Data.Items = []item{} // the real listing always carries an items array
+		// Real contract: the listing returns the platform's CONVERTED content
+		// unless the caller explicitly requests the original card body via
+		// card_msg_content_type=user_card_content — the default answer can
+		// never semantically match the card the send carried.
+		origCard := q.Get("card_msg_content_type") == "user_card_content"
+		content := func(raw string) string {
+			if origCard {
+				return raw
+			}
+			b, _ := json.Marshal(map[string]string{"text_plaintext": "【卡片】" + raw})
+			return string(b)
+		}
 		switch q.Get("container_id_type") {
 		case "chat":
 			// Real contract: the chat history of a normal group returns ONLY
@@ -209,7 +249,7 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 					continue
 				}
 				it := item{MessageID: hp.msgID, MsgType: "interactive", Sender: sender{ID: "cli_card", SenderType: "app"}}
-				it.Body.Content = hp.cardRaw
+				it.Body.Content = content(hp.cardRaw)
 				out.Data.Items = append(out.Data.Items, it)
 			}
 		case "thread":
@@ -224,9 +264,14 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 					continue
 				}
 				var it item
-				it.MessageID, it.RootID, it.ThreadID, it.MsgType = hp.msgID, hp.root, "ot_"+hp.root, "interactive"
-				it.Body.Content = hp.cardRaw
-				it.Sender = sender{ID: "cli_card", SenderType: "app"}
+				it.RootID, it.ThreadID, it.MsgType = hp.root, "ot_"+hp.root, "interactive"
+				if !blankID {
+					it.MessageID = hp.msgID
+				}
+				it.Body.Content = content(hp.cardRaw)
+				if !stripSender {
+					it.Sender = sender{ID: "cli_card", SenderType: "app"}
+				}
 				it.CreateTime = "bogus"
 				if !corrupt {
 					it.CreateTime = strconv.FormatInt(hp.at.UnixMilli(), 10)
@@ -238,9 +283,41 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 			fmt.Fprint(w, `{"code":1,"msg":"bad container"}`)
 			return
 		}
+		// Real paging: serve at most the effective page size per page and
+		// hand out a page_token for the rest, so the client must follow the
+		// pagination through to reach later entries.
+		pageSize := 50
+		if n, err := strconv.Atoi(q.Get("page_size")); err == nil && n > 0 && n < pageSize {
+			pageSize = n
+		}
+		if forceCap > 0 && forceCap < pageSize {
+			pageSize = forceCap
+		}
+		start := 0
+		if pt := q.Get("page_token"); pt != "" {
+			if n, err := strconv.Atoi(strings.TrimPrefix(pt, "off_")); err == nil && n >= 0 {
+				start = n
+			}
+		}
+		total := len(out.Data.Items)
+		if start+pageSize < total || (start > 0 && start < total) {
+			end := start + pageSize
+			if end > total {
+				end = total
+			}
+			out.Data.Items = out.Data.Items[start:end]
+			if end < total {
+				out.Data.HasMore = true
+				out.Data.PageToken = "off_" + strconv.Itoa(end)
+			}
+		}
 		if more {
 			out.Data.HasMore = true
 			out.Data.PageToken = "p2"
+		}
+		if hasMoreNoToken {
+			out.Data.HasMore = true
+			out.Data.PageToken = ""
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	})
@@ -350,6 +427,22 @@ func (f *cardFake) setForceHasMore(v bool) { f.mu.Lock(); f.forceHasMore = v; f.
 // setRootWithoutThread makes the message detail answer an empty thread id:
 // the topic's thread cannot be addressed.
 func (f *cardFake) setRootWithoutThread(v bool) { f.mu.Lock(); f.rootWithoutThread = v; f.mu.Unlock() }
+
+// setRootChatID sets the chat_id the message detail reports for the root.
+func (f *cardFake) setRootChatID(id string) { f.mu.Lock(); f.rootChatID = id; f.mu.Unlock() }
+
+// setForcePageSize caps the listing's server-side page size.
+func (f *cardFake) setForcePageSize(n int) { f.mu.Lock(); f.forcePageSize = n; f.mu.Unlock() }
+
+// setHasMoreNoToken makes the listing report has_more=true with no
+// page_token: an answer proving nothing about completeness.
+func (f *cardFake) setHasMoreNoToken(v bool) { f.mu.Lock(); f.hasMoreNoToken = v; f.mu.Unlock() }
+
+// setStripSender makes the thread listing omit sender identities.
+func (f *cardFake) setStripSender(v bool) { f.mu.Lock(); f.stripSender = v; f.mu.Unlock() }
+
+// setBlankMessageID makes the thread listing report empty message ids.
+func (f *cardFake) setBlankMessageID(v bool) { f.mu.Lock(); f.blankMessageID = v; f.mu.Unlock() }
 
 // ageHistory shifts every recorded history create time by d (negative
 // backdates), modeling entries delivered before the reservation window.

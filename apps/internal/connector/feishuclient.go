@@ -267,7 +267,8 @@ func (c *fsClient) scanChatMessages(ctx context.Context, phase, chatID string, s
 		q.Set("container_id", chatID)
 		q.Set("start_time", strconv.FormatInt(since.Unix(), 10))
 		q.Set("end_time", strconv.FormatInt(time.Now().Unix()+60, 10))
-		q.Set("sort", "ByCreateTimeDesc")
+		q.Set("sort_type", "ByCreateTimeDesc")
+		// Official contract: the listing parameter is sort_type, not sort.
 		q.Set("page_size", "50")
 		if pageToken != "" {
 			q.Set("page_token", pageToken)

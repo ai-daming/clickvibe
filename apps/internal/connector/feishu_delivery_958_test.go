@@ -146,6 +146,7 @@ func TestDelivery958ConcurrentDispatchSendsOnce(t *testing.T) {
 		{LocalID: "a", Title: "甲", State: protocol.DeskItemReleased, IssueID: "921"},
 	})
 	convID := deliveryConv958(t, h, "chat958race", "om_root958race", g)
+	fake.setRootChatID("chat958race")
 
 	// The provider fails the first POST with 500: the settlement persists,
 	// the slot stays reserved, no card is delivered.
@@ -194,6 +195,7 @@ func TestDelivery958SentinelVerifiedInPlatformHistory(t *testing.T) {
 		{LocalID: "a", Title: "甲", State: protocol.DeskItemReleased, IssueID: "931"},
 	})
 	convID := deliveryConv958(t, h, "chat958ver", "om_root958ver", g)
+	fake.setRootChatID("chat958ver")
 
 	// The platform processes the card and then answers 503: the client
 	// keeps a reserved slot with an unknown receipt; the history holds
@@ -245,6 +247,7 @@ func TestDelivery958SentinelUnprovableNoResend(t *testing.T) {
 		{LocalID: "a", Title: "甲", State: protocol.DeskItemReleased, IssueID: "932"},
 	})
 	convID := deliveryConv958(t, h, "chat958unp", "om_root958unp", g)
+	fake.setRootChatID("chat958unp")
 
 	fake.setDeliverThenFail(true)
 	if newly := h.eng.SettleDeliveries(t.Context(), convID); len(newly) != 1 {

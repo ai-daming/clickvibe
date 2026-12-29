@@ -186,6 +186,7 @@ func TestDelivery958FeishuLostReceiptRecoversOnceOverRestart(t *testing.T) {
 		Items:     []ScopeItemOutcome{{LocalID: "a", Title: "甲", State: protocol.DeskItemReleased, IssueID: "401"}},
 		UpdatedAt: time.Unix(1700000300, 0).UTC()}
 	convID := deliveryConv958(t, h, "chat958c", "om_root958c", g)
+	fake.setRootChatID("chat958c")
 
 	// The provider fails the first POST with 500 (outcome unknown).
 	fake.setFail(true)

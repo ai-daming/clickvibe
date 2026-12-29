@@ -17,6 +17,8 @@ package connector
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -35,17 +37,14 @@ func TestFindThreadCard958ThreadContainerContract(t *testing.T) {
 	fake := newCardFake()
 	cli := threadClient958(t, fake)
 	ctx := context.Background()
+	// The platform itself binds the root to a conversation: the detail's
+	// real chat_id field must match the conversation the check asks about.
+	fake.setRootChatID("oc_chat958t")
 
 	// The card is delivered as a thread reply under the topic root — the
 	// chat listing never shows it (the fake returns roots only).
 	if _, err := cli.post(ctx, "feishu 交付总结", "om_root958t", "k1", "interactive", threadCard958Content); err != nil {
 		t.Fatalf("post: %v", err)
-	}
-
-	// A chat listing at this moment returns no replies: the reply is only
-	// reachable through the thread container (the fake serves roots only).
-	if threadQ, _ := fake.historyQueries(); len(threadQ) != 0 {
-		t.Fatalf("no thread query expected yet: %v", threadQ)
 	}
 
 	since := time.Now().Add(-time.Minute)
@@ -71,6 +70,16 @@ func TestFindThreadCard958ThreadContainerContract(t *testing.T) {
 	if q.Get("container_id_type") != "thread" || q.Get("container_id") != "ot_om_root958t" {
 		t.Fatalf("thread query must address the root's thread id: %v", q)
 	}
+	// Official contract: the listing parameter is sort_type, and the
+	// ORIGINAL card body must be requested — the default answer is the
+	// platform's converted content, against which the saved card can
+	// never match and a delivered card would be misread as an absence.
+	if q.Get("sort_type") != "ByCreateTimeAsc" || q.Has("sort") {
+		t.Fatalf("thread query must use the documented sort_type parameter: %v", q)
+	}
+	if q.Get("card_msg_content_type") != "user_card_content" {
+		t.Fatalf("the fact-check must request the original card content: %v", q)
+	}
 	if q.Has("start_time") || q.Has("end_time") {
 		t.Fatalf("the thread container supports no server-side time filter: %v", q)
 	}
@@ -83,10 +92,137 @@ func TestFindThreadCard958ThreadContainerContract(t *testing.T) {
 	}
 }
 
+// TestFindThreadCard958OriginalVsConvertedContent: the fake models the real
+// interface's content rule — the DEFAULT listing answer carries converted
+// content that can never semantically match the card the send carried;
+// only the explicitly requested original body matches. A caller that
+// forgets the parameter would misread every delivered card as absent and
+// resend — the exact defect this contract pins.
+func TestFindThreadCard958OriginalVsConvertedContent(t *testing.T) {
+	fake := newCardFake()
+	cli := threadClient958(t, fake)
+	ctx := context.Background()
+	fake.setRootChatID("oc_chat958t")
+	if _, err := cli.post(ctx, "feishu 交付总结", "om_root958t", "k1", "interactive", threadCard958Content); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+
+	// The fake's default listing answer (no parameter) is converted
+	// content, never the original card body.
+	res, err := http.Get(fake.server(t).URL + "/open-apis/im/v1/messages?container_id_type=thread&container_id=ot_om_root958t")
+	if err != nil {
+		t.Fatalf("raw listing: %v", err)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	res.Body.Close()
+	if strings.Contains(string(raw), threadCard958Content) {
+		t.Fatalf("the default listing answer must not carry the original card body: %s", raw)
+	}
+
+	// With the parameter, the original body is served and the check finds
+	// the delivered card.
+	id, err := cli.findThreadCard(ctx, "feishu 交付总结核对", "oc_chat958t", "om_root958t", threadCard958Content, time.Now().Add(-time.Minute))
+	if err != nil || id == "" {
+		t.Fatalf("findThreadCard = %q, %v; want the delivered message id", id, err)
+	}
+}
+
+// TestFindThreadCard958HasMoreWithoutTokenFailsClosed: a response reporting
+// has_more=true without a page_token proves nothing about completeness —
+// the scan cannot be finished, so this is an error, never a clean absence.
+func TestFindThreadCard958HasMoreWithoutTokenFailsClosed(t *testing.T) {
+	fake := newCardFake()
+	cli := threadClient958(t, fake)
+	ctx := context.Background()
+	fake.setRootChatID("oc_chat958t")
+	if _, err := cli.post(ctx, "feishu 交付总结", "om_root958t", "k1", "interactive", threadCard958Content); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	fake.setHasMoreNoToken(true)
+	defer fake.setHasMoreNoToken(false)
+
+	id, err := cli.findThreadCard(ctx, "feishu 交付总结核对", "oc_chat958t", "om_root958t",
+		`{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"另一张卡"}]}}`, time.Now().Add(-time.Minute))
+	if err == nil || id != "" {
+		t.Fatalf("has_more=true without page_token must fail closed, got %q, %v", id, err)
+	}
+	if !strings.Contains(errMessage(err, nil), "page_token") {
+		t.Fatalf("the cause must name the missing page_token: %v", err)
+	}
+}
+
+// TestFindThreadCard958FollowsRealPaging: with the server capping each page
+// below the client's request, the listing really paginates — and the check
+// follows page_token through to a card that only appears on a later page.
+func TestFindThreadCard958FollowsRealPaging(t *testing.T) {
+	fake := newCardFake()
+	cli := threadClient958(t, fake)
+	ctx := context.Background()
+	fake.setRootChatID("oc_chat958t")
+	fake.setForcePageSize(1)
+	defer fake.setForcePageSize(0)
+	first := `{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"第一页的卡"}]}}`
+	if _, err := cli.post(ctx, "feishu 交付总结", "om_root958t", "k1", "interactive", first); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	if _, err := cli.post(ctx, "feishu 交付总结", "om_root958t", "k2", "interactive", threadCard958Content); err != nil {
+		t.Fatalf("post: %v", err)
+	}
+
+	// The wanted card is the second entry: it is only reachable by
+	// following the first page's page_token.
+	id, err := cli.findThreadCard(ctx, "feishu 交付总结核对", "oc_chat958t", "om_root958t", threadCard958Content, time.Now().Add(-time.Minute))
+	if err != nil || id == "" {
+		t.Fatalf("findThreadCard = %q, %v; want the card found across real pages", id, err)
+	}
+	q, _ := fake.historyQueries()
+	if len(q) < 2 {
+		t.Fatalf("the scan must have followed at least two pages: %v", q)
+	}
+}
+
+// TestFindThreadCard958SuspectMatchFailsClosed: an entry whose body matches
+// the saved card but which lacks the message id or the sender identity
+// proves neither "delivered" nor "absent" — the check fails closed instead
+// of manufacturing a certain absence out of an incomplete entry.
+func TestFindThreadCard958SuspectMatchFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	since := time.Now().Add(-time.Minute)
+	t.Run("missing sender identity", func(t *testing.T) {
+		fake := newCardFake()
+		cli := threadClient958(t, fake)
+		fake.setRootChatID("oc_chat958t")
+		if _, err := cli.post(ctx, "feishu 交付总结", "om_root958t", "k1", "interactive", threadCard958Content); err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		fake.setStripSender(true)
+		defer fake.setStripSender(false)
+		id, err := cli.findThreadCard(ctx, "feishu 交付总结核对", "oc_chat958t", "om_root958t", threadCard958Content, since)
+		if err == nil || id != "" {
+			t.Fatalf("a suspect entry without sender must fail closed, got %q, %v", id, err)
+		}
+	})
+	t.Run("missing message id", func(t *testing.T) {
+		fake := newCardFake()
+		cli := threadClient958(t, fake)
+		fake.setRootChatID("oc_chat958t")
+		if _, err := cli.post(ctx, "feishu 交付总结", "om_root958t", "k1", "interactive", threadCard958Content); err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		fake.setBlankMessageID(true)
+		defer fake.setBlankMessageID(false)
+		id, err := cli.findThreadCard(ctx, "feishu 交付总结核对", "oc_chat958t", "om_root958t", threadCard958Content, since)
+		if err == nil || id != "" {
+			t.Fatalf("a suspect entry without message id must fail closed, got %q, %v", id, err)
+		}
+	})
+}
+
 func TestFindThreadCard958FailClosed(t *testing.T) {
 	fake := newCardFake()
 	cli := threadClient958(t, fake)
 	ctx := context.Background()
+	fake.setRootChatID("oc_chat958f")
 	if _, err := cli.post(ctx, "feishu 交付总结", "om_root958f", "k1", "interactive", threadCard958Content); err != nil {
 		t.Fatalf("post: %v", err)
 	}
@@ -163,6 +299,7 @@ func TestDelivery958SentinelWindowOutNoResend(t *testing.T) {
 		{LocalID: "a", Title: "甲", State: protocol.DeskItemReleased, IssueID: "951"},
 	})
 	convID := deliveryConv958(t, h, "chat958old", "om_root958old", g)
+	fake.setRootChatID("chat958old")
 
 	fake.setDeliverThenFail(true)
 	if newly := h.eng.SettleDeliveries(t.Context(), convID); len(newly) != 1 {

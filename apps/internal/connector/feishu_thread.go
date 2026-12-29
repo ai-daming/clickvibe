@@ -12,11 +12,16 @@ package connector
 // Card matching is semantic, not byte-exact: the saved card JSON and the
 // history entry's content are both parsed and compared as JSON values, so
 // a provably equivalent card body matches regardless of member ordering —
-// a stable identity or provable semantics, never raw bytes. Any step that
-// cannot prove its answer (root unreadable, no thread id, unparsable
-// content or create time, a match outside the reservation window, a page
-// cap) is an error, never an absence: the caller keeps the receipt pending
-// and never resends on an unprovable basis.
+// a stable identity or provable semantics, never raw bytes. The listing
+// always requests the ORIGINAL card body (card_msg_content_type=
+// user_card_content): the platform's default answer is converted content,
+// against which the saved card can never match. Any step that
+// cannot prove its answer (root unreadable, no thread id, root's conversation
+// unprovable, unparsable content or create time, a suspect match missing the
+// sender id or message id, a match outside the reservation window, a page
+// cap, a response missing an integrity field such as has_more or a
+// has_more=true without page_token) is an error, never an absence: the
+// caller keeps the receipt pending and never resends on an unprovable basis.
 
 import (
 	"context"
@@ -30,16 +35,20 @@ import (
 )
 
 // fsRootDetail is the verified topic-root message detail the thread id is
-// resolved from.
+// resolved from. ChatID is the conversation the platform itself binds the
+// root to — the real interface field the fact-check validates the root
+// against the conversation it is asked about.
 type fsRootDetail struct {
 	MessageID string
 	ThreadID  string
+	ChatID    string
 }
 
 // resolveThreadID reads the topic root's message detail from the platform
-// and returns its thread id. A root without a thread (or an unreadable
-// root) is an error: the thread cannot be addressed, so no card answer is
-// provable.
+// and returns its thread id and owning chat. A root without a thread, an
+// unreadable root, or a root whose detail lacks the real interface's
+// chat_id field is an error: the thread cannot be addressed, or the root's
+// conversation cannot be proven, so no card answer is provable.
 func (c *fsClient) resolveThreadID(ctx context.Context, phase, rootID string) (fsRootDetail, error) {
 	tok, err := c.accessToken(ctx)
 	if err != nil {
@@ -71,6 +80,7 @@ func (c *fsClient) resolveThreadID(ctx context.Context, phase, rootID string) (f
 			Items []struct {
 				MessageID string `json:"message_id"`
 				ThreadID  string `json:"thread_id"`
+				ChatID    string `json:"chat_id"`
 			} `json:"items"`
 		} `json:"data"`
 	}
@@ -87,7 +97,10 @@ func (c *fsClient) resolveThreadID(ctx context.Context, phase, rootID string) (f
 	if !validFsID(d.ThreadID) {
 		return fsRootDetail{}, failf(phase, "根消息不在话题中，无法解析话题 ID")
 	}
-	return fsRootDetail{MessageID: d.MessageID, ThreadID: d.ThreadID}, nil
+	if !validFsID(d.ChatID) {
+		return fsRootDetail{}, failf(phase, "根消息详情缺少所属会话，无法验证会话归属")
+	}
+	return fsRootDetail{MessageID: d.MessageID, ThreadID: d.ThreadID, ChatID: d.ChatID}, nil
 }
 
 // fsCardSemantics parses a card JSON body into a comparable value: the
@@ -126,6 +139,9 @@ func (c *fsClient) findThreadCard(ctx context.Context, phase, chatID, rootID, wa
 	if err != nil {
 		return "", err
 	}
+	if root.ChatID != chatID {
+		return "", failf(phase, "根消息不属于该会话，无法据此核对")
+	}
 	wantCard, err := fsCardSemantics(want)
 	if err != nil {
 		return "", failf(phase, "核对内容不是可解析的卡片")
@@ -138,11 +154,18 @@ func (c *fsClient) findThreadCard(ctx context.Context, phase, chatID, rootID, wa
 		q := url.Values{}
 		q.Set("container_id_type", "thread")
 		q.Set("container_id", root.ThreadID)
-		q.Set("sort", "ByCreateTimeAsc")
+		q.Set("sort_type", "ByCreateTimeAsc")
 		q.Set("page_size", "50")
 		if pageToken != "" {
 			q.Set("page_token", pageToken)
 		}
+		// Official contract (message list): by default the listing returns
+		// the platform's CONVERTED content for interactive messages, not
+		// the card JSON the send carried. Without explicitly requesting the
+		// original card body, a semantic match against the saved card would
+		// always fail and a delivered card would be misread as an absence —
+		// the exact false premise a resend rests on. Always request it.
+		q.Set("card_msg_content_type", "user_card_content")
 		// No start_time/end_time: the thread container does not support a
 		// server-side time filter; the window is applied locally below.
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
@@ -168,7 +191,11 @@ func (c *fsClient) findThreadCard(ctx context.Context, phase, chatID, rootID, wa
 		var ack struct {
 			fsAck
 			Data struct {
-				Items []struct {
+				// Pointer fields: a response that omits an integrity field
+				// proves nothing about completeness — it must be told apart
+				// from an explicit false/empty, and may never yield a clean
+				// absence.
+				Items *[]struct {
 					MessageID  string `json:"message_id"`
 					RootID     string `json:"root_id"`
 					ThreadID   string `json:"thread_id"`
@@ -182,7 +209,7 @@ func (c *fsClient) findThreadCard(ctx context.Context, phase, chatID, rootID, wa
 						SenderType string `json:"sender_type"`
 					} `json:"sender"`
 				} `json:"items"`
-				HasMore   bool   `json:"has_more"`
+				HasMore   *bool  `json:"has_more"`
 				PageToken string `json:"page_token"`
 			} `json:"data"`
 		}
@@ -192,12 +219,12 @@ func (c *fsClient) findThreadCard(ctx context.Context, phase, chatID, rootID, wa
 		if err := ack.check(phase); err != nil {
 			return "", err
 		}
-		for _, it := range ack.Data.Items {
-			if !validFsID(it.MessageID) {
-				continue
-			}
+		if ack.Data.Items == nil {
+			return "", failf(phase, "响应缺少条目字段，无法证明完整性")
+		}
+		for _, it := range *ack.Data.Items {
 			if it.MsgType != "interactive" || it.RootID != rootID ||
-				it.ThreadID != root.ThreadID || !c.fsSenderIsBot(it.Sender.SenderType, it.Sender.ID) {
+				it.ThreadID != root.ThreadID {
 				continue
 			}
 			gotCard, err := fsCardSemantics(it.Body.Content)
@@ -207,6 +234,22 @@ func (c *fsClient) findThreadCard(ctx context.Context, phase, chatID, rootID, wa
 				return "", failf(phase, "平台历史卡片内容不可解析")
 			}
 			if !reflect.DeepEqual(gotCard, wantCard) {
+				continue
+			}
+			// The body matches the saved card, so the entry is plausibly
+			// ours: every attribute that proves it was this bot's delivery
+			// inside the reservation window must now be present. A suspect
+			// entry missing one of them proves neither answer — fail closed,
+			// never manufacture a certain absence from it.
+			if !validFsID(it.MessageID) {
+				return "", failf(phase, "平台历史同名卡缺少可用的消息 ID")
+			}
+			if it.Sender.SenderType == "" || it.Sender.ID == "" {
+				return "", failf(phase, "平台历史同名卡缺少发送者身份，无法证明发送方")
+			}
+			if !c.fsSenderIsBot(it.Sender.SenderType, it.Sender.ID) {
+				// A provably different sender (a member forwarding the same
+				// card body) is a proven non-match, not an absence question.
 				continue
 			}
 			ct, err := fsCreateTime(it.CreateTime)
@@ -221,8 +264,16 @@ func (c *fsClient) findThreadCard(ctx context.Context, phase, chatID, rootID, wa
 			}
 			return it.MessageID, nil
 		}
-		if !ack.Data.HasMore || ack.Data.PageToken == "" {
+		if ack.Data.HasMore == nil {
+			return "", failf(phase, "响应缺少 has_more，无法证明完整性")
+		}
+		if !*ack.Data.HasMore {
+			// The platform explicitly closed the listing: the completed scan
+			// is a proven absence.
 			return "", nil
+		}
+		if ack.Data.PageToken == "" {
+			return "", failf(phase, "响应报告还有更多条目却未提供 page_token，无法证明完整性")
 		}
 		pageToken = ack.Data.PageToken
 	}
