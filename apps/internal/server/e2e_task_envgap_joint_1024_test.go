@@ -33,6 +33,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -411,7 +412,10 @@ fi
 // contract for a settled delivery: the Server settles exactly once, the
 // Runner reads the facts before any further write, and the identical
 // result retry changes nothing — no double write, no second settlement,
-// the same backoff count, the same event stream.
+// the same backoff count, the same event stream. The read-then-retry
+// order is driven by the test: the production Runner's own retry policy
+// is NOT verified here — that is the runner wave's contract to
+// demonstrate.
 func TestJointTaskEnvGap1024ReceiptLossFactsFirst(t *testing.T) {
 	t.Parallel()
 	s, _, pr, _ := setup(t, false)
@@ -482,13 +486,16 @@ func TestJointTaskEnvGap1024ReceiptLossFactsFirst(t *testing.T) {
 	}
 }
 
-// TestJointTaskEnvGap1024ControlledAssertionFailure runs the production
-// node.Execute loop with a controlled worker model whose one job is a
-// failing assertion (exit 42, declared substitution): the ordinary
-// failure settles on the model channel — never the environment channel —
-// and no machine gate is recorded anywhere on the wire. Not parallel:
-// the controlled-model fixture sets process env.
-func TestJointTaskEnvGap1024ControlledAssertionFailure(t *testing.T) {
+// TestJointTaskEnvGap1024ControlledModelBudgetTimeout runs the
+// production node.Execute loop with a controlled worker model that never
+// answers (the member round hits the team's real budget and is
+// terminated): the ordinary failure settles on the model channel — never
+// the environment channel — and no machine gate is recorded anywhere on
+// the wire. This is the TEAM BUDGET timeout semantics only; a real
+// project assertion failure through the formal check entry is covered by
+// TestJointTaskEnvGap1024RealCheckAssertionFailure. Not parallel: the
+// controlled-model fixture sets process env.
+func TestJointTaskEnvGap1024ControlledModelBudgetTimeout(t *testing.T) {
 	s, _, pr, _ := setup(t, false)
 	pr = taskChecks(t, s, pr)
 	_, url := gapJointServer(t, s)
@@ -733,4 +740,240 @@ fi
 	// round's dispatch proves the record no longer blocks the repaired
 	// machine, and the saved progress above is the recovery a proved
 	// pre-start gap exists to protect.
+}
+
+// gitVersionLine reports the real host `go version` line, so the staged
+// probe answers with the host's own toolchain version.
+func gitVersionLine() string {
+	out, err := exec.Command("go", "version").Output()
+	if err != nil {
+		return "go version go1.27.5 linux/amd64"
+	}
+	return string(out)
+}
+
+// TestJointTaskEnvGap1024RealCheckGapConfirmedHandoff drives the real
+// check-stage producer end-to-end: a formal project check (gofmt) is
+// resolved through the shared typed preparation entry against a staged
+// host `go` whose directory lacks the gofmt sibling — the real
+// host-entry MissingError, nothing mocked — during the review of real
+// committed work. The Runner reports the typed gap itself, the
+// Server-confirmed candidate head travels in the echo, the settlement
+// releases the lease and the next machine resumes with the saved
+// progress.
+//
+// Declared substitution: the toolchain staging (a PATH entry holding only
+// a probe-answering `go`) stands in for a physically broken host
+// toolchain; the gap detection, the report, the transport and the
+// settlement are all the real implementations.
+func TestJointTaskEnvGap1024RealCheckGapConfirmedHandoff(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	// One formal check, as the project would configure it. The staged
+	// host `go` (first on PATH, answering the version probe with the
+	// host's own toolchain version) ships no gofmt sibling, so the shared
+	// typed entry proves the real host-entry refusal — nothing mocked.
+	pj := s.projects[pr.Name]
+	pj.Checks = [][]string{{"gofmt", "-l", "."}}
+	s.projects[pr.Name] = pj
+	pr.Checks = pj.Checks
+	_, url := gapJointServer(t, s)
+	ctx := t.Context()
+
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "go"), []byte("#!/bin/sh\necho \""+strings.TrimSpace(gitVersionLine())+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	runtimeA := filepath.Join(t.TempDir(), "runner-check-a")
+	if err := os.MkdirAll(runtimeA, 0700); err != nil {
+		t.Fatal(err)
+	}
+	machineA := node.RunnerID(runtimeA)
+	jobA := gapJointClaim(t, url, machineA)
+	if jobA.Claim == "" {
+		t.Fatal("first ordinary claim received no dispatch")
+	}
+	call := func(name string, args map[string]any) string {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{"name": name, "arguments": args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	bin := progressTeamModelBin(t)
+	lead := writeProgressTeamModel(t, bin, "chk-lead", fmt.Sprintf(`
+if [ "$n" = 1 ]; then
+  call %s
+elif [ "$n" = 2 ]; then
+  call %s
+else
+  sleep 300
+fi
+`, shellSingleQuote(call("cv_assign", map[string]any{
+		"assignments": []map[string]any{{"id": "w", "task": "commit the checked marker"}},
+	})),
+		shellSingleQuote(call("cv_review", map[string]any{"spec": "commit the checked marker"}))))
+	worker := writeProgressTeamModel(t, bin, "chk-worker", fmt.Sprintf(`
+if [ "$n" = 1 ]; then
+  call %s
+elif [ "$n" = 2 ]; then
+  call %s
+else
+  sleep 300
+fi
+`, shellSingleQuote(call("cv_exec", map[string]any{"command": "printf 'checked\n' > checked.txt && git add checked.txt && git -c user.name=w -c user.email=w@example.org -c commit.gpgsign=false commit -qm work"})),
+		shellSingleQuote(call("cv_done", map[string]any{"summary": "committed the marker"}))))
+	reviewer := writeProgressTeamModel(t, bin, "chk-review", `call '{"name":"cv_approve","arguments":{"summary":"ok"}}'`)
+	models := p.Models{
+		Lead: []string{lead}, Worker: []string{worker}, Reviewer: []string{reviewer},
+		MaxWorkers: 2, TimeoutSeconds: 90, ShellFallback: []string{worker},
+	}
+	runtime := filepath.Join(t.TempDir(), "runner-check")
+	if err := os.MkdirAll(runtime, 0700); err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		errCh <- node.Execute(ctx, node.Config{Server: url, Runtime: runtime, Models: models}, "exec", jobA, team.Dispatch)
+		close(done)
+	}()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("the Runner loop must post the typed check gap itself, got %v", err)
+		}
+	case <-time.After(120 * time.Second):
+		events, _ := s.Logs(ctx, pr.Name, jobA.Issue.ID)
+		t.Fatalf("the Runner loop did not settle its proved check gap (events: %s)", progressEventTail(events, 12))
+	}
+	d := readDecisionOr(t, ctx, pr, jobA.Issue.ID)
+	if d.Wait == nil || d.Wait.Kind != "env" {
+		t.Fatalf("the proved check gap must settle as an environment wait: %+v", d.Wait)
+	}
+	if d.EnvGap == nil || d.EnvGap.RunnerID != machineA || d.EnvGap.Stage != p.EnvStageHostEntry || d.EnvGap.Tool != "go" {
+		t.Fatalf("the machine gate must carry the typed host-entry gap: %+v", d.EnvGap)
+	}
+	if d.EnvGap.ArgvDigest != p.EnvMissingArgvDigest(pr.Checks[0]) || d.EnvGap.Unconfirmed {
+		t.Fatalf("the record must bind the interrupted check as a proved gap: %+v", d.EnvGap)
+	}
+	if d.Hold != "" {
+		t.Fatalf("a proved gap must not pause the issue, got hold %q", d.Hold)
+	}
+	if key := s.issueLeaseKey(pr.Name, jobA.Issue.ID); key != "" {
+		t.Fatalf("the gap round must release the claim, got %q", key)
+	}
+	// The named machine is paced out; the next machine resumes the same
+	// issue with the saved development progress.
+	gapE2EExpectNoWork(t, url, machineA, nil)
+	jobB := gapJointClaim(t, url, "8888888888888888")
+	if jobB.Claim == "" {
+		t.Fatal("the next machine must receive the resumed work")
+	}
+	if jobB.Issue.ID != jobA.Issue.ID {
+		t.Fatalf("the next machine resumed issue %+v, want %s", jobB.Issue, jobA.Issue.ID)
+	}
+	if jobB.Progress == nil || jobB.Progress.Version == "" {
+		t.Fatalf("the resumed dispatch must carry the saved progress, got %+v", jobB.Progress)
+	}
+}
+
+// TestJointTaskEnvGap1024RealCheckAssertionFailure drives a real project
+// assertion failure through the formal check entry: the configured check
+// itself exits nonzero (exit 8, real command, real exit), the run fails
+// the ordinary way, and the settlement keeps the failed round on the
+// model channel — the typed environment channel and any machine gate
+// stay untouched. A command exit is never an environment fact.
+func TestJointTaskEnvGap1024RealCheckAssertionFailure(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	pj := s.projects[pr.Name]
+	pj.Checks = [][]string{{"sh", "-c", "exit 8"}}
+	s.projects[pr.Name] = pj
+	pr.Checks = pj.Checks
+	_, url := gapJointServer(t, s)
+	ctx := t.Context()
+
+	bin := progressTeamModelBin(t)
+	// The lead's repair turn fails fast (exit 5): the failed check is not
+	// repaired, the run ends as an ordinary failure.
+	lead := writeProgressTeamModel(t, bin, "af-lead", `
+if [ "$n" = 1 ]; then
+  call '{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"produce the candidate"}]}}'
+elif [ "$n" = 2 ]; then
+  call '{"name":"cv_review","arguments":{"spec":"produce the candidate"}}'
+else
+  exit 5
+fi
+`)
+	worker := writeProgressTeamModel(t, bin, "af-worker", `
+if [ "$n" = 1 ]; then
+  call '{"name":"cv_exec","arguments":{"command":"printf ok > af.txt && git add af.txt && git -c user.name=w -c user.email=w@example.org -c commit.gpgsign=false commit -qm af"}}'
+elif [ "$n" = 2 ]; then
+  call '{"name":"cv_done","arguments":{"summary":"candidate ready"}}'
+else
+  sleep 300
+fi
+`)
+	reviewer := writeProgressTeamModel(t, bin, "af-review", `call '{"name":"cv_approve","arguments":{"summary":"ok"}}'`)
+	models := p.Models{
+		Lead: []string{lead}, Worker: []string{worker}, Reviewer: []string{reviewer},
+		MaxWorkers: 2, TimeoutSeconds: 90, ShellFallback: []string{worker},
+	}
+	runtime := filepath.Join(t.TempDir(), "runner-af")
+	if err := os.MkdirAll(runtime, 0700); err != nil {
+		t.Fatal(err)
+	}
+	client := node.NewClient(url, "exec", "", filepath.Join(t.TempDir(), "claimer-af"))
+	job, err := client.Claim(ctx, p.ClaimWork, true)
+	if err != nil || job.Claim == "" {
+		t.Fatalf("first ordinary claim: %+v %v", job, err)
+	}
+	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		errCh <- node.Execute(ctx, node.Config{Server: url, Runtime: runtime, Models: models}, "exec", job, team.Dispatch)
+		close(done)
+	}()
+	select {
+	case err := <-errCh:
+		t.Logf("Runner loop exited: %v (a failed run is posted as a failed result either way)", err)
+	case <-time.After(200 * time.Second):
+		t.Fatal("the Runner loop did not settle its failed check round")
+	}
+	deadline := time.Now().Add(200 * time.Second)
+	checkFailed := false
+	for {
+		d := readDecisionOr(t, ctx, pr, job.Issue.ID)
+		if events, e := s.Logs(ctx, pr.Name, job.Issue.ID); e == nil {
+			for _, ev := range events {
+				if ev.Kind == "check" && strings.Contains(ev.Text, "failed") {
+					checkFailed = true
+				}
+			}
+		}
+		if d.Detail != "" {
+			if !strings.HasPrefix(d.Detail, "failed:") {
+				t.Fatalf("the failed check must settle as an ordinary failed round, got detail %q", d.Detail)
+			}
+			if !checkFailed {
+				t.Fatal("the formal check must have actually run and failed (exit 8) before the failure settled")
+			}
+			if d.EnvGap != nil {
+				t.Fatalf("a command exit must record no machine gate: %+v", d.EnvGap)
+			}
+			if d.Wait != nil && d.Wait.Kind == "env" {
+				t.Fatalf("a command exit must never arm the environment backoff: %+v", d.Wait)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the failed check round never settled")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if key := s.issueLeaseKey(pr.Name, job.Issue.ID); key != "" {
+		t.Fatalf("the failed round must release the claim, got %q", key)
+	}
 }
