@@ -758,3 +758,99 @@ func TestArgvSymlinks(t *testing.T) {
 		t.Fatalf("symlink with re-applied child grant target: %v", err)
 	}
 }
+
+// A link path inside a bound directory already carries the host's own
+// entry. When it resolves exactly to the approved target the created link
+// is redundant and must be dropped (bubblewrap cannot create it — it dies
+// with "existing destination is ..."); any other shape fails closed.
+func TestArgvSymlinkInsideBoundDirectoryDropsIdenticalHostEntry(t *testing.T) {
+	base := t.TempDir()
+	tree := filepath.Join(base, "tree")
+	realBin := filepath.Join(tree, "cabal", "3.18.2.0")
+	if err := os.MkdirAll(realBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realBin, "cabal"), []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tree, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../cabal/3.18.2.0/cabal", filepath.Join(tree, "bin", "cabal")); err != nil {
+		t.Fatal(err)
+	}
+	argv, err := Argv([]string{"sh"}, Spec{
+		Dir:      t.TempDir(),
+		ReadOnly: []string{tree},
+		Symlinks: []Symlink{{Link: filepath.Join(tree, "bin", "cabal"), Target: filepath.Join(realBin, "cabal")}},
+	})
+	if err != nil {
+		t.Fatalf("identical bound host entry must drop the redundant link: %v", err)
+	}
+	if findArgvIndex(argv, "--symlink") != -1 {
+		t.Fatalf("redundant link must be omitted: %v", argv)
+	}
+}
+
+func TestArgvSymlinkInsideBoundDirectoryFailsClosedOnMismatch(t *testing.T) {
+	base := t.TempDir()
+	tree := filepath.Join(base, "tree")
+	realBin := filepath.Join(tree, "cabal", "3.18.2.0")
+	if err := os.MkdirAll(realBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realBin, "cabal"), []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tree, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../cabal/3.18.2.0/cabal", filepath.Join(tree, "bin", "cabal")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Argv([]string{"sh"}, Spec{
+		Dir:      t.TempDir(),
+		ReadOnly: []string{tree},
+		Symlinks: []Symlink{{Link: filepath.Join(tree, "bin", "cabal"), Target: filepath.Join(tree, "cabal", "other")}},
+	}); err == nil || !strings.Contains(err.Error(), "not the approved target") {
+		t.Fatalf("mismatched bound host entry must fail closed, got %v", err)
+	}
+	// A missing host entry at the link path cannot host the link either.
+	if _, err := Argv([]string{"sh"}, Spec{
+		Dir:      t.TempDir(),
+		ReadOnly: []string{tree},
+		Symlinks: []Symlink{{Link: filepath.Join(tree, "bin", "ghost"), Target: filepath.Join(realBin, "cabal")}},
+	}); err == nil || !strings.Contains(err.Error(), "does not resolve") {
+		t.Fatalf("missing bound host entry must fail closed, got %v", err)
+	}
+}
+
+// A link on a synthetic mask (tmpfs covers the path) is still created there:
+// the mask replaces the bound content, so no collision exists.
+func TestArgvSymlinkOnMaskedTreeIsKept(t *testing.T) {
+	base := t.TempDir()
+	tree := filepath.Join(base, "tree")
+	if err := os.MkdirAll(filepath.Join(tree, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(tree, "real", "tool")
+	if err := os.MkdirAll(filepath.Dir(real), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(real, []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argv, err := Argv([]string{"sh"}, Spec{
+		Dir:      t.TempDir(),
+		ReadOnly: []string{tree},
+		Tmpfs:    []string{filepath.Join(tree, "bin")},
+		Symlinks: []Symlink{{Link: filepath.Join(tree, "bin", "tool"), Target: real}},
+	})
+	if err != nil {
+		t.Fatalf("link on a mask must validate: %v", err)
+	}
+	idx := findArgvIndex(argv, "--symlink")
+	if idx == -1 || argv[idx+2] != filepath.Join(tree, "bin", "tool") {
+		t.Fatalf("masked link must be kept: %v", argv)
+	}
+}

@@ -147,10 +147,16 @@ type mountBuilder struct {
 	byBox  map[string]string
 	links  []SandboxLink
 	byLink map[string]string
+	// broken records alias spellings whose sandbox path is already exposed
+	// by a directory bind but does not resolve to the granted file inside
+	// the bound tree: the entry is skipped independently in the PATH scan
+	// (unrelated PATH entries never fail an ordinary launch) but must fail
+	// closed when it is the explicitly selected tool.
+	broken map[string]string
 }
 
 func newMountBuilder() *mountBuilder {
-	return &mountBuilder{dir: map[string]bool{}, shape: map[string]bool{}, byBox: map[string]string{}, byLink: map[string]string{}}
+	return &mountBuilder{dir: map[string]bool{}, shape: map[string]bool{}, byBox: map[string]string{}, byLink: map[string]string{}, broken: map[string]string{}}
 }
 
 func mountKey(host, box string) string { return host + "\x00" + box }
@@ -229,7 +235,43 @@ func (m *mountBuilder) addFile(host, box string) error {
 	if err := m.add(host, host, false); err != nil {
 		return err
 	}
+	// A directory bind that already covers the alias spelling exposes the
+	// host's own entry at that sandbox path: creating the sandbox symlink
+	// there is impossible (the bind's content exists, so bubblewrap dies
+	// with "existing destination is ..."). When the bound entry resolves
+	// to exactly the granted file, the bind already provides the alias and
+	// the link is simply omitted; any other shape fails closed (Issue
+	// #1017 hosted runner follow-up).
+	if cover, ok := m.coveringDir(box); ok {
+		real, rerr := filepath.EvalSymlinks(box)
+		if rerr != nil || filepath.Clean(real) != host || !linuxPathContains(cover.Host, host) {
+			resolved := "<unresolvable>"
+			if rerr == nil {
+				resolved = filepath.Clean(real)
+			}
+			reason := fmt.Sprintf("alias %q inside bound directory %q resolves to %q, not the granted tool %q inside the bound tree", box, cover.Box, resolved, host)
+			m.broken[box] = reason
+			return fmt.Errorf("linux tool entry: %s", reason)
+		}
+		return nil
+	}
 	return m.link(box, host)
+}
+
+// coveringDir returns the directory bind that already exposes p's sandbox
+// path, the innermost one when several do.
+func (m *mountBuilder) coveringDir(box string) (SandboxMount, bool) {
+	best, found := SandboxMount{}, false
+	for _, existing := range m.list {
+		key := mountKey(existing.Host, existing.Box)
+		if !m.shape[key] || existing.Box == box || !linuxPathContains(existing.Box, box) {
+			continue
+		}
+		if !found || linuxPathContains(existing.Box, best.Box) {
+			best, found = existing, true
+		}
+	}
+	return best, found
 }
 
 // link records a sandbox-only symlink at link pointing to target. It fails

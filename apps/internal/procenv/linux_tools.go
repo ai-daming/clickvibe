@@ -253,6 +253,12 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 	if !selFI.Mode().IsRegular() || selFI.Mode().Perm()&0o111 == 0 {
 		return LinuxTool{}, fmt.Errorf("linux tool selected %q is not an executable regular file", selClean)
 	}
+	if reason, bad := mb.broken[selClean]; bad {
+		// A hostile alias inside a bound tree would dangle inside the
+		// sandbox; the selected tool must fail closed instead of launching
+		// and failing mid-run (Issue #1017).
+		return LinuxTool{}, fmt.Errorf("linux tool selected %q: %s", selClean, reason)
+	}
 	selInWork := work != "" && linuxPathContains(work, selClean)
 	if selInWork {
 		if !(linuxPathContains(work, selReal) || linuxSystemRuntime(selReal) || mb.covers(selReal)) {
@@ -420,6 +426,20 @@ func linuxAliasVisible(mb *mountBuilder, selected string, links []linuxLinkStep,
 	return true
 }
 
+// linuxRefuseToolRoot refuses mixed global prefixes and the closed system
+// runtime as companion tool roots. /usr/local is explicitly outside the
+// distribution runtime and is a host-installed mixed tree — on runner images
+// it carries a Node/npm prefix plus unrelated tools (ghcup and others), so a
+// marker match on /usr/local itself (bin/node + include/node + the hoisted
+// npm package) must never bind the whole tree: it would expose unrelated
+// host-installed tools into every sandbox (Issue #1017) and carry relative
+// alias symlinks that collide with the sandbox links of separately granted
+// tools. Dedicated versioned installs, packages and release trees nested
+// below these prefixes stay allowed.
+func linuxRefuseToolRoot(p string) bool {
+	return p == string(filepath.Separator) || p == "/usr/local" || linuxSystemRuntime(p)
+}
+
 // findRootCandidatesForDir returns verified dedicated runtime roots that
 // contain dir, outermost first, from marker+layout checks only.
 func findRootCandidatesForDir(dir string) []string {
@@ -428,6 +448,9 @@ func findRootCandidatesForDir(dir string) []string {
 	for depth := 0; depth < 32; depth++ {
 		if d == string(filepath.Separator) || d == "." || d == "" {
 			break
+		}
+		if linuxRefuseToolRoot(d) {
+			break // every remaining ancestor is broader still
 		}
 		if isGoRoot(d, "") || isNodeRoot(d) || isCodexRoot(d) || isJDKRoot(d) {
 			out = append([]string{d}, out...)
@@ -447,8 +470,12 @@ func findRootCandidatesForExe(realExe string) []string {
 	var out []string
 	d := filepath.Dir(realExe)
 	for depth := 0; depth < 32; depth++ {
+		d = filepath.Clean(d)
 		if d == string(filepath.Separator) || d == "." || d == "" {
 			break
+		}
+		if linuxRefuseToolRoot(d) {
+			break // every remaining ancestor is broader still
 		}
 		if isGoRoot(d, realExe) || isNodeRoot(d) || isCodexRoot(d) || isJDKRoot(d) ||
 			isJSReleaseRoot(d, realExe) || isJSPackageRoot(d, realExe) {

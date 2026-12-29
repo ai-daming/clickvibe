@@ -669,9 +669,66 @@ func validate(spec Spec) (layout, error) {
 		if !covered {
 			return layout{}, fmt.Errorf("fsbox symlink[%d]: target %q is not covered by any bind", i, target)
 		}
+		// A link path inside a bound directory already carries the host's
+		// own entry: bubblewrap cannot create the sandbox link there (the
+		// bind's content exists at that path, so the setup dies with
+		// "existing destination is ..." — observed on runner images where a
+		// host-installed tool prefix carries a relative alias symlink). When
+		// the bound host entry resolves to exactly the approved target, the
+		// bind already provides the identical link and the created one is
+		// redundant — drop it. Any other shape (missing entry, resolution
+		// elsewhere, resolution escaping the bind) fails closed so the launch
+		// never silently rewrites an approved grant (Issue #1017).
+		if !l.maskedAbove(link) {
+			redundant := false
+			for _, b := range allBinds {
+				if b.box == link || !containsPath(b.box, link) || !isDirPath(b.host) {
+					continue
+				}
+				hostLink := b.host + link[len(b.box):]
+				real, err := filepath.EvalSymlinks(hostLink)
+				if err != nil {
+					return layout{}, fmt.Errorf("fsbox symlink[%d]: link path %q lies inside bound directory %q whose host entry does not resolve: %w", i, link, b.box, err)
+				}
+				real = filepath.Clean(real)
+				if !containsPath(b.host, real) {
+					return layout{}, fmt.Errorf("fsbox symlink[%d]: link path %q lies inside bound directory %q whose host entry resolves to %q outside it", i, link, b.box, real)
+				}
+				if expected := b.box + real[len(b.host):]; expected != target {
+					return layout{}, fmt.Errorf("fsbox symlink[%d]: link path %q already exists inside bound directory %q resolving to %q, not the approved target %q", i, link, b.box, expected, target)
+				}
+				redundant = true
+			}
+			if redundant {
+				continue
+			}
+		}
 		l.symlinks = append(l.symlinks, Symlink{Link: link, Target: target})
 	}
 	return l, nil
+}
+
+// maskedAbove reports whether p lies at or under a synthetic mask (hide,
+// internal hide or tmpfs): mounts are applied in argv order, so a mask that
+// covers p replaces every bind content above it and a link created on the
+// mask never collides with a bound host entry.
+func (l layout) maskedAbove(p string) bool {
+	for _, m := range l.hide {
+		if containsPath(m, p) {
+			return true
+		}
+	}
+	for _, m := range l.hideInternal {
+		if containsPath(m, p) {
+			return true
+		}
+	}
+	for _, m := range l.tmpfs {
+		if containsPath(m, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // SystemRuntimeDirectories returns the default system runtime directories
