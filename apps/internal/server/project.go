@@ -166,6 +166,16 @@ type decision struct {
 	// the decision save and lease removal idempotent, so a round is counted
 	// at most once.
 	RunSettled string `json:"run_settled,omitempty"`
+	// LeaseSettled is the opaque digest of the ordinary task lease whose
+	// round an ended decision transition already committed (#1024 F2). It
+	// is set on the decision transition itself, not on a timing-only fold,
+	// and never carries the claim credential: a crash after that save and
+	// before lease removal leaves the old lease file on disk, and this
+	// marker lets a replayed finish and an expired late tick refuse to
+	// revive it while an ordinary timing settlement still rotates its run
+	// token and continues. Queue leases keep their own lane state and
+	// never set it.
+	LeaseSettled string `json:"lease_settled,omitempty"`
 	// FinishNotice is the stable notification identifier of the terminal
 	// completion notice still owed to the bound sessions: it persists inside
 	// the decision the moment the terminal state saves, so the crash window

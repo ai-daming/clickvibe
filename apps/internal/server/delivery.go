@@ -32,7 +32,10 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		return err
 	}
 	finishedAt := s.now()
-	l, err := s.currentLease(key, true)
+	// Read the live lease without renewing yet: a replayed result on a
+	// lease whose round already settled must be refused before any lease
+	// or candidate write.
+	l, err := s.currentLease(key, false)
 	if err != nil {
 		return err
 	}
@@ -53,9 +56,11 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		return err
 	}
 	defer unlock()
-	if _, err = s.current(key, true); err != nil {
+	cur, err := s.currentLease(key, false)
+	if err != nil {
 		return err
 	}
+	l = cur
 	// The lease retains the claimed policy. Only the currently configured
 	// checkout may receive objects or refs.
 	pr, ok := s.projects[j.Project.Name]
@@ -64,6 +69,25 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	}
 	if incoming != nil && pr.Path != j.Project.Path {
 		return ErrStale
+	}
+	// The settled-round gate (#1024 F2): under the issue lock and before
+	// any candidate stage or external write, an ordinary task lease whose
+	// decision already settled this round cannot replay its finish. The
+	// decision is the settlement authority; the leftover lease file from an
+	// interrupted removal is not. Queue verification keeps its own lane
+	// path and only renews through queueFinish as before.
+	if j.Queue == nil {
+		d, derr := readDecision(ctx, pr, j.Issue.ID)
+		if derr != nil {
+			return derr
+		}
+		if d.Hold != "" || leaseRoundEnded(d, l) {
+			return ErrStale
+		}
+	}
+	// Extend the confirmed live lease only after the settled-round gate.
+	if _, err = s.current(key, true); err != nil {
+		return err
 	}
 	candidate := pr
 	if incoming != nil {

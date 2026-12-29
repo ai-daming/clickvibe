@@ -163,6 +163,7 @@ func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) er
 			return ErrStale
 		}
 	}
+	expired := *l
 	s.leases.Unlock()
 
 	pr := s.projects[job.Project.Name]
@@ -185,6 +186,12 @@ func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) er
 			return ErrStale
 		}
 	} else if d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") {
+		return ErrStale
+	} else if leaseRoundEnded(d, expired) {
+		// The round already settled terminally but its lease file stayed on
+		// disk. Never rotate the token and revive it as a live renewal;
+		// leave the residue for dispatch's expired-lease replacement so a
+		// fresh lease can continue normally.
 		return ErrStale
 	}
 	fresh, err := s.hosts[pr.Name].Get(ctx, job.Issue.ID)

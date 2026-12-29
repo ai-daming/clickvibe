@@ -352,12 +352,16 @@ func (s *Server) releaseItem(n string, i p.Issue, d *decision) p.Item {
 	return it
 }
 
-func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool) error {
-	now := s.now().UTC()
-	// Arming a wait ends the executing round: fold the live/expired lease's
-	// elapsed time into the same persisted wait transition.
-	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), now)
-	w := d.Wait
+// computedWait derives the next wait record without saving it. It is the
+// single chain/count/backoff calculation shared by armWaitUntil and the
+// one-save unconfirmed pause. It returns the prepared record, whether the
+// explicit retry branch applies, and whether the budget is spent (pause).
+func computedWait(d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool, now time.Time) (*extWait, bool, bool) {
+	var w *extWait
+	if d.Wait != nil {
+		cp := *d.Wait
+		w = &cp
+	}
 	switch {
 	case w == nil, w.Progress:
 		// A first failure, or the first failure after a completed stage:
@@ -402,25 +406,38 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	}
 	w.Count++
 	if w.Count > limit {
-		return s.pauseWait(ctx, pr, i, d, w)
+		return w, false, true
 	}
 	if !retryAt.IsZero() && retryAt.After(now) && retryAt.Sub(now) <= maxExplicitWaitWindow {
 		next := retryAt.Add(retryAtBuffer).UTC()
 		if next.Sub(w.First) > maxExplicitWaitWindow+time.Minute {
-			return s.pauseWait(ctx, pr, i, d, w)
+			return w, false, true
 		}
 		w.Next = next
 		w.ExplicitUntil = next
-		d.Wait = w
-		d.Detail = waitLine(w)
-		head := "第 " + strconv.Itoa(w.Count) + " 次等待，将于 " + next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
-		s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, reason, ""))
-		return d.save(ctx, pr, i.ID)
+		return w, true, false
 	}
 	w.ExplicitUntil = time.Time{}
 	w.Next = now.Add(waitBackoff(w.Count, kind))
+	return w, false, false
+}
+
+func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool) error {
+	now := s.now().UTC()
+	// Arming a wait ends the executing round: fold the live/expired lease's
+	// elapsed time into the same persisted wait transition.
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), now)
+	w, explicit, pause := computedWait(d, kind, failure, proof, retryAt, fault, approval, now)
+	if pause {
+		return s.pauseWait(ctx, pr, i, d, w)
+	}
 	d.Wait = w
 	d.Detail = waitLine(w)
+	if explicit {
+		head := "第 " + strconv.Itoa(w.Count) + " 次等待，将于 " + w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
+		s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, w.Reason, ""))
+		return d.save(ctx, pr, i.ID)
+	}
 	head := "第 " + strconv.Itoa(w.Count) + " 次自动退避，将于 " + w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
 	switch proof {
 	case proofPreWrite:
@@ -428,7 +445,7 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	case proofWritten:
 		head += "写入已发出，回执未确认："
 	}
-	s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, reason, ""))
+	s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, w.Reason, ""))
 	return d.save(ctx, pr, i.ID)
 }
 
