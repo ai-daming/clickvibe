@@ -161,10 +161,12 @@ func TestProbeCLISandboxBoundaryUnusable(t *testing.T) {
 		t.Skip("real sandbox boundary works here; the denial path needs an unusable boundary")
 	}
 	dir := t.TempDir()
-	// The fixture would print a version and leave a marker if it ever ran
-	// unsandboxed; neither may be observed.
+	// The fixture's own status queries (auth status, invoked by the
+	// metadata hook) answer through their documented argv; any other
+	// invocation — including `--version` outside a sandbox — leaves the
+	// marker.
 	marker := filepath.Join(t.TempDir(), "ran-unsandboxed")
-	scriptFixture(t, filepath.Join(dir, "claude"), "echo unsandboxed > "+marker+"\necho \"claude 9.9.9 unsandboxed\"\n")
+	scriptFixture(t, filepath.Join(dir, "claude"), "if [ \"$1\" = auth ] && [ \"$2\" = status ]; then echo '{\"loggedIn\":false,\"authMethod\":\"none\"}'; exit 1; fi\necho unsandboxed > "+marker+"\necho \"claude 9.9.9 unsandboxed\"\n")
 	t.Setenv("PATH", dir)
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	res := probeCLICapabilities(context.Background(), probeConfig(t, nil, nil))

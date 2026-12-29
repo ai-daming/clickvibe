@@ -231,7 +231,8 @@ func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 			// budget, so a slow CLI's auth/model discovery cannot consume
 			// the whole pass or starve another CLI's probe.
 			metaCtx, cancelMeta := context.WithTimeout(ctx, cliMetadataBound)
-			auth, models := probeCLIModelMetadata(metaCtx, name, exe)
+			provider, model := configuredModelSelector(cfg, name, exe)
+			auth, models := probeCLIModelMetadataWithSelector(metaCtx, name, exe, provider, model)
 			cancelMeta()
 			obs.Auth = auth
 			record(name, obs, sanitizeModelNames(models))
@@ -374,6 +375,120 @@ func probeSandboxVersion(ctx context.Context, exe string) *sandboxVersionProbe {
 // cliMetadataBound bounds one CLI's auth/model metadata call (the hook
 // carries its own, tighter, internal bound too).
 const cliMetadataBound = 2500 * time.Millisecond
+
+// configuredModelSelector derives the Runner's own configured launch
+// selector (`--provider` / `--model`) for the CLI executable being probed,
+// from cfg.Models: every role's command and fallbacks whose argv resolves
+// to that same executable and whose entry identity is that CLI. The
+// selector is passed to the metadata probe only when every matching argv
+// agrees and carries at least one selector value (a provider, a model, or
+// both); no matching argv, no value or any disagreement yields no selector
+// (never a guess, and the per-CLI probe falls back to its own documented
+// local defaults).
+func configuredModelSelector(cfg Config, cli, exe string) (string, string) {
+	var provider, model string
+	found := false
+	for _, role := range []string{"lead", "worker", "reviewer"} {
+		argvs := append([][]string{cfg.Models.Command(role)}, cfg.Models.Fallbacks(role)...)
+		for _, argv := range argvs {
+			if len(argv) == 0 || !sameExecutable(argv[0], exe) || !sameCLIIdentity(argv, cli) {
+				continue
+			}
+			p, m := argvSelector(argv[1:])
+			if !found {
+				provider, model, found = p, m, true
+				continue
+			}
+			if p != provider || m != model {
+				return "", ""
+			}
+		}
+	}
+	if !found || (provider == "" && model == "") {
+		return "", ""
+	}
+	return provider, model
+}
+
+// sameExecutable reports whether a configured argv[0] names the same
+// executable as exe: the cleaned absolute path, the same file after
+// symlink resolution when both exist, or a bare/relative name that
+// resolves through the process PATH to exe.
+func sameExecutable(arg0, exe string) bool {
+	if arg0 == "" || exe == "" {
+		return false
+	}
+	want := filepath.Clean(exe)
+	if filepath.IsAbs(arg0) {
+		return samePath(filepath.Clean(arg0), want)
+	}
+	found, err := exec.LookPath(arg0)
+	return err == nil && samePath(filepath.Clean(found), want)
+}
+
+// samePath reports whether two cleaned paths name the same file: equal as
+// cleaned paths (macOS `/var` is a symlink to `/private/var`), or the same
+// file after symlink resolution when both exist.
+func samePath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if resolvedA, err := filepath.EvalSymlinks(a); err == nil {
+		if resolvedB, err := filepath.EvalSymlinks(b); err == nil {
+			return resolvedA == resolvedB
+		}
+	}
+	return false
+}
+
+// sameCLIIdentity reports whether a configured argv's entry identity is
+// the probed CLI (protocol.CommandName: the basename, with the Windows
+// executable suffixes ignored there).
+func sameCLIIdentity(argv []string, cli string) bool {
+	return strings.EqualFold(p.CommandName(argv), cli)
+}
+
+// argvSelector reads the explicit `--provider X` / `--provider=X` and
+// `--model Y` / `--model=Y` flags from a configured launch argv. The last
+// occurrence of each wins, as CLI flag parsing does. Only these two flags
+// are read; everything else in the argv is ignored.
+func argvSelector(args []string) (string, string) {
+	var provider, model string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--provider":
+			if i+1 < len(args) {
+				provider, i = args[i+1], i+1
+			}
+		case strings.HasPrefix(a, "--provider="):
+			provider = strings.TrimPrefix(a, "--provider=")
+		case a == "--model":
+			if i+1 < len(args) {
+				model, i = args[i+1], i+1
+			}
+		case strings.HasPrefix(a, "--model="):
+			model = strings.TrimPrefix(a, "--model=")
+		}
+	}
+	return validSelectorValue(provider), validSelectorValue(model)
+}
+
+// validSelectorValue trims a selector value and refuses anything that is
+// not a plain logical token (empty, control characters, path or URL shape,
+// oversized): a selector is only evidence when it is exactly one identifier.
+func validSelectorValue(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 128 || strings.HasPrefix(v, "-") || strings.ContainsAny(v, "/\\=\n\r\t") {
+		return ""
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	return v
+}
 
 // cliExecutable is one known AI CLI a cli path declaration resolved to.
 type cliExecutable struct {

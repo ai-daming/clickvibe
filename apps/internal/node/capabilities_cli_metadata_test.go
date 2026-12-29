@@ -67,7 +67,8 @@ exit 9`)
 
 	// Logged-in first-party context with a configured model and env model
 	// names: settings model, documented env model keys, the Runner's
-	// configured model and the documented aliases are reported.
+	// configured model and the bare family aliases (sonnet, opus) are
+	// reported; entitlement-bearing aliases are never inferred.
 	writeMetaFile(t, dir, "settings.json", `{
 	  "model": "claude-sonnet-4-5",
 	  "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-6", "ANTHROPIC_API_KEY": "shortcred95"}
@@ -77,10 +78,22 @@ exit 9`)
 		t.Fatalf("logged-in auth = %+v", auth)
 	}
 	joined := strings.Join(models, ",")
-	for _, want := range []string{"claude-sonnet-4-5", "claude-opus-4-6", "claude-opus-4-1", "sonnet", "opus", "haiku"} {
+	for _, want := range []string{"claude-sonnet-4-5", "claude-opus-4-6", "claude-opus-4-1", "sonnet", "opus"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("models %v missing %q", models, want)
 		}
+	}
+	// Extended/paid-plan and tier aliases assume an entitlement this probe
+	// cannot observe; they are never reported on inference alone.
+	for _, unwanted := range []string{"haiku", "default", "best", "fable", "opusplan", "sonnet[1m]", "opus[1m]"} {
+		for _, have := range models {
+			if have == unwanted {
+				t.Fatalf("models %v must not infer entitlement alias %q", models, unwanted)
+			}
+		}
+	}
+	if len(models) != 5 {
+		t.Fatalf("models = %v, want exactly the 3 configured identifiers and sonnet, opus", models)
 	}
 	if strings.Contains(joined, "shortcred95") {
 		t.Fatalf("credential value leaked into models %v", models)
@@ -321,7 +334,7 @@ func TestProbePiMetadataAuthCheckSelectorAndModels(t *testing.T) {
 	// Logged-in ready answer, selector passed by the composition wave;
 	// the fixture fails unless both the documented subcommand and the
 	// documented selector flags arrive (and never `--list-models`).
-	executable := fakeCLI(t, `if [ "$1" = auth ] && [ "$2" = check ] && [ "$3" = --provider ] && [ "$4" = zai-coding-cn ] && [ "$5" = --no-refresh ] && [ "$#" -eq 5 ]; then
+	executable := fakeCLI(t, `if [ "$1" = auth ] && [ "$2" = check ] && [ "$3" = --provider ] && [ "$4" = zai-coding-cn ] && [ "$5" = --model ] && [ "$6" = glm-5.3-flash ] && [ "$7" = --no-refresh ] && [ "$#" -eq 7 ]; then
   echo ready; exit 0
 fi
 exit 9`)
@@ -341,8 +354,10 @@ exit 9`)
 		}
 	}
 
-	// Selector from settings.json when the launcher passed none.
-	executable = fakeCLI(t, `if [ "$1" = auth ] && [ "$2" = check ] && [ "$3" = --provider ] && [ "$4" = zai-coding-cn ] && [ "$5" = --no-refresh ] && [ "$#" -eq 5 ]; then echo ready; exit 0; fi; exit 9`)
+	// Selector from settings.json when the launcher passed none: both
+	// documented settings selectors are passed together, so the query names
+	// the provider and the model it resolved.
+	executable = fakeCLI(t, `if [ "$1" = auth ] && [ "$2" = check ] && [ "$3" = --provider ] && [ "$4" = zai-coding-cn ] && [ "$5" = --model ] && [ "$6" = zai-coding-cn/glm-5.3 ] && [ "$7" = --no-refresh ] && [ "$#" -eq 7 ]; then echo ready; exit 0; fi; exit 9`)
 	if auth, _ = probePiMetadata(ctx, executable, "", ""); auth.State != p.AuthConfigured {
 		t.Fatalf("settings selector auth = %+v", auth)
 	}
@@ -472,10 +487,18 @@ func TestProbeClaudeAndCodexTimeoutsAreBounded(t *testing.T) {
 			return a
 		}},
 	} {
+		// Claude's query runs under the metadata query bound (1.8s + 0.5s
+		// WaitDelay). Codex shares the #1064 login-status observation,
+		// whose own bound is 5s + 1s WaitDelay, inside the 2.5s per-CLI
+		// metadata budget the composition wave passes (cliMetadataBound).
+		bound := 4 * time.Second
+		if tc.name == "codex" {
+			bound = loginStatusBound + 3*time.Second
+		}
 		start := time.Now()
 		auth := tc.run()
-		if elapsed := time.Since(start); elapsed > 4*time.Second {
-			t.Fatalf("%s hanging query not bounded: %v", tc.name, elapsed)
+		if elapsed := time.Since(start); elapsed > bound {
+			t.Fatalf("%s hanging query not bounded: %v (bound %v)", tc.name, elapsed, bound)
 		}
 		if auth.State != p.AuthUnknown || auth.Reason != p.CapabilityReasonProbeFailed {
 			t.Fatalf("%s timeout auth = %+v", tc.name, auth)
