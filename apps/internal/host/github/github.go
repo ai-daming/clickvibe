@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -623,6 +624,30 @@ func (h *Host) Base(ctx context.Context) (string, error) {
 		return "", &failure{phase: "resolve base", cause: "empty base revision"}
 	}
 	return sha, nil
+}
+
+// CreatePRURL names the host page where a human opens the pull request
+// for a candidate branch by hand (#1100): the compare view prefilled with
+// the project base against the exact branch. The pause of an unconfirmed
+// publish receipt serves it, so the human's recovery path is the host's
+// own creation flow — never a second write issued by the Server.
+func (h *Host) CreatePRURL(branch string) string {
+	if h.project.Repo == "" || h.project.Base == "" || branch == "" {
+		return ""
+	}
+	return "https://github.com/" + h.project.Repo + "/compare/" +
+		escapeRefPath(h.project.Base) + "..." + escapeRefPath(branch) + "?expand=1"
+}
+
+// escapeRefPath escapes each slash-separated ref segment while keeping the
+// path separators readable in the compare URL (a branch such as
+// "clickvibe/ab12" stays "clickvibe/ab12").
+func escapeRefPath(ref string) string {
+	parts := strings.Split(ref, "/")
+	for i := range parts {
+		parts[i] = url.PathEscape(parts[i])
+	}
+	return strings.Join(parts, "/")
 }
 
 func (h *Host) Lookup(ctx context.Context, issueID, branch string) (protocol.PR, error) {
