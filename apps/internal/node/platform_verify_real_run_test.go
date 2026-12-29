@@ -13,6 +13,7 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,8 +22,37 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
+
+// readOnlyCacheRoot creates a managed tool cache root with its own cleanup:
+// a production-provisioned release is tightened to 0444/0555 and a plain
+// os.RemoveAll cannot unlink entries of a 0555 directory, so the cleanup
+// makes every directory writable top-down first (the same forceRemoveAll
+// order provision itself uses). The root lives outside t.TempDir because
+// the testing package's own RemoveAll cleanup would otherwise fail after a
+// test that acquired a real release.
+func readOnlyCacheRoot(t *testing.T) string {
+	t.Helper()
+	root, err := os.MkdirTemp("", "cv-verify-cache-")
+	if err != nil {
+		t.Fatalf("managed tool cache root: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr == nil && d.IsDir() {
+				_ = os.Chmod(p, 0o700)
+			}
+			return nil
+		})
+		if err := os.RemoveAll(root); err != nil {
+			t.Logf("managed tool cache cleanup: %v", err)
+		}
+	})
+	return root
+}
 
 func TestPlatformVerifyRealGoRunInCandidate(t *testing.T) {
 	requireRealVerifySandbox(t)
@@ -115,12 +145,41 @@ func TestPlatformVerifyRealNPMRestoreAndTestFromLocalRegistry(t *testing.T) {
 }`+"\n", srv.URL+"/realreg/-/realreg-1.0.0.tgz", integrity))
 
 	scratch, env, toolPath := verifyTestEnv(t, work)
-	cache, closeCache := verifyToolCache(filepath.Join(t.TempDir(), "go-build"), work, scratch)
+	cache, closeCache := verifyToolCache(filepath.Join(readOnlyCacheRoot(t), "go-build"), work, scratch)
 	defer closeCache()
-	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+	cmd := p.PlatformVerifyCommand{
 		Name: "npm-test",
 		Argv: []string{"npm", "test"},
-	}, cache, 3*time.Minute)
+	}
+	// The selected toolchain is deterministic per host, not always the host
+	// entry: a host whose node/npm cannot satisfy the derived requirement
+	// is correctly supplied from a provisioned managed release instead.
+	// The expectation is therefore resolved through the very same
+	// production selection path (requirement derivation plus preparation)
+	// before the command runs, and the receipt must carry exactly that
+	// selection — never a hard-coded source.
+	entry := verifyEntryFor(cmd.Argv)
+	requirement, err := execprep.Resolve(t.Context(), work, entry)
+	if err != nil {
+		t.Fatalf("resolve toolchain requirement: %v", err)
+	}
+	extra := team.CheckEntryFamilies(t.Context(), work, entry)
+	expectedPrepared, err := prepareVerifyCommand(t.Context(), work, scratch, env, cmd.Argv, requirement, extra, cache)
+	if err != nil {
+		t.Fatalf("prepare expected toolchain: %v", err)
+	}
+	expectedTools := verifyToolEvidence(expectedPrepared)
+	expectedPrepared.Close()
+	if len(expectedTools) == 0 || expectedTools[0].Tool != "node" {
+		t.Fatalf("production selection did not supply node for npm-test: %+v", expectedTools)
+	}
+	if expectedTools[0].Source != execprep.SourceHost && expectedTools[0].Source != execprep.SourceManaged {
+		t.Fatalf("production selection named an unknown source: %+v", expectedTools[0])
+	}
+	if !filepath.IsAbs(expectedTools[0].Entry) {
+		t.Fatalf("production selection entry is not absolute: %+v", expectedTools[0])
+	}
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, cmd, cache, 3*time.Minute)
 	if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
 		t.Fatalf("real npm restore+test did not pass: %+v", res)
 	}
@@ -133,7 +192,21 @@ func TestPlatformVerifyRealNPMRestoreAndTestFromLocalRegistry(t *testing.T) {
 		res.Restore.StartedAt.IsZero() || !res.Restore.EndedAt.Before(res.StartedAt) {
 		t.Fatalf("real restore evidence missing or out of order: %+v command window %v..%v", res.Restore, res.StartedAt, res.EndedAt)
 	}
-	if len(res.Tools) == 0 || res.Tools[0].Tool != "node" || res.Tools[0].Source != "host" {
-		t.Fatalf("real npm run lost the selected toolchain evidence: %+v", res.Tools)
+	if len(res.Tools) != len(expectedTools) {
+		t.Fatalf("receipt tool evidence count differs from the production selection: receipt %+v expected %+v", res.Tools, expectedTools)
+	}
+	for i, want := range expectedTools {
+		got := res.Tools[i]
+		if got.Tool != want.Tool || got.Version != want.Version || got.Actual != want.Actual ||
+			got.NPM != want.NPM || got.Source != want.Source || got.Entry != want.Entry {
+			t.Fatalf("receipt tool evidence %d differs from the deterministic production selection: got %+v want %+v", i, got, want)
+		}
+	}
+	if res.Tools[0].Source == execprep.SourceManaged {
+		if res.Tools[0].Version == "" || res.Tools[0].Actual == "" || res.Tools[0].NPM == "" {
+			t.Fatalf("managed selection lost its release version facts: %+v", res.Tools[0])
+		}
+	} else if res.Tools[0].Actual == "" {
+		t.Fatalf("host selection lost its probed actual version: %+v", res.Tools[0])
 	}
 }
