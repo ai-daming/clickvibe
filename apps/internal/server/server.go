@@ -671,7 +671,20 @@ func (s *Server) displayItemFor(n string, i p.Issue, d decision, l lease) p.Item
 		d.clearResult()
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
-	if l.Released || (l.Job.Claim != "" && !s.now().Before(l.Until)) {
+	if l.Released {
+		// A released lease inside its window keeps the existing
+		// release-transition visibility: the claim identity still rules the
+		// item out of available, while the stopped run no longer reads as
+		// live running and the released round settles as before, so the
+		// issue never reappears as available on the same refresh.
+		stopped := l
+		stopped.Started = false
+		return s.displayItem(n, i, d, stopped)
+	}
+	if l.Job.Claim != "" && !s.now().Before(l.Until) {
+		// An expired lease no longer owns the issue — it returns to the
+		// unclaimed projection — while its unsettled settled-round timing
+		// still applies (#1070).
 		it := s.displayItem(n, i, d, lease{})
 		projectItemRun(&it, d, &l, s.now(), false)
 		return it
