@@ -15,12 +15,19 @@ package protocol
 //     candidate/baseline, to the synthesized commit the run actually
 //     checked (with its tree OID, so the Server can reproduce the merge
 //     independently via its own tree comparison), and to the exact formal
-//     check that could not start.
+//     check that could not start. The lease's claim key itself is never
+//     duplicated here: the authenticated result transport alone binds the
+//     report to its lease.
 //   - EnvObservation rides the authenticated claim poll (ClaimPoll,
 //     additive). It lets the Server recognize an unchanged incompatible
 //     environment across polls: machine identity stays the lease's
 //     authenticated RunnerID — the observation itself is evidence about
 //     the environment, never an identity.
+//
+// A queued result never duplicates its raw claim credential: the
+// authenticated result transport alone binds the report to its lease's
+// claim key, and the Server settlement re-derives the binding from the
+// carried Base/Head/CandidateBase/SynthTree and check identity.
 //
 // No field here grants an exemption by itself. A stage value is a bounded
 // diagnostic fact only: spec or provision stages never excuse a result
@@ -81,10 +88,6 @@ func EnvMissingArgvDigest(argv []string) string {
 // merge-queue re-verification. Every field is evidence the Server can
 // check against its own records; the zero value is never sent.
 type EnvMissing struct {
-	// Claim is the Job.Claim of the queue lease the run ran under. The
-	// lease's authenticated RunnerID is the machine identity; it is not
-	// duplicated here.
-	Claim string `json:"claim"`
 	// Base is the dispatch baseline and Head the carried candidate head
 	// exactly as the lease stated them. CandidateBase echoes the
 	// directive's reviewed candidate baseline. All three let the Server
@@ -135,7 +138,7 @@ const envMissingFieldLimit = 128
 // unknown stage, a malformed OID or an unknown platform — stays unproved
 // and keeps the conservative handling; it is never repaired by inference.
 func (m *EnvMissing) Valid() bool {
-	if m == nil || m.Claim == "" || len(m.Claim) > envMissingFieldLimit {
+	if m == nil {
 		return false
 	}
 	for _, oid := range []string{m.Base, m.Head, m.CandidateBase, m.Synth, m.SynthTree} {
