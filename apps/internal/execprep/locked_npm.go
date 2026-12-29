@@ -8,25 +8,32 @@ package execprep
 //
 // Caller guidance (contract):
 //
-//   - Run the returned argv in the returned dir through the same toolchain
-//     preparation (execprep.Prepare) and sandbox as the original entry, so
-//     the restore step and the check step share one identity and one
-//     evidence chain. The restore argv is a pre-start preparation step,
-//     not a check result: its exit status is preparation evidence only and
-//     never substitutes for, exempts or replaces the project check that
-//     follows it.
-//   - After a successful restore (exit 0), call LockedNPMInstall again for
-//     the same entry: it now sees the fresh install state and returns the
-//     original entry argv to run. A failed restore is a preparation
-//     failure — report it as such and skip the check, naming the skipped
-//     step; do not run the check against un-restored or stale
-//     node_modules, and do not retry the restore in a loop. Re-invoking
-//     the planner (not re-running npm) is the only safe retry: it
-//     re-reads the checkout's real state first.
-//   - Entries this planner returns unchanged (not provably authorized,
-//     or explicit installs, or already-installed state) need no restore
-//     step from the caller: run them as configured, preserving the
-//     project's existing explicit install commands and their order.
+//   - Run the returned restore argv in the returned dir through the same
+//     toolchain preparation (execprep.Prepare) and sandbox as the original
+//     entry, so the restore step and the check step share one identity and
+//     one evidence chain. The restore argv is a pre-start preparation
+//     step, not a check result: its exit status is preparation evidence
+//     only and never substitutes for, exempts or replaces the project
+//     check that follows it.
+//   - After a successful restore (exit 0), run the original entry argv
+//     directly in the returned dir. Do not re-invoke this planner as a
+//     gate immediately after success: the restore already established the
+//     locked dependency tree for this entry, and the project check itself
+//     must now run and report its real result.
+//   - A failed restore is a preparation failure — report it as such and
+//     skip the check, naming the skipped step; do not run the check
+//     against un-restored or stale node_modules, and do not retry the
+//     restore in a loop. Re-invoking the planner (not re-running npm) is
+//     the safe retry for a later attempt: it re-reads the checkout's real
+//     state first, so a source that became available again is retried
+//     safely. A failed restore never marks the entry as installed.
+//   - Entries this planner returns unchanged (already proven installed,
+//     explicit install entries, or not provably a supported/authorized
+//     npm lock consumer) need no automatic restore step from the caller:
+//     run them as configured, preserving the project's existing explicit
+//     install commands and their order. No error is invented for an
+//     unsupported repository state: the planner simply declines to add an
+//     automatic install.
 //   - The install-state check uses only checkout-local, real state
 //     (node_modules and node_modules/.package-lock.json compared against
 //     the current lockfile tree). No stamp, cache or lease outside the
@@ -38,15 +45,34 @@ package execprep
 //     script. Existing writes are never re-executed: the restore runs
 //     only when the checkout's own state shows the current lock has not
 //     been installed (or the state cannot prove it).
+//   - Automatic install is allowed only for supported, verifiable lock
+//     sources: lockfileVersion 2/3 with a "packages" map whose non-root
+//     entries are registry tarballs (http/https ".tgz" resolved URL,
+//     version, integrity) with no link/git/file/workspace entries. This
+//     also keeps npm's pacote git.js dependency preparation — which
+//     invokes a nested npm process without --ignore-scripts — out of the
+//     automatic path: git dependencies are never auto-installed here.
+//     Explicit project install entries remain preserved and untouched.
+//   - Project configuration able to select executable installation hooks
+//     or redirect configuration (for example .npmrc keys script-shell,
+//     node-options, node-gyp, ignore-scripts, allow-scripts,
+//     dangerously-allow-all-scripts, userconfig, globalconfig) makes the
+//     automatic restore decline: there is no automatic install with such
+//     configuration. All lockfile, hidden-record, manifest and .npmrc
+//     reads go through the shared bounded checkenv worktree reader, and
+//     every metadata path and lock key must remain inside the current
+//     worktree (a symlink or lexical escape is never followed).
+//   - Legitimately omitted optional packages (for example a package whose
+//     os/cpu does not match the current platform) are an accepted subset
+//     of the current lock tree when the copy's own install record omits
+//     them and their directory is absent. Changed versions/metadata for
+//     any installed package, any unexpected installed record entry, or a
+//     missing mandatory package directory always plans a restore.
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
-	"reflect"
+	"io/fs"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
@@ -85,30 +111,34 @@ var npmAuthorizedSubcommands = map[string]bool{
 //
 // Returns:
 //
-//   - For a provably authorized npm entry (bare `npm` plus an authorized
-//     subcommand — ci, install, test, t, run, run-script) whose current
-//     lockfile is not provably installed in the copy: the restore argv
-//     `npm ci --ignore-scripts` and the entry's absolute working
-//     directory. The caller runs it as preparation, then calls this
-//     function again to obtain the check argv.
+//   - For a provably authorized npm entry (exactly bare `npm` plus an
+//     authorized subcommand — ci, install, test, t, run, run-script)
+//     whose current supported lockfile is not provably installed in the
+//     copy: the restore argv `npm ci --ignore-scripts` and the entry's
+//     absolute working directory. The caller runs it as preparation, then
+//     runs the original entry directly (see the caller guidance above).
 //   - For an authorized npm entry whose checkout-local state proves the
 //     current lockfile is already installed: the original entry argv and
 //     dir, unchanged — no reinstall, no duplicate work.
 //   - For an explicit install entry (npm ci / npm install): the entry
-//     argv and dir unchanged. That command is the project's own
-//     installation; this planner adds no installer and no flags around
-//     it.
-//   - For anything not provably an authorized npm entry (other commands,
-//     path-qualified npm, no package.json or no lockfile in the entry's
-//     directory): the entry argv and dir unchanged. Nothing is assumed,
-//     nothing is installed, and the caller's existing install/order
-//     stands. The caller's report names this as "no locked-restore
-//     preflight: entry not a provable npm lock consumer".
+//     argv and dir unchanged, even when the lockfile or project
+//     configuration is not supported for automatic restore. That command
+//     is the project's own approved installation; this planner adds no
+//     installer and no flags around it.
+//   - For anything not provably an authorized supported npm entry (other
+//     commands, path-qualified npm, no package.json or no lockfile in the
+//     entry's directory, unreadable/oversized/unsupported lockfile or
+//     lock key, unsafe node_modules state, or project config selecting
+//     executable hooks): the entry argv and dir unchanged. Nothing is
+//     assumed, nothing is installed, and the caller's existing
+//     install/order stands. The caller's report names this as "no
+//     locked-restore preflight: entry not a provable npm lock consumer"
+//     (or unsupported/unverifiable lock state).
 //
 // A non-nil err reports only a malformed request: an empty worktree, an
 // empty entry argv, or an entry working directory that escapes the
-// worktree. Such an entry was never provable; nothing was planned and
-// nothing was executed.
+// worktree (lexically or through a symlink). Such an entry was never
+// provable; nothing was planned and nothing was executed.
 func LockedNPMInstall(ctx context.Context, worktree string, entry checkenv.Entry) (argv []string, dir string, err error) {
 	if strings.TrimSpace(worktree) == "" {
 		return nil, "", errors.New("execprep: LockedNPMInstall: empty worktree")
@@ -116,140 +146,138 @@ func LockedNPMInstall(ctx context.Context, worktree string, entry checkenv.Entry
 	if len(entry.Argv) == 0 || strings.TrimSpace(entry.Argv[0]) == "" {
 		return nil, "", errors.New("execprep: LockedNPMInstall: empty check entry argv")
 	}
-	root := filepath.Clean(worktree)
-	if !filepath.IsAbs(root) {
-		if abs, absErr := filepath.Abs(root); absErr == nil {
-			root = abs
-		}
+	rootAbs, rootReal, rootExists, rootErr := resolveLockedWorktree(worktree)
+	if rootErr != nil {
+		return nil, "", rootErr
 	}
-	rel := entry.Dir
-	if rel == "" {
-		rel = "."
+	lexicalDir, realDir, dirExists, dirErr := resolveLockedEntryDir(rootAbs, rootReal, rootExists, entry.Dir)
+	if dirErr != nil {
+		return nil, "", dirErr
 	}
-	dir = filepath.Join(root, filepath.FromSlash(filepath.Clean(rel)))
-	// The entry's directory must stay inside the checkout: only a
-	// directory the copy provably contains can bind the entry to the
-	// copy's lockfile.
-	inside, relErr := filepath.Rel(root, dir)
-	if relErr != nil || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
-		return nil, "", fmt.Errorf("execprep: LockedNPMInstall: entry working directory %q escapes the worktree", entry.Dir)
-	}
-	// Provable entry shape only: a bare `npm` command (never a
-	// path-qualified binary, which PATH preparation cannot change) plus an
-	// authorized subcommand. Everything else is returned untouched.
-	if filepath.Base(entry.Argv[0]) != "npm" || filepath.IsAbs(entry.Argv[0]) || len(entry.Argv) < 2 {
-		return entry.Argv, dir, nil
+	// Provable entry shape only: exactly bare `npm` (never a
+	// path-qualified binary such as ./npm or /usr/bin/npm, which PATH
+	// preparation cannot change) plus an authorized subcommand.
+	if entry.Argv[0] != "npm" || len(entry.Argv) < 2 {
+		return entry.Argv, lexicalDir, nil
 	}
 	if !npmAuthorizedSubcommands[entry.Argv[1]] {
-		return entry.Argv, dir, nil
+		return entry.Argv, lexicalDir, nil
 	}
 	if entry.Argv[1] == "ci" || entry.Argv[1] == "install" {
 		// Explicit project install: preserved as configured. It is the
 		// install step itself, not a consumer needing a restore ahead of
 		// it.
-		return entry.Argv, dir, nil
+		return entry.Argv, lexicalDir, nil
 	}
+	if !rootExists || !dirExists {
+		return entry.Argv, lexicalDir, nil
+	}
+	reader := checkenv.NewWorktreeReader(rootReal)
 	// Provable lock and manifest, in this exact directory: a root pnpm
-	// declaration or an ancestor lockfile never stands in for it.
-	lockPath, ok := currentLockfile(dir)
+	// declaration or an ancestor lockfile never stands in for it. The
+	// shared worktree reader bounds every read and refuses paths whose
+	// symlink resolution escapes the copy.
+	lockData, hasLock := readCurrentLock(ctx, reader, rootReal, realDir)
+	if !hasLock {
+		return entry.Argv, lexicalDir, nil
+	}
+	if !worktreeRegularFileReadsComplete(ctx, reader, rootReal, realDir, "package.json") {
+		return entry.Argv, lexicalDir, nil
+	}
+	current, ok := parseCurrentLock(lockData)
 	if !ok {
-		return entry.Argv, dir, nil
+		return entry.Argv, lexicalDir, nil
 	}
-	if _, statErr := os.Stat(filepath.Join(dir, "package.json")); statErr != nil {
-		return entry.Argv, dir, nil
+	if len(current) == 0 {
+		// Nothing is locked to install; there is no dependency tree to
+		// restore and no automatic install to run.
+		return entry.Argv, lexicalDir, nil
 	}
-	installed, known := installedLockTree(dir)
-	current, parsed := readLockTree(lockPath)
-	// The current lockfile tree must be provably installed by the copy's
-	// own install record, and every locked package directory must exist
-	// in the copy. The second check catches a record that npm metadata
-	// commands resynced without installing (for example
-	// `npm install --package-lock-only`), so a changed lock can never let
-	// a stale tree mask the difference. Anything else — no node_modules,
-	// no .package-lock.json record, an unreadable current lockfile, or a
-	// record that no longer matches the current lock — means the lock has
-	// not (or can not be proven to have) been installed, so the restore
-	// runs. npm ci deletes node_modules first, so this is also the safe
-	// path after an interrupted install: the next restore rebuilds the
-	// tree from the current lock instead of trusting a half-written one.
-	if parsed && known && reflect.DeepEqual(installed, current) && lockDirsPresent(dir, current) {
-		return entry.Argv, dir, nil
+	if !lockPathsContained(realDir, rootReal, current) {
+		return entry.Argv, lexicalDir, nil
 	}
-	return append([]string{}, restoreArgv...), dir, nil
+	if projectNPMConfigUnsafe(ctx, reader, rootReal, realDir) {
+		return entry.Argv, lexicalDir, nil
+	}
+	safeNodeModules, nodeModulesPresent := nodeModulesDirectorySafe(realDir)
+	if !safeNodeModules {
+		return entry.Argv, lexicalDir, nil
+	}
+	var installed lockTree
+	known := false
+	if nodeModulesPresent {
+		installedData, ok := readInstalledRecord(ctx, reader, rootReal, realDir)
+		if ok {
+			installed, known = parseInstalledLock(installedData)
+		}
+	}
+	if known && lockPathsContained(realDir, rootReal, installed) &&
+		installedProvesCurrentLock(realDir, rootReal, current, installed) {
+		return entry.Argv, lexicalDir, nil
+	}
+	return append([]string{}, restoreArgv...), lexicalDir, nil
 }
 
-// lockDirsPresent reports whether every package directory the lock's
-// packages map names (lockfileVersion 2/3 keys are checkout-relative
-// paths like node_modules/ms) exists in the copy. A v1 dependencies
-// tree has no path keys; the record comparison alone governs it.
-func lockDirsPresent(dir string, tree any) bool {
-	pkgs, ok := tree.(map[string]any)
-	if !ok {
-		return true
-	}
-	for key := range pkgs {
-		rel := filepath.FromSlash(key)
-		if rel == "." || rel == "" {
+// readCurrentLock reads the npm lockfile governing dir, the copy's own
+// current lock. npm-shrinkwrap.json takes priority over package-lock.json
+// exactly as npm's Arborist Shrinkwrap#filenameSet/load order does; the
+// file is never discovered from ancestor or sibling directories.
+func readCurrentLock(ctx context.Context, reader checkenv.Reader, rootReal, realDir string) ([]byte, bool) {
+	for _, name := range []string{"npm-shrinkwrap.json", "package-lock.json"} {
+		full := lockedJoin(realDir, name)
+		present, presentErr := lockedPathPresent(full)
+		if presentErr != nil {
+			return nil, false
+		}
+		if !present {
 			continue
 		}
-		if fi, err := os.Stat(filepath.Join(dir, rel)); err != nil || !fi.IsDir() {
-			return false
+		data, err := readWorktreeFile(ctx, reader, rootReal, full)
+		if err != nil {
+			// The higher-priority lock exists but cannot be safely read
+			// in full: do not fall back to a lower-priority file and do
+			// not plan an automatic install from an unverified lock.
+			return nil, false
 		}
-	}
-	return true
-}
-
-// currentLockfile reports the npm lockfile governing dir, the copy's
-// own current lock: package-lock.json, else npm-shrinkwrap.json. It is
-// never discovered from ancestor or sibling directories.
-func currentLockfile(dir string) (string, bool) {
-	for _, name := range []string{"package-lock.json", "npm-shrinkwrap.json"} {
-		p := filepath.Join(dir, name)
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			return p, true
-		}
-	}
-	return "", false
-}
-
-// readLockTree reads a lockfile and extracts its dependency tree: the
-// "packages" map (lockfileVersion 2/3) or the "dependencies" map
-// (lockfileVersion 1). ok=false for an unreadable or unparsable
-// lockfile, which never proves an install.
-func readLockTree(path string) (tree any, ok bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false
-	}
-	return parseLockTree(data)
-}
-
-// installedLockTree reads the copy's own npm install record,
-// node_modules/.package-lock.json, and extracts the tree that was last
-// installed here. ok=false when node_modules or the record is absent or
-// unparsable: nothing in the copy proves an install of any lock.
-func installedLockTree(dir string) (tree any, ok bool) {
-	data, err := os.ReadFile(filepath.Join(dir, "node_modules", ".package-lock.json"))
-	if err != nil {
-		return nil, false
-	}
-	return parseLockTree(data)
-}
-
-func parseLockTree(data []byte) (any, bool) {
-	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, false
-	}
-	if pkgs, ok := doc["packages"].(map[string]any); ok {
-		// npm's own install record omits the root "" entry that the source
-		// lockfile carries; it describes the project itself, not an installed
-		// dependency, so it never distinguishes an installed tree.
-		delete(pkgs, "")
-		return pkgs, true
-	}
-	if doc["dependencies"] != nil {
-		return doc["dependencies"], true
+		return data, true
 	}
 	return nil, false
+}
+
+// readInstalledRecord reads the copy's own npm install record through the
+// shared bounded reader. A symlink escape, FIFO, oversized or missing
+// record is never followed or trusted; the caller treats it as unknown
+// install state.
+func readInstalledRecord(ctx context.Context, reader checkenv.Reader, rootReal, realDir string) ([]byte, bool) {
+	full := lockedJoin(realDir, "node_modules", ".package-lock.json")
+	data, err := readWorktreeFile(ctx, reader, rootReal, full)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
+// lockedPathPresent reports whether path itself exists (Lstat, so a
+// symlink or FIFO counts as present and is then refused by the safe read
+// rather than silently falling through to another lockfile). A non-ENOENT
+// stat failure is an error, never an absent lockfile.
+func lockedPathPresent(path string) (bool, error) {
+	_, err := lockedLstat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+// worktreeRegularFileReadsComplete verifies that full is a complete,
+// regular, in-worktree file served by the shared bounded reader without
+// trusting or exposing its content. Missing, truncated, symlink-escaping
+// or non-regular files fail the check.
+func worktreeRegularFileReadsComplete(ctx context.Context, reader checkenv.Reader, rootReal, realDir, name string) bool {
+	full := lockedJoin(realDir, name)
+	_, err := readWorktreeFile(ctx, reader, rootReal, full)
+	return err == nil
 }
