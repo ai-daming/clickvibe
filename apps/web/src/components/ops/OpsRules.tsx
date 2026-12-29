@@ -16,13 +16,21 @@ import { normalizeStatus } from './runtimeModel'
 // story. A failed or project-less read never keeps a previous rule
 // conclusion on display (read range: GET /api/status).
 export default function OpsRules({ projects, project, onProjectChange }: OpsViewProps) {
-  const [info, setInfo] = useState<ProjectStatusView | undefined>(undefined)
+  // The whole successful /api/status response is kept project-keyed and the
+  // selected project's entry is derived at render time (the same shape the
+  // workbench useProjectScope reader uses). A pending, failed or out-of-order
+  // read therefore never shows one project the other project's rules or
+  // fallback identity — OpsArea keeps this view mounted across selections.
+  const [infos, setInfos] = useState<ProjectStatusView[]>([])
   const [read, setRead] = useState<ProjectReadState>({ loading: true, loaded: false, error: '', returned: [] })
   const gen = useRef(0)
 
   const load = useCallback(() => {
     const mine = ++gen.current
-    setRead((cur) => ({ ...cur, loading: true, error: '' }))
+    // A fresh read starts with an empty range: the previous response's
+    // project names must not mark a project as already returned while this
+    // read is still pending.
+    setRead({ loading: true, loaded: false, error: '', returned: [] })
     apiGet<unknown>('/api/status')
       .then((raw) => {
         if (mine !== gen.current) return
@@ -31,7 +39,7 @@ export default function OpsRules({ projects, project, onProjectChange }: OpsView
           setRead({ loading: false, loaded: true, error: 'GET /api/status 项目资料数据异常', returned: [] })
           return
         }
-        setInfo(status.projects.find((p) => p.name === project))
+        setInfos(status.projects)
         setRead({ loading: false, loaded: true, error: '', returned: status.projects.map((p) => p.name) })
       })
       .catch((err) => {
@@ -46,6 +54,8 @@ export default function OpsRules({ projects, project, onProjectChange }: OpsView
       gen.current++
     }
   }, [load])
+
+  const info = infos.find((p) => p.name === project)
 
   const notices = projectReadNotices(project, info, read, 'config')
   const historicalOnly = Boolean(read.error) || (read.loaded && !read.returned.includes(project))
@@ -78,7 +88,7 @@ export default function OpsRules({ projects, project, onProjectChange }: OpsView
       {!project && (
         <p className="text-sm text-inkMuted">请先在上方选择一个项目，再查看其生效交付规则。</p>
       )}
-      {project && read.loading && !read.loaded && (
+      {project && read.loading && !read.loaded && !info && (
         <p role="status" className="text-sm text-inkMuted">正在读取项目资料（/api/status）…</p>
       )}
       {project && notices.length > 0 && (

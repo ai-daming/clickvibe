@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
-import { jsonResponse, makeConv, makeItem, openFixtureButton, projectsResponse } from './test/helpers'
+import { jsonResponse, makeConv, makeItem, openFixtureButton } from './test/helpers'
 import type { Item } from './api/types'
 
 // Issue #1081 follow-up: the existing project rules view used to be owned
@@ -51,13 +51,13 @@ function approvalItem(): Item {
   })
 }
 
-function stubConsoleFetch(options: { items?: Item[]; status?: unknown | (() => unknown) } = {}) {
+function stubConsoleFetch(options: { items?: Item[]; status?: unknown | (() => unknown); projects?: string[] } = {}) {
   let calls = 0
   vi.stubGlobal(
     'fetch',
     vi.fn(async (path: string) => {
       const url = String(path)
-      if (url.startsWith('/api/projects')) return jsonResponse(projectsResponse())
+      if (url.startsWith('/api/projects')) return jsonResponse({ projects: options.projects ?? ['demo'], model_enabled: true })
       if (url.startsWith('/api/status')) {
         calls += 1
         if (typeof options.status === 'function') return jsonResponse(await options.status())
@@ -153,6 +153,67 @@ describe('系统与管理 → 项目规则 (top-level system navigation)', () =>
     area = screen.getByTestId('ops-rules')
     await waitFor(() => expect(within(screen.getByTestId('ops-rules')).getByTestId('project-rules')).toBeInTheDocument())
     expect(within(screen.getByTestId('ops-rules')).getByTestId('project-rules-mode')).toHaveTextContent('按保护规则：受保护路径')
+  })
+
+  it('scopes rules and fallback identity to the selected project while another read is pending or fails', async () => {
+    // Whole /api/status response carries both projects; each project has a
+    // distinct target branch so a cross-project leak is directly observable.
+    const beta = {
+      ...demoStatus.projects[0],
+      name: 'beta',
+      repo: 'ai-daming/beta',
+      base: 'release',
+      approval: { mode: 'branch', protected_branches: ['release'], protected_paths: [] },
+    }
+    const whole = { ...demoStatus, projects: [demoStatus.projects[0], beta] }
+    const pending: Array<(ok: boolean, value?: unknown, error?: Error) => void> = []
+    stubConsoleFetch({
+      projects: ['demo', 'beta'],
+      status: () =>
+        new Promise((resolve, reject) =>
+          pending.push((ok, value, error) => (ok ? resolve(value) : reject(error))),
+        ),
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
+    await user.click(screen.getByRole('tab', { name: '项目规则' }))
+    const area = await screen.findByTestId('ops-rules')
+    const select = within(area).getByLabelText('系统项目筛选') as HTMLSelectElement
+    const settleAll = (value: unknown) => {
+      while (pending.length) pending.shift()!(true, value)
+    }
+
+    // Mount reads settle with the whole response (demo + beta); the nav also
+    // reads /api/status once on mount, so drain every queued read.
+    await waitFor(() => expect(pending.length).toBeGreaterThan(0))
+    settleAll(whole)
+
+    // demo's read settles successfully.
+    await user.selectOptions(select, 'demo')
+    settleAll(whole)
+    await waitFor(() => expect(within(area).getByTestId('project-rules-branches')).toHaveTextContent('main'))
+
+    // beta is selected while beta's read is still pending: the view must show
+    // beta's own returned entry — never demo's rules under beta.
+    await user.selectOptions(select, 'beta')
+    expect(within(area).getByTestId('project-rules')).toHaveTextContent('beta')
+    expect(within(area).getByTestId('project-rules-branches')).toHaveTextContent('release')
+    expect(within(area).getByTestId('project-rules-branches')).not.toHaveTextContent('main')
+
+    // beta's read fails: the fallback identity stays beta's, with the failure
+    // named, and no rule conclusion survives the failed read.
+    await waitFor(() => expect(pending.length).toBeGreaterThan(0))
+    while (pending.length) pending.shift()!(false, undefined, new Error('beta 读取失败'))
+    const notice = await screen.findByTestId('ops-rules-notice')
+    expect(notice).toHaveTextContent('读取项目资料失败')
+    expect(notice).toHaveTextContent('项目 beta')
+    const identity = screen.getByTestId('ops-rules-identity')
+    expect(identity).toHaveTextContent('beta')
+    expect(identity).toHaveTextContent('ai-daming/beta')
+    expect(identity).toHaveTextContent('release')
+    expect(identity).not.toHaveTextContent('demo')
+    expect(screen.queryByTestId('project-rules')).toBeNull()
   })
 
   it('shows the known-project fallback when the read succeeds but omits the selected project', async () => {
