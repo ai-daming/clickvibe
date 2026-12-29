@@ -88,3 +88,49 @@ live httptest listener. Every run below was executed personally; each
   collaboration_teamchat_948_test.go, status_projecttasks_test.go,
   temporary_ignore_gh_test.go}. Flagged for a separate behavior-preserving
   fix.
+
+---
+
+# Round 3 — final producer integration (3b6de23a) re-verification
+
+Candidate: integration baseline 3b6de23a (870cef26 evidence-safety
+three-state ref verdict + 95b470b4 fail-closed scene capture), merged into
+this checkout; acceptance delivery HEAD 49989d89.
+Platform: Linux/amd64 production host, real Git/CAS/HTTP; every `go test`
+run under an explicit `timeout` (120–1500 s).
+
+## New real runs (command → result)
+
+| Command | Covers | Result |
+|---|---|---|
+| `timeout 300 go test ./internal/server -run TestJointTaskEnvGap1024RealCheckGapConfirmedHandoff -count=1 -v` | (a)+(b) real check-stage producer end-to-end: formal project check `gofmt -l .` resolved through the shared typed entry against a staged host `go` with no gofmt sibling ⇒ real host-entry MissingError during review of real committed work; the Runner reports the typed gap itself; settled proved (digest-bound, not paused); next machine resumes the same issue carrying the saved progress ref | PASS 1.19 s |
+| `timeout 400 go test ./internal/server -run TestJointTaskEnvGap1024RealCheckAssertionFailure -count=1 -v` | real project assertion failure via the formal check entry (`sh -c "exit 8"`, real exit, evidence-checked): ordinary failed round, no machine gate, environment channel untouched | PASS 1.19 s |
+| `timeout 600 go test ./internal/server -run 'TestJointTaskEnvGap1024\|TestE2ETaskEnvGap' -count=1 -race` | all joint + e2e under race detector | ok 38.0 s |
+| `timeout 1500 go test ./... -count=1` (apps tree) | whole suite on 3b6de23a base | green, EXIT 0 |
+
+## Semantics split per lead instruction
+
+- Controlled exit-42 model test renamed
+  `TestJointTaskEnvGap1024ControlledModelBudgetTimeout`: it exercises the
+  TEAM BUDGET timeout only. A real project assertion failure through the
+  formal check entry is a separate test
+  (`TestJointTaskEnvGap1024RealCheckAssertionFailure`).
+- The receipt-loss read-then-retry order is test-driven; the production
+  Runner's own retry policy is NOT verified here (stated in the test doc
+  and here).
+
+## Coverage vs gaps after 3b6de23a
+
+Closed by real runs this round: (a) real check missing-tool gap,
+(b-confirmed) confirmed handoff with progress carried to the next machine.
+
+Still open, jointly unverified:
+- (b-unconfirmed + c) the real producer's unconfirmed path with scene
+  preservation (`preserveUnconfirmedScene` → Node drain/reclaim → artifact
+  store): needs a forced progress-save receipt loss inside the real loop —
+  not drivable in-process without runner-side hooks; 870cef26/95b470b4's
+  capture-completeness gates have no joint-path exercise yet.
+- (d) claim-receipt loss on the clientless pre-start path (`clientlessEnvWait`
+  result lost): independent, listed separately.
+- Production Runner retry policy after a lost result receipt (test-driven
+  only, see above).
