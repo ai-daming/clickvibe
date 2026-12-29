@@ -31,7 +31,8 @@ func TestFSBoxDarwinNormalizesTmpAndVar(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sandboxArgv(%s): %v", dir, err)
 		}
-		want := []string{fsboxToolPath, "-D", "W0=" + realDir, "-p"}
+		home, _ := personalHomePath()
+		want := []string{fsboxToolPath, "-D", "PH=" + home, "-D", "D0=" + realDir, "-D", "W0=" + realDir, "-p"}
 		if len(wrapped) < len(want)+2 {
 			t.Fatalf("unexpected argv shape: %v", wrapped)
 		}
@@ -123,7 +124,14 @@ func TestFSBoxDarwinReadBoundary(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(work, "local"), []byte("local"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out2, errOut, err := runFSBox(t, work, []string{out}, fsboxSh(`cat "$1" && cat "$2"`, filepath.Join(work, "local"), filepath.Join(deep, "data")), "")
+	read := func(argv []string, grant string) (string, string, error) {
+		wrapped, err := SandboxArgvRead(argv, work, []string{out}, []string{grant})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return runWrappedFSBox(t, work, wrapped, "")
+	}
+	out2, errOut, err := read(fsboxSh(`cat "$1" && echo && cat "$2"`, filepath.Join(work, "local"), filepath.Join(deep, "data")), grant)
 	if err != nil || out2 != "local\ngranted" {
 		t.Fatalf("granted reads failed: out=%q stderr=%q err=%v", out2, errOut, err)
 	}
@@ -133,7 +141,7 @@ func TestFSBoxDarwinReadBoundary(t *testing.T) {
 	if err := os.Symlink(secret, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, errOut, err := runFSBox(t, work, []string{out}, shReadDeny(link), ""); err != nil {
+	if _, errOut, err := read(shReadDeny(link), grant); err != nil {
 		t.Fatalf("symlink read escaped sandbox: stderr=%q err=%v", errOut, err)
 	}
 
@@ -157,7 +165,7 @@ func TestFSBoxDarwinReadBoundary(t *testing.T) {
 		if err := os.WriteFile(aliasDeny, []byte("deny"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, errOut, err := runFSBox(t, work, nil, fsboxSh(`cat "$1" && cat "$2" >/dev/null`, aliasOK, aliasDeny), ""); err == nil {
+		if _, errOut, err := read(fsboxSh(`cat "$1" && ! cat "$2" >/dev/null`, aliasOK, aliasDeny), aliasGrant); err != nil {
 			t.Fatalf("alias /tmp grant read both granted and ungranted paths: stderr=%q", errOut)
 		}
 	}
@@ -167,17 +175,21 @@ func TestFSBoxDarwinReadBoundary(t *testing.T) {
 	if err := os.WriteFile(roFile, []byte("ro"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	roWrapped, err := SandboxArgvReadOnly(fsboxSh("true"), work, nil, nil)
+	roWrapped, err := SandboxArgvReadOnly(shRead(roFile), work, nil, nil)
 	if err != nil {
 		t.Fatalf("SandboxArgvReadOnly: %v", err)
 	}
 	if len(roWrapped) == 0 {
 		t.Fatal("SandboxArgvReadOnly returned empty argv")
 	}
-	if _, errOut, err := runFSBox(t, work, nil, shRead(roFile), ""); err != nil {
+	if _, errOut, err := runWrappedFSBox(t, work, roWrapped, ""); err != nil {
 		t.Fatalf("read-only work dir not readable: stderr=%q err=%v", errOut, err)
 	}
-	if _, errOut, err := runFSBox(t, work, nil, shWriteDeny(filepath.Join(work, "no")), ""); err != nil {
+	roWrite, err := SandboxArgvReadOnly(shWriteDeny(filepath.Join(work, "no")), work, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, errOut, err := runWrappedFSBox(t, work, roWrite, ""); err != nil {
 		t.Fatalf("read-only work dir writable: stderr=%q err=%v", errOut, err)
 	}
 }
@@ -189,7 +201,12 @@ func TestFSBoxDarwinSystemResourcesReadable(t *testing.T) {
 	requireFSBoxTool(t)
 	work := t.TempDir()
 	for _, s := range sandboxSystemReads {
-		if _, errOut, err := runFSBox(t, work, nil, fsboxSh(`ls "$1" >/dev/null`, s.path), ""); err != nil {
+		// Optional platform files must report the same presence as outside the sandbox.
+		probe := `ls "$1" >/dev/null`
+		if _, err := os.Lstat(s.path); os.IsNotExist(err) {
+			probe = `LC_ALL=C; export LC_ALL; ls -d "$1" 2>&1 | grep -q "No such file or directory"`
+		}
+		if _, errOut, err := runFSBox(t, work, nil, fsboxSh(probe, s.path), ""); err != nil {
 			t.Fatalf("system resource %q not readable: stderr=%q err=%v", s.path, errOut, err)
 		}
 	}
@@ -280,9 +297,9 @@ func TestFSBoxDarwinFileReadGrant(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SandboxArgvRead rejected symlinked file grant: %v", err)
 	}
-	out, _, err = runWrappedFSBox(t, work, wrapped, "")
+	out, stderr, err := runWrappedFSBox(t, work, wrapped, "")
 	if err != nil || out != "cfg" {
-		t.Fatalf("symlinked file grant read failed: out=%q err=%v", out, err)
+		t.Fatalf("symlinked file grant read failed: out=%q err=%v %s", out, err, stderr)
 	}
 }
 
