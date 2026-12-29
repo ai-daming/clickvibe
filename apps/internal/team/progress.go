@@ -38,19 +38,22 @@ type devProgress struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu            sync.Mutex
-	pending       *protocol.ProgressCommitMeta
-	pendingKey    string
-	pendingGuards map[protocol.WorkerSource]workerProgressRound
-	lastSavedKey  string
-	runningKey    string
-	started       chan struct{} // closed when the loop begins the next save attempt
-	running       bool
-	reporting     bool
-	sealing       bool
-	timedOut      bool
-	wake          chan struct{}
-	done          chan struct{}
+	mu             sync.Mutex
+	pending        *protocol.ProgressCommitMeta
+	pendingKey     string
+	pendingGuards  map[protocol.WorkerSource]workerProgressRound
+	lastSavedKey   string
+	lastSavedHead  string                      // the exact resume head whose save the Server confirmed
+	lastSaveFailed bool                        // the latest completed save attempt never got its receipt
+	lastAttempt    protocol.ProgressCommitMeta // the newest snapshot a save was attempted for
+	runningKey     string
+	started        chan struct{} // closed when the loop begins the next save attempt
+	running        bool
+	reporting      bool
+	sealing        bool
+	timedOut       bool
+	wake           chan struct{}
+	done           chan struct{}
 }
 
 func newDevProgress(parent context.Context, t *team, saver protocol.ProgressSaver, repo, expect string) *devProgress {
@@ -182,6 +185,7 @@ func (p *devProgress) run() {
 		if !skip {
 			p.running = true
 			p.runningKey = key
+			p.lastAttempt = meta
 		}
 		p.mu.Unlock()
 
@@ -197,6 +201,10 @@ func (p *devProgress) run() {
 		p.runningKey = ""
 		if err == nil {
 			p.lastSavedKey = key
+			p.lastSavedHead = meta.ResumeHead()
+			p.lastSaveFailed = false
+		} else {
+			p.lastSaveFailed = true
 		}
 		timedOut := p.timedOut
 		p.reporting = true
@@ -414,11 +422,99 @@ func (t *team) finishProgress(validClaim bool) {
 	}
 }
 
-// loadSavedProgress reads the latest saved development progress for this
-// issue through the optional saver seam. A known progress block whose real
-// candidate cannot be read back is a startup failure: the run never falls
-// back to an empty or formal starting point and never overwrites the
-// existing saved progress.
+// confirmedProgressHead reports the handoff head a task-scoped
+// environment report may carry after the saver finalized. Only the
+// Server's own confirmation counts: the exact candidate whose save the
+// compare-and-swap confirmed, or — when this run never requested a new
+// snapshot — the lease's own head, which the Server already holds. A
+// save that was attempted but whose receipt never came back confirms
+// nothing: a clean or pinned worktree can never substitute for the
+// receipt, so the head stays empty and the caller preserves the actual
+// local scene.
+func (t *team) confirmedProgressHead() (string, bool) {
+	t.progressMu.Lock()
+	p := t.progress
+	t.progressMu.Unlock()
+	if p == nil {
+		return t.job.Head, true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lastSaveFailed || p.timedOut || p.pending != nil || p.running {
+		return "", false
+	}
+	if p.lastSavedHead != "" {
+		return p.lastSavedHead, true
+	}
+	return t.job.Head, true
+}
+
+// reconcileProgressHandoff reconciles a save whose receipt never came
+// back. The Server's own progress facts are queried first: LoadProgress
+// reads the real ref through the Git channel, and a ref that already
+// names this run's candidate is a receipt lost in transit — confirmed
+// without any further write. Only when the read-back names something else
+// does the exact snapshot get one idempotent re-send through the same
+// compare-and-swap (the transport itself reconciles an ambiguous outcome
+// by reading the ref back before deciding); a final read-back decides.
+// Anything still unconfirmed keeps the head empty: the caller preserves
+// the local scene and claims no automatic recovery.
+func (t *team) reconcileProgressHandoff() (string, bool) {
+	if head, ok := t.confirmedProgressHead(); ok {
+		return head, true
+	}
+	t.progressMu.Lock()
+	p := t.progress
+	t.progressMu.Unlock()
+	if p == nil {
+		return "", false
+	}
+	p.mu.Lock()
+	meta := p.lastAttempt
+	saver, repo := p.saver, p.repo
+	p.mu.Unlock()
+	if saver == nil || (meta.Candidate == "" && len(meta.Workers) == 0 && len(meta.Sources) == 0) {
+		return "", false
+	}
+	// The Server's own progress record decides first: a receipt lost on
+	// its way back left the ref advanced, and the read-back proves it
+	// without a second write.
+	if t.progressRefNamesCandidate(saver, repo, meta) {
+		p.mu.Lock()
+		p.lastSavedKey = protocol.ProgressCommitMessage(meta)
+		p.lastSavedHead = meta.ResumeHead()
+		p.lastSaveFailed = false
+		p.mu.Unlock()
+		return meta.ResumeHead(), true
+	}
+	sctx, scancel := context.WithTimeout(context.Background(), progressSaveTimeout)
+	defer scancel()
+	if err := saver.SaveProgress(sctx, repo, meta, ""); err != nil {
+		return "", false
+	}
+	if !t.progressRefNamesCandidate(saver, repo, meta) {
+		return "", false
+	}
+	p.mu.Lock()
+	p.lastSavedKey = protocol.ProgressCommitMessage(meta)
+	p.lastSavedHead = meta.ResumeHead()
+	p.lastSaveFailed = false
+	p.mu.Unlock()
+	return meta.ResumeHead(), true
+}
+
+// progressRefNamesCandidate reads the Server's progress ref through the
+// saver and reports whether it names exactly this run's attempted
+// snapshot: the same candidate, the same issue digest — the CAS fact,
+// never an inference from a stored snapshot the run merely saw at claim
+// time.
+func (t *team) progressRefNamesCandidate(saver protocol.ProgressSaver, repo string, meta protocol.ProgressCommitMeta) bool {
+	lctx, lcancel := context.WithTimeout(context.Background(), protocol.GitTransferTimeout)
+	defer lcancel()
+	saved, _, err := saver.LoadProgress(lctx, repo)
+	return err == nil && saved.Candidate == meta.Candidate && saved.Digest == meta.Digest &&
+		saved.ResumeHead() == meta.ResumeHead()
+}
 func (t *team) loadSavedProgress(ctx, parent context.Context) (protocol.ProgressCommitMeta, string, error) {
 	fail := func(err error, cause string) (protocol.ProgressCommitMeta, string, error) {
 		diag := protocol.DiagnosticTail(t.failureCauseText(cause))

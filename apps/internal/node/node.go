@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
@@ -418,14 +419,28 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 		return errors.New("bad claim")
 	}
 	dir := filepath.Join(c.Runtime, j.Claim)
-	if e := os.Mkdir(dir, 0700); e != nil {
-		return e
+	// The Runner's own tmpdir probe runs before the claim directory is
+	// created (#1024): an unwritable real runtime root is a proved tmpdir
+	// gap that still travels the authenticated result transport below,
+	// instead of a bare os.Mkdir failure the Server never hears about.
+	var preGap *prestartGap
+	if err := probeTmpDir(c.Runtime); err != nil {
+		preGap = &prestartGap{stage: p.EnvStageTmpDir, err: errors.New(redact(c.Runtime, err))}
 	}
-	spool, e := lockTask(filepath.Join(dir, "spool.lock"))
-	if e != nil {
+	if preGap == nil {
+		if e := os.Mkdir(dir, 0700); e != nil {
+			return e
+		}
+		spool, e := lockTask(filepath.Join(dir, "spool.lock"))
+		if e != nil {
+			return e
+		}
+		defer spool.Close()
+	} else if e := clientlessEnvWait(ctx, c, token, j, preGap); e != nil {
 		return e
+	} else {
+		return nil
 	}
-	defer spool.Close()
 	// The team's own record, held for as long as this process holds the
 	// spool lock: safe lifecycle and failure facts only — never raw chat,
 	// prompts or model output — redacted and bounded by the obs boundary.
@@ -507,10 +522,15 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 		err = scopeErr
 	}
 	// The Runner's own pre-start preparation (#1024): a proved refusal —
-	// the git binary, a required CLI, the isolation tool or the claim temp
-	// directory — pauses the claim as a task-scoped environment wait before
-	// the Team starts; every ordinary error keeps the paths below unchanged.
-	gap := prestartEnvGap(dir, c)
+	// the git binary, a role CLI through the shared typed preparation
+	// entry, the isolation tool or the claim temp directory — pauses the
+	// claim as a task-scoped environment wait before the Team starts;
+	// every ordinary error keeps the paths below unchanged.
+	gap := func() *prestartGap {
+		cache, closeCache := verifyToolCache(gocache.FromContext(work), dir, dir)
+		defer closeCache()
+		return prestartEnvGap(work, dir, c, cache)
+	}()
 	if gap == nil && err == nil && (j.Base != "" || j.Head != "") {
 		err = client.prepareGit(work, c.Runtime, j)
 		if err == nil {
@@ -541,9 +561,10 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 			err = nil
 		}
 	}
-	if e = client.archiveResult(work, session, result); e != nil {
+	if e := client.archiveResult(work, session, result); e != nil {
 		return e
 	}
+	var e error
 	switch {
 	case result.Status == "ready":
 		e = client.submitGit(work, j, result)

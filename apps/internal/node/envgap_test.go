@@ -6,6 +6,7 @@ package node
 // shape keeps the conservative failure result.
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -29,7 +30,7 @@ func gapConfig(cli string) Config {
 // extend PATH before the entry runs, so only the typed mid-run fact
 // reports a CLI refusal.
 func TestPrestartEnvGapStubCLINotAGap(t *testing.T) {
-	if g := prestartEnvGap(t.TempDir(), gapConfig("definitely-missing-cli-xyz")); g != nil {
+	if g := prestartEnvGap(context.Background(), t.TempDir(), gapConfig("definitely-missing-cli-xyz"), nil); g != nil {
 		t.Fatalf("an unresolvable stub CLI must stay on the ordinary path, got %+v", g)
 	}
 }
@@ -38,7 +39,7 @@ func TestPrestartEnvGapStubCLINotAGap(t *testing.T) {
 // ordinary working environment produces no gap at all.
 func TestPrestartEnvGapTmpDirAndCleanMachine(t *testing.T) {
 	dir := t.TempDir()
-	if g := prestartEnvGap(dir, gapConfig("go")); g != nil {
+	if g := prestartEnvGap(context.Background(), dir, gapConfig("go"), nil); g != nil {
 		t.Fatalf("a healthy machine must produce no gap, got %+v", g)
 	}
 	ro := t.TempDir()
@@ -46,7 +47,7 @@ func TestPrestartEnvGapTmpDirAndCleanMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(ro, 0o700) })
-	g := prestartEnvGap(ro, gapConfig("go"))
+	g := prestartEnvGap(context.Background(), ro, gapConfig("go"), nil)
 	if g == nil || g.stage != p.EnvStageTmpDir {
 		if runtime.GOOS == "windows" {
 			t.Skip("permission-bit refusal not reproducible on this platform")

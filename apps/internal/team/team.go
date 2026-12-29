@@ -527,14 +527,16 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		} else if err != nil && parent.Err() == nil {
 			// A proved pre-start missing-tool fact at a formal project check
 			// (#1024) pauses the ordinary claim as a task-scoped environment
-			// wait instead of a code failure; every unproved refusal keeps
-			// the paths below unchanged.
-			if cm, ok := errorsAsCheckMissing(err); ok {
-				if tres, produced := t.taskEnvMissingResult(parent, cm); produced {
-					res, err = tres, nil
-				}
+			// wait instead of a code failure. The typed decision happens here,
+			// before the bounded progress save finalizes; the head decision
+			// needs the save's receipt, so the conversion runs after
+			// finishProgress below. Every unproved refusal keeps the paths
+			// below unchanged.
+			var envGap *checkMissingError
+			if cm, ok := errorsAsCheckMissing(err); ok && t.taskEnvMissingApplies(parent, cm) {
+				envGap = cm
 			}
-			if err != nil {
+			if envGap == nil {
 				// A real model command failed with a typed transient cause, or a
 				// project read did: the same conversion turns the failed run into
 				// the auto-wait result. The hard stop above always wins — a fired
@@ -551,8 +553,22 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		// Finalize the async progress saver before private workspaces are
 		// removed: only a still-valid claim waits (bounded) for its latest
 		// initiated save; a revoked or queued run cancels it. The original
-		// result and error stay exactly as decided above.
+		// result and error stay exactly as decided above. A detected
+		// environment gap decides its handoff head from the save's receipt
+		// now that finalization is done; an unconfirmed handoff preserves
+		// the actual local scene before cleanup, so the Node's spool and
+		// reclaim chain keeps and hands off what the Server never received —
+		// the report never only claims it in evidence text. Cleanup itself
+		// stays unconditional.
 		t.finishProgress(job.Queue == nil && parent.Err() == nil)
+		if cm, ok := errorsAsCheckMissing(err); ok && t.taskEnvMissingApplies(parent, cm) {
+			if tres, produced := t.taskEnvMissingResult(parent, cm); produced {
+				res, err = tres, nil
+				if res.EnvMissing != nil && res.EnvMissing.Head == "" {
+					t.preserveUnconfirmedScene()
+				}
+			}
+		}
 		t.cleanup(context.Background())
 	}()
 	// Register the tick snapshot sampler with the Node client when its sink
