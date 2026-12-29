@@ -20,8 +20,8 @@
 //     Credential rules are enforced at service startup: CV_SERVER_TOKEN is
 //     shared by Server and Runner, CV_INTAKE_TOKEN by Server and Intake,
 //     CV_ADMIN_PASSWORD is Server-only, and all configured values must differ.
-//     A later wave may lift the unexported validators into an internal package
-//     rather than duplicating their rules.
+//     The server document schema and defaults are lifted verbatim into
+//     apps/internal/servercfg so the entry and bootstrap share one loader.
 //   - Repository/connection access: Server project validation already checks
 //     the base branch, non-empty checks and GitHub remotes through
 //     validateProject(ctx, protocol.Project); local Git must use verified
@@ -107,11 +107,23 @@ type AuthResult struct {
 // ready (an existing installation/configuration), true when readiness was
 // reached by preparing missing components. Term is the same terminal the flow
 // uses, so a step may explain a billable action and ask for confirmation.
+//
+// InitConfigInputs carries the collection wave's customer-confirmed values
+// for exactly this run (the existing Server address in join mode, the
+// confirmed role and Intake model commands, the first repository path and
+// the commit identity). It is embedded, so downstream steps read the
+// promoted fields directly (req.JoinServerURL, req.RoleCommands,
+// req.IntakeModel, req.FirstRepoPath, req.CommitName, req.CommitEmail).
+// This is the exact contract for the access and role steps: read the same
+// promoted fields, never a package-global source, and never persist any of
+// them beyond the file writes the configuration step itself performs. The
+// zero value means every externally supplied value is unconfirmed.
 type AuthRequest struct {
 	Context      *Context
 	Results      []CheckResult
 	AfterPrepare bool
 	Term         *Terminal
+	InitConfigInputs
 }
 
 // Authorization is the single composition point for the three downstream
