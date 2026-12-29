@@ -218,7 +218,7 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	// same static trace proves those invocations from the current copy and
 	// the preparation prepares them additively — the user argv stays the
 	// report and launch wrapper.
-	families := checkEntryFamilies(ctx, wt, checkenv.Entry{Index: -1, Argv: append([]string(nil), argv...), Dir: "."})
+	families := CheckEntryFamilies(ctx, wt, checkenv.Entry{Index: -1, Argv: append([]string(nil), argv...), Dir: "."})
 	toolResult, terr := t.prepareToolchain(ctx, argv, wt, toolTmp, env, nil, families, requirement)
 	if terr != nil {
 		startFailure(terr)

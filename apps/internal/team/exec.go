@@ -1089,7 +1089,7 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		// entry invokes through a wrapper script or command string, from the
 		// same static trace — prepared additively, argv untouched. Fail-open:
 		// an unprovable wrapper yields none.
-		families := checkEntryFamilies(ctx, wt, checkenvEntry(i, argv))
+		families := CheckEntryFamilies(ctx, wt, checkenvEntry(i, argv))
 		// The formal check entry (#642): one attributable evidence record per
 		// configured check, real phase and pinned baseline. Checks run with no
 		// member binding — Worker IDs cannot contain '@', and no reviewer or

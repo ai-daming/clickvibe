@@ -55,6 +55,16 @@ func verifyReopenNote(rec *verifyRecord, cause string) {
 	slog.Info("platform verify untested conclusion reopened for a fresh attempt", args...)
 }
 
+// verifyUnknownNote records that an identical status requery declined to
+// reopen a claimed attempt whose result never arrived: the outcome is
+// unknown — the command may have started — so the record, its binding and
+// its conclusion stay exactly as they are.
+func verifyUnknownNote(rec *verifyRecord) {
+	slog.Info("platform verify unknown claimed run not reopened on requery",
+		"project", rec.Request.Binding.Project, "issue", rec.Request.Binding.Issue,
+		"request", rec.Request.RequestID, "attempt", rec.Attempt, "reason", rec.Reason)
+}
+
 // verifyNote writes one receipt decision's diagnostic. cause is already a
 // bounded single line (an acknowledgement reason or a validated receipt
 // cause); the receipt's own names carry what it claimed to answer.

@@ -19,11 +19,13 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
-// checkEntryFamilies derives the managed families one entry provably
+// CheckEntryFamilies derives the managed families one entry provably
 // invokes from the current copy, through the same bounded worktree reader
 // and static trace the environment facts use — no second parser, no
-// persistence, per-invocation derivation.
-func checkEntryFamilies(ctx context.Context, wt string, entry checkenv.Entry) []toolenv.Tool {
+// persistence, per-invocation derivation. It is the shared helper for
+// every caller that prepares a command against an actual checkout
+// (Team checks, member shell, cross-platform verification).
+func CheckEntryFamilies(ctx context.Context, wt string, entry checkenv.Entry) []toolenv.Tool {
 	snap := checkenv.Resolve(ctx, checkenv.NewWorktreeReader(wt), []checkenv.Entry{entry})
 	var out []toolenv.Tool
 	for _, fam := range snap.InvokedFamilies(entry.Index) {

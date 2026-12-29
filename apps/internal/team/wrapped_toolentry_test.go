@@ -45,9 +45,9 @@ func TestPrepareToolchainWrappedShellExtraFamily(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := []string{"PATH=" + emptyHostPath(t), "TMPDIR=" + tmp}
-	families := checkEntryFamilies(context.Background(), wt, checkenv.Entry{Index: -1, Argv: []string{"bash", "run.sh"}, Dir: "."})
+	families := CheckEntryFamilies(context.Background(), wt, checkenv.Entry{Index: -1, Argv: []string{"bash", "run.sh"}, Dir: "."})
 	if len(families) != 1 || families[0] != toolenv.Node {
-		t.Fatalf("checkEntryFamilies(bash run.sh) = %v, want [node]", families)
+		t.Fatalf("CheckEntryFamilies(bash run.sh) = %v, want [node]", families)
 	}
 	res, err := tk.prepareToolchain(context.Background(), []string{"bash", "run.sh"}, wt, tmp, env, nil, families, nil)
 	if err != nil {
@@ -167,7 +167,7 @@ func TestShellEntryWrappedProgram(t *testing.T) {
 		t.Fatal(err)
 	}
 	argv := []string{"bash", "wrap.sh"}
-	families := checkEntryFamilies(context.Background(), wt, checkenv.Entry{Index: -1, Argv: append([]string(nil), argv...), Dir: "."})
+	families := CheckEntryFamilies(context.Background(), wt, checkenv.Entry{Index: -1, Argv: append([]string(nil), argv...), Dir: "."})
 	if len(families) != 1 || families[0] != toolenv.Go {
 		t.Fatalf("checkEntryFamilies = %v, want [go]", families)
 	}

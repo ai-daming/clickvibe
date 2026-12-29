@@ -22,6 +22,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
@@ -183,13 +184,14 @@ func verifyContains(root, path string) bool {
 // requirement and the attempt-scoped shared cache. A managed release is
 // behind the same sandbox write guard as the command's actual worktree and
 // scratch writable set.
-func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv []string, requirement execprep.Requirement, cache execprep.CacheSource) (execprep.Result, error) {
+func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv []string, requirement execprep.Requirement, extra []toolenv.Tool, cache execprep.CacheSource) (execprep.Result, error) {
 	return execprep.Prepare(ctx, execprep.Request{
 		Argv:          append([]string(nil), argv...),
 		Worktree:      work,
 		Tmp:           scratch,
 		Env:           env,
 		ExtraWritable: []string{scratch},
+		ExtraFamilies: extra,
 		Cache:         cache,
 		Acquire:       verifyProvisionAcquire,
 		Normalize:     team.NormalizeSandboxDir,

@@ -24,6 +24,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 const (
@@ -259,18 +260,26 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	if err != nil {
 		return classifyVerifyPreparationError(cmd, err)
 	}
-	accepted, err := prepareVerifyCommand(pctx, work, scratch, env, cmd.Argv, requirement, cache)
+	// A wrapped command (a shell script, a `sh -c` string) may provably
+	// invoke Go/Node through the shared tracer; those families are prepared
+	// additively so the wrapper dispatches to the candidate's declared
+	// toolchain, while the wrapper argv itself stays untouched — only a
+	// bare argv[0] naming a family is ever pinned.
+	extra := team.CheckEntryFamilies(pctx, work, entry)
+	accepted, err := prepareVerifyCommand(pctx, work, scratch, env, cmd.Argv, requirement, extra, cache)
 	if err != nil {
 		return classifyVerifyPreparationError(cmd, err)
 	}
 	defer accepted.Close()
 	tools := verifyToolEvidence(accepted)
-	// A managed family rewrote argv[0] to the exact resolved binary; a
-	// path-qualified or non-family command keeps the original argv and is
-	// resolved against the controlled PATH as before.
+	// A managed family rewrote argv[0] to the exact resolved binary only
+	// when the bare argv[0] named that family; a wrapper or path-qualified
+	// command keeps the original argv and is resolved against the
+	// controlled PATH as before — extra families alone never skip wrapper
+	// executable resolution.
 	argv := append([]string(nil), accepted.Launch...)
 	cmdEnv := append(slices.Clone(env), accepted.Additions...)
-	if len(accepted.Selections) == 0 {
+	if len(argv) > 0 && argv[0] == cmd.Argv[0] {
 		exe0, lookupErr := lookupVerifyExecutable(argv[0], work, toolPath)
 		if lookupErr != nil {
 			// The diagnostic names the requested tool exactly as it was
@@ -310,7 +319,10 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 				fmt.Sprintf("dependency restore directory %s differs from the requested command working directory %s; original command did not run", restoreDir, work))
 		}
 		restoreLaunch := append([]string(nil), restoreArgv...)
-		if len(accepted.Selections) > 0 {
+		// The restore runs the selected npm only when the requested entry's
+		// own family was pinned; extra/wrapper families must not replace the
+		// restore argv's explicit command.
+		if len(accepted.Launch) > 0 && accepted.Launch[0] != cmd.Argv[0] {
 			restoreLaunch[0] = accepted.Launch[0]
 		} else {
 			exe0, lookupErr := lookupVerifyExecutable(restoreLaunch[0], work, toolPath)
