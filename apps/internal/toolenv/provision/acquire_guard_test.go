@@ -31,10 +31,10 @@ func nodeFixtureSource(t *testing.T, version string) distSource {
 	t.Helper()
 	launcher := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"--version\" ]; then echo v" + version + "; exit 0; fi\n" +
-		"if [ \"$1\" = \"-p\" ]; then echo " + nodeOS(runtime.GOOS) + ":" + nodeArch(runtime.GOARCH) + "; exit 0; fi\n" +
+		"if [ \"$1\" = \"-p\" ]; then echo " + nodePlatformOS(runtime.GOOS) + ":" + nodeArch(runtime.GOARCH) + "; exit 0; fi\n" +
 		"exit 0\n"
 	src, _ := fixtureSourceNamed(t, "node-"+version, "node/bin/node", launcher, func(v, goos, goarch string) string {
-		return fmt.Sprintf("node-v%s-%s-%s.tar.gz", v, nodeOS(goos), nodeArch(goarch))
+		return fmt.Sprintf("node-v%s-%s-%s.tar.gz", v, nodeArtifactOS(goos), nodeArch(goarch))
 	})
 	return src
 }
