@@ -150,10 +150,14 @@ func jointWire(t *testing.T, s *server.Server, dir string) (*fakeFeishu, *Handle
 		t.Fatal(err)
 	}
 	e := h.eng
+	// New starts the #958 recovery goroutine immediately; conversation
+	// creation mutates the shared state map, so it runs under the engine
+	// lock like every production caller of lockedConversation.
+	e.mu.Lock()
 	c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "grp", "root1", "uid"), "grp", "root1")
 	c.IssueID = "7"
-	e.mu.Lock()
 	if err := e.st.save(); err != nil {
+		e.mu.Unlock()
 		t.Fatal(err)
 	}
 	e.mu.Unlock()
