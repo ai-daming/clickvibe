@@ -249,7 +249,7 @@ func SandboxArgv(argv []string, dir string, writable []string) ([]string, error)
 // starts, and a refusal here means no member session can ever launch
 // under the boundary. It is a probe of the platform tool only; every
 // per-command boundary construction keeps its own checks.
-func SandboxToolUsable() error { return checkSandboxExecutable(fsboxToolPath) }
+func SandboxToolUsable() error { return sandboxToolUsable() }
 
 // CredentialEnv reports whether a host environment variable carries a
 // credential that an isolated project command must not inherit.

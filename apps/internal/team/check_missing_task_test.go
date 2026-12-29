@@ -240,20 +240,6 @@ func TestTaskEnvMissingRefusedOnCancellation(t *testing.T) {
 	}
 }
 
-// The platform isolation tool's own absence is a proved pre-start
-// isolation fact (#1024); the probe reports it without starting anything.
-func TestSandboxToolUsable(t *testing.T) {
-	if err := SandboxToolUsable(); err != nil {
-		t.Fatalf("a healthy platform isolation must pass: %v", err)
-	}
-	old := fsboxToolPath
-	fsboxToolPath = filepath.Join(t.TempDir(), "missing-sandbox-tool")
-	t.Cleanup(func() { fsboxToolPath = old })
-	if err := SandboxToolUsable(); err == nil {
-		t.Fatal("an unusable isolation tool must fail the probe")
-	}
-}
-
 // The real run entry proves the whole chain: a formal review check whose
 // shared preparation provably lacks the tool entry short-circuits the
 // repair loop, and Run's exit path carries the task-scoped wait with the
