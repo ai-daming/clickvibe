@@ -14,6 +14,36 @@ func sandboxArgv(argv []string, dir string, writable []string) ([]string, error)
 	return sandboxArgvReadOnly(argv, dir, writable, false)
 }
 
+// SandboxArgvRead is the Linux read-grant form of SandboxArgv: readable adds
+directories the command may read but not write. The bubblewrap root is
+already a read-only bind of the whole host tree, so the grants are validated
+for the shared contract but need no extra bind of their own. An error means
+the boundary could not be established and the command must not run.
+func SandboxArgvRead(argv []string, dir string, writable, readable []string) ([]string, error) {
+	paths, err := sandboxPathsReadGrant(argv, dir, writable, readable, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSandboxExecutable(fsboxToolPath); err != nil {
+		return nil, err
+	}
+	out := []string{
+		fsboxToolPath,
+		"--die-with-parent",
+		"--unshare-pid",
+		"--ro-bind", "/", "/",
+		"--proc", "/proc",
+		"--dev", "/dev",
+		"--tmpfs", "/dev/shm",
+		"--chdir", paths.dir,
+	}
+	for _, d := range paths.writable {
+		out = append(out, "--bind", d, d)
+	}
+	out = append(out, "--")
+	return append(out, argv...), nil
+}
+
 func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {
 	paths, err := sandboxPathsReadOnly(argv, dir, writable, readOnlyDir)
 	if err != nil {

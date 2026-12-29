@@ -2,8 +2,6 @@ package node
 
 import (
 	"errors"
-	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -24,12 +22,12 @@ import (
 //     Windows), resolved against the Runner's own home directory.
 //
 // Anything else — a relative path, a bare "~" without a home, an empty
-// entry, a raw user name like ~other/x — is a local configuration error:
-// Validate refuses it before it can become an ambiguous Index. The
-// declared text is never normalized in place; resolution happens on a
+// entry, a raw user name like ~other/x — is not a startup error: the probe
+// reports it as an unavailable/path-invalid observation at its declaration
+// index and the Runner starts and beats normally (#1079 failure contract).
+// The declared text is never normalized in place; resolution happens on a
 // copy, so the Runner still remembers what was configured while reports
-// carry only the Index. Every error here is a local configuration message
-// that names neither the declared path nor the home directory.
+// carry only the Index.
 
 // Sentinel causes of a refused declaration, so callers and tests can
 // branch without matching error text.
@@ -39,17 +37,6 @@ var (
 	errProbePathNotAbs   = errors.New("declared path must be absolute or home-anchored")
 	errProbePathUserOnly = errors.New("only ~/ home-anchored paths are accepted")
 )
-
-// probePathLabel names the runner.json field for one custom path kind.
-func probePathLabel(kind string) string {
-	switch kind {
-	case p.PathKindToolchain:
-		return "toolchain_paths"
-	case p.PathKindCLI:
-		return "cli_paths"
-	}
-	return ""
-}
 
 // declaredProbePaths returns this Runner's local declarations for one
 // custom path kind, in configuration order, mapped to the wire kind
@@ -99,33 +86,4 @@ func ResolveDeclaredPath(decl, home string) (string, error) {
 // an ordinary file-name character, so only "/" anchors a home path there.
 func isWindowsHomePrefix(raw string) bool {
 	return filepath.Separator == '\\' && strings.HasPrefix(raw, `~\`)
-}
-
-// validateProbePaths checks one class of locally declared probe paths
-// (#1079): every entry must resolve through ResolveDeclaredPath (an
-// absolute path or a home-anchored ~/ path), and duplicates within the
-// class are refused — they would make the Index correlation ambiguous.
-// Errors name only the config field and the kind of problem, never the
-// path or the home directory.
-func validateProbePaths(kind string, paths []string) error {
-	field := probePathLabel(kind)
-	home, homeErr := os.UserHomeDir()
-	seen := make(map[string]bool, len(paths))
-	for _, decl := range paths {
-		if homeErr != nil && strings.HasPrefix(strings.TrimSpace(decl), "~") {
-			return fmt.Errorf("%s: %w", field, errProbePathHome)
-		}
-		resolved, err := ResolveDeclaredPath(decl, home)
-		if errors.Is(err, errProbePathEmpty) {
-			return fmt.Errorf("%s entries must not be empty", field)
-		}
-		if err != nil {
-			return fmt.Errorf("%s entries must be absolute or begin with ~/", field)
-		}
-		if seen[resolved] {
-			return fmt.Errorf("%s contains a duplicate entry", field)
-		}
-		seen[resolved] = true
-	}
-	return nil
 }

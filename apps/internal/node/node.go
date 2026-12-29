@@ -122,12 +122,6 @@ func (c *Config) Validate() error {
 			return errors.New("go_build_cache must be an absolute path")
 		}
 	}
-	if err := validateProbePaths(p.PathKindToolchain, c.ToolchainPaths); err != nil {
-		return err
-	}
-	if err := validateProbePaths(p.PathKindCLI, c.CLIPaths); err != nil {
-		return err
-	}
 	// A role needs a runnable command: its own configured one, or the model
 	// of the specialist bound to it. Both resolve through Models.Command.
 	for _, role := range []string{"lead", "worker", "reviewer"} {
@@ -272,6 +266,11 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			// reports the true occupancy; later beats just read the atomic.
 			beating = true
 			go storageLoop(beatCtx, client, c, facts, logger)
+			// #1079: the AI CLI / custom path probe rides its own slow loop
+			// beside the claim loop; the heartbeat only reads its latest
+			// completed result, so a probe pass never delays a claim or a
+			// beat.
+			go cliProbeLoop(beatCtx, client, c)
 			go reportLoop(beatCtx, client, p.RunnerSnapshot{
 				ID:        client.runnerID,
 				Name:      client.runnerName,
