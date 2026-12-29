@@ -56,6 +56,11 @@ func socketRoutes(desk protocol.Desk, cfg Config, c SocketConfig, secret string)
 		}
 		hubs[chat] = newFeishuHub(eng, group.Feishu)
 		hub = hubs[chat]
+		// #958 startup recovery, same as the standalone handler entry: a
+		// restart settles still-unsettled groups through the persisted
+		// facts and re-dispatches settled groups once for the channel's
+		// version gate to deduplicate.
+		go eng.RecoverDeliveries(context.Background())
 	}
 	return hubs, nil
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -57,6 +58,19 @@ type issueAccess struct {
 	// cv_issues by ID, including closed and merged ones that the open list
 	// never shows.
 	associated []string
+	// deliverySnapshots carries this round's settled-group delivery
+	// snapshots (#958), already filtered to the authorized association set
+	// by the caller. They back cv_issue_version's read-back of an earlier
+	// delivered version after the history window was trimmed. Nil on
+	// rounds without snapshots: every rendering keeps its exact old shape.
+	deliverySnapshots []dialog.SettledDelivery
+	// versionScope lists the issue IDs cv_issue_version may read this
+	// round: the round's own association set, intersected with the topic's
+	// disclosed SharedIssues on a shared round — the same authorized set
+	// that filtered deliverySnapshots. An id outside it, notably an
+	// undisclosed association of a shared session, is denied before any
+	// read: the model cannot widen the scope by naming an id.
+	versionScope []string
 }
 
 // preparedSnapshot is the full contract plus the duplicate-check snapshot
@@ -474,10 +488,25 @@ var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Descripti
 // Both calls read through the round's fixed-project callbacks; failures come
 // back as retriable tool errors and the round continues.
 func (a *issueAccess) tools(h modeltools.Handler) modeltools.Handler {
-	h.Definitions = append(h.Definitions, issuesTool, prepareIssueTool)
+	h.Definitions = append(h.Definitions, issuesTool, prepareIssueTool, issueHistoryTool)
 	next := h.Call
 	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {
 		switch name {
+		case "cv_issue_version":
+			var q struct {
+				ID      string `json:"id"`
+				Version string `json:"version"`
+			}
+			dec := json.NewDecoder(strings.NewReader(string(args)))
+			dec.DisallowUnknownFields()
+			if dec.Decode(&q) != nil || strings.TrimSpace(q.ID) == "" {
+				return modeltools.Reply("", errors.New("参数无效：需要工单 ID"))
+			}
+			text, err := a.issueVersion(a.ctx, strings.TrimSpace(q.ID), q.Version)
+			if err != nil {
+				return modeltools.Reply("", err)
+			}
+			return modeltools.Reply(text, nil)
 		case "cv_issues":
 			var q struct {
 				ID string `json:"id"`
