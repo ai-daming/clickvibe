@@ -86,6 +86,32 @@ func hasDup(s []string) bool {
 	return false
 }
 
+// TestArgvFinalRemountInternalTmp: when the caller does not grant /tmp as
+// tmpfs, the internal default 0555 /tmp mount is remounted read-only with
+// the finalization — its root directory mode alone does not stop writes
+// into the mountpoint ancestors bubblewrap creates inside it for grants
+// under /tmp (live Linux failure, Issue #1017). /dev/shm stays writable.
+func TestArgvFinalRemountInternalTmp(t *testing.T) {
+	dir := t.TempDir()
+	argv, err := Argv([]string{"sh"}, Spec{Dir: dir, SystemRuntime: true})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	targets := finalRemountTargets(t, argv)
+	count := 0
+	for _, d := range targets {
+		if d == "/tmp" {
+			count++
+		}
+		if d == "/dev/shm" {
+			t.Fatalf("/dev/shm remounted read-only: %v", argv)
+		}
+	}
+	if count != 1 {
+		t.Fatalf("internal /tmp not remounted exactly once: %v (targets %v)", argv, targets)
+	}
+}
+
 // TestArgvFinalRemountAfterRebinds: the final remount of a masked tree
 // comes after the re-applied child grants, so the child binds are already
 // mounted when their mask turns read-only.

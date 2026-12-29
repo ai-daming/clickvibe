@@ -32,10 +32,21 @@ package fsbox
 //   - the directories bubblewrap created inside a mask for a re-applied
 //     child grant become read-only with the mask, while the child bind
 //     itself is a separate mount and keeps its granted mode;
-//   - the internal 0555 /tmp needs no remount: it is mounted read-only
-//     mode up front and nothing is ever created inside it.
+//   - the internal default /tmp (mounted 0555 only when the caller did
+//     not grant /tmp as tmpfs) is remounted read-only too: its 0555 root
+//     directory does not stop writes into the subdirectories bubblewrap
+//     creates inside it for bind destinations under /tmp — the mountpoint
+//     ancestors of every grant whose host path lives in /tmp (t.TempDir,
+//     the managed TMPDIR) were writable before this remount (found live,
+//     Linux platform verify pv-145df119c11ce469, Issue #1017). Granted
+//     tmpfs mounts are never remounted.
 func finalizeReadOnly(out []string, l layout) []string {
 	out = append(out, "--remount-ro", "/")
+	// The internal default /tmp is a separate default-mode mount, not part
+	// of the root tmpfs: the root remount above never covers it.
+	if !tmpfsGranted(l.tmpfs, "/tmp") {
+		out = append(out, "--remount-ro", "/tmp")
+	}
 	seen := map[string]bool{"/": true}
 	for _, d := range append(append([]string{}, l.hideInternal...), l.hide...) {
 		if seen[d] {
@@ -46,17 +57,20 @@ func finalizeReadOnly(out []string, l layout) []string {
 		// write authority. (Validation already rejects a Hide at the same
 		// path as a bind; a Tmpfs at the same path as a Hide would shadow
 		// it — keep the grant writable here regardless.)
-		granted := false
-		for _, t := range l.tmpfs {
-			if t == d {
-				granted = true
-				break
-			}
-		}
-		if granted {
+		if tmpfsGranted(l.tmpfs, d) {
 			continue
 		}
 		out = append(out, "--remount-ro", d)
 	}
 	return out
+}
+
+// tmpfsGranted reports whether p is a caller-granted tmpfs mount.
+func tmpfsGranted(granted []string, p string) bool {
+	for _, t := range granted {
+		if t == p {
+			return true
+		}
+	}
+	return false
 }

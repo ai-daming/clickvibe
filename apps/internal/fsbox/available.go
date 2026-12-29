@@ -92,6 +92,12 @@ func enforcementProbe(probe, work string) error {
 		"if ! IFS= read -r cvline < \"$1\" 2>/dev/null && [ -z \"$cvline\" ]; then echo fsbox-probe: ro-bind canary unreadable; fi; " +
 		"if echo x > /usr/local/fsbox-probe 2>/dev/null; then echo fsbox-probe: mask write permitted; fi; " +
 		"if echo x > /tmp/fsbox-probe 2>/dev/null; then echo fsbox-probe: tmp write permitted; fi; " +
+		// Mountpoint-ancestor write inside the internal /tmp tmpfs: the
+		// canary lives under the probe temp dir, so its parent directory is
+		// an ancestor bubblewrap created inside the synthetic /tmp for the
+		// ro-bind destination — exactly the surface that stayed writable
+		// when only the root and the masks were remounted (Issue #1017).
+		"d=$(dirname \"$1\"); if echo x > \"$d/fsbox-probe\" 2>/dev/null; then echo fsbox-probe: mountpoint-ancestor write permitted; fi; " +
 		// Exact read-only status of the synthetic root: the fourth field of
 		// the namespace's own / line must start with ro. An absent or
 		// unreadable mount table is a violation marker, never a pass. Run
