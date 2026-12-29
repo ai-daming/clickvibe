@@ -15,6 +15,7 @@ package node
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/ai-daming/clickvibe/apps/internal/fsbox"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
@@ -24,7 +25,19 @@ var verifySandboxArgv = func(argv []string, work string, writable, toolPath, rea
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, fmt.Errorf("verify sandbox: empty argv")
 	}
-	tool, err := procenv.LinuxToolMounts(argv[0], work, toolPath, nil, false)
+	// The command's selected managed tools (#1021) carry their validated
+	// release directories as explicit read grants; on Linux they enter the
+	// boundary as independently authorized roots — validated and mounted
+	// read-only as given, never inferred. Non-directory grants (exact host
+	// entry files) are skipped: the selected executable itself is granted
+	// through the same resolver below.
+	var authorizedRoots []string
+	for _, grant := range readable {
+		if fi, err := os.Stat(grant); err == nil && fi.IsDir() {
+			authorizedRoots = append(authorizedRoots, grant)
+		}
+	}
+	tool, err := procenv.LinuxToolMounts(argv[0], work, toolPath, authorizedRoots, false)
 	if err != nil {
 		return nil, fmt.Errorf("verify sandbox tool grants: %w", err)
 	}
