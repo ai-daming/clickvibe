@@ -210,14 +210,24 @@ func validEnvTool(t string) bool {
 // beside the probed host binary (absent when no host binary was proved,
 // so a repaired gofmt/npm sibling still changes the observation without
 // any version change), and Cache the opaque digest token of the family's
-// configured managed cache root (absent when none was configured or
-// nothing was proved). All are bounded tokens: never paths, never binary
+// configured managed cache root (absent when nothing was proved: unknown,
+// unreadable or listing-overflow). CacheUnconfigured is true only when
+// the actual configuration was proved absent through the authoritative
+// gocache resolution — it is never inferred from an empty Cache. Cache
+// set together with CacheUnconfigured is an inconsistent mix and makes
+// the whole observation invalid. Absence of both means the cache state
+// was simply unknown and must never be read as unconfigured. All are bounded tokens: never paths, never binary
 // content, never times, never process identities.
 type EnvToolFact struct {
 	Tool    string `json:"tool"`
 	Version string `json:"version,omitempty"`
 	Sibling string `json:"sibling,omitempty"`
 	Cache   string `json:"cache,omitempty"`
+	// CacheUnconfigured is a proved fact: the managed tool cache
+	// configuration itself is absent (the authoritative gocache/execprep
+	// resolution fell back to the install default or found no config at
+	// all). Unknown, unreadable or unproved cache states leave it false.
+	CacheUnconfigured bool `json:"cache_unconfigured,omitempty"`
 }
 
 // EnvObservation is the optional environment evidence a Runner may attach
@@ -250,6 +260,12 @@ func (o *EnvObservation) Valid() bool {
 			return false
 		}
 		if !validObservationDigest(f.Sibling) || !validObservationDigest(f.Cache) {
+			return false
+		}
+		if f.Cache != "" && f.CacheUnconfigured {
+			// A proved cache digest and a proved-unconfigured config are
+			// mutually exclusive: this mix can only come from a hostile or
+			// malformed report.
 			return false
 		}
 	}

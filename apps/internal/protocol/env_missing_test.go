@@ -102,22 +102,23 @@ func TestEnvObservationValid(t *testing.T) {
 		Platform: RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"},
 		Tools: []EnvToolFact{
 			{Tool: "go", Version: "1.22.5", Sibling: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Cache: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
-			{Tool: "node", Version: "20.12.2"},
+			{Tool: "node", Version: "20.12.2", CacheUnconfigured: true},
 		},
 	}
 	if !ok.Valid() {
 		t.Fatalf("well-formed observation rejected")
 	}
 	bad := map[string]func(o *EnvObservation){
-		"unknown platform":   func(o *EnvObservation) { o.Platform = RunnerPlatform{} },
-		"duplicate family":   func(o *EnvObservation) { o.Tools[1].Tool = "go" },
-		"unknown family":     func(o *EnvObservation) { o.Tools[0].Tool = "rust" },
-		"empty family":       func(o *EnvObservation) { o.Tools[0].Tool = "" },
-		"non-hex cache":      func(o *EnvObservation) { o.Tools[0].Cache = "not-hex" },
-		"non-hex sibling":    func(o *EnvObservation) { o.Tools[0].Sibling = "not-hex" },
-		"overlong sibling":   func(o *EnvObservation) { o.Tools[0].Sibling = strings.Repeat("a", 65) },
-		"whitespace version": func(o *EnvObservation) { o.Tools[0].Version = "1.22 5" },
-		"overlong version":   func(o *EnvObservation) { o.Tools[0].Version = string(make([]byte, 129)) },
+		"unknown platform":                    func(o *EnvObservation) { o.Platform = RunnerPlatform{} },
+		"duplicate family":                    func(o *EnvObservation) { o.Tools[1].Tool = "go" },
+		"unknown family":                      func(o *EnvObservation) { o.Tools[0].Tool = "rust" },
+		"empty family":                        func(o *EnvObservation) { o.Tools[0].Tool = "" },
+		"non-hex cache":                       func(o *EnvObservation) { o.Tools[0].Cache = "not-hex" },
+		"cache digest with unconfigured flag": func(o *EnvObservation) { o.Tools[0].CacheUnconfigured = true },
+		"non-hex sibling":                     func(o *EnvObservation) { o.Tools[0].Sibling = "not-hex" },
+		"overlong sibling":                    func(o *EnvObservation) { o.Tools[0].Sibling = strings.Repeat("a", 65) },
+		"whitespace version":                  func(o *EnvObservation) { o.Tools[0].Version = "1.22 5" },
+		"overlong version":                    func(o *EnvObservation) { o.Tools[0].Version = string(make([]byte, 129)) },
 	}
 	for name, mutate := range bad {
 		o := *ok
@@ -130,6 +131,17 @@ func TestEnvObservationValid(t *testing.T) {
 	empty := &EnvObservation{Platform: RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}}
 	if !empty.Valid() {
 		t.Errorf("observation without tool facts rejected; absence of facts is a valid state")
+	}
+	// Cache absence alone must stay valid: unknown is not unconfigured.
+	unknown := &EnvObservation{Platform: RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, Tools: []EnvToolFact{{Tool: "go"}}}
+	if !unknown.Valid() {
+		t.Errorf("unknown cache state (no token, no flag) rejected; absence alone never means unconfigured")
+	}
+	// A proved-unconfigured config without a token is valid and distinct
+	// from unknown and from configured-empty.
+	unprovedUnconfigured := &EnvObservation{Platform: RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, Tools: []EnvToolFact{{Tool: "go", CacheUnconfigured: true}}}
+	if !unprovedUnconfigured.Valid() {
+		t.Errorf("proved-unconfigured fact without token rejected")
 	}
 	var nilObs *EnvObservation
 	if nilObs.Valid() {
@@ -161,7 +173,7 @@ func TestResultEnvMissingRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(b, &back); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-if back.EnvMissing == nil || back.EnvMissing.Base != validEnvMissing().Base || back.EnvMissing.CheckIndex != 2 {
+	if back.EnvMissing == nil || back.EnvMissing.Base != validEnvMissing().Base || back.EnvMissing.CheckIndex != 2 {
 		t.Fatalf("env_missing did not round-trip: %+v", back.EnvMissing)
 	}
 	if strings.Contains(string(b), "claim") {

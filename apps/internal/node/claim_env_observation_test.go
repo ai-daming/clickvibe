@@ -9,20 +9,20 @@ package node
 
 import (
 	"encoding/json"
-	"os/exec"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
-	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // fixtureToolCache builds a managed tool cache root with the given

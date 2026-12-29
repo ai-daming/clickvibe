@@ -20,8 +20,11 @@ package node
 //     the cache token; so does repairing a missing entry executable
 //     inside an existing version's release directory;
 //   - a configured but empty cache carries the empty-list digest, which
-//     is distinct from absence, so the Server's positive proof can
-//     separate "cache configured and empty" from "cache not configured".
+//     is distinct from absence; when the configuration itself is absent
+//     the fact carries CacheUnconfigured, so the Server's positive proof
+//     can separate "cache configured and empty" from "cache not
+//     configured" and from "cache state unknown" (an unreadable or
+//     overflowed listing reports no token and never claims unconfigured).
 //
 // The cache token digests the sorted release directory names under
 // <tools>/toolchain/<tool>/<goos>-<goarch> in one bounded top-level
@@ -110,6 +113,17 @@ func (c *Client) envObservation() p.EnvObservation {
 // lookups per family, and one bounded top-level listing per family's
 // release dir.
 func deriveEnvObservation(goBuildCache string) p.EnvObservation {
+	return deriveEnvObservationFacts(goBuildCache, execprep.ObserveHost(context.Background(), "", nil))
+}
+
+// deriveEnvObservationFacts combines proved host facts with the managed
+// tool cache state for the same installation, so each wire fact pairs the
+// optional cache digest with the proved configuration fact: unconfigured
+// only when the config itself is absent (the authoritative gocache
+// resolution fell back to the install default) and the resolution itself
+// proved. A failed resolution leaves the cache configuration unknown —
+// absence alone never means unconfigured.
+func deriveEnvObservationFacts(goBuildCache string, host []execprep.HostFact) p.EnvObservation {
 	obs := p.EnvObservation{
 		Platform: p.RunnerPlatform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH},
 	}
@@ -117,7 +131,7 @@ func deriveEnvObservation(goBuildCache string) p.EnvObservation {
 	if layout, err := gocache.ResolveTools(goBuildCache); err == nil {
 		root = layout.Path
 	}
-	for _, f := range execprep.ObserveHost(context.Background(), "", nil) {
+	for _, f := range host {
 		if !f.Tool.Valid() {
 			continue
 		}
@@ -127,6 +141,13 @@ func deriveEnvObservation(goBuildCache string) p.EnvObservation {
 		}
 		if root != "" {
 			fact.Cache = toolchainCacheToken(root, f.Tool)
+			// Exact authoritative config fact: the token proves nothing
+			// about the configuration, so unconfigured is carried only
+			// when the config itself is absent (ResolveTools fell back to
+			// the install default) and the resolution itself proved. When
+			// ResolveTools failed, the config state is unknown and stays
+			// false — absence alone never means unconfigured.
+			fact.CacheUnconfigured = goBuildCache == ""
 		}
 		obs.Tools = append(obs.Tools, fact)
 	}
