@@ -968,13 +968,38 @@ func TestResolveVersionRangeAndSetConflicts(t *testing.T) {
 		t.Fatalf("satisfied range must not conflict, got %+v", s.Conflicts)
 	}
 
-	// Two exact pins still conflict (existing behavior preserved).
+	// Two disjoint exact pins still conflict (existing behavior preserved).
 	s = Resolve(context.Background(), &mapReader{files: map[string]string{
 		".node-version": "26.13.0\n",
 		"package.json":  `{"engines":{"node":"27.0.0"}}`,
 	}}, entry)
 	if len(s.Conflicts) != 1 {
 		t.Fatalf("two different exact pins must conflict, got %+v", s.Conflicts)
+	}
+
+	// A short compatibility line beside a longer exact pin on the same
+	// line is a refinement, not a conflict (review finding F1).
+	s = Resolve(context.Background(), &mapReader{files: map[string]string{
+		".node-version": "22\n",
+		"package.json":  `{"engines":{"node":"22.14.0"}}`,
+	}}, entry)
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("line 22 beside exact 22.14.0 must not conflict, got %+v", s.Conflicts)
+	}
+	s = Resolve(context.Background(), &mapReader{files: map[string]string{
+		".node-version": "22.14\n",
+		"package.json":  `{"engines":{"node":"22.14.0"}}`,
+	}}, entry)
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("line 22.14 beside exact 22.14.0 must not conflict, got %+v", s.Conflicts)
+	}
+	// Lines on different minors remain a provable conflict.
+	s = Resolve(context.Background(), &mapReader{files: map[string]string{
+		".node-version": "22\n",
+		"package.json":  `{"engines":{"node":"24.4.0"}}`,
+	}}, entry)
+	if len(s.Conflicts) != 1 {
+		t.Fatalf("line 22 beside exact 24.4.0 must conflict, got %+v", s.Conflicts)
 	}
 
 	// An engines os/cpu list is one set-valued fact, not several mutually

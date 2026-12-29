@@ -243,7 +243,7 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	// Diagnostics keep the constructed command's own label: the wrapper on
 	// Unix, the authorized tool on Windows — winproc's private parameters
 	// never reach a cause.
-	wrapper := filepath.Base(diagArgvOf(cmd, argv)[0])
+	wrapper := filepath.Base(diagArgvOf(cmd, launchArgv)[0])
 
 	cmd.Stdin = strings.NewReader("")
 	// Both streams observe the raw bytes (count, watchdog tap) and stream
