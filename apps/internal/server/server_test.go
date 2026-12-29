@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -187,6 +188,27 @@ func (f *fixture) Close(_ context.Context, id string) error {
 	}
 	return nil
 }
+func TestMain(m *testing.M) {
+	// The fixture repos are the product's supported isolated environment:
+	// real repositories addressed by path, never ambient repo-selection
+	// facts. A sandbox or shell that exports GIT_DIR/GIT_WORK_TREE and
+	// friends would otherwise redirect every fixture and Server child git
+	// to a foreign repository (exit 128) without any assertion being
+	// wrong. Only repo-selection variables are dropped; ordinary git
+	// configuration (user, safe.directory, proxy) stays as the host has it.
+	for _, k := range []string{
+		"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+		"GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+	} {
+		if err := os.Unsetenv(k); err != nil {
+			fmt.Fprintln(os.Stderr, "unsetting", k, err)
+			os.Exit(1)
+		}
+	}
+	os.Exit(m.Run())
+}
+
 func gitTest(t *testing.T, d string, args ...string) string {
 	t.Helper()
 	c := exec.Command("git", append([]string{"-C", d, "-c", "user.name=Test", "-c", "user.email=dev@example.org", "-c", "commit.gpgsign=false"}, args...)...)

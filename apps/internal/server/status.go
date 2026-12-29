@@ -25,6 +25,12 @@ import (
 // Runners report every 10s, so three missed reports mark the node lost.
 const runnerOfflineAfter = 35 * time.Second
 
+// capabilityCarryTTL bounds how long a legacy heartbeat may keep carrying
+// the last really reported capability block (#1064): the carryover is an
+// observation, not a live fact, so it expires on its own independent point
+// instead of being extended by beats that cannot report capabilities.
+const capabilityCarryTTL = runnerOfflineAfter
+
 // runnerRetention bounds the lost-node history by time, not by count: a
 // record silent beyond it is reclaimable, and only a new arriving ID
 // reclaims such history — a GET never cleans up.
@@ -58,12 +64,33 @@ type runnerRecord struct {
 	platform string
 	snap     p.RunnerSnapshot
 	lastSeen time.Time
+	// capsAt is the independent expiry point of the last really reported
+	// capability block (#1064): a legacy heartbeat shape cannot carry one,
+	// so its same-process carryover expires here instead of being renewed
+	// by every subsequent beat. Only a beat that actually reports a block
+	// refreshes it.
+	capsAt time.Time
 }
 
 // heartbeat records one Runner's self-reported snapshot. It is independent
 // of claims and ticks: neither creates nor refreshes a runner record, and a
 // heartbeat never creates or touches a lease.
 func (s *Server) heartbeat(snap p.RunnerSnapshot, execToken, adminPassword string) error {
+	return s.heartbeatReport(snap, execToken, adminPassword, false)
+}
+
+// heartbeatCapabilities is the capability-reporting heartbeat route (#1064):
+// it writes the same registry record and liveness facts, validates the
+// additive capability block strictly, and treats an omitted block on this
+// route as the Runner's current unknown capability report. The plain
+// heartbeat route stays byte-compatible for older Runners and preserves a
+// previously reported same-process capability block when its legacy shape
+// cannot carry one.
+func (s *Server) heartbeatCapabilities(snap p.RunnerSnapshot, execToken, adminPassword string) error {
+	return s.heartbeatReport(snap, execToken, adminPassword, true)
+}
+
+func (s *Server) heartbeatReport(snap p.RunnerSnapshot, execToken, adminPassword string, capabilityReport bool) error {
 	if !runnerIDPattern.MatchString(snap.ID) {
 		return errors.New("runner id must be 16 lowercase hex characters")
 	}
@@ -101,6 +128,14 @@ func (s *Server) heartbeat(snap p.RunnerSnapshot, execToken, adminPassword strin
 			return errors.New("runner fields must not carry credentials")
 		}
 	}
+	if snap.Capabilities != nil {
+		if err := snap.Capabilities.Validate(); err != nil {
+			return errors.New("runner capabilities are invalid: " + err.Error())
+		}
+		if capabilityCarriesCredential(snap.Capabilities, execToken) || capabilityCarriesCredential(snap.Capabilities, adminPassword) {
+			return errors.New("runner capabilities must not carry credentials")
+		}
+	}
 	snap.StartedAt = snap.StartedAt.UTC()
 	if _, err := snap.StartedAt.MarshalJSON(); err != nil {
 		return errors.New("runner started_at is not representable in UTC")
@@ -119,12 +154,58 @@ func (s *Server) heartbeat(snap p.RunnerSnapshot, execToken, adminPassword strin
 		}
 	}
 	rec := s.runners[snap.ID]
-	if !rec.snap.StartedAt.Equal(snap.StartedAt) {
+	restarted := !rec.snap.StartedAt.Equal(snap.StartedAt)
+	if restarted {
 		rec.platform = ""
+	}
+	if capabilityReport {
+		// The capability route always stores exactly what was reported: an
+		// omitted block is the Runner's current unknown report.
+		snap.Capabilities = cloneRunnerCapabilities(snap.Capabilities)
+		if snap.Capabilities != nil {
+			rec.capsAt = now
+		} else {
+			rec.capsAt = time.Time{}
+		}
+	} else if snap.Capabilities != nil {
+		snap.Capabilities = cloneRunnerCapabilities(snap.Capabilities)
+		rec.capsAt = now
+	} else if !restarted && now.Sub(rec.capsAt) < capabilityCarryTTL {
+		// The legacy heartbeat shape cannot carry capabilities: keep the
+		// same process's last real report only until its own expiry point,
+		// never renewed by the beats that cannot report it.
+		snap.Capabilities = cloneRunnerCapabilities(rec.snap.Capabilities)
+	} else {
+		snap.Capabilities = nil
+		rec.capsAt = time.Time{}
 	}
 	rec.snap, rec.lastSeen = snap, now
 	s.runners[snap.ID] = rec
 	return nil
+}
+
+func capabilityCarriesCredential(c *p.RunnerCapabilities, cred string) bool {
+	if c == nil || cred == "" {
+		return false
+	}
+	eq := func(v string) bool { return v != "" && v == cred }
+	if c.Platform != nil && (eq(c.Platform.GOOS) || eq(c.Platform.GOARCH) || eq(c.Platform.String())) {
+		return true
+	}
+	for _, m := range c.ModelLogins {
+		if eq(m.ID) || eq(m.State) || eq(m.Reason) {
+			return true
+		}
+	}
+	for _, e := range c.Entries {
+		if eq(e.ID) || eq(e.State) || eq(e.Reason) {
+			return true
+		}
+	}
+	if c.Intake != nil && (eq(c.Intake.State) || eq(c.Intake.Reason)) {
+		return true
+	}
+	return false
 }
 
 type runnerView struct {
@@ -213,10 +294,19 @@ func (s *Server) runnerViews(now time.Time) []runnerView {
 	s.runnersMu.Lock()
 	out := make([]runnerView, 0, len(s.runners))
 	for _, rec := range s.runners {
+		online := isRunnerOnline(rec, now)
+		snap := rec.snap
+		if online {
+			snap.Capabilities = cloneRunnerCapabilities(snap.Capabilities)
+		} else {
+			// A lost Runner's last capability report is history, not a
+			// current online fact; never present it as one.
+			snap.Capabilities = nil
+		}
 		out = append(out, runnerView{
-			RunnerSnapshot: rec.snap,
+			RunnerSnapshot: snap,
 			LastSeen:       rec.lastSeen.UTC(),
-			Online:         now.Before(rec.lastSeen.Add(runnerOfflineAfter)),
+			Online:         online,
 		})
 	}
 	s.runnersMu.Unlock()

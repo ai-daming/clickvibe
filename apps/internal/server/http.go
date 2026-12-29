@@ -233,6 +233,16 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 				v.Name = p.RunnerName(v.Name, log.secrets...)
 				e = s.heartbeat(v, secret, password)
 			}
+		case "heartbeat-capabilities":
+			var v p.RunnerSnapshot
+			if e = decode(&v); e == nil {
+				v.Name = p.RunnerName(v.Name, log.secrets...)
+				e = s.heartbeatCapabilities(v, secret, password)
+			}
+		case "runner-capabilities":
+			if _, e = s.current(key, false); e == nil {
+				response = s.onlineCapabilityFacts()
+			}
 		case "storage":
 			// #597: the Runner's asynchronous storage facts, on their own
 			// route so a slow or failed report can never disturb the

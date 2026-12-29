@@ -74,15 +74,19 @@ type reviewInvite struct {
 }
 
 type operation struct {
-	Platform     string       `json:"platform,omitempty"`
-	workerDigest string       // issue version actually shown in the worker prompt
-	read         []msg        // Inputs seen during an unfinished worker delegation.
-	Action       string       `json:"-"`
-	Assignments  []assignment `json:"assignments"`
-	Spec         string       `json:"spec"`
-	Summary      string       `json:"summary"`
-	Message      string       `json:"message"`
-	To           string       `json:"to"`
+	Platform string `json:"platform,omitempty"`
+	// Capability is cv_wait's optional single capability requirement
+	// (#1064): one model login or entry whose absence blocked the run.
+	// It travels on the wait result only; it never grants an exemption.
+	Capability   *protocol.CapabilityRequirement `json:"capability,omitempty"`
+	workerDigest string                          // issue version actually shown in the worker prompt
+	read         []msg                           // Inputs seen during an unfinished worker delegation.
+	Action       string                          `json:"-"`
+	Assignments  []assignment                    `json:"assignments"`
+	Spec         string                          `json:"spec"`
+	Summary      string                          `json:"summary"`
+	Message      string                          `json:"message"`
+	To           string                          `json:"to"`
 	// Mentions at-marks members in a group post (to "all"); private talk
 	// must leave it empty.
 	Mentions  []string `json:"mentions"`
@@ -285,6 +289,7 @@ type team struct {
 	toolCacheIssue string         // redacted reason the managed tool cache was refused, "" while it serves
 	order          []string
 	promptFeedback string
+	capabilityContextDone bool              // the work-start capability note fired once (#1064)
 	replyQuestions map[string]int    // user comment ID -> original question position, for model context only
 	seen           map[string]string // digested user comment ID -> text (Lead goroutine only)
 	feedbackHuman  string            // digest of the human feedback the Lead actually processed on this claim
@@ -786,6 +791,11 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		if fact != "" {
 			in = append(in, msg{From: "system", Text: fact})
 		}
+		// One bounded live capability view at work start (#1064); the
+		// fresh facts at handoff time remain cv_wait's live query.
+		if note := t.capabilityContextNote(ctx); note != "" {
+			in = append(in, msg{From: "system", Text: note})
+		}
 		out, err := t.call(ctx, lead, in, "", "", false)
 		if err != nil {
 			if protocol.IsTransient(err) {
@@ -844,6 +854,18 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 			fallthrough
 		case "wait":
+			if out.Capability != nil {
+				result, note := t.capabilityWait(ctx, out)
+				if note == "" {
+					return result, nil
+				}
+				t.idleWaits++
+				if t.idleWaits >= maxIdleWaits {
+					return protocol.Result{}, t.failf(ctx, "lead", "capability handoff could not proceed: %s", note)
+				}
+				t.note("lead", note)
+				continue
+			}
 			if out.Platform != "" {
 				if !checkedEnvironment && !slices.Contains(platforms, out.Platform) {
 					platforms = t.refreshPlatforms(ctx, platforms)

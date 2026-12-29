@@ -158,6 +158,7 @@ func beatHandler(t *testing.T, snaps chan<- p.RunnerSnapshot, parked chan<- stru
 func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
+		var paths []string
 		var beats []p.RunnerSnapshot
 		var ats []time.Time
 		var held time.Duration
@@ -165,27 +166,29 @@ func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 		c.http.Transport = restartTransport(func(r *http.Request) (*http.Response, error) {
 			var s p.RunnerSnapshot
 			err := json.Unmarshal(readBody(r), &s)
-			if r.Method != http.MethodPost || r.URL.Path != "/api/v1/exec/heartbeat" ||
+			if r.Method != http.MethodPost ||
+				(r.URL.Path != "/api/v1/exec/heartbeat-capabilities" && r.URL.Path != "/api/v1/exec/heartbeat") ||
 				r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get("X-ClickVibe-Claim") != "" || err != nil {
 				t.Errorf("bad heartbeat request %s %s: %v", r.Method, r.URL.Path, err)
 			}
 			at := time.Now()
 			mu.Lock()
-			beats, ats = append(beats, s), append(ats, at)
+			paths, beats, ats = append(paths, r.URL.Path), append(beats, s), append(ats, at)
 			n := len(beats)
 			mu.Unlock()
 			w := httptest.NewRecorder()
 			switch n {
-			case 1: // a silent Server: the client must cut the attempt off
+			case 1: // a silent Server: the client must cut the attempt off;
+				// an unknown outcome never falls back and never rewrites
 				<-r.Context().Done()
 				mu.Lock()
 				held = time.Since(at)
 				mu.Unlock()
 				return nil, r.Context().Err()
-			case 2: // an old Server without the endpoint
+			case 2: // an old Server: definitive 404 on the capability route
 				w.WriteHeader(http.StatusNotFound)
 				w.Write([]byte("no route"))
-			default:
+			default: // the sticky legacy fallback after the definitive answer
 				w.Write([]byte("{}"))
 			}
 			return w.Result(), nil
@@ -199,7 +202,7 @@ func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 		go func() { defer close(done); reportLoop(ctx, c, base, &active) }()
 		synctest.Wait() // the immediate first beat is out
 		active.Store(3)
-		for i := 0; i < 2; i++ {
+		for i := 0; i < 13; i++ { // past the 404, its backoff and the retry
 			time.Sleep(11 * time.Second) // just past each 10s boundary
 			synctest.Wait()
 		}
@@ -211,16 +214,53 @@ func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(beats) != 3 || held != heartbeatTimeout {
-			t.Fatalf("beats=%d held=%v, want 3 attempts and held %v", len(beats), held, heartbeatTimeout)
+		want := []struct {
+			path   string
+			caps   bool
+			active int
+		}{
+			{"/api/v1/exec/heartbeat-capabilities", true, 1},
+			{"/api/v1/exec/heartbeat-capabilities", true, 3}, // the 404 beat
+			{"/api/v1/exec/heartbeat", false, 3},             // its legacy fallback
+		}
+		for i := 0; i < 11; i++ { // the backoff window: every beat stays legacy
+			want = append(want, struct {
+				path   string
+				caps   bool
+				active int
+			}{"/api/v1/exec/heartbeat", false, 3})
+		}
+		// Backoff elapsed: the capabilities route is retried and, answered,
+		// carries the block again — the fallback is not for the Runner's
+		// whole lifetime.
+		for i := 0; i < 2; i++ { // the retried capabilities route, answered
+			want = append(want, struct {
+				path   string
+				caps   bool
+				active int
+			}{"/api/v1/exec/heartbeat-capabilities", true, 3})
+		}
+		if len(beats) != len(want) || held != heartbeatTimeout {
+			t.Fatalf("requests=%d held=%v, want %d and held %v", len(beats), held, len(want), heartbeatTimeout)
 		}
 		for i, b := range beats {
-			if b.Active != []int{1, 3, 3}[i] || b.ID != base.ID || b.Capacity != 2 ||
+			if paths[i] != want[i].path || (b.Capabilities != nil) != want[i].caps ||
+				b.Active != want[i].active || b.ID != base.ID || b.Capacity != 2 ||
 				b.Version != "dev" || !b.StartedAt.Equal(base.StartedAt) {
-				t.Fatalf("beat %d drifted: %+v", i, b)
+				t.Fatalf("request %d drifted: %s caps=%v %+v", i, paths[i], b.Capabilities != nil, b)
 			}
-			if i > 0 && ats[i].Sub(ats[i-1]) != heartbeatInterval {
-				t.Fatalf("beat %d followed the previous one by %v", i, ats[i].Sub(ats[i-1]))
+		}
+		// Beat spacing: the two primary beats are 10s apart, the fallback
+		// lands immediately after its 404 beat, every backoff-window beat
+		// follows its interval exactly, and the retry lands one interval
+		// after the last legacy beat of the window.
+		if ats[1].Sub(ats[0]) != heartbeatInterval || ats[2].Sub(ats[1]) < 0 ||
+			ats[2].Sub(ats[1]) > time.Second || ats[3].Sub(ats[1]) != heartbeatInterval {
+			t.Fatalf("spacing broken: %v", ats)
+		}
+		for i := 4; i < len(ats); i++ {
+			if ats[i].Sub(ats[i-1]) != heartbeatInterval {
+				t.Fatalf("beat %d drifted: %v", i, ats)
 			}
 		}
 	})
@@ -407,7 +447,11 @@ func TestRunnerIdentityReacquiresBeforeRetryingAnUndispatchedWrite(t *testing.T)
 			var writes, ticks atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch op := strings.TrimPrefix(r.URL.Path, "/api/v1/exec/"); op {
-				case p.ClaimAny, "tick":
+				case p.ClaimAny, "tick", "heartbeat-capabilities":
+					if op == "heartbeat-capabilities" { // liveness, no claim identity required
+						_, _ = w.Write([]byte("{}"))
+						return
+					}
 					if r.Header.Get("X-ClickVibe-Runner-ID") != RunnerID(cfg.Runtime) || r.Header.Get("X-ClickVibe-Runner-Name") != cfg.Name {
 						t.Errorf("%s missing Runner identity: %v", op, r.Header)
 					}
