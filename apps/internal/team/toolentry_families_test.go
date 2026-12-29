@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
@@ -455,22 +456,25 @@ func TestEntryWebSubdirNpmUsesNodeNotRootPnpm(t *testing.T) {
 	writeTextFile(t, filepath.Join(wt, "apps", "web", "package.json"), `{"name":"web"}`, 0o644)
 	writeTextFile(t, filepath.Join(wt, "apps", "web", "package-lock.json"), `{"lockfileVersion":3}`, 0o644)
 	argv := []string{"sh", "-c", "cd apps/web && npm ci --no-fund --no-audit"}
-	launch, add, closeFn, err := tk.toolchainEnv(context.Background(), argv, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+	res, err := prepareEntryNormal(context.Background(), tk, argv, wt, tmp, []string{"TMPDIR=" + tmp})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeFn()
+	defer res.Close()
 	if len(specs) != 1 || specs[0] != (toolenv.Spec{Tool: toolenv.Node, Version: "26.13.0"}) {
 		t.Fatalf("Acquire specs = %+v, want only Node 26.13.0", specs)
 	}
-	if strings.Join(launch, "\x00") != strings.Join(argv, "\x00") {
-		t.Fatalf("sh -c launch argv must stay the exact original, got %v want %v", launch, argv)
+	if strings.Join(res.Launch, "\x00") != strings.Join(argv, "\x00") {
+		t.Fatalf("sh -c launch argv must stay the exact original, got %v want %v", res.Launch, argv)
 	}
-	if path, ok := toolEnvLookup(add, "PATH"); !ok || !strings.HasPrefix(path, toolenv.BinDir(nodeRelease)+string(os.PathListSeparator)) {
+	if path, ok := toolEnvLookup(res.Additions, "PATH"); !ok || !strings.HasPrefix(path, toolenv.BinDir(nodeRelease)+string(os.PathListSeparator)) {
 		t.Fatalf("Node release bin must lead PATH, got %q", path)
 	}
-	if _, ok := toolEnvLookup(add, "JAVA_HOME"); ok {
-		t.Fatalf("npm entry must not receive JAVA_HOME: %v", add)
+	if _, ok := toolEnvLookup(res.Additions, "JAVA_HOME"); ok {
+		t.Fatalf("npm entry must not receive JAVA_HOME: %v", res.Additions)
+	}
+	if len(res.Selections) != 1 || res.Selections[0].Tool != toolenv.Node || res.Selections[0].Version != "26.13.0" || res.Selections[0].Source != execprep.SourceManaged || res.Selections[0].Release != nodeRelease {
+		t.Fatalf("npm entry selection = %+v, want managed Node 26.13.0 release %s", res.Selections, nodeRelease)
 	}
 }
 
@@ -847,58 +851,103 @@ func TestEntryRequestedVersionsFollowInputs(t *testing.T) {
 }
 
 func TestEntryHostNodeCompatibilityTracksDeclaredVersion(t *testing.T) {
-	clearToolchainTestEnv(t)
-	base := t.TempDir()
-	hostBin := filepath.Join(base, "hostbin")
-	writeHostTool(t, hostBin, "node", "#!/bin/sh\necho v26.13.1\n")
-	t.Setenv("PATH", hostBin)
+	// Through the production normal entry, an exact three-part declaration
+	// keeps the shared #1021 exact-pin rule (a newer host patch is not the
+	// pin), while a short declaration is a compatibility line that accepts
+	// a stable host on the same line and rejects a different major.
+	t.Run("exact-pin-refuses-newer-host-patch", func(t *testing.T) {
+		clearToolchainTestEnv(t)
+		base := t.TempDir()
+		hostBin := filepath.Join(base, "hostbin")
+		writeHostTool(t, hostBin, "node", "#!/bin/sh\necho v26.13.1\n")
+		t.Setenv("PATH", hostBin)
+		cachePath := filepath.Join(base, "go-build")
+		root := ensureToolsLayout(t, cachePath)
+		release := publishFamilyRelease(t, root, toolenv.Node, "26.13.0", map[string]string{
+			"node": "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v26.13.0; fi\n",
+		})
+		var got toolenv.Spec
+		stubProvision(t, func(_ context.Context, _ gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
+			got = spec
+			return &provision.Installation{Dir: release}, nil
+		})
+		tk, wt, tmp := unitToolchainTeam(t, cachePath)
+		writeTextFile(t, filepath.Join(wt, ".node-version"), "26.13.0\n", 0o644)
+		res, err := prepareEntryNormal(context.Background(), tk, []string{"node", "x.js"}, wt, tmp, []string{"TMPDIR=" + tmp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Close()
+		if got != (toolenv.Spec{Tool: toolenv.Node, Version: "26.13.0"}) {
+			t.Fatalf("Acquire spec = %+v, want exact pin Node 26.13.0", got)
+		}
+		if want := filepath.Join(toolenv.BinDir(release), "node"); res.Launch[0] != want {
+			t.Fatalf("exact pin launch = %q, want managed %q", res.Launch[0], want)
+		}
+		if len(res.Selections) != 1 || res.Selections[0].Source != execprep.SourceManaged || res.Selections[0].Version != "26.13.0" {
+			t.Fatalf("exact pin selection = %+v", res.Selections)
+		}
+	})
 
-	// Declared 26.13.0 is compatible with host 26.13.1 (same major, newer
-	// patch), so no provisioning may run.
-	acquired := false
-	stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
-		acquired = true
-		return nil, errors.New("compatible host node must be reused")
+	t.Run("line-reuses-same-line-host", func(t *testing.T) {
+		clearToolchainTestEnv(t)
+		base := t.TempDir()
+		hostBin := filepath.Join(base, "hostbin")
+		writeHostTool(t, hostBin, "node", "#!/bin/sh\necho v26.13.1\n")
+		t.Setenv("PATH", hostBin)
+		acquired := false
+		stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
+			acquired = true
+			return nil, errors.New("compatible host node line must be reused")
+		})
+		tk, wt, tmp := unitToolchainTeam(t, "")
+		writeTextFile(t, filepath.Join(wt, ".node-version"), "26\n", 0o644)
+		res, err := prepareEntryNormal(context.Background(), tk, []string{"node", "x.js"}, wt, tmp, []string{"TMPDIR=" + tmp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Close()
+		if acquired {
+			t.Fatal("compatible host 26.13.1 must satisfy compatibility line 26")
+		}
+		if want := filepath.Join(hostBin, "node"); res.Launch[0] != want {
+			t.Fatalf("host node launch = %q, want %q", res.Launch[0], want)
+		}
+		if len(res.Selections) != 1 || res.Selections[0].Source != execprep.SourceHost || res.Selections[0].Version != "26" || res.Selections[0].ActualVersion != "26.13.1" {
+			t.Fatalf("line host selection = %+v", res.Selections)
+		}
 	})
-	tk, wt, tmp := unitToolchainTeam(t, "")
-	writeTextFile(t, filepath.Join(wt, ".node-version"), "26.13.0\n", 0o644)
-	launch, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "x.js"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	closeFn()
-	if acquired {
-		t.Fatal("compatible host 26.13.1 must satisfy declared 26.13.0")
-	}
-	if want := filepath.Join(hostBin, "node"); launch[0] != want {
-		t.Fatalf("host node launch = %q, want %q", launch[0], want)
-	}
 
-	// A different major declaration changes the request and provisions the
-	// declared version instead of reusing the incompatible host major.
-	cachePath := filepath.Join(base, "go-build")
-	root := ensureToolsLayout(t, cachePath)
-	release := publishFamilyRelease(t, root, toolenv.Node, "24.4.0", map[string]string{
-		"node": "#!/bin/sh\necho node-24\n",
+	t.Run("different-major-exact-pin-provisions", func(t *testing.T) {
+		clearToolchainTestEnv(t)
+		base := t.TempDir()
+		hostBin := filepath.Join(base, "hostbin")
+		writeHostTool(t, hostBin, "node", "#!/bin/sh\necho v26.13.1\n")
+		t.Setenv("PATH", hostBin)
+		cachePath := filepath.Join(base, "go-build")
+		root := ensureToolsLayout(t, cachePath)
+		release := publishFamilyRelease(t, root, toolenv.Node, "24.4.0", map[string]string{
+			"node": "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v24.4.0; fi\n",
+		})
+		var got toolenv.Spec
+		stubProvision(t, func(_ context.Context, _ gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
+			got = spec
+			return &provision.Installation{Dir: release}, nil
+		})
+		tk, wt, tmp := unitToolchainTeam(t, cachePath)
+		writeTextFile(t, filepath.Join(wt, ".node-version"), "24.4.0\n", 0o644)
+		res, err := prepareEntryNormal(context.Background(), tk, []string{"node", "x.js"}, wt, tmp, []string{"TMPDIR=" + tmp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Close()
+		if got != (toolenv.Spec{Tool: toolenv.Node, Version: "24.4.0"}) {
+			t.Fatalf("Acquire spec = %+v, want Node 24.4.0", got)
+		}
+		if want := filepath.Join(toolenv.BinDir(release), "node"); res.Launch[0] != want {
+			t.Fatalf("managed node launch = %q, want %q", res.Launch[0], want)
+		}
 	})
-	var got toolenv.Spec
-	stubProvision(t, func(_ context.Context, _ gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		got = spec
-		return &provision.Installation{Dir: release}, nil
-	})
-	tk2, wt2, tmp2 := unitToolchainTeam(t, cachePath)
-	writeTextFile(t, filepath.Join(wt2, ".node-version"), "24.4.0\n", 0o644)
-	launch, _, close2, err := tk2.toolchainEnv(context.Background(), []string{"node", "x.js"}, wt2, tmp2, []string{"TMPDIR=" + tmp2}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer close2()
-	if got != (toolenv.Spec{Tool: toolenv.Node, Version: "24.4.0"}) {
-		t.Fatalf("Acquire spec = %+v, want Node 24.4.0", got)
-	}
-	if want := filepath.Join(toolenv.BinDir(release), "node"); launch[0] != want {
-		t.Fatalf("managed node launch = %q, want %q", launch[0], want)
-	}
 }
 
 // TestEntryRealProvisionFamilies drives the production configured-check
@@ -946,43 +995,70 @@ python3 --version
 	defer tk.releaseCacheLease()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	run := func(name string, argv []string) string {
+	seq := 0
+	run := func(name string, argv []string) (string, checkReport) {
 		t.Helper()
-		out, err := tk.runCheckEvidence(ctx, argv, wt, nil, EvidenceIdent{}, checkEvidenceRun{})
+		seq++
+		journal := &capturingJournal{}
+		ident := EvidenceIdent{Kind: EvidenceCheck, Session: "real-families", Member: "@checks", Seq: seq}
+		meta := normalCheckMeta(t, wt, 0, argv)
+		out, err := tk.runCheckEvidence(ctx, argv, wt, journal, ident, meta)
 		if err != nil {
 			t.Fatalf("%s failed: %v\n%s", name, err, out)
 		}
+		if len(journal.reports) != 1 {
+			t.Fatalf("%s evidence reports = %d, want 1", name, len(journal.reports))
+		}
 		t.Logf("%s output:\n%s", name, out)
-		return out
+		return out, journal.reports[0]
 	}
 
 	// Real JDK: compile and run via bare javac/java in the declared project
 	// directory (effective cwd apps/server reads build.gradle JDK 21).
 	run("real javac", []string{"sh", "-c", "cd apps/server && javac -d out Main.java"})
-	javaOut := run("real java", []string{"sh", "-c", "cd apps/server && java -cp out Main"})
+	javaOut, javaReport := run("real java", []string{"sh", "-c", "cd apps/server && java -cp out Main"})
 	if !strings.Contains(javaOut, "entry-jdk-ok 21.") {
 		t.Fatalf("real java output missing entry-jdk-ok 21.x: %s", javaOut)
 	}
+	if len(javaReport.Tools) == 0 || javaReport.Tools[0].Tool != "jdk" || javaReport.Tools[0].Source != execprep.SourceManaged {
+		t.Fatalf("real java tool selection = %+v, want managed JDK", javaReport.Tools)
+	}
 
 	// Real Python script execution.
-	pyOut := run("real python", []string{"python3", "scripts/prepare-poster-fonts.py"})
+	pyOut, pyReport := run("real python", []string{"python3", "scripts/prepare-poster-fonts.py"})
 	if !strings.Contains(pyOut, "entry-python-ok 3.12.") {
 		t.Fatalf("real python output missing entry-python-ok 3.12.x: %s", pyOut)
+	}
+	if len(pyReport.Tools) != 1 || pyReport.Tools[0].Tool != "python" || pyReport.Tools[0].Source != execprep.SourceManaged {
+		t.Fatalf("real python tool selection = %+v, want managed Python", pyReport.Tools)
 	}
 
 	// ClickVibe apps/web npm uses the root Node declaration and its own
 	// directory entry, never the root pnpm declaration.
-	npmOut := run("real web npm", []string{"sh", "-c", "cd apps/web && npm --version"})
+	npmOut, npmReport := run("real web npm", []string{"sh", "-c", "cd apps/web && npm --version"})
 	if strings.TrimSpace(npmOut) == "" {
 		t.Fatal("real web npm --version returned nothing")
 	}
+	if len(npmReport.Tools) != 1 || npmReport.Tools[0].Tool != "node" || npmReport.Tools[0].Source != execprep.SourceManaged || npmReport.Tools[0].NPM == "" {
+		t.Fatalf("real web npm tool selection = %+v, want managed Node with companion npm evidence", npmReport.Tools)
+	}
 
 	// MamaMate pnpm 10.34.10 runs under the selected Node 26.13.0.
-	pnpmOut := run("real pnpm version", []string{"sh", "-c", "cd apps/web-admin-dashboard && pnpm --version"})
+	pnpmOut, pnpmReport := run("real pnpm version", []string{"sh", "-c", "cd apps/web-admin-dashboard && pnpm --version"})
 	if got := strings.TrimSpace(pnpmOut); got != "10.34.10" {
 		t.Fatalf("real pnpm --version = %q, want 10.34.10", got)
 	}
-	scriptOut := run("real pnpm script", []string{"sh", "-c", "cd apps/web-admin-dashboard && pnpm run probe"})
+	pnpmTools := map[string]checkToolFact{}
+	for _, tool := range pnpmReport.Tools {
+		pnpmTools[tool.Tool] = tool
+	}
+	if nodeTool := pnpmTools["node"]; nodeTool.Source != execprep.SourceManaged || nodeTool.Version != "26.13.0" || nodeTool.NPM == "" {
+		t.Fatalf("real pnpm Node selection = %+v, want managed Node 26.13.0 with npm evidence", nodeTool)
+	}
+	if pnpmTool := pnpmTools["pnpm"]; pnpmTool.Source != execprep.SourceManaged || pnpmTool.Version != "10.34.10" {
+		t.Fatalf("real pnpm selection = %+v, want managed pnpm 10.34.10", pnpmTool)
+	}
+	scriptOut, _ := run("real pnpm script", []string{"sh", "-c", "cd apps/web-admin-dashboard && pnpm run probe"})
 	if !strings.Contains(scriptOut, "entry-pnpm-node=v26.13.0") {
 		t.Fatalf("real pnpm package script did not run under selected Node 26.13.0:\n%s", scriptOut)
 	}
@@ -990,11 +1066,20 @@ python3 --version
 	// Gradle Wrapper fixture: preserved argv + real selected JDK/Python on
 	// PATH/JAVA_HOME. This is a lightweight wrapper fixture, not a full
 	// Gradle build.
-	gradleOut := run("gradle wrapper fixture", []string{"sh", "-c", "cd apps/server && ./gradlew test"})
+	gradleOut, gradleReport := run("gradle wrapper fixture", []string{"sh", "-c", "cd apps/server && ./gradlew test"})
 	for _, want := range []string{"gradlew-args=test", "openjdk version \"21.", "Python 3.12."} {
 		if !strings.Contains(gradleOut, want) {
 			t.Fatalf("wrapper fixture output missing %q:\n%s", want, gradleOut)
 		}
+	}
+	gradleTools := map[string]bool{}
+	for _, tool := range gradleReport.Tools {
+		if tool.Source == execprep.SourceManaged {
+			gradleTools[tool.Tool] = true
+		}
+	}
+	if !gradleTools["jdk"] || !gradleTools["python"] {
+		t.Fatalf("gradle wrapper tools = %+v, want managed jdk and python", gradleReport.Tools)
 	}
 
 	// Inspect the exact published releases and prove reuse: one release per

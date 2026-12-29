@@ -7,14 +7,20 @@ package team
 // execprep deliberately does not know the JDK, Python and pnpm families,
 // so prepareToolchain dispatches a command that needs one of them to the
 // Team plan flow, which resolves those families through the same cache,
-// guard and supply seams (toolchainEnv). The plan result is mapped back
-// into the shared execprep.Result shape so every caller — configured
-// checks, the locked-dependency preflight, model launches and member
-// shell commands — records the same per-command selected tool facts and
-// explicit read grants regardless of which flow served the command.
+// guard and supply seams (toolchainEnv). Overlapping Go/Node families in
+// that command — pnpm's Node runtime, a wrapper's proven extra family — are
+// still selected by the shared execprep.Prepare contract, and the plan
+// consumes those selections instead of selecting them a second time. The
+// combined result is mapped into the shared execprep.Result shape so every
+// caller — configured checks, the locked-dependency preflight, model
+// launches and member shell commands — records the same per-command
+// selected tool facts and explicit read grants regardless of which flow
+// served the command.
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
@@ -60,21 +66,73 @@ func teamFamilyBase(word string) bool {
 // prepareToolchain record the same selected-tool evidence and explicit
 // read grants for JDK/Python/pnpm/Gradle commands as the shared Go/Node
 // preparation produces.
-func (t *team) preparePlanToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string) (execprep.Result, error) {
-	launch, additions, closeFn, err := t.toolchainEnv(ctx, argv, wt, tmp, env, extraWritable)
+func (t *team) preparePlanToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement) (execprep.Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	plan, err := t.buildToolchainPlanWith(ctx, argv, wt, extra)
 	if err != nil {
 		return execprep.Result{}, err
 	}
-	plan, perr := t.buildToolchainPlan(ctx, argv, wt)
-	if perr != nil || plan == nil {
-		// The preparation already succeeded; report without selections.
-		return execprep.Result{Launch: launch, Additions: additions, Close: closeFn}, nil
+	if plan == nil || len(plan.required) == 0 {
+		return execprep.Result{Launch: append([]string(nil), argv...), Close: func() {}}, nil
 	}
-	var selections []execprep.Selection
+	// Overlapping Go/Node families are selected by the same shared
+	// preparation as bare entries (exact pins, compatibility lines,
+	// companion npm constraints and tool evidence), whether they serve a
+	// pnpm launcher, a wrapper or a proven extra family. The Team plan
+	// resolves only its own families and consumes the shared selections.
+	var overlap []toolenv.Tool
 	for _, req := range plan.required {
+		if req.tool == toolenv.Go || req.tool == toolenv.Node {
+			overlap = append(overlap, req.tool)
+		}
+	}
+	var preResolved = map[toolenv.Tool]*resolvedTool{}
+	var preCloses []func() error
+	sharedSelections := map[toolenv.Tool]execprep.Selection{}
+	if len(overlap) > 0 {
+		req := requirement
+		if req == nil {
+			// Direct callers without a derived requirement still read the
+			// same worktree facts shared preparation uses; no repository
+			// code is executed and failures stay pre-start.
+			derived, derr := execprep.Resolve(ctx, wt, checkenv.Entry{Index: 0, Argv: append([]string(nil), argv...), Dir: "."})
+			if derr != nil {
+				return execprep.Result{}, derr
+			}
+			req = derived
+		}
+		shared, serr := execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, extraWritable, overlap, req))
+		if serr != nil {
+			return execprep.Result{}, serr
+		}
+		preCloses = append(preCloses, func() error { shared.Close(); return nil })
+		for _, sel := range shared.Selections {
+			sharedSelections[sel.Tool] = sel
+			preResolved[sel.Tool] = &resolvedTool{
+				tool:       sel.Tool,
+				releaseDir: sel.Release,
+				binDir:     filepath.Dir(sel.Entry),
+				entry:      sel.Entry,
+				actual:     sel.ActualVersion,
+			}
+		}
+	}
+	launch, additions, closeFn, err := t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, preResolved, preCloses)
+	if err != nil {
+		return execprep.Result{}, err
+	}
+	selections := make([]execprep.Selection, 0, len(plan.required))
+	for _, req := range plan.required {
+		if sel, ok := sharedSelections[req.tool]; ok {
+			selections = append(selections, sel)
+			continue
+		}
 		res := plan.resolved[req.tool]
 		if res == nil {
-			continue
+			closeFn()
+			return execprep.Result{}, fmt.Errorf("%s: resolved selection missing for planned tool %s", req.request, req.tool)
 		}
 		source := execprep.SourceHost
 		if res.releaseDir != "" {

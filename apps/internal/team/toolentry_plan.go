@@ -156,10 +156,35 @@ func versionFactTool(tool toolenv.Tool) string {
 	return ""
 }
 
+// planEntryForFamily returns the default executable entry for an applicable
+// extra family prepared additively through Request.ExtraFamilies.
+func planEntryForFamily(tool toolenv.Tool) string {
+	switch tool {
+	case toolenv.Go:
+		return "go"
+	case toolenv.Node:
+		return "node"
+	case toolenv.JDK:
+		return "java"
+	case toolenv.Python:
+		return "python3"
+	case toolenv.Pnpm:
+		return "pnpm"
+	}
+	return ""
+}
+
 // buildToolchainPlan resolves the actual command entry and its effective
 // working directory into required tool families/versions. A nil plan with
 // nil error means the command is untouched (no managed family named).
 func (t *team) buildToolchainPlan(ctx context.Context, argv []string, wt string) (*toolPlan, error) {
+	return t.buildToolchainPlanWith(ctx, argv, wt, nil)
+}
+
+// buildToolchainPlanWith additionally honors proven applicable extra
+// families (for example a wrapper's statically traced invocations). Extra
+// families are added additively and never rewrite or pin the wrapper argv.
+func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt string, extra []toolenv.Tool) (*toolPlan, error) {
 	if len(argv) == 0 {
 		return nil, nil
 	}
@@ -232,6 +257,19 @@ func (t *team) buildToolchainPlan(ctx context.Context, argv []string, wt string)
 			plan.add(toolenv.JDK, "java", false)
 		case "python":
 			plan.add(toolenv.Python, "python3", false)
+		}
+	}
+	for _, tool := range extra {
+		if !tool.Valid() {
+			return nil, fmt.Errorf("%s: requested extra family is not a managed tool family", tool)
+		}
+		entry := planEntryForFamily(tool)
+		if entry == "" {
+			return nil, fmt.Errorf("%s: requested extra family has no executable entry", tool)
+		}
+		plan.add(tool, entry, false)
+		if tool == toolenv.Pnpm {
+			plan.add(toolenv.Node, "node", false)
 		}
 	}
 	if len(plan.required) == 0 {

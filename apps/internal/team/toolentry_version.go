@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
@@ -57,21 +58,7 @@ func isConstraintRange(v string) bool {
 // the most specific one ("3" beside "3.12" -> "3.12"). Lines on different
 // version lines are a conflict; empty input is a caller error.
 func combineVersionLines(lines []string) (string, error) {
-	if len(lines) == 0 {
-		return "", fmt.Errorf("no compatibility line among the declared versions")
-	}
-	chosen := lines[0]
-	for _, l := range lines[1:] {
-		if l == chosen || strings.HasPrefix(chosen, l+".") {
-			continue
-		}
-		if strings.HasPrefix(l, chosen+".") {
-			chosen = l
-			continue
-		}
-		return "", fmt.Errorf("conflicting declared version lines %s and %s", chosen, l)
-	}
-	return chosen, nil
+	return checkenv.CombineCompatibilityLines(lines)
 }
 
 // chooseRequestedVersion turns one tool family's declared hard facts into
@@ -307,109 +294,34 @@ func numericVersionParts(v string) ([]int, bool) {
 	return out, true
 }
 
-func compareNumericParts(a, b []int) int {
-	n := len(a)
-	if len(b) > n {
-		n = len(b)
-	}
-	for i := 0; i < n; i++ {
-		var x, y int
-		if i < len(a) {
-			x = a[i]
-		}
-		if i < len(b) {
-			y = b[i]
-		}
-		if x != y {
-			if x < y {
-				return -1
-			}
-			return 1
-		}
-	}
-	return 0
-}
-
-// versionSatisfiesConstraint checks a numeric version against a bare
-// numeric pin or a simple single comparator range (>=, >, <=, <, =).
-// Anything more complex is not proven and returns false.
+// versionSatisfiesConstraint checks a stable version against the shared
+// checkenv constraint parser (comparators, caret/tilde, wildcards and
+// AND-joined lists). An unproven constraint never accepts.
 func versionSatisfiesConstraint(version, constraint string) bool {
-	v, ok := numericVersionParts(version)
+	v, ok := checkenv.ParseStableVersion(strings.TrimSpace(version))
 	if !ok {
 		return false
 	}
-	c := strings.TrimSpace(constraint)
-	op := ""
-	for _, cand := range []string{">=", "<=", ">", "<", "="} {
-		if strings.HasPrefix(c, cand) {
-			op = cand
-			c = strings.TrimSpace(strings.TrimPrefix(c, cand))
-			break
-		}
-	}
-	w, ok := numericVersionParts(c)
+	r, ok := checkenv.ParseVersionConstraint(constraint)
 	if !ok {
 		return false
 	}
-	cmp := compareNumericParts(v, w)
-	switch op {
-	case ">=":
-		return cmp >= 0
-	case ">":
-		return cmp > 0
-	case "<=":
-		return cmp <= 0
-	case "<":
-		return cmp < 0
-	default:
-		return cmp == 0
-	}
+	return r.Satisfies(v)
 }
 
-// constraintDisjointFromLine reports whether a simple comparator range
-// provably has no common release with a compatibility line: the line
-// covers [min(line), next line up) ("22" covers [22.0.0, 23.0.0), "22.14"
-// covers [22.14.0, 22.15.0)), so the intersection is empty exactly when
-// the range's bound lies wholly outside that interval. Unproven bounds or
-// lines never report a conflict; uncertainty stays with the selection
-// points, which check the actual concrete version.
+// constraintDisjointFromLine reports whether a declared compatibility line
+// and a comparator constraint have a provably empty intersection, using the
+// shared checkenv range parser: a line spans [line.min, next line up).
+// Unproven bounds or lines never report a conflict; uncertainty stays with
+// the concrete selection points.
 func constraintDisjointFromLine(line, constraint string) bool {
-	parts, ok := numericVersionParts(line)
-	if !ok || len(parts) == 0 || len(parts) >= 3 {
-		return false
-	}
-	min := make([]int, 3)
-	copy(min, parts)
-	upper := make([]int, 3)
-	copy(upper, parts)
-	upper[len(parts)-1]++
-	c := strings.TrimSpace(constraint)
-	op := ""
-	for _, cand := range []string{">=", "<=", ">", "<", "="} {
-		if strings.HasPrefix(c, cand) {
-			op = cand
-			c = strings.TrimSpace(strings.TrimPrefix(c, cand))
-			break
-		}
-	}
-	bound, ok := numericVersionParts(c)
+	lr, ok := checkenv.VersionDimensionRange(line)
 	if !ok {
 		return false
 	}
-	for len(bound) < 3 {
-		bound = append(bound, 0)
+	cr, ok := checkenv.ParseVersionConstraint(constraint)
+	if !ok {
+		return false
 	}
-	switch op {
-	case ">", ">=":
-		// Every release on the line is below upper; the range is empty
-		// exactly when its bound is at or above that boundary.
-		return compareNumericParts(bound, upper) >= 0
-	case "<":
-		return compareNumericParts(bound, min) <= 0
-	case "<=":
-		return compareNumericParts(bound, min) < 0
-	default:
-		// "=": the bound must name a release the line contains.
-		return compareNumericParts(bound, min) < 0 || compareNumericParts(bound, upper) >= 0
-	}
+	return lr.Intersect(cr).Empty()
 }

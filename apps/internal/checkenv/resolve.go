@@ -1819,10 +1819,7 @@ func plainToken(s string) bool {
 // release: it spans [line.min, next line up), so a distinct spelling of
 // one release beside its line ("22.14.0" beside "22.14") never conflicts.
 func versionDimRange(raw string) (VersionRange, bool) {
-	if p, ok := parsePartial(strings.TrimSpace(raw)); ok && !p.wildcard && p.precision < 3 {
-		return xWildcardRange(p), true
-	}
-	return ParseVersionConstraint(raw)
+	return VersionDimensionRange(raw)
 }
 
 func provableEmpty(dim string, fs []Fact) ([]string, bool) {

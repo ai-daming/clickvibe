@@ -10,16 +10,33 @@ package team
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
+
+// prepareEntryNormal drives the same shared preparation path the production
+// check/exec entries use: derive the worktree requirement through
+// execprep.Resolve, then prepare through prepareToolchain (which routes
+// Go/Node to execprep rather than bypassing it).
+func prepareEntryNormal(ctx context.Context, tk *team, argv []string, wt, tmp string, env []string) (execprep.Result, error) {
+	entry := checkenv.Entry{Index: 0, Argv: append([]string(nil), argv...), Dir: "."}
+	requirement, err := checkEntryRequirement(ctx, wt, entry)
+	if err != nil {
+		return execprep.Result{}, err
+	}
+	families := CheckEntryFamilies(ctx, wt, entry)
+	return tk.prepareToolchain(ctx, argv, wt, tmp, env, nil, families, requirement)
+}
 
 func TestEntryShortVersionDeclarationsAreCompatibilityLines(t *testing.T) {
 	cases := []struct {
@@ -108,25 +125,46 @@ func TestEntryShortVersionDeclarationsAreCompatibilityLines(t *testing.T) {
 			for name, body := range tc.files {
 				writeTextFile(t, filepath.Join(wt, name), body, 0o644)
 			}
-			launch, _, closeFn, err := tk.toolchainEnv(context.Background(), tc.argv, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+			res, err := prepareEntryNormal(context.Background(), tk, tc.argv, wt, tmp, []string{"TMPDIR=" + tmp})
 			if tc.wantHost != "" {
 				if err != nil {
 					t.Fatalf("compatible host line reuse failed: %v", err)
 				}
-				defer closeFn()
+				defer res.Close()
 				if acquired {
 					t.Fatalf("compatible host %s on the declared line must be reused without provisioning", tc.wantHost)
 				}
-				if want := filepath.Join(hostBinDir, tc.wantHost); launch[0] != want {
-					t.Fatalf("launch entry %q, want host %q", launch[0], want)
+				if want := filepath.Join(hostBinDir, tc.wantHost); res.Launch[0] != want {
+					t.Fatalf("launch entry %q, want host %q", res.Launch[0], want)
+				}
+				wantVersion := tc.wantSpec.Version
+				if wantVersion == "" {
+					if v := strings.TrimSpace(tc.files[".node-version"]); v != "" {
+						wantVersion = v
+					}
+					if strings.Contains(tc.files["go.mod"], "go 1.27") {
+						// The go directive is a minimum (#1021): a satisfying
+						// host is kept as the concrete selected version.
+						wantVersion = "1.27.4"
+					}
+				}
+				if len(res.Selections) != 1 || res.Selections[0].Source != execprep.SourceHost || res.Selections[0].Version != wantVersion {
+					t.Fatalf("host selection = %+v, want host on line %s", res.Selections, wantVersion)
 				}
 				return
 			}
+			if err != nil {
+				t.Fatalf("normal entry preparation failed: %v", err)
+			}
+			defer res.Close()
 			if !acquired {
-				t.Fatalf("no compatible host: expected Acquire with the compatibility line, got err=%v", err)
+				t.Fatalf("no compatible host: expected Acquire with the compatibility line, got selections=%+v", res.Selections)
 			}
 			if gotSpec != tc.wantSpec {
 				t.Fatalf("Acquire spec = %+v, want %+v", gotSpec, tc.wantSpec)
+			}
+			if len(res.Selections) != 1 || res.Selections[0].Source != execprep.SourceManaged || res.Selections[0].Release != filepath.Join(root, "toolchain", string(tc.wantSpec.Tool), runtime.GOOS+"-"+runtime.GOARCH, tc.release) {
+				t.Fatalf("managed selection = %+v, want release %s", res.Selections, tc.release)
 			}
 		})
 	}
@@ -231,46 +269,106 @@ func TestChooseRequestedVersionShortTokens(t *testing.T) {
 	}
 }
 
-// TestEntryRealProvisionShortVersionLine reproduces the exact review-finding
-// F1 scenario against the real official distribution: go.mod declares the
-// two-part line `go 1.27`, no host Go exists (empty PATH), and the
-// production entry must provision a real exact release on that line (never
-// a bare-name archive), run it, and reuse the same release on the second
-// run. Gated like the other real-provision tests:
+// TestEntryRealProvisionShortVersionLine reproduces the review-finding F1
+// scenario against the real official distributions through the production
+// configured-check entry (derived shared requirement + shared preparation):
+// go.mod declares the two-part line `go 1.27`, .node-version declares `22`
+// beside package.json engines `>=22.14.0 <23`, and no host Go/Node exists
+// (empty PATH). Both must resolve a real exact published release on their
+// line (never a bare line directory), run it, record the actual selection,
+// and reuse the same release on the second run. Gated like the other
+// real-provision tests:
 //
 //	CV_TOOLENTRY_REAL_PROVISION=1 go test ./internal/team -run '^TestEntryRealProvisionShortVersionLine$' -v -count=1
 func TestEntryRealProvisionShortVersionLine(t *testing.T) {
 	_, cachePath := realProvisionTestBase(t)
 	clearToolchainTestEnv(t)
 	t.Setenv("PATH", emptyHostPath(t))
-	tk, wt, tmp := unitToolchainTeam(t, cachePath)
+	tk, wt, _ := unitToolchainTeam(t, cachePath)
+	tk.sink = &memSink{}
 	writeTextFile(t, filepath.Join(wt, "go.mod"), "module example\n\ngo 1.27\n", 0o644)
+	writeTextFile(t, filepath.Join(wt, ".node-version"), "22\n", 0o644)
+	writeTextFile(t, filepath.Join(wt, "package.json"), `{"name":"line-fixture","engines":{"node":">=22.14.0 <23"}}`, 0o644)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	launch, _, close1, err := tk.toolchainEnv(ctx, []string{"go", "version"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
-	if err != nil {
-		t.Fatalf("entry with go.mod line 1.27 failed: %v", err)
+
+	run := func(t *testing.T, argv []string, index, seq int) (string, checkReport) {
+		t.Helper()
+		journal := &capturingJournal{}
+		ident := EvidenceIdent{Kind: EvidenceCheck, Session: "real-line", Member: "@checks", Seq: seq}
+		meta := normalCheckMeta(t, wt, index, argv)
+		out, err := tk.runCheckEvidence(ctx, argv, wt, journal, ident, meta)
+		if err != nil {
+			t.Fatalf("configured check %v failed: %v\n%s", argv, err, out)
+		}
+		if len(journal.reports) != 1 {
+			t.Fatalf("reports for %v = %d, want 1", argv, len(journal.reports))
+		}
+		return out, journal.reports[0]
 	}
-	out, err := exec.Command(launch[0], launch[1:]...).CombinedOutput()
-	close1()
-	if err != nil {
-		t.Fatalf("selected go failed: %v (%s)", err, out)
+
+	goArgv := []string{"go", "version"}
+	goOut, goReport := run(t, goArgv, 0, 1)
+	t.Logf("go line first run output=%s tools=%+v", strings.TrimSpace(goOut), goReport.Tools)
+	if !strings.Contains(goOut, "go version go1.27.") {
+		t.Fatalf("go line output = %q, want a real exact 1.27.x release", goOut)
 	}
-	t.Logf("first run: entry=%s output=%s", launch[0], strings.TrimSpace(string(out)))
-	dir1 := filepath.Dir(filepath.Dir(launch[0]))
-	if !strings.Contains(filepath.Base(dir1), "1.27") {
-		t.Fatalf("release dir %q is not an exact 1.27.x release", dir1)
+	if len(goReport.Tools) != 1 {
+		t.Fatalf("go tools = %+v, want one", goReport.Tools)
+	}
+	goTool := goReport.Tools[0]
+	if goTool.Tool != "go" || goTool.Version != "1.27" || goTool.Source != execprep.SourceManaged || goTool.Entry == "" {
+		t.Fatalf("go selection = %+v, want managed line 1.27 release", goTool)
+	}
+	goRelease := filepath.Dir(filepath.Dir(goTool.Entry))
+	if base := filepath.Base(goRelease); !strings.HasPrefix(base, "1.27.") {
+		t.Fatalf("go release dir %q is not an exact 1.27.x release", base)
+	}
+	if goTool.Entry != filepath.Join(toolenv.BinDir(goRelease), "go") {
+		t.Fatalf("go entry = %q, want inside release %q", goTool.Entry, goRelease)
 	}
 	// Second run must reuse the same exact release without re-downloading.
-	launch2, _, close2, err := tk.toolchainEnv(ctx, []string{"go", "version"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
-	if err != nil {
-		t.Fatalf("reuse run failed: %v", err)
+	goOut2, goReport2 := run(t, goArgv, 0, 2)
+	if strings.TrimSpace(goOut2) != strings.TrimSpace(goOut) || len(goReport2.Tools) != 1 || goReport2.Tools[0].Entry != goTool.Entry {
+		t.Fatalf("go reuse changed selection: first=%+v second=%+v out=%q", goReport.Tools, goReport2.Tools, goOut2)
 	}
-	defer close2()
-	if launch2[0] != launch[0] {
-		t.Fatalf("reuse run selected %q, want the same release entry %q", launch2[0], launch[0])
+	t.Logf("go line reuse selected the same release: %s", goRelease)
+
+	nodeArgv := []string{"node", "--version"}
+	nodeOut, nodeReport := run(t, nodeArgv, 1, 3)
+	t.Logf("node line first run output=%s tools=%+v", strings.TrimSpace(nodeOut), nodeReport.Tools)
+	if !strings.HasPrefix(strings.TrimSpace(nodeOut), "v22.") {
+		t.Fatalf("node line output = %q, want a real exact 22.x release", nodeOut)
 	}
-	t.Logf("reuse run selected the same release: %s", launch[0])
+	if len(nodeReport.Tools) != 1 {
+		t.Fatalf("node tools = %+v, want one", nodeReport.Tools)
+	}
+	nodeTool := nodeReport.Tools[0]
+	if nodeTool.Tool != "node" || nodeTool.Version != "22" || nodeTool.Source != execprep.SourceManaged || nodeTool.Entry == "" {
+		t.Fatalf("node selection = %+v, want managed line 22 release", nodeTool)
+	}
+	nodeRelease := filepath.Dir(filepath.Dir(nodeTool.Entry))
+	if base := filepath.Base(nodeRelease); !strings.HasPrefix(base, "22.") || strings.Count(base, ".") != 2 {
+		t.Fatalf("node release dir %q is not an exact 22.x.y release", base)
+	}
+	if nodeTool.Actual == "" || !strings.HasPrefix(nodeTool.Actual, "22.") {
+		t.Fatalf("node actual version = %q, want real 22.x actual", nodeTool.Actual)
+	}
+	// The engines filter requires >=22.14.0: verify the reported actual is
+	// on the declared line and inside the filter interval.
+	parts := strings.Split(strings.TrimPrefix(nodeTool.Actual, "v"), ".")
+	if len(parts) < 3 || parts[0] != "22" {
+		t.Fatalf("node actual %q is not on line 22", nodeTool.Actual)
+	}
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil || minor < 14 {
+		t.Fatalf("node actual %q is outside engines filter >=22.14.0 <23", nodeTool.Actual)
+	}
+	nodeOut2, nodeReport2 := run(t, nodeArgv, 1, 4)
+	if strings.TrimSpace(nodeOut2) != strings.TrimSpace(nodeOut) || len(nodeReport2.Tools) != 1 || nodeReport2.Tools[0].Entry != nodeTool.Entry {
+		t.Fatalf("node reuse changed selection: first=%+v second=%+v", nodeReport.Tools, nodeReport2.Tools)
+	}
+	t.Logf("node line reuse selected the same release: %s", nodeRelease)
 }
 
 // Review round: comparator engines constraints beside a compatibility
@@ -381,15 +479,17 @@ func TestEntryNodeRangeConstrainsConcreteSelection(t *testing.T) {
 			tk, wt, tmp := unitToolchainTeam(t, cachePath)
 			writeTextFile(t, filepath.Join(wt, ".node-version"), "22\n", 0o644)
 			writeTextFile(t, filepath.Join(wt, "package.json"), fmt.Sprintf(`{"engines":{"node":%q}}`, tc.engines), 0o644)
-			launch, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "x.js"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
-			_ = launch
+			res, err := prepareEntryNormal(context.Background(), tk, []string{"node", "x.js"}, wt, tmp, []string{"TMPDIR=" + tmp})
 			if tc.wantHost {
 				if err != nil {
 					t.Fatalf("host inside the constraints must be reused: %v", err)
 				}
-				defer closeFn()
+				defer res.Close()
 				if acquired {
 					t.Fatal("host inside the constraints must be reused without provisioning")
+				}
+				if len(res.Selections) != 1 || res.Selections[0].Source != execprep.SourceHost {
+					t.Fatalf("host selection = %+v, want host", res.Selections)
 				}
 				return
 			}
@@ -402,9 +502,12 @@ func TestEntryNodeRangeConstrainsConcreteSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer closeFn()
+			defer res.Close()
 			if !acquired || gotSpec != (toolenv.Spec{Tool: toolenv.Node, Version: "22"}) {
 				t.Fatalf("expected Acquire of the line 22, got spec=%+v acquired=%v", gotSpec, acquired)
+			}
+			if len(res.Selections) != 1 || res.Selections[0].Source != execprep.SourceManaged || res.Selections[0].Version != "22" || res.Selections[0].Release != filepath.Join(root, "toolchain", string(toolenv.Node), runtime.GOOS+"-"+runtime.GOARCH, tc.release) {
+				t.Fatalf("managed line selection = %+v, want release %s", res.Selections, tc.release)
 			}
 		})
 	}

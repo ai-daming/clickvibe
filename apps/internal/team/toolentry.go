@@ -173,34 +173,63 @@ func overrideEnv(env, overrides []string) []string {
 // nothing was downloaded for a refused family/cache. The typed error is
 // *execprep.MissingError, distinct from a real command exit.
 func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
-	plan, err := t.buildToolchainPlan(ctx, argv, wt)
+	_, launch, additions, closeFn, err := t.planAndResolveToolchain(ctx, argv, wt, tmp, env, extraWritable, nil)
 	if err != nil {
 		return nil, nil, func() {}, err
+	}
+	return launch, additions, closeFn, nil
+}
+
+// planAndResolveToolchain builds a plan once and resolves that same plan,
+// returning it with the resolved map populated for callers that map the
+// selection into evidence. No second plan is ever built from the argv.
+func (t *team) planAndResolveToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool) (*toolPlan, []string, []string, func(), error) {
+	plan, err := t.buildToolchainPlanWith(ctx, argv, wt, extra)
+	if err != nil {
+		return nil, nil, nil, func() {}, err
 	}
 	if plan == nil || len(plan.required) == 0 {
 		// No managed family: the command runs untouched, and the launch
 		// argv must stay the complete original argv (including explicit
 		// path-qualified entries) so the sandbox build never sees an
 		// empty argv.
-		return append([]string(nil), argv...), nil, func() {}, nil
+		return plan, append([]string(nil), argv...), nil, func() {}, nil
 	}
-	return t.resolveToolchainPlan(ctx, plan, argv, wt, tmp, env, extraWritable)
+	launch, additions, closeFn, err := t.resolveToolchainPlan(ctx, plan, argv, wt, tmp, env, extraWritable)
+	if err != nil {
+		return plan, nil, nil, func() {}, err
+	}
+	return plan, launch, additions, closeFn, nil
 }
 
 // resolveToolchainPlan resolves an already-built plan to its launch argv,
 // environment additions and close function, recording each family's
 // resolved tool on the plan for evidence mapping.
 func (t *team) resolveToolchainPlan(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
-	var closes []func() error
+	return t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, nil, nil)
+}
+
+// resolveToolchainPlanWith resolves a plan with optional already-selected
+// shared families (preResolved) and their close functions (preCloses). A
+// pre-resolved family is never resolved a second time; its close runs with
+// every installation acquired here under the same all-or-nothing cleanup.
+func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable []string, preResolved map[toolenv.Tool]*resolvedTool, preCloses []func() error) ([]string, []string, func(), error) {
+	closes := append([]func() error(nil), preCloses...)
 	closeAll := func() {
 		for i := len(closes) - 1; i >= 0; i-- {
 			_ = closes[i]()
 		}
 	}
 	resolved := map[toolenv.Tool]*resolvedTool{}
+	for tool, res := range preResolved {
+		resolved[tool] = res
+	}
 	// Node.js is resolved before pnpm so its selected bin directory can lead
 	// PATH for the pnpm launcher and the supply pairing probe.
 	for _, req := range resolveOrder(plan.required) {
+		if _, done := resolved[req.tool]; done {
+			continue
+		}
 		res, rerr := t.resolveCommandTool(ctx, argv, req, resolved, wt, tmp, env, extraWritable)
 		if rerr != nil {
 			if plan.needs(toolenv.Pnpm) && req.tool == toolenv.Node {
@@ -263,9 +292,15 @@ func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp stri
 	// shared execprep preparation above, including its actual tool and
 	// companion npm version evidence.
 	if planNeedsTeamFamilies(argv, extra) {
-		return t.preparePlanToolchain(ctx, argv, wt, tmp, env, extraWritable)
+		return t.preparePlanToolchain(ctx, argv, wt, tmp, env, extraWritable, extra, requirement)
 	}
-	return execprep.Prepare(ctx, execprep.Request{
+	return execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, extraWritable, extra, requirement))
+}
+
+// sharedPrepareRequest builds the shared execution-preparation request for
+// Team with its validated cache, supply, normalization and write-guard seams.
+func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement) execprep.Request {
+	return execprep.Request{
 		Argv:          argv,
 		Worktree:      wt,
 		Tmp:           tmp,
@@ -288,7 +323,7 @@ func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp stri
 			return checkReleaseWritable(argv, wt, toolchainEnvWritable(env, additions, tmp, extraWritable), release)
 		},
 		Requirement: requirement,
-	})
+	}
 }
 
 // toolCacheIssueText returns the bounded, already-redacted reason the

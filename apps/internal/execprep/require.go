@@ -10,15 +10,27 @@ package execprep
 //
 // Constraint semantics:
 //
-//   - a bare exact version pin (.node-version, packageManager npm@..., a
-//     bare engine version) is exact: the host may be reused only when its
-//     probed actual equals the pin, otherwise the pin is provisioned;
-//   - a minimum or range (go.mod `go` directive, engines comparators,
-//     ^, ~, x-wildcards, and AND-joined lists) keeps a host whose probed
-//     actual satisfies the whole range (Exact on the actual); when the
-//     host is absent or violates the range, the existing default release
-//     is preferred when it satisfies the range, otherwise a reasonable
-//     stable release inside the range is requested;
+//   - the go.mod `go` directive is a minimum constraint (existing #1021
+//     behavior): a newer stable host satisfies it and is kept exactly;
+//     when no host satisfies it, a short declaration stays a compatibility
+//     line ("1.27") for the official Go line resolver (never a collapsed
+//     exact minimum patch), while a three-part declaration passes through
+//     exact (#1030 accepted line semantics on top of #1021);
+//   - a bare exact Node pin (.node-version three-part, packageManager
+//     npm@..., a bare engine version) is exact: the host may be reused
+//     only when its probed actual equals the pin, otherwise the pin is
+//     provisioned;
+//   - a short Node declaration ("22", "22.14") is a compatibility line:
+//     the host is reused only when it is stable on that same line and
+//     satisfies every comparator constraint; otherwise the line is handed
+//     to the official Node line resolver with the comparator constraints
+//     as provision.WithVersionFilter, so a real published patch is chosen;
+//   - Node comparator ranges (engines comparators, ^, ~, x-wildcards and
+//     AND-joined lists) keep a host whose probed actual satisfies the whole
+//     range (Exact on the actual); when the host is absent or violates the
+//     range, the existing default release is preferred when it satisfies
+//     the range, otherwise a reasonable stable release inside the range
+//     is requested;
 //   - hard constraints whose expression is outside the supported predicate
 //     set (OR ranges, dist-tags, lts/* aliases, pre-releases, hyphen
 //     ranges) are an explicit pre-start inability to verify, never a
@@ -45,14 +57,20 @@ import (
 const constraintErrorLimit = 512
 
 // Constraint is one resolved version choice for a managed family.
-// Version is the canonical target release (Node leading "v" removed).
-// Exact demands host equality before reuse; a non-exact constraint keeps
-// any host the shared compatibility rule already accepts. NPMConstraints
-// are the normalized hard npm version expressions (for a Node selection)
-// that the selected Node distribution's own bundled npm must satisfy.
+// Version is the canonical target release (Node leading "v" removed) or,
+// when Line is true, a compatibility line ("1.27", "22", "22.14"). Exact
+// demands host equality before reuse; a non-exact three-part constraint
+// keeps any host the shared compatibility rule already accepts. Line
+// demands a stable host on the same line and satisfying every Constraints
+// predicate; its release is resolved from the official release listing
+// with the same predicates as a version filter. NPMConstraints are the
+// normalized hard npm version expressions (for a Node selection) that the
+// selected Node distribution's own bundled npm must satisfy.
 type Constraint struct {
 	Version        string
 	Exact          bool
+	Line           bool
+	Constraints    []string
 	NPMConstraints []string
 }
 
@@ -119,7 +137,13 @@ func Resolve(ctx context.Context, worktree string, entry checkenv.Entry) (Requir
 	snap := checkenv.Resolve(ctx, checkenv.NewWorktreeReader(worktree), []checkenv.Entry{entry})
 	type familyFacts struct {
 		facts          []checkenv.Fact
+		exact          []string
+		lines          []string
+		line           string
+		goMin          checkenv.Version
+		goMinSet       bool
 		ranges         []checkenv.VersionRange
+		rangeExprs     []string
 		npmFacts       []checkenv.Fact
 		npmRanges      []checkenv.VersionRange
 		npmConstraints []string
@@ -136,20 +160,42 @@ func Resolve(ctx context.Context, worktree string, entry checkenv.Entry) (Requir
 		case "go":
 			ff := families[toolenv.Go]
 			ff.facts = append(ff.facts, f)
-			v, _, ok := checkenv.CanonicalReleaseVersion(f.Constraint)
-			if !ok {
-				return nil, &ConstraintError{
-					Tool:    toolenv.Go,
-					Command: command,
-					Facts:   append([]checkenv.Fact{}, ff.facts...),
-					Reason:  fmt.Sprintf("hard constraint %q is outside the supported stable version syntax", f.Constraint),
+			raw := strings.TrimSpace(f.Constraint)
+			if line, ok := checkenv.VersionLine(raw); ok {
+				ff.lines = appendUniqueString(ff.lines, line)
+				if v, _, ok := checkenv.CanonicalReleaseVersion(raw); ok {
+					if !ff.goMinSet || checkenv.CompareVersions(v, ff.goMin) > 0 {
+						ff.goMin, ff.goMinSet = v, true
+					}
 				}
+				continue
 			}
-			ff.ranges = append(ff.ranges, checkenv.AtLeastVersion(v))
+			if v, ok := checkenv.ParseStableVersion(raw); ok {
+				ff.exact = appendUniqueString(ff.exact, v.String())
+				if !ff.goMinSet || checkenv.CompareVersions(v, ff.goMin) > 0 {
+					ff.goMin, ff.goMinSet = v, true
+				}
+				continue
+			}
+			return nil, &ConstraintError{
+				Tool:    toolenv.Go,
+				Command: command,
+				Facts:   append([]checkenv.Fact{}, ff.facts...),
+				Reason:  fmt.Sprintf("hard constraint %q is outside the supported stable version syntax", f.Constraint),
+			}
 		case "node":
 			ff := families[toolenv.Node]
 			ff.facts = append(ff.facts, f)
-			r, ok := checkenv.ParseVersionConstraint(f.Constraint)
+			raw := strings.TrimSpace(f.Constraint)
+			if line, ok := checkenv.VersionLine(raw); ok {
+				ff.lines = appendUniqueString(ff.lines, line)
+				continue
+			}
+			if v, ok := checkenv.ParseStableVersion(raw); ok {
+				ff.exact = appendUniqueString(ff.exact, v.String())
+				continue
+			}
+			r, ok := checkenv.ParseVersionConstraint(raw)
 			if !ok {
 				return nil, &ConstraintError{
 					Tool:    toolenv.Node,
@@ -159,6 +205,7 @@ func Resolve(ctx context.Context, worktree string, entry checkenv.Entry) (Requir
 				}
 			}
 			ff.ranges = append(ff.ranges, r)
+			ff.rangeExprs = appendUniqueString(ff.rangeExprs, raw)
 		case "npm":
 			if strings.HasPrefix(f.Constraint, "lockfile ") {
 				continue // lock-file existence is not a version constraint
@@ -191,15 +238,82 @@ func Resolve(ctx context.Context, worktree string, entry checkenv.Entry) (Requir
 		}
 	}
 	// A provably empty intersection is a conflict before anything runs,
-	// with every contributing fact named.
-	for _, tool := range []toolenv.Tool{toolenv.Go, toolenv.Node} {
-		ff := families[tool]
-		if len(ff.ranges) > 0 && intersectRanges(ff.ranges).Empty() {
-			return nil, &ConstraintError{Tool: tool, Command: command, Facts: ff.facts}
+	// with every contributing fact named. Go facts are minimum bounds
+	// (#1021); Node short numeric declarations are compatibility lines
+	// whose whole [line, next line) range participates in the intersection,
+	// so a line beside a release inside it never conflicts while a line
+	// beside a disjoint range still does.
+	goFacts := families[toolenv.Go]
+	if len(goFacts.exact) > 1 {
+		return nil, &ConstraintError{Tool: toolenv.Go, Command: command, Facts: goFacts.facts}
+	}
+	if goFacts.goMinSet {
+		// The go.mod go directive is a minimum constraint (#1021): a newer
+		// stable host (including a newer minor) satisfies it. When no host
+		// satisfies it, a short declaration stays a compatibility line for
+		// the official line resolver instead of collapsing to an exact
+		// minimum patch; a three-part declaration passes through exact.
+		lineReq := ""
+		if len(goFacts.lines) > 0 {
+			combinedLine, err := checkenv.CombineCompatibilityLines(goFacts.lines)
+			if err != nil {
+				return nil, &ConstraintError{Tool: toolenv.Go, Command: command, Facts: goFacts.facts}
+			}
+			lineReq = combinedLine
 		}
-		if len(ff.npmRanges) > 0 && intersectRanges(ff.npmRanges).Empty() {
-			return nil, &ConstraintError{Tool: toolenv.Node, Manager: "npm", Command: command, Facts: ff.npmFacts}
+		goFacts.line = lineReq
+		if len(goFacts.exact) == 1 {
+			ev, _ := checkenv.ParseStableVersion(goFacts.exact[0])
+			if lineReq == "" {
+				goFacts.line = goFacts.exact[0]
+			} else if lv, _, ok := checkenv.CanonicalReleaseVersion(lineReq); ok && checkenv.CompareVersions(ev, lv) >= 0 {
+				goFacts.line = goFacts.exact[0]
+			}
 		}
+	}
+	nodeFacts := families[toolenv.Node]
+	if len(nodeFacts.exact) > 1 {
+		return nil, &ConstraintError{Tool: toolenv.Node, Command: command, Facts: nodeFacts.facts}
+	}
+	if len(nodeFacts.exact) == 1 {
+		ev, ok := checkenv.ParseStableVersion(nodeFacts.exact[0])
+		if !ok {
+			return nil, &ConstraintError{Tool: toolenv.Node, Command: command, Facts: nodeFacts.facts,
+				Reason: fmt.Sprintf("declared version %q is not a stable release", nodeFacts.exact[0])}
+		}
+		for _, line := range nodeFacts.lines {
+			lr, ok := checkenv.VersionDimensionRange(line)
+			if !ok || !lr.Satisfies(ev) {
+				return nil, &ConstraintError{Tool: toolenv.Node, Command: command, Facts: nodeFacts.facts}
+			}
+		}
+		for _, r := range nodeFacts.ranges {
+			if !r.Satisfies(ev) {
+				return nil, &ConstraintError{Tool: toolenv.Node, Command: command, Facts: nodeFacts.facts}
+			}
+		}
+	} else if len(nodeFacts.lines) > 0 {
+		line, err := checkenv.CombineCompatibilityLines(nodeFacts.lines)
+		if err != nil {
+			return nil, &ConstraintError{Tool: toolenv.Node, Command: command, Facts: nodeFacts.facts}
+		}
+		nodeFacts.line = line
+		lr, ok := checkenv.VersionDimensionRange(line)
+		if !ok {
+			return nil, &ConstraintError{Tool: toolenv.Node, Command: command, Facts: nodeFacts.facts}
+		}
+		combined := lr
+		for _, r := range nodeFacts.ranges {
+			combined = combined.Intersect(r)
+		}
+		if combined.Empty() {
+			return nil, &ConstraintError{Tool: toolenv.Node, Command: command, Facts: nodeFacts.facts}
+		}
+	} else if len(nodeFacts.ranges) > 0 && intersectRanges(nodeFacts.ranges).Empty() {
+		return nil, &ConstraintError{Tool: toolenv.Node, Command: command, Facts: nodeFacts.facts}
+	}
+	if len(nodeFacts.npmRanges) > 0 && intersectRanges(nodeFacts.npmRanges).Empty() {
+		return nil, &ConstraintError{Tool: toolenv.Node, Manager: "npm", Command: command, Facts: nodeFacts.npmFacts}
 	}
 	return func(tool toolenv.Tool, actual string) (Constraint, bool) {
 		ff := families[tool]
@@ -207,6 +321,27 @@ func Resolve(ctx context.Context, worktree string, entry checkenv.Entry) (Requir
 			return Constraint{}, false
 		}
 		npm := append([]string(nil), ff.npmConstraints...)
+		if tool == toolenv.Go && ff.goMinSet {
+			combined := checkenv.AtLeastVersion(ff.goMin)
+			if v, ok := checkenv.ParseStableVersion(normalizeVersion(tool, actual)); ok && combined.Satisfies(v) {
+				return Constraint{Version: normalizeVersion(tool, actual), Exact: true, NPMConstraints: npm}, true
+			}
+			if _, isLine := checkenv.VersionLine(ff.line); isLine {
+				return Constraint{Version: ff.line, Line: true, NPMConstraints: npm}, true
+			}
+			return Constraint{Version: ff.line, Exact: true, NPMConstraints: npm}, true
+		}
+		if len(ff.exact) == 1 {
+			return Constraint{Version: ff.exact[0], Exact: true, NPMConstraints: npm}, true
+		}
+		if ff.line != "" {
+			// A short declaration is a compatibility line: keep it as the
+			// target so the supply layer resolves a real published patch
+			// on that line, and carry comparator facts as concrete-release
+			// constraints (version filter) instead of collapsing the line
+			// to its lowest patch.
+			return Constraint{Version: ff.line, Line: true, Constraints: append([]string(nil), ff.rangeExprs...), NPMConstraints: npm}, true
+		}
 		if len(ff.ranges) == 0 {
 			if tool == toolenv.Node && len(npm) > 0 {
 				// No Node version constraint, but the bundled npm is
@@ -234,6 +369,15 @@ func Resolve(ctx context.Context, worktree string, entry checkenv.Entry) (Requir
 		// rather than guessing a made-up release.
 		return Constraint{Version: DefaultVersion(tool), Exact: true, NPMConstraints: npm}, true
 	}, nil
+}
+
+func appendUniqueString(list []string, v string) []string {
+	for _, x := range list {
+		if x == v {
+			return list
+		}
+	}
+	return append(list, v)
 }
 
 func intersectRanges(rs []checkenv.VersionRange) checkenv.VersionRange {
