@@ -253,7 +253,7 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 	// A bystander may never answer through the choice buttons.
 	if resp := h.handleCardAction(cardEvent(t, "ev-x", "cli_card", "oc_g", "om_x", "ou_z",
 		bindMap(t, rec), map[string]any{"feedback": "方案B"})); !wantToast(resp, "error", "仅原提出人") {
-		t.Fatalf("bystander choice click: %+v", resp)
+		t.Fatalf("bystander choice click: %s", toastDesc(resp))
 	}
 	assertActCount(t, desk, 0)
 	// A tampered choice never passes the signed credential check.
@@ -261,7 +261,7 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 	tampered["option"] = "方案A"
 	if resp := h.handleCardAction(cardEvent(t, "ev-t", "cli_card", "oc_g", "om_t", "ou_a",
 		tampered, nil)); !wantToast(resp, "error", "卡片数据校验失败") {
-		t.Fatalf("tampered option click: %+v", resp)
+		t.Fatalf("tampered option click: %s", toastDesc(resp))
 	}
 	assertActCount(t, desk, 0)
 	// A forged option on a status that never renders option buttons is refused
@@ -270,7 +270,7 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 	forged["option"] = "方案A"
 	if resp := h.handleCardAction(cardEvent(t, "ev-f", "cli_card", "oc_g", "om_f", "ou_a",
 		forged, nil)); !wantToast(resp, "error", "卡片数据校验失败") {
-		t.Fatalf("option on a non-question status: %+v", resp)
+		t.Fatalf("option on a non-question status: %s", toastDesc(resp))
 	}
 	// A properly re-signed bind whose option names a non-question status is
 	// refused by the same structural guard before any desk read.
@@ -279,7 +279,7 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 	h2 = h2.signed("card-secret")
 	if resp := h.handleCardAction(cardEvent(t, "ev-f2", "cli_card", "oc_g", "om_f2", "ou_a",
 		bindMap(t, h2), nil)); !wantToast(resp, "error", "卡片数据校验失败") {
-		t.Fatalf("signed option on a paused card: %+v", resp)
+		t.Fatalf("signed option on a paused card: %s", toastDesc(resp))
 	}
 	assertActCount(t, desk, 0)
 
@@ -287,7 +287,7 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 	// the answer binds to the exact question the card showed.
 	if resp := h.handleCardAction(cardEvent(t, "ev-ok", "cli_card", "oc_g", "om_ok", "ou_a",
 		bindMap(t, rec), map[string]any{"feedback": "我手写了别的"})); !wantToast(resp, "success", "已受理") {
-		t.Fatalf("choice click toast: %+v", resp)
+		t.Fatalf("choice click toast: %s", toastDesc(resp))
 	}
 	acts := waitActs(t, desk, 1)
 	a := acts[0]
@@ -299,7 +299,7 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 	// A repeated delivery of the same click never acts twice.
 	if resp := h.handleCardAction(cardEvent(t, "ev-ok", "cli_card", "oc_g", "om_ok", "ou_a",
 		bindMap(t, rec), nil)); !wantToast(resp, "error", "已提交过") {
-		t.Fatalf("duplicate choice click: %+v", resp)
+		t.Fatalf("duplicate choice click: %s", toastDesc(resp))
 	}
 	assertActCount(t, desk, 1)
 }
@@ -335,7 +335,7 @@ func TestRecommendedOptionStaleQuestionRefusedWithClearNotice1065(t *testing.T) 
 	desk.mu.Unlock()
 	if resp := h.handleCardAction(cardEvent(t, "ev-old", "cli_card", "oc_g", "om_old", "ou_a",
 		bindMap(t, old), map[string]any{"feedback": "方案A"})); !wantToast(resp, "success", "已受理") {
-		t.Fatalf("stale choice click toast: %+v", resp)
+		t.Fatalf("stale choice click toast: %s", toastDesc(resp))
 	}
 	patched := fake.waitPatch(t, "om_old")
 	for _, want := range []string{"答复未发送", "当前等待的问题已变更，请刷新后对当前问题答复", "本次所选答复未写入", "自由输入", "Web Console"} {
@@ -347,13 +347,16 @@ func TestRecommendedOptionStaleQuestionRefusedWithClearNotice1065(t *testing.T) 
 		t.Fatalf("refused choice must never read as submitted: %s", patched)
 	}
 	// The action reached the Server with the credential the card showed —
-	// never q-new and never the missed hold's other fields.
-	a := waitActs(t, desk, 1)[0]
+	// never q-new and never the missed hold's other fields. The desk
+	// refused it (actErr), so the attempt is recorded but no successful
+	// write or wake happened: attempts carry the refused payload, acts stay
+	// empty.
+	a := waitActAttempts(t, desk, 1)[0]
 	if a.QuestionID != "q-old" || a.ExpectedWaitID == nil || *a.ExpectedWaitID != "q-old" ||
 		a.Text != "方案A" || a.ExpectedStatus != "running" {
 		t.Fatalf("stale choice must carry the shown credential q-old, got %+v", a)
 	}
-	assertActCount(t, desk, 1)
+	assertActCount(t, desk, 0)
 
 	// Expired question (no wait at all): the Server's own reason is shown.
 	desk.mu.Lock()
@@ -362,7 +365,7 @@ func TestRecommendedOptionStaleQuestionRefusedWithClearNotice1065(t *testing.T) 
 	desk.mu.Unlock()
 	if resp := h.handleCardAction(cardEvent(t, "ev-exp", "cli_card", "oc_g", "om_exp", "ou_a",
 		bindMap(t, binds["reply\x00方案A"]), nil)); !wantToast(resp, "success", "已受理") {
-		t.Fatalf("expired choice click toast: %+v", resp)
+		t.Fatalf("expired choice click toast: %s", toastDesc(resp))
 	}
 	patched = fake.waitPatch(t, "om_exp")
 	for _, want := range []string{"答复未发送", "原问题已不在等待答复", "本次所选答复未写入"} {
@@ -370,6 +373,15 @@ func TestRecommendedOptionStaleQuestionRefusedWithClearNotice1065(t *testing.T) 
 			t.Fatalf("expired card missing %q: %s", want, patched)
 		}
 	}
+	// The expired click also reached the desk with the old shown credential
+	// and was refused: two attempts total, still zero successful writes.
+	tried := waitActAttempts(t, desk, 2)
+	exp := tried[1]
+	if exp.QuestionID != "q-old" || exp.ExpectedWaitID == nil || *exp.ExpectedWaitID != "q-old" ||
+		exp.Text != "方案A" || exp.ExpectedStatus != "running" {
+		t.Fatalf("expired choice must carry the shown credential q-old, got %+v", exp)
+	}
+	assertActCount(t, desk, 0)
 }
 
 // The free-input fallback still works after a choice click is refused, and a
@@ -392,7 +404,7 @@ func TestRecommendedOptionFreeInputFallback1065(t *testing.T) {
 	}
 	if resp := h.handleCardAction(cardEvent(t, "ev-form", "cli_card", "oc_g", "om_form", "ou_a",
 		bindMap(t, form), map[string]any{"feedback": "我想补充一点：先选方案B，但请顺便补测试"})); !wantToast(resp, "success", "已受理") {
-		t.Fatalf("free-input toast: %+v", resp)
+		t.Fatalf("free-input toast: %s", toastDesc(resp))
 	}
 	a := waitActs(t, desk, 1)[0]
 	if a.QuestionID != "" || a.Text != "我想补充一点：先选方案B，但请顺便补测试" ||
@@ -448,7 +460,7 @@ func TestPersistedNeedsInputQuestionChoices1065(t *testing.T) {
 
 	if resp := h.handleCardAction(cardEvent(t, "ev-p1", "cli_card", "oc_g", "om_p1", "ou_a",
 		bindMap(t, rec), map[string]any{"feedback": "手写别的"})); !wantToast(resp, "success", "已受理") {
-		t.Fatalf("persisted choice click toast: %+v", resp)
+		t.Fatalf("persisted choice click toast: %s", toastDesc(resp))
 	}
 	a := waitActs(t, desk, 1)[0]
 	if a.Action != "reply" || a.Text != "方案B" || a.ExpectedStatus != "needs_input" ||
@@ -554,7 +566,7 @@ func TestPersistedChoicesDiscussionFailureFallsBack1065(t *testing.T) {
 	// Free input still reaches the persisted hold reply.
 	if resp := h.handleCardAction(cardEvent(t, "ev-ff", "cli_card", "oc_g", "om_ff", "ou_a",
 		bindMap(t, binds["reply\x00"]), map[string]any{"feedback": "我选方案B"})); !wantToast(resp, "success", "已受理") {
-		t.Fatalf("fallback reply toast: %+v", resp)
+		t.Fatalf("fallback reply toast: %s", toastDesc(resp))
 	}
 	a := waitActs(t, desk, 1)[0]
 	if a.Action != "reply" || a.Text != "我选方案B" || a.QuestionID != "" ||
@@ -758,7 +770,7 @@ func TestOptionClickUnknownOutcomeAsksVerify1065(t *testing.T) {
 	desk.mu.Unlock()
 	if resp := h.handleCardAction(cardEvent(t, "ev-unk", "cli_card", "oc_g", "om_unk", "ou_a",
 		bindMap(t, opt), nil)); !wantToast(resp, "success", "已受理") {
-		t.Fatalf("unknown outcome toast: %+v", resp)
+		t.Fatalf("unknown outcome toast: %s", toastDesc(resp))
 	}
 	patched := fake.waitPatch(t, "om_unk")
 	for _, want := range []string{"答复待核实", "请勿重复提交", "Web Console"} {
