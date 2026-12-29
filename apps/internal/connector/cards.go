@@ -55,7 +55,11 @@ type cardBind struct {
 }
 
 func (b cardBind) signed(secret string) cardBind {
-	raw, _ := json.Marshal(b) // Sig is omitted while empty, so it signs the fields alone
+	// Signing always covers the fields alone: any previous Sig (e.g. a bind
+	// already signed once by h.sign before an extra field was set) is
+	// cleared first, so signer and verifier marshal the same bytes.
+	b.Sig = ""
+	raw, _ := json.Marshal(b)
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(raw)
 	b.Sig = hex.EncodeToString(mac.Sum(nil))
@@ -100,6 +104,10 @@ func cardAllowed(status, action string) bool {
 // foreign project, no card for the status) — nothing reached the platform,
 // so a receipt-bearing caller (#783) treats the part as not sent and a
 // later reconciliation may safely retry.
+//
+// #1065: a persisted needs_input hold with a verified question wait carries
+// no choices in the item itself; its options come from the original Lead
+// question, read back through the desk's Discussion inside sendCard.
 func (h *feishuHub) sendActions(ctx context.Context, root, key string, item protocol.Item, at ...time.Time) (bool, error) {
 	return h.sendCard(ctx, root, key, item, questionChoices{}, at...)
 }
@@ -107,6 +115,12 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 // sendCard posts one status/action card; ch carries the active Lead
 // question's answer choices (#1065) and is zero for every other card.
 func (h *feishuHub) sendCard(ctx context.Context, root, key string, item protocol.Item, ch questionChoices, at ...time.Time) (bool, error) {
+	// #1065: every status card — the real-time answer card and the persisted
+	// needs_input hold's card alike — resolves its choices through one rule:
+	// the carried choices when they belong to this exact waiting question,
+	// otherwise the original Lead question read back from the Discussion for
+	// a persisted hold. Other statuses keep their legacy card unchanged.
+	ch = h.resolveCardChoices(ctx, item, ch)
 	auditProject, auditIssue := "", ""
 	if item.Project == h.cfg.Project {
 		auditProject, auditIssue = item.Project, item.Issue.ID
@@ -474,15 +488,16 @@ func (h *feishuHub) cardQuestionPayload(item protocol.Item, root string, ch ques
 	// #1065: an active Lead question with explicit choices renders each
 	// choice as one signed one-click button bound to the exact shown
 	// question (wait_id = question_id); the recommended choice is marked.
-	// The free-input form below stays — clicking never removes the fallback.
-	for _, o := range ch.forQuestion(item) {
+	// Each bind is signed AFTER every field is set, so the callback verifies
+	// the complete credential. The label keeps the complete option text and
+	// the button name is unique by its stable index. The free-input form
+	// below stays — clicking never removes the fallback.
+	for i, o := range ch.forQuestion(item) {
+		recommended := o == ch.Recommend
 		bind := h.sign(item, root, "reply")
 		bind.Option = o
-		label, name := clipRunes(o, 48), "option_btn"
-		if o == ch.Recommend {
-			label, name = "★推荐 · "+clipRunes(o, 42), "option_recommended_btn"
-		}
-		elements = append(elements, cardButton(name, label, bind, false))
+		bind = bind.signed(h.cfg.AppSecret)
+		elements = append(elements, cardButton(optionButtonName(i, recommended), optionLabel(o, recommended), bind, false))
 	}
 	// Web destinations: the Web Console note stays plain text — the
 	// connector holds no configured Console URL, so no Console link is
@@ -723,8 +738,9 @@ func (h *feishuHub) reject(openID, chat string, b cardBind, text string) string 
 		return "卡片数据校验失败，请使用最新卡片"
 	}
 	// An option bind is the question card's own credential: it must name the
-	// exact active Lead question it was rendered for and nothing else (#1065).
-	if b.Option != "" && (b.Action != "reply" || b.Status != "running" || b.WaitID == "") {
+	// exact waiting question it was rendered for and nothing else (#1065) —
+	// a running Team's active Lead question or a persisted needs_input hold.
+	if b.Option != "" && (b.Action != "reply" || (b.Status != "running" && b.Status != "needs_input") || b.WaitID == "") {
 		return "卡片数据校验失败，请使用最新卡片"
 	}
 	if !h.allowedUser(openID) {
@@ -1117,25 +1133,20 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 			// Follow Engine.Act's sentinel mapping. An unknown outcome is
 			// never a definite failure: tell the operator to verify on the
 			// Web ticket instead of resubmitting, and record it as
-			// unconfirmed. Every other reply error means the server refused
-			// or failed the write before it landed, so the reply was not
-			// sent and the operator may retry through a fresh entry point.
-			// unknown; 409 is the write-time conflict that never landed.
+			// Only an explicit refusal (409 reply conflict) may assert the
+			// reply was not written. A timeout, a network error or any other
+			// unknown outcome keeps the existing unconfirmed wording: the
+			// operator verifies on the Web ticket instead of resubmitting.
 			var pe *phaseErr
-			if errors.As(actErr, &pe) {
-				if pe.Status == 503 {
-					report(auditUnconfirmed, errMessage(actErr, h.secrets), "reply result unknown")
-					fail("#"+b.Issue+" 答复待核实", "答复写入结果未确认，请勿重复提交；请前往 Web Console 这张工单核对原问题。"+errMessage(actErr, h.secrets))
-					return
-				}
-				if pe.Status == 409 {
-					report(auditFailed, errMessage(actErr, h.secrets), "reply refused, not sent")
-					fail("#"+b.Issue+" 答复未发送", errMessage(actErr, h.secrets))
-					return
-				}
+			if errors.As(actErr, &pe) && pe.Status == 409 {
+				reply := errMessage(actErr, h.secrets)
+				report(auditFailed, reply, "reply refused, not sent")
+				fail("#"+b.Issue+" 答复未发送", replyFailureText(reply, strings.TrimSpace(b.Option) != ""))
+				return
 			}
-			report(auditFailed, errMessage(actErr, h.secrets), "reply not sent")
-			fail("#"+b.Issue+" 答复未发送", errMessage(actErr, h.secrets))
+			reply := errMessage(actErr, h.secrets)
+			report(auditUnconfirmed, reply, "reply result unknown")
+			fail("#"+b.Issue+" 答复待核实", "答复写入结果未确认，请勿重复提交；请前往 Web Console 这张工单核对原问题。"+reply)
 			return
 		}
 		report(auditFailed, errMessage(actErr, h.secrets), "desk action failed")
@@ -1148,12 +1159,18 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		switch b.Status {
 		case "approval":
 			done += "，申请返工"
-		case "running":
+		case "running", "needs_input":
 			done = "已提交答复"
 		}
 	}
 	report(auditAccepted, "", done)
-	h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})
+	// The completed answer replaces the clicked card; an option answer names
+	// the chosen choice on the receipt.
+	body := "请在原话题查看后续进展。"
+	if b.Action == "reply" && b.Status == "needs_input" && strings.TrimSpace(b.Option) != "" {
+		done = "已提交所选答复：" + clipRunes(strings.TrimSpace(b.Option), 60)
+	}
+	h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: body, color: "green"})
 }
 
 // isProgressCard reports whether msgID is the shared progress card of the
