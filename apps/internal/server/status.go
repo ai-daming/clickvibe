@@ -132,7 +132,7 @@ func (s *Server) heartbeatReport(snap p.RunnerSnapshot, execToken, adminPassword
 		if err := snap.Capabilities.Validate(); err != nil {
 			return errors.New("runner capabilities are invalid: " + err.Error())
 		}
-		if capabilityCarriesCredential(snap.Capabilities, execToken) || capabilityCarriesCredential(snap.Capabilities, adminPassword) {
+		if capabilitiesCarryCredential(snap.Capabilities, execToken) || capabilitiesCarryCredential(snap.Capabilities, adminPassword) {
 			return errors.New("runner capabilities must not carry credentials")
 		}
 	}
@@ -182,30 +182,6 @@ func (s *Server) heartbeatReport(snap p.RunnerSnapshot, execToken, adminPassword
 	rec.snap, rec.lastSeen = snap, now
 	s.runners[snap.ID] = rec
 	return nil
-}
-
-func capabilityCarriesCredential(c *p.RunnerCapabilities, cred string) bool {
-	if c == nil || cred == "" {
-		return false
-	}
-	eq := func(v string) bool { return v != "" && v == cred }
-	if c.Platform != nil && (eq(c.Platform.GOOS) || eq(c.Platform.GOARCH) || eq(c.Platform.String())) {
-		return true
-	}
-	for _, m := range c.ModelLogins {
-		if eq(m.ID) || eq(m.State) || eq(m.Reason) {
-			return true
-		}
-	}
-	for _, e := range c.Entries {
-		if eq(e.ID) || eq(e.State) || eq(e.Reason) {
-			return true
-		}
-	}
-	if c.Intake != nil && (eq(c.Intake.State) || eq(c.Intake.Reason)) {
-		return true
-	}
-	return false
 }
 
 type runnerView struct {
