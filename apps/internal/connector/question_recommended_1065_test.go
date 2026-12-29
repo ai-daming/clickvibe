@@ -621,8 +621,12 @@ func TestPersistedNeedsInputWebReplyRefreshesChoices1065(t *testing.T) {
 	// Once the hold is answered (read-back moved on) the same path renders
 	// the legacy free-input card: choices never re-show after an answer.
 	patchItem(t, desk, "demo", "d1", func(it *protocol.Item) {
+		// The hold was answered and the Team resumed with a new question:
+		// the realistic read-back is a running item whose QuestionID is the
+		// NEW wait (a running item never renders without one).
 		it.Status = "running"
 		it.Result = nil
+		it.QuestionID = "w-next"
 	})
 	answered, err := desk.Item(context.Background(), "demo", "d1")
 	if err != nil {
@@ -671,7 +675,12 @@ func TestRecommendedOptionScoping1065(t *testing.T) {
 		t.Fatalf("matching choices missing: %v", got)
 	}
 	// A paused or approval item never carries question choice buttons.
-	for _, status := range []string{"needs_input", "paused", "approval"} {
+	// A needs_input status is deliberately absent: under the persisted-hold
+	// rule a stored ResultNeedsInput wait whose WaitID matches the choices
+	// legitimately renders them — that exact case is asserted below as
+	// `held`; a needs_input item with any other wait shows nothing (`held`
+	// vs `w-other`), and a proposal hold is refused further down.
+	for _, status := range []string{"paused", "approval"} {
 		stopped := it
 		stopped.Status = status
 		if got := (questionChoices{QuestionID: "q-live", Options: []string{"X"}, Recommend: "X"}).forQuestion(stopped); got != nil {
