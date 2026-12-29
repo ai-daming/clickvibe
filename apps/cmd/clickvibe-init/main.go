@@ -71,6 +71,14 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintln(errOut, bootstrap.EntryName()+":", err)
 		return ExitError
 	}
+	if ctx.Err() != nil && bootstrap.Summarize(results) != bootstrap.RecoveryReady {
+		// A signal during the checks is an exit, not a component failure: the
+		// cancelled probes must not be reported as components needing action.
+		// A run that finished verified-ready before the signal still exits ready;
+		// re-running is always idempotent.
+		fmt.Fprintln(errOut, "Exited before the run completed. Recorded choices are kept; re-run this entry from the same directory to resume.")
+		return ExitInterrupted
+	}
 	switch bootstrap.Summarize(results) {
 	case bootstrap.RecoveryReady:
 		return ExitReady
