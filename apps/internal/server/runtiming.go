@@ -140,6 +140,26 @@ func leaseRoundSeconds(l *lease, end time.Time) int {
 	return total
 }
 
+// projectItemRun exposes one issue clock. An expired lease contributes
+// through its expiry even before a writer has folded it into RunSeconds.
+func projectItemRun(it *p.Item, d decision, l *lease, now time.Time, canExecute bool) {
+	it.RunSeconds = max(0, d.RunSeconds)
+	if !leaseHasTiming(l) || l.Job.Claim == "" || d.RunSettled == l.runToken() {
+		return
+	}
+	if l.Released || !now.Before(l.Until) {
+		it.RunSeconds += leaseRoundSeconds(l, now)
+		return
+	}
+	it.RunSeconds += max(0, l.RunSeconds)
+	if canExecute && leaseExecuting(l) {
+		if start := runOpenStart(l); !start.IsZero() {
+			start, until := start.UTC(), l.Until.UTC()
+			it.RunStartedAt, it.RunUntil = &start, &until
+		}
+	}
+}
+
 // runToken names the lease's current unsettled round. Every claim starts a
 // fresh token; a lease revived after its previous token was already settled
 // (a failed replacement or a crash between settlement and lease removal)
@@ -152,6 +172,14 @@ func (l *lease) runToken() string {
 		return l.RunID
 	}
 	return l.Job.Claim
+}
+
+// settledRun holds only the public session association and its measured
+// contribution. A continued legacy session can have an unrecorded prefix.
+type settledRun struct {
+	Session    string `json:"session"`
+	Seconds    int    `json:"seconds"`
+	Incomplete bool   `json:"incomplete,omitempty"`
 }
 
 // applyLeaseRun folds one lease round into d at end. The RunSettled marker
@@ -168,10 +196,22 @@ func applyLeaseRun(d *decision, l *lease, end time.Time) bool {
 	if d.RunSeconds < 0 {
 		d.RunSeconds = 0
 	}
-	if delta := leaseRoundSeconds(l, end); delta > 0 {
-		d.RunSeconds += delta
-	}
+	delta := leaseRoundSeconds(l, end)
+	d.RunSeconds += delta
 	d.RunSettled = token
+	session := p.RunSession(l.Job.Claim)
+	for i := range d.RunRounds {
+		if d.RunRounds[i].Session == session {
+			d.RunRounds[i].Seconds += delta
+			return true
+		}
+	}
+	d.RunRounds = append(d.RunRounds, settledRun{
+		Session: session, Seconds: delta,
+		// A rotated token proves an earlier settlement for this same
+		// claim. If it has no breakdown, only the continuation is known.
+		Incomplete: l.RunID != "",
+	})
 	return true
 }
 

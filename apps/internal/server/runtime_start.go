@@ -24,11 +24,9 @@ import (
 //     start must not masquerade as the first one. A merge-queue round's
 //     dispatch-lease start stays a per-round fact in Runs and never fills
 //     the issue-level first start.
-//   - A round's seconds are provable only while its lease still exists
-//     (closed segments plus the open segment); once a round settles into
-//     decision.RunSeconds the per-round split is not recorded anywhere, so
-//     settled rounds show no per-round Seconds instead of a guessed one.
-//     The issue total stays decision.RunSeconds — the existing writers.
+//   - A round's seconds come from the decision's measured session
+//     contribution and any unsettled lease time for that session. Rounds
+//     settled before the breakdown was recorded can lack a duration.
 //   - A missing start is a stated reason, never a fabricated instant and
 //     never a zero: unstarted (execution never entered), unproven
 //     (execution happened but no usable start fact survived) or
@@ -103,8 +101,8 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 	// round: no surviving fact distinguishes legacy rounds further, so they
 	// merge under the empty marker rather than being dropped or guessed.
 	// Every round here is execution-proven by construction: a round exists
-	// only because a Team start event, a valid CLI launch summary or the
-	// live lease recorded it.
+	// only because a Team start event, a valid CLI launch summary, the
+	// lease or the settlement recorded it.
 	type round struct {
 		session  string
 		start    *p.FirstStart
@@ -113,7 +111,9 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 		// the round provably existed by this instant. It never fills a
 		// start — it only proves execution preceded a later round's Team
 		// start when this instant lies before that start.
-		cliProof *time.Time
+		cliProof   *time.Time
+		seconds    *int
+		incomplete bool
 	}
 	rounds := []*round{}
 	bySession := map[string]*round{}
@@ -184,6 +184,34 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 		}
 	}
 
+	// Settlement can prove a round even without an archived event (for
+	// example, a queue verification). It never supplies a start instant.
+	if d != nil {
+		recorded := 0
+		for _, settled := range d.RunRounds {
+			recorded += settled.Seconds
+			r := addRound(settled.Session)
+			r.incomplete = settled.Incomplete
+			report.RunHistoryIncomplete = report.RunHistoryIncomplete || r.incomplete
+			if !r.incomplete {
+				seconds := settled.Seconds
+				r.seconds = &seconds
+			}
+		}
+		report.RunHistoryIncomplete = report.RunHistoryIncomplete || recorded < d.RunSeconds ||
+			(d.RunSettled != "" && len(d.RunRounds) == 0)
+	}
+	if l != nil && leaseHasTiming(l) && (d == nil || d.RunSettled != l.runToken()) {
+		r := addRound(p.RunSession(l.Job.Claim))
+		if !r.incomplete && (r.seconds != nil || l.RunID == "") {
+			seconds := leaseRoundSeconds(l, now)
+			if r.seconds != nil {
+				seconds += *r.seconds
+			}
+			r.seconds = &seconds
+		}
+	}
+
 	// Execution happened somewhere in this issue's history when the settled
 	// total or settled-round marker, the live lease, an archived CLI launch
 	// or any recorded round says so. A settled round rounded down to zero
@@ -192,7 +220,7 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 		(l != nil && leaseHasTiming(l)) || len(rounds) > 0
 
 	for _, r := range rounds {
-		facts := p.RunFacts{Session: r.session}
+		facts := p.RunFacts{Session: r.session, Seconds: r.seconds}
 		if r.start != nil {
 			facts.Start = r.start
 		} else {
@@ -202,10 +230,6 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 			if facts.StartMissing == "" {
 				facts.StartMissing = p.StartMissingUnproven
 			}
-		}
-		if l != nil && leaseHasTiming(l) && r.session == p.RunSession(l.Job.Claim) {
-			secs := leaseRoundSeconds(l, now)
-			facts.Seconds = &secs
 		}
 		report.Runs = append(report.Runs, facts)
 	}
