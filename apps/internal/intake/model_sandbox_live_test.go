@@ -80,7 +80,7 @@ func TestModelSandboxProductionEntryBoundaryLive(t *testing.T) {
   printf 'goalias: '; go version 2>&1 | head -1
   printf 'scratch: '; (echo written > "$FAKE_BOUNDARY_OUT") 2>&1 || echo denied
   printf 'usrlocal-begin\n'
-  LC_ALL=C ls -1 /usr/local 2>/dev/null
+  LC_ALL=C ls -1A /usr/local 2>/dev/null
   printf 'usrlocal-end rc=%d\n' "$?"
   printf 'usrlocaletc: '; ls /usr/local/etc 2>&1 | head -1
 } > "$FAKE_BOUNDARY_RECORD" 2>&1
@@ -134,9 +134,12 @@ printf 'done'
 	}
 	// The sandbox /usr/local is the automatic host-tool mask: an empty
 	// synthetic directory that shows exactly the authorized tool grants
-	// discovered under it and nothing else of the host. The expected
-	// content is therefore computed from the same authoritative grant
-	// discovery the production entry composes (the controlled PATH and
+	// discovered under it and nothing else of the host. The probe lists
+	// with -1A because authorized top-level entries may be dot directories
+	// (a GHCup prefix installs to /usr/local/.ghcup on runner images) and
+	// plain ls -1 hides exactly the grant the assertion proves (hosted CI,
+	// candidate 40cb4143). The expected content is therefore computed
+	// from the same authoritative grant discovery the production entry composes (the controlled PATH and
 	// LinuxToolMounts), never assumed from this host's layout — a host
 	// with no recognized tool under /usr/local (the hosted CI image, go
 	// from /opt) must show an empty mask, a workstation with tool grants
