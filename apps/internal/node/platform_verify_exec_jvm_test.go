@@ -95,7 +95,7 @@ func TestVerifyCommandRealJavaConsumesManagedHome(t *testing.T) {
 	}
 	home := filepath.Join(scratch, "home")
 
-	boxed, err := verifySandboxArgv([]string{java, "-XshowSettings:properties", "-version"}, work, []string{scratch}, env)
+	boxed, err := verifySandboxArgv([]string{java, "-XshowSettings:properties", "-version"}, work, []string{scratch}, env, nil)
 	if err != nil {
 		t.Fatalf("filesystem isolation unavailable: %v", err)
 	}

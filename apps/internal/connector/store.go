@@ -277,6 +277,20 @@ type conversation struct {
 	// the delivery-recovery fact for the per-start progress card — see
 	// sendScopeGroupCard. Absent in older state files reads as none.
 	ScopeGroupCards map[string]scopeCardSlot `json:"scope_group_cards,omitempty"`
+	// DeliveryCards (#958) keeps each settled start group's one delivery
+	// summary message slot: the confirmed provider message id (or the
+	// reserved sentinel before any send) and the DeliverySummary.Version the
+	// message provably carries. It is the delivery-recovery fact for the
+	// per-start summary — see sendDeliverySummary — so a restart, a replayed
+	// trigger or a lost receipt recovers the same single message and never
+	// posts a second one. Absent in older state files reads as none.
+	DeliveryCards map[string]scopeCardSlot `json:"delivery_cards,omitempty"`
+	// DeliveryWebCards (#958) keeps each settled start group's Web-side
+	// delivery summary slot: the facts version and the rendered text the
+	// Web requirement dialog displays. Separate from the provider-id slot
+	// above so the two channels' delivery facts never collide. Absent in
+	// older state files reads as none.
+	DeliveryWebCards map[string]scopeCardSlot `json:"delivery_web_cards,omitempty"`
 	// ProgFacts (#957) keeps, per actual issue, the last confirmed progress
 	// tick the connector rendered (stage phrase, decision flag, terminal
 	// flag). It is the durable projection of the existing OnProgress facts —
@@ -286,6 +300,14 @@ type conversation struct {
 	// from a confirmed render in markProgress; absent in older state files
 	// reads as none.
 	ProgFacts map[string]scopeProgFact `json:"prog_facts,omitempty"`
+	// DeliverySettles (#958) keeps, per start group, the settlement fact of
+	// the one delivery summary: whether the group has settled and, per
+	// actual issue, the last confirmed authoritative desk item fact
+	// (status/merged/no-changes) the settlement read. Written only from a
+	// confirmed desk.Item read — never from a progress tick — so the
+	// summary derives from the 工单 facts themselves (Web conversations
+	// feed no progress ticks). Absent in older state files reads as none.
+	DeliverySettles map[string]deliverySettle `json:"delivery_settles,omitempty"`
 	// StartCard (#957) is the newest confirmed「开始开发」card slot: the
 	// round token it was delivered for, its provider message id and the
 	// content digest it provably renders. reconcileScopeCards uses it to
@@ -320,6 +342,15 @@ type conversation struct {
 type scopeCardSlot struct {
 	ID      string `json:"id,omitempty"`
 	Version string `json:"version,omitempty"`
+	// At records when the slot was reserved (RFC3339): the fact-check a
+	// lost or unknown delivery receipt needs before any resend — the
+	// bounded platform-history verification can only prove absence within
+	// the window that starts at the reservation, never earlier.
+	At string `json:"at,omitempty"`
+	// Text is the rendered delivery-summary text for the Web-side slot
+	// (#958): the exact user-facing text recorded for Version, so the Web
+	// dialog shows the same deterministic rendering recovery delivered.
+	Text string `json:"text,omitempty"`
 }
 
 // scopeProgFact is one issue's last confirmed progress tick as the group

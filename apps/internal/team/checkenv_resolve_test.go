@@ -37,7 +37,7 @@ func TestWorktreeReaderReadsExactAndBounds(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "apps", "web"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	big := strings.Repeat("a", checkenvReadCap+17)
+	big := strings.Repeat("a", checkenv.ReadCap+17)
 	if err := os.WriteFile(filepath.Join(root, "apps", "web", "package-lock.json"), []byte(big), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestWorktreeReaderReadsExactAndBounds(t *testing.T) {
 	}
 
 	f, err = r.Read(ctx, "apps/web/package-lock.json")
-	if err != nil || f.Complete || len(f.Data) != checkenvReadCap {
+	if err != nil || f.Complete || len(f.Data) != checkenv.ReadCap {
 		t.Fatalf("bounded read: complete=%v len=%d err=%v", f.Complete, len(f.Data), err)
 	}
 }

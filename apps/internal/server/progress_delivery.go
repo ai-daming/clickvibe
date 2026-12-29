@@ -27,11 +27,35 @@ type progressWake struct {
 	dirty   bool
 }
 
+// decisionSinks are the committed-decision-event subscribers (#958): the
+// connector's delivery settlement registers one and keys its pass on the
+// exact (project, issue). progressChanged is every committed transition's
+// single wake point — release paths, progressOnSave around decision
+// saves, comment books and claim snapshots — so a cancel that releases
+// without an active lease (no issue message) still wakes the settlement.
+
+// OnDecisionEvent registers a subscriber for committed decision
+// transitions, keyed by exact project and issue name. The sink is invoked
+// asynchronously and must never block; a slow sink can never delay a
+// decision save, a tick or a release. Delivery settlement is the intended
+// consumer; repeated events are harmless — the pass is idempotent.
+func (s *Server) OnDecisionEvent(fn func(project, issue string)) {
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
+	if s.decisionSinks == nil {
+		s.decisionSinks = make([]func(string, string), 0, 1)
+	}
+	s.decisionSinks = append(s.decisionSinks, fn)
+}
+
 // Called at committed transitions, sometimes under the lease lock. Only
 // enqueue here. In particular, a tick never waits for Git or a connector.
 func (s *Server) progressChanged(project string, issue p.Issue, started bool) {
 	s.notifyEvents(project, issue.ID)
 	s.notifyMu.Lock()
+	for _, fn := range s.decisionSinks {
+		go fn(project, issue.ID)
+	}
 	defer s.notifyMu.Unlock()
 	if len(s.progressSinks) == 0 {
 		return
