@@ -1,6 +1,6 @@
 package server
 
-// Issue #1024, server side: settlement of a proved environment gap on an
+// Issue #1024, server side: settlement of an environment report on an
 // ordinary claim. A proved task-scope EnvMissing report — bound to the
 // lease's exact dispatch baseline and carried head, naming a real
 // configured check when the gap interrupted one — is a bounded diagnostic
@@ -8,12 +8,19 @@ package server
 // dedicated "env" kind of the same persisted wait record), records the gap
 // on the reporting machine so the dispatch gate can skip one unchanged
 // incompatible machine, and releases the claim. The confirmed development
-// progress already lives in the Server's own progress ref: the report is
-// never the source of any commit, and an unconfirmed handoff claims no
-// lossless recovery — the local scene simply stays with the Runner. An
-// unproved or unbound report keeps the conservative settlement: the
-// ordinary "wait" handling with its model-failure backoff, exactly as
-// before. Ordinary Git, network and disk errors never enter this channel.
+// progress already lives in the Server's own progress ref — the report's
+// head proves a handoff only as the lease's carried head or the issue's
+// current confirmed candidate; an old Start, a retired Version or any
+// other historical ref proves nothing. The typed unconfirmed handoff —
+// every fact bound but a head that proves nothing about the round's
+// state, typically the empty head of an interrupted live workspace —
+// pins the scene to the reporting machine: no other machine receives the
+// issue while the record is fresh, the same environment chain retries,
+// and the reason names the human recovery path; a re-dispatch is never
+// presented as lossless recovery. An unproved or unbound report keeps
+// the conservative settlement: the ordinary "wait" handling with its
+// model-failure backoff, exactly as before. Ordinary Git, network and
+// disk errors never enter this channel.
 
 import (
 	"context"
@@ -52,6 +59,51 @@ type taskEnvGap struct {
 	// Observation is the machine's own admitted poll observation at the
 	// gap: the reference the dispatch gate compares a later poll against.
 	Observation *p.EnvObservation `json:"observation,omitempty"`
+	// Unconfirmed marks the unconfirmed-handoff form: the report's typed
+	// facts all bind, but its head proves nothing about what the
+	// interrupted run already produced, so the scene stays with the
+	// reporting machine. While the record is fresh and the env wait live,
+	// no other machine may take the issue — a re-dispatch is never
+	// presented as lossless recovery; the named machine re-judges on its
+	// own schedule and the backoff cap pauses for a human.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
+}
+
+// taskEnvGapStages judges how the report's stage, tool and check binding
+// fit the actual command the gap interrupted (#1024): a gap that
+// interrupted a configured check — a non-empty argv digest — can only
+// come from the managed-family execution stages, and it names that
+// family; a pre-start gap (empty digest) either names one of the
+// task-only preparation stages, whose tool is never a managed family, or
+// a managed-family stage with its family named. Anything else is a
+// mis-bound report and proves nothing.
+func taskEnvGapStages(pr p.Project, m *p.EnvMissing) bool {
+	if m.ArgvDigest != "" {
+		if m.CheckIndex >= len(pr.Checks) || p.EnvMissingArgvDigest(pr.Checks[m.CheckIndex]) != m.ArgvDigest {
+			return false
+		}
+		switch m.Stage {
+		case p.EnvStageHostEntry, p.EnvStageReleaseEntry:
+			return p.ValidEnvTool(m.Tool) && m.Tool != ""
+		}
+		return false
+	}
+	switch m.Stage {
+	case p.EnvStageGit, p.EnvStageCLI, p.EnvStageSandbox, p.EnvStageTmpDir:
+		return !p.ValidEnvTool(m.Tool) || m.Tool == ""
+	case p.EnvStageHostEntry, p.EnvStageReleaseEntry:
+		return p.ValidEnvTool(m.Tool) && m.Tool != ""
+	}
+	return false
+}
+
+// taskEnvGapBound reports whether everything but the head binds the
+// report to this exact lease (#1024): the dispatch baseline, the named
+// check's current argv digest and the stage/tool fit to the actual
+// command. The head proof is separate: provedTaskEnvGap and
+// unconfirmedTaskHandoff judge it differently.
+func taskEnvGapBound(pr p.Project, j p.Job, m *p.EnvMissing) bool {
+	return m.Base == j.Base && taskEnvGapStages(pr, m)
 }
 
 // provedTaskEnvGap reports whether a non-ready ordinary result carries a
@@ -60,46 +112,28 @@ type taskEnvGap struct {
 //
 //   - the result is exactly the dedicated disposition — status "wait"
 //     with no interruption payload and no ready payload mixed in;
-//   - the report is structurally valid on the task scope and binds to the
-//     lease's exact dispatch baseline; its head proves the round's exact
-//     state: it equals the lease's carried head (the report affirms that
-//     nothing exists beyond the dispatched state — the not-started proof;
-//     a lease that carried no head proves it through the pre-start stage
-//     alone), or it is a head the Server's own progress ref has already
-//     confirmed (the confirmed-handoff proof). An empty head on a lease
-//     that carried one, and any other unverifiable head, is the
-//     unconfirmed form: a run interrupted mid-check carried a live
-//     workspace, so only a named head proves the state — the settlement
-//     keeps the conservative path, the scene stays with the Runner, and
-//     no lossless recovery is claimed;
-//   - when it names a check, that check exists and its current argv
-//     digest matches;
-//   - the stage is one of the positively provable categories: the four
-//     task-only pre-start stages, or the managed-family host-entry and
-//     release-entry stages the queue settlement also admits. A cache
-//     stage without its typed unconfigured proof, and every other stage,
-//     stays unproved here exactly as on the queue.
+//   - the report is structurally valid on the task scope and binds to
+//     the lease (base, check digest, stage/tool fit — taskEnvGapBound);
+//   - its head proves the round's exact state: it equals the lease's
+//     carried head (the report affirms that nothing exists beyond the
+//     dispatched state — the not-started proof; a lease that carried no
+//     head proves it through the pre-start stage alone), or it is the
+//     issue's current confirmed candidate — the progress ref's Candidate
+//     and nothing else. A stale Start, a retired Version or any other
+//     historical ref never proves the latest state; a read failure fails
+//     closed. An empty head on a lease that carried one, and every other
+//     unverifiable head, is the unconfirmed form: unconfirmedTaskHandoff
+//     settles it, never this path;
+//   - the stage and tool fit the actual command (taskEnvGapStages).
 //
-// Any failed binding leaves the result unproved and keeps the
-// conservative settlement. A queue lease never reaches here: the queue
-// settles through its own path, and a task-scoped report can never park a
-// queue head.
+// Any failed binding leaves the result unproved here. A queue lease
+// never reaches here: the queue settles through its own path, and a
+// task-scoped report can never park a queue head.
 func (s *Server) provedTaskEnvGap(ctx context.Context, pr p.Project, j p.Job, r p.Result) *p.EnvMissing {
-	m := r.EnvMissing
-	if j.Queue != nil || m == nil || m.Scope != p.EnvScopeTask || !m.Valid() {
+	m := s.bindTaskEnvGap(ctx, pr, j, r)
+	if m == nil {
 		return nil
 	}
-	if r.Status != "wait" || r.Wait != nil || r.Head != "" {
-		return nil
-	}
-	if m.Base != j.Base {
-		return nil
-	}
-	// The head binding accepts only heads the Server can verify from its
-	// own records: the lease's carried head — which may itself be empty
-	// when the dispatch carried nothing and the report names a pre-start
-	// stage — or a commit its own progress ref has already confirmed. A
-	// progress read failure is a failed proof, never a granted exemption.
 	if m.Head != j.Head && !confirmedProgressHead(ctx, pr, j, m.Head) {
 		return nil
 	}
@@ -109,10 +143,51 @@ func (s *Server) provedTaskEnvGap(ctx context.Context, pr p.Project, j p.Job, r 
 	if m.Head == "" && m.ArgvDigest != "" {
 		return nil
 	}
-	if m.ArgvDigest != "" {
-		if m.CheckIndex >= len(pr.Checks) || p.EnvMissingArgvDigest(pr.Checks[m.CheckIndex]) != m.ArgvDigest {
-			return nil
-		}
+	return m
+}
+
+// unconfirmedTaskHandoff reports whether a non-ready ordinary result is
+// the typed unconfirmed-handoff form (#1024): every typed fact binds —
+// scope, structure, baseline, check digest, stage/tool fit, allowed
+// stage — but the head proves nothing about the round's state. The head
+// is neither the lease's carried head nor the issue's current confirmed
+// candidate: an empty head on an interrupted live workspace — even on a
+// lease that carried no head, where the digest proves a run started — a
+// stale historical ref, or any head the Server cannot verify. The
+// settlement pins the scene to the reporting machine and never claims a
+// lossless recovery; it invents no fact and parses no cause text.
+func (s *Server) unconfirmedTaskHandoff(ctx context.Context, pr p.Project, j p.Job, r p.Result) *p.EnvMissing {
+	m := s.bindTaskEnvGap(ctx, pr, j, r)
+	if m == nil {
+		return nil
+	}
+	if m.Head == j.Head && m.Head != "" {
+		return nil
+	}
+	if m.Head == "" && j.Head == "" && m.ArgvDigest == "" {
+		return nil
+	}
+	if confirmedProgressHead(ctx, pr, j, m.Head) {
+		return nil
+	}
+	return m
+}
+
+// bindTaskEnvGap runs the head-independent bindings one task-scope
+// environment report must pass before either settlement form applies
+// (#1024): the exact dedicated disposition, structural validity, the
+// lease's baseline, and the stage/tool/check fit. Anything else proves
+// nothing and stays with the ordinary conservative settlement.
+func (s *Server) bindTaskEnvGap(ctx context.Context, pr p.Project, j p.Job, r p.Result) *p.EnvMissing {
+	m := r.EnvMissing
+	if j.Queue != nil || m == nil || m.Scope != p.EnvScopeTask || !m.Valid() {
+		return nil
+	}
+	if r.Status != "wait" || r.Wait != nil || r.Head != "" {
+		return nil
+	}
+	if !taskEnvGapBound(pr, j, m) {
+		return nil
 	}
 	switch m.Stage {
 	case p.EnvStageGit, p.EnvStageCLI, p.EnvStageSandbox, p.EnvStageTmpDir,
@@ -122,15 +197,21 @@ func (s *Server) provedTaskEnvGap(ctx context.Context, pr p.Project, j p.Job, r 
 	return nil
 }
 
-// confirmedProgressHead reports whether head is one of the issue's own
-// confirmed progress commits. A read or validation failure returns false:
-// the binding then fails closed.
+// confirmedProgressHead reports whether head is the issue's current
+// confirmed candidate — the progress ref's Candidate and nothing else
+// (#1024). A stale Start, an old Version or any other historical ref
+// never proves the latest state: only the candidate the Server itself
+// confirmed covers the round's results. A read or validation failure
+// returns false: the binding then fails closed.
 func confirmedProgressHead(ctx context.Context, pr p.Project, j p.Job, head string) bool {
+	if head == "" {
+		return false
+	}
 	jp, err := readJobProgress(ctx, pr.Path, j.Issue.ID)
 	if err != nil || jp == nil {
 		return false
 	}
-	return head == jp.Version || head == jp.Candidate || (jp.Start != "" && head == jp.Start)
+	return head == jp.Candidate
 }
 
 // taskEnvGapReason renders the bounded user-facing wait reason from the
@@ -155,13 +236,39 @@ func taskEnvGapReason(pr p.Project, m *p.EnvMissing) string {
 	return b.String()
 }
 
-// taskEnvGapSettle settles one proved environment gap on an ordinary
-// claim, called from the finish wait branch under the issue's keyed lock:
-// the gap arms the environment backoff (its own chain, never a failure
-// count of the work), records the machine-scoped gap for the dispatch
-// gate, and releases the claim. The confirmed progress already lives in
-// the Server's progress ref; the report itself is never adopted as state.
-func (s *Server) taskEnvGapSettle(ctx context.Context, pr p.Project, key string, i p.Issue, d *decision, j p.Job, m *p.EnvMissing) error {
+// taskEnvGapHandoffReason renders the bounded user-facing wait reason of
+// an unconfirmed handoff (#1024): the interruption is real, but nothing
+// proves what the run produced, so the scene stays with the reporting
+// machine and no automatic continuation is promised. The named check is
+// the position only; the cause is the report's own bounded text.
+func taskEnvGapHandoffReason(pr p.Project, m *p.EnvMissing) string {
+	var b strings.Builder
+	b.WriteString("运行中断但交接未确认：执行现场保留在原机，续作不视为无损恢复，需原机核实或人工确认")
+	if m.ArgvDigest != "" && m.CheckIndex < len(pr.Checks) {
+		b.WriteString("，第 ")
+		b.WriteString(strconv.Itoa(m.CheckIndex + 1))
+		b.WriteString(" 项检查中断")
+	}
+	if m.Tool != "" {
+		b.WriteString("，涉及 ")
+		b.WriteString(m.Tool)
+	}
+	b.WriteString("：")
+	b.WriteString(m.Cause)
+	return b.String()
+}
+
+// taskEnvGapSettle settles one environment report on an ordinary claim,
+// called from the finish wait branch under the issue's keyed lock. A
+// proved gap (#1024) arms the environment backoff — its own chain, never
+// a failure count of the work — records the machine-scoped gap for the
+// dispatch gate, and releases. An unconfirmed handoff settles the same
+// way but pins the scene: the record marks the machine, no other machine
+// may take the issue while the record is fresh, and the reason states
+// that no automatic continuation is promised. The confirmed progress
+// already lives in the Server's progress ref; the report itself is never
+// adopted as state.
+func (s *Server) taskEnvGapSettle(ctx context.Context, pr p.Project, key string, i p.Issue, d *decision, j p.Job, m *p.EnvMissing, unconfirmed bool) error {
 	// The machine-scoped record needs the lease's authenticated RunnerID
 	// and its admitted observation. A lease without an authenticated
 	// RunnerID records no machine reference: the next dispatch simply
@@ -173,54 +280,85 @@ func (s *Server) taskEnvGapSettle(ctx context.Context, pr p.Project, key string,
 			CheckIndex: m.CheckIndex, ArgvDigest: m.ArgvDigest,
 			Tool: m.Tool, Version: m.Version, Stage: m.Stage,
 			Platform: m.Platform.String(), Cause: m.Cause,
-			Observation: l.Observation,
+			Observation: l.Observation, Unconfirmed: unconfirmed,
 		}
 	}
-	if e := s.armWaitUntil(ctx, pr, i, d, "env", p.WaitFailure{Reason: taskEnvGapReason(pr, m)}, proofUnknown, time.Time{}, false, false); e != nil {
+	reason := taskEnvGapReason(pr, m)
+	if unconfirmed {
+		reason = taskEnvGapHandoffReason(pr, m)
+	}
+	if e := s.armWaitUntil(ctx, pr, i, d, "env", p.WaitFailure{Reason: reason}, proofUnknown, time.Time{}, false, false); e != nil {
 		return e
 	}
 	return s.release(ctx, key, i, d)
 }
 
-// taskEnvGapSkip reports whether the proved environment gap (#1024)
-// skips this polling machine outright: it is the machine the fresh record
-// names, and its current poll observation affirms the unchanged
-// environment, or — without an affirming observation — its environment
-// backoff is still live and paces its repetitions. Any other machine, any
-// stale record and any changed configuration never skip.
-func (s *Server) taskEnvGapSkip(ctx context.Context, pr p.Project, d *decision) bool {
-	if d.EnvGap == nil || d.Wait == nil || d.Wait.Kind != "env" || !s.taskEnvGapFresh(ctx, pr, d) {
+// taskEnvGapSkip reports whether the settled environment record (#1024)
+// skips this polling machine outright. A proved gap skips only the
+// machine the fresh record names — by its own affirming observation, or,
+// without a positively observed change, by the environment chain pacing
+// its repetitions; a machine whose poll positively observes a changed
+// environment re-judges immediately. An unconfirmed handoff inverts the
+// gate: no machine but the one the record names may take the issue while
+// the record is fresh — the scene stays there — and that machine is
+// paced by the same chain until its own re-judgment. Any stale record,
+// any changed configuration, any moved baseline or candidate dispatches
+// normally.
+func (s *Server) taskEnvGapSkip(ctx context.Context, pr p.Project, issue string, d *decision, base string) bool {
+	if d.EnvGap == nil || d.Wait == nil || d.Wait.Kind != "env" || !s.taskEnvGapFresh(ctx, pr, issue, d, base) {
 		return false
 	}
 	runner := claimRunnerOf(ctx)
+	named := runner.id != "" && runner.id == d.EnvGap.RunnerID
+	// A positively observed change ends the record's hold for the named
+	// machine in both forms: the environment evidence is fresher than the
+	// backoff schedule.
+	if named && envFamilyChanged(claimObservationOf(ctx), d.EnvGap.Observation, d.EnvGap.Tool, d.EnvGap.Stage) {
+		return false
+	}
+	if d.EnvGap.Unconfirmed {
+		return !named || waiting(d, s.now())
+	}
 	if taskEnvGapBlock(pr, d, runner, claimObservationOf(ctx)) != "" {
 		return true
 	}
-	return runner.id == d.EnvGap.RunnerID && waiting(d, s.now())
+	return named && waiting(d, s.now())
 }
 
-// taskEnvGapFrees reports whether the proved environment gap (#1024)
-// releases a prepared admission from the ordinary wait check: on a fresh
-// record the environment backoff never holds any machine other than the
-// one the record names, and that machine never reaches admission while
-// its pacing wait is live.
-func (s *Server) taskEnvGapFrees(ctx context.Context, pr p.Project, d *decision) bool {
+// taskEnvGapFrees reports whether the settled environment record (#1024)
+// releases a prepared admission from the ordinary wait check. A proved
+// gap on a fresh record holds only the machine it names, and that
+// machine reaches admission once its observation positively shows the
+// environment changed. An unconfirmed handoff holds every machine except
+// the one it names: the issue stays with the scene while the record is
+// fresh.
+func (s *Server) taskEnvGapFrees(ctx context.Context, pr p.Project, issue string, d *decision, base string) bool {
 	if d.Wait == nil || d.Wait.Kind != "env" {
 		return false
 	}
-	if d.EnvGap == nil || !s.taskEnvGapFresh(ctx, pr, d) {
+	if d.EnvGap == nil || !s.taskEnvGapFresh(ctx, pr, issue, d, base) {
 		return true
 	}
-	return claimRunnerOf(ctx).id != d.EnvGap.RunnerID
+	runner := claimRunnerOf(ctx).id
+	if d.EnvGap.Unconfirmed {
+		return runner == d.EnvGap.RunnerID
+	}
+	if runner != d.EnvGap.RunnerID {
+		return true
+	}
+	return envFamilyChanged(claimObservationOf(ctx), d.EnvGap.Observation, d.EnvGap.Tool, d.EnvGap.Stage)
 }
 
 // taskEnvGapFresh reports whether the recorded gap still binds the live
 // round (#1024): the configured check the record names still carries the
-// recorded argv digest, and the project base still sits on the recorded
-// one. A moved base, a changed check configuration, or a failed base read
-// all read as stale: the record is then inert and the issue re-judges
-// normally — a failed read is a stale gate, never a granted block.
-func (s *Server) taskEnvGapFresh(ctx context.Context, pr p.Project, d *decision) bool {
+// recorded argv digest, the project base still sits on the recorded one,
+// and the applicable candidate is unchanged — the issue branch's head
+// (a local Git read, never a second host fetch) must still equal the
+// head the gap settled against. A moved base, a moved candidate, a
+// changed check configuration, or a failed read all read as stale: the
+// record is then inert and the issue re-judges normally — a failed read
+// is a stale gate, never a granted block.
+func (s *Server) taskEnvGapFresh(ctx context.Context, pr p.Project, issue string, d *decision, base string) bool {
 	g := d.EnvGap
 	if g == nil {
 		return false
@@ -228,8 +366,41 @@ func (s *Server) taskEnvGapFresh(ctx context.Context, pr p.Project, d *decision)
 	if g.ArgvDigest != "" && (g.CheckIndex >= len(pr.Checks) || p.EnvMissingArgvDigest(pr.Checks[g.CheckIndex]) != g.ArgvDigest) {
 		return false
 	}
-	base, err := s.projectBase(ctx, pr)
-	return err == nil && base == g.Base
+	if base != g.Base {
+		return false
+	}
+	head, err := git(ctx, pr.Path, nil, "for-each-ref", "--format=%(objectname)", "refs/heads/"+branch(issue))
+	return err == nil && head == g.Head
+}
+
+// envFamilyChanged reports whether the current poll positively observes
+// a changed environment in the gap-named family or platform (#1024):
+// only affirmative evidence — both observations present, and either a
+// different platform or a comparable family whose facts differ — counts.
+// Absent observations or an unknown family never affirm anything in
+// either direction.
+func envFamilyChanged(cur, ref *p.EnvObservation, tool, stage string) bool {
+	if cur == nil || ref == nil {
+		return false
+	}
+	if cur.Platform.String() != ref.Platform.String() {
+		return true
+	}
+	return tool != "" && envFamilyPresent(cur, ref, tool) && !envFamilyEqual(cur, ref, tool, stage)
+}
+
+// envFamilyPresent reports whether both observations carry the named
+// managed family's fact.
+func envFamilyPresent(cur, ref *p.EnvObservation, tool string) bool {
+	has := func(o *p.EnvObservation) bool {
+		for _, t := range o.Tools {
+			if t.Tool == tool {
+				return true
+			}
+		}
+		return false
+	}
+	return has(cur) && has(ref)
 }
 
 // taskEnvGapBlock reports why the polling machine must not receive this

@@ -624,3 +624,23 @@ func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt
 	_, jerr = writeSpoolFile(spool, protocol.JournalMetaName, mb)
 	return jerr
 }
+
+// preserveUnconfirmedScene runs when a task-scoped environment report ends
+// the run with an unconfirmed progress handoff (#1024): the Server never
+// confirmed the last attempted snapshot, so the claim directory holds the
+// only copy of the unsaved work. The member worktree scenes — the
+// recoverable uncommitted diffs, worktree heads and session records — are
+// spooled into the claim's own journal root before cleanup removes the
+// private workspaces, exactly the layout the shared contract writes; the
+// unarchived journal then keeps the claim for the Node's drain and
+// periodic sweep, which hand the records to the recorded artifact store
+// like any interrupted spool. A claim without a recorded store keeps
+// everything instead. The note lines are bounded and scrubbed by the same
+// claim-archive rules; a failed record keeps its named gap and the claim.
+func (t *team) preserveUnconfirmedScene() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	PreserveClaimScenes(t.dir, func(text string) {
+		t.logBestEffort(ctx, "team", "system", "note", "", text)
+	})
+}
