@@ -602,6 +602,36 @@ func assertActCount(t *testing.T, desk *mockDesk, want int) {
 	}
 }
 
+// waitActAttempts waits for n recorded Act calls, including ones the desk
+// refused (actErr): a refusal still carries the credential the card showed.
+func waitActAttempts(t *testing.T, desk *mockDesk, n int) []protocol.Action {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		desk.mu.Lock()
+		tried := append([]protocol.Action(nil), desk.actAttempts...)
+		desk.mu.Unlock()
+		if len(tried) >= n {
+			return tried
+		}
+	}
+	desk.mu.Lock()
+	defer desk.mu.Unlock()
+	t.Fatalf("timed out waiting for %d desk act attempts, got %d", n, len(desk.actAttempts))
+	return nil
+}
+
+// toastDesc renders a card-action response for failure messages: the toast's
+// actual type and text (not a pointer) plus whether a card update rode along.
+func toastDesc(resp *larkcallback.CardActionTriggerResponse) string {
+	if resp == nil {
+		return "<nil response>"
+	}
+	if resp.Toast == nil {
+		return fmt.Sprintf("toast=<nil> card=%+v", resp.Card)
+	}
+	return fmt.Sprintf("toast %s: %q", resp.Toast.Type, resp.Toast.Content)
+}
+
 // cardEvent builds one card.action.trigger callback via the JSON shape the
 // SDK deserializes.
 func cardEvent(t *testing.T, eventID, appID, chat, msgID, openID string, value, formValue map[string]any) *larkcallback.CardActionTriggerEvent {
