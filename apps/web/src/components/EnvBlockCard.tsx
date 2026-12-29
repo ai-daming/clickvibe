@@ -1,0 +1,259 @@
+import { useEffect, useRef, useState } from 'react'
+import { AlertTriangle } from 'lucide-react'
+import { ApiError, apiPost } from '../api/client'
+import type { EnvBlock, EnvCondition, EnvReverifyResult } from '../api/types'
+import { newClientRef } from '../lib/attachments'
+import { conflictMessage, outcomeUnknown } from '../lib/writeintent'
+
+// The existing desk-action route; no new endpoint is introduced.
+const POST_PATH = '/api/actions'
+
+// Issue #1027: the environment-block card on the original issue page. It
+// renders the facts the Server projected onto Item.env_block — stage,
+// kind, affected commands, required-vs-actual conditions, and the platform
+// verify block — and offers the in-place re-verify through the existing
+// POST /api/actions env_reverify pipeline (same authentication, status/wait
+// binding and request-id idempotency as reply/approve). It adds no route,
+// channel or permission, never replays a project script, and never shows
+// success for a timed-out or expired request: an unknown outcome asks for a
+// read-only recheck, and a settled response re-reads the real status.
+
+const KIND_LABEL: Record<string, string> = {
+  missing: '缺少工具或依赖',
+  platform_mismatch: '平台不匹配',
+  unknown_condition: '条件未知',
+  runner_offline: 'Runner 暂不在线',
+  network_error: '网络错误',
+}
+
+const STAGE_LABEL: Record<string, string> = {
+  claim: '领取 / 开发',
+  queue: '队列补验',
+  verify: '平台补验',
+}
+
+const OUTCOME_LABEL: Record<string, string> = {
+  pending: '复查待判定',
+  unavailable: '暂无可匹配的 Runner',
+  available: '已可补验',
+}
+
+export function envKindLabel(kind: string): string {
+  return KIND_LABEL[kind] ?? '环境阻塞'
+}
+
+export function envStageLabel(stage: string): string {
+  return STAGE_LABEL[stage] ?? stage
+}
+
+// One required-vs-actual fact line. An auto-provisionable condition is
+// stated as machine work — the user is never asked to configure it by hand.
+export function conditionText(c: EnvCondition): string {
+  if (c.auto_provisionable) return `${c.tool}：机器会自动准备，无需手动配置`
+  const required = c.required ? `需要 ${c.required}` : '要求未知'
+  const actual = c.actual ? `，实际 ${c.actual}` : '，实际未知'
+  return `${c.tool}：${required}${actual}`
+}
+
+interface Props {
+  project: string
+  issue: string
+  block: EnvBlock
+  /** A settled or unknown-outcome re-verify re-reads the real status. */
+  onRecheck?: () => void
+}
+
+export default function EnvBlockCard({ project, issue, block, onRecheck }: Props) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  // Unknown outcome: keep the pinned request identity so a read-only recheck
+  // is the only next step — never an automatic republish.
+  const [unknown, setUnknown] = useState(false)
+  // The offer the user saw, pinned at send time. A later block change (new
+  // status or wait identity) cannot be disturbed by this click: the Server
+  // verifies the pinned binding and refuses it as a conflict.
+  const pinned = useRef<{
+    requestId: string
+    expectedStatus: string
+    expectedWaitID: string
+    verifyRequestID: string
+  } | null>(null)
+
+  useEffect(() => {
+    // An explicit card switch re-issues the authorization: the kept identity
+    // belongs to the previous ticket.
+    pinned.current = null
+    setError('')
+    setNotice('')
+    setUnknown(false)
+  }, [project, issue])
+
+  const offer = block.reverify && block.reverify.action === 'env_reverify' ? block.reverify : undefined
+
+  async function reverify() {
+    if (!offer || busy) return
+    setError('')
+    setNotice('')
+    setBusy(true)
+    const keep = pinned.current
+    const requestId = keep?.requestId ?? newClientRef()
+    // Retry pins exactly what the first click bound; a first click binds
+    // what the user currently sees.
+    const expectedStatus = keep?.expectedStatus ?? offer.expected_status ?? ''
+    const expectedWaitID = keep?.expectedWaitID ?? offer.expected_wait_id ?? ''
+    const verifyRequestID = keep?.verifyRequestID ?? offer.verify_request_id ?? ''
+    pinned.current = { requestId, expectedStatus, expectedWaitID, verifyRequestID }
+    try {
+      // Bindings travel only when present: an absent expected_status/wait_id
+      // is omitted instead of degrading into an empty expectation, and the
+      // verify-scope record binding rides verify_request_id when the offer
+      // carries one.
+      const body: Record<string, unknown> = {
+        project,
+        issue,
+        action: offer.action,
+        request_id: requestId,
+      }
+      if (expectedStatus !== '') body.expected_status = expectedStatus
+      if (expectedWaitID !== '') body.expected_wait_id = expectedWaitID
+      if (verifyRequestID !== '') body.verify_request_id = verifyRequestID
+      const result = await apiPost<EnvReverifyResult>(POST_PATH, body)
+      pinned.current = null
+      if (result.accepted) {
+        // Settled: name the outcome and re-read the real status so a
+        // recovered condition loses its stale reason with the block itself.
+        if (result.state === 'unchanged') setNotice('复查结果：条件未变化，无需重复下载或派发。')
+        else if (result.state === 'invariant') setNotice(`复查结果：该阻塞不可通过复查清除。${result.detail ?? ''}`)
+        else setNotice('复查结果：已重新判定，以下状态为最新读取。')
+        onRecheck?.()
+      } else {
+        // Defensive: an unaccepted settlement must never read as success.
+        setError(`复查未执行：${result.detail || '原因未知，请核对工单最新状态'}`)
+        onRecheck?.()
+      }
+    } catch (err) {
+      const conflict = conflictMessage(err)
+      if (conflict) {
+        // A definite refusal: the pinned binding is dead (page expired or a
+        // newer state took over). No success is shown; the user re-reads.
+        pinned.current = null
+        setUnknown(false)
+        setError(`${conflict}。未重新派发，请核对工单最新状态后再复查。`)
+        onRecheck?.()
+      } else if (outcomeUnknown(err)) {
+        // Timeout or network failure: the outcome is unknown, never a
+        // success. Keep the request identity; only a read-only recheck.
+        setUnknown(true)
+        setError('复查结果未知（请求超时或网络异常）。请只读核对工单状态；同一复查不会因核对而重复派发。')
+      } else {
+        pinned.current = null
+        setUnknown(false)
+        setError(err instanceof ApiError && err.message ? `复查失败：${err.message}` : '复查失败，请稍后重试')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section
+      className="rounded-xl border border-line bg-surfaceRaised p-3 ring-1 ring-line"
+      data-testid="env-block-card"
+      aria-label="环境阻塞"
+    >
+      <h3 className="flex items-center gap-1.5 text-base font-semibold">
+        {/* Neutral tone on purpose: an unclaimed issue blocked on runner_offline
+            or platform_mismatch is a dispatch condition, never a run failure. */}
+        <AlertTriangle size={15} aria-hidden="true" className="text-inkMuted" />
+        环境阻塞 · {envKindLabel(block.kind)}
+      </h3>
+      <p className="mt-1 text-xs text-inkMuted" data-testid="env-block-stage">
+        影响阶段：{envStageLabel(block.stage)}
+        {block.detail ? ` · ${block.detail}` : ''}
+      </p>
+
+      {block.conditions && block.conditions.length > 0 && (
+        <div className="mt-2">
+          <p className="text-sm font-medium">所需与实际条件</p>
+          <ul className="mt-1 space-y-1" data-testid="env-block-conditions">
+            {block.conditions.map((c, i) => (
+              <li key={`${c.tool}:${i}`} className="text-xs text-inkMuted">
+                {conditionText(c)}
+                {c.origin ? <span className="ml-1 opacity-70">（{c.origin}）</span> : null}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {block.commands && block.commands.length > 0 && (
+        <div className="mt-2">
+          <p className="text-sm font-medium">受影响的命令</p>
+          <ul className="mt-1 space-y-1" data-testid="env-block-commands">
+            {block.commands.map((cmd, i) => (
+              <li key={i} className="text-xs text-inkMuted">
+                {cmd.stage ? `[${cmd.stage}] ` : ''}
+                <code className="rounded bg-surface px-1">{(cmd.argv ?? []).join(' ')}</code>
+                {cmd.note ? ` · ${cmd.note}` : ''}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {block.verify && (
+        <div className="mt-2 rounded-lg bg-surface px-2 py-1.5" data-testid="env-block-verify">
+          <p className="text-sm font-medium">平台补验</p>
+          {block.verify.platform && (
+            <p className="mt-0.5 text-xs text-inkMuted">目标平台：{block.verify.platform}</p>
+          )}
+          {block.verify.candidates && block.verify.candidates.length > 0 && (
+            <p className="mt-0.5 text-xs text-inkMuted">候选：{block.verify.candidates.join('、')}</p>
+          )}
+          {block.verify.commands && block.verify.commands.length > 0 && (
+            <p className="mt-0.5 text-xs text-inkMuted">
+              命令：
+              {block.verify.commands.map((cmd, i) => (
+                <code key={i} className="mr-1 rounded bg-surfaceRaised px-1">{(cmd.argv ?? []).join(' ')}</code>
+              ))}
+            </p>
+          )}
+          {block.verify.untested_reason && (
+            <p className="mt-0.5 text-xs text-inkMuted">未验证原因：{block.verify.untested_reason}</p>
+          )}
+          {block.verify.outcome && (
+            <p className="mt-0.5 text-xs text-inkMuted" data-testid="env-block-verify-outcome">
+              复查结果：{OUTCOME_LABEL[block.verify.outcome] ?? block.verify.outcome}
+            </p>
+          )}
+        </div>
+      )}
+
+      {error && <p role="alert" className="mt-2 text-xs text-danger" data-testid="env-block-error">{error}</p>}
+      {notice && <p role="status" className="mt-2 text-xs text-inkMuted" data-testid="env-block-notice">{notice}</p>}
+
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        {offer && (
+          <button
+            type="button"
+            className="cv-button"
+            data-testid="env-block-reverify"
+            disabled={busy}
+            onClick={() => void reverify()}
+          >
+            {busy ? '复查中…' : '就地复查'}
+          </button>
+        )}
+        {unknown && (
+          <button type="button" className="cv-button" data-testid="env-block-recheck" onClick={() => onRecheck?.()}>
+            只读核对工单
+          </button>
+        )}
+        {block.recoverable && !offer && (
+          <p className="text-xs text-inkMuted">条件可能已变化，恢复后此阻塞会随之清除。</p>
+        )}
+      </div>
+    </section>
+  )
+}
