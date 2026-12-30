@@ -88,11 +88,13 @@ func (s *Server) runnerPathsGet(w http.ResponseWriter, id, user, secret, passwor
 	}
 	_, current := s.currentPathReportLocked(id, cfg)
 	online, supports := s.runnerContract(id)
-	// The configured path strings are the admin's own input, but they still
-	// pass the credential scrubber before reaching a response.
+	// The configured path strings are the admin's own input: they are
+	// returned exactly as stored, still passing the credential scrubber
+	// before reaching a response (also for data written before a
+	// credential rotation).
 	paths := make([]map[string]any, 0, len(cfg.Paths))
 	for _, e := range cfg.Paths {
-		paths = append(paths, map[string]any{"kind": e.Kind, "index": e.Index, "path": snapshotText(e.Path, secret, password)})
+		paths = append(paths, map[string]any{"kind": e.Kind, "index": e.Index, "path": adminPathText(e.Path, secret, password)})
 	}
 	view := map[string]any{
 		"runner_id":     id,
@@ -107,6 +109,18 @@ func (s *Server) runnerPathsGet(w http.ResponseWriter, id, user, secret, passwor
 		view["last_report"] = map[string]any{"revision": rep.Report.Revision, "results": rep.Report.Results, "at": rep.At, "current": current}
 	}
 	writeSnippetJSON(w, http.StatusOK, view)
+}
+
+// adminPathText returns a configured host path verbatim unless it carries
+// a credential, in which case only the path is redacted. Unlike
+// snapshotText it accepts absolute paths, tildes, spaces and any other
+// protocol-valid host path: a single-token display grammar must not
+// redact the admin's own valid configuration.
+func adminPathText(path, token, password string) string {
+	if path == "" || claimKeyPattern.MatchString(path) || carriesCredential(path, token, password) {
+		return "[redacted]"
+	}
+	return path
 }
 
 type runnerPathsPutBody struct {
