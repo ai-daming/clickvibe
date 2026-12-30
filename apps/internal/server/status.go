@@ -57,8 +57,33 @@ const statusProjectTasksTimeout = 20 * time.Second
 var (
 	runnerIDPattern      = regexp.MustCompile(`^[0-9a-f]{16}$`)
 	runnerVersionPattern = regexp.MustCompile(`^(?:dev|[0-9a-f]{7,12}|v[0-9][0-9A-Za-z.~+-]{0,62})$`)
-	claimKeyPattern      = regexp.MustCompile(`[0-9a-f]{48}`)
+	hexRunPattern        = regexp.MustCompile(`[0-9a-f]+`)
 )
+
+// containsClaimKey reports whether s contains a standalone 48-hex claim
+// key. The boundary is decided on the maximal hex run, so a 48-hex
+// substring inside a longer digest (a 64-hex SHA-256) is not misread as a
+// claim key, while a delimiter-separated sequence of adjacent keys flags
+// each of them.
+func containsClaimKey(s string) bool {
+	for _, run := range hexRunPattern.FindAllString(s, -1) {
+		if len(run) == 48 {
+			return true
+		}
+	}
+	return false
+}
+
+// redactClaimKeys replaces every standalone 48-hex claim key with
+// [redacted], leaving longer hex runs such as SHA-256 digests intact.
+func redactClaimKeys(s string) string {
+	return hexRunPattern.ReplaceAllStringFunc(s, func(run string) string {
+		if len(run) == 48 {
+			return "[redacted]"
+		}
+		return run
+	})
+}
 
 type runnerRecord struct {
 	platform string
@@ -94,7 +119,7 @@ func (s *Server) heartbeatReport(snap p.RunnerSnapshot, execToken, adminPassword
 	if !runnerIDPattern.MatchString(snap.ID) {
 		return errors.New("runner id must be 16 lowercase hex characters")
 	}
-	if !runnerVersionPattern.MatchString(snap.Version) || claimKeyPattern.MatchString(snap.Version) {
+	if !runnerVersionPattern.MatchString(snap.Version) || containsClaimKey(snap.Version) {
 		return errors.New("runner version must be a build identifier")
 	}
 	if snap.Capacity <= 0 {
@@ -322,7 +347,7 @@ func (s *Server) runnerViews(now time.Time) []runnerView {
 // an oversized field reaches the wire. Queue entries and lease views share
 // one helper so the two paths cannot drift apart.
 func issueRef(id string) string {
-	return p.Diagnostic(claimKeyPattern.ReplaceAllString(id, "[redacted]"))
+	return p.Diagnostic(redactClaimKeys(id))
 }
 
 // issueTitle bounds the lease's issue title for the overview with the same
@@ -453,7 +478,7 @@ func laneFixedNote(stage string) (string, bool) {
 // echoed field, with raw 48-hex claim keys replaced before the generic
 // credential redaction runs. The stored record is never modified.
 func waitReason(reason string) string {
-	return p.Diagnostic(claimKeyPattern.ReplaceAllString(reason, "[redacted]"))
+	return p.Diagnostic(redactClaimKeys(reason))
 }
 
 // queueWait projects a decision's armed wait only while it has not come due.

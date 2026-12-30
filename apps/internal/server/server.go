@@ -322,7 +322,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 		if e = json.Unmarshal(data, &l); e != nil {
 			return nil, e
 		}
-		if len(claim) != 48 || !claimKeyPattern.MatchString(claim) || l.Job.Claim != claim || l.Job.Issue.ID == "" || l.Until.IsZero() {
+		if len(claim) != 48 || !hexRunPattern.MatchString(claim) || l.Job.Claim != claim || l.Job.Issue.ID == "" || l.Until.IsZero() {
 			continue
 		}
 		if pr, ok := s.projects[l.Job.Project.Name]; ok {
