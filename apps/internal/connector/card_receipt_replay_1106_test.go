@@ -62,12 +62,12 @@ func sentCount1106(f *cardFake) int {
 	return f.sent
 }
 
-func claimStatus1106(t *testing.T, h *feishuHub, key string) (string, bool) {
+func claimStatus1106(t *testing.T, h *feishuHub, msgID string) (string, bool) {
 	t.Helper()
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
-	rec, ok := h.eng.st.st.Events[fsDedupOut+key]
-	return rec.Status, ok
+	rec, ok := h.eng.st.st.Events[fsDedupMid+msgID]
+	return rec.Status, ok && rec.Terminal
 }
 
 func auditHas1106(t *testing.T, desk *mockDesk, entry, outcome, reason string) bool {
@@ -109,7 +109,7 @@ func TestCardTerminalReceiptReplay1106(t *testing.T) {
 
 	h.notifyIssue(receipt1106Done(), receipt1106Comment())
 	fake.waitPatch(t, "om_card1106")
-	if st, ok := claimStatus1106(t, h, "cardreceipt/finish-om_card1106"); !ok || st != "" {
+	if st, ok := claimStatus1106(t, h, "om_card1106"); !ok || st != "" {
 		t.Fatalf("terminal receipt claim after confirmed patch: ok=%v status=%q", ok, st)
 	}
 
@@ -147,7 +147,7 @@ func TestCardPatchFailureFallbackDedup1106(t *testing.T) {
 		t.Fatalf("fallback notices after definite patch failure: %d, want 1", n)
 	}
 	<-fake.replies // drain the delivered notice before later assertions
-	if st, ok := claimStatus1106(t, h, "cardreceipt/finish-om_card1106"); !ok || st != "" {
+	if st, ok := claimStatus1106(t, h, "om_card1106"); !ok || st != "" {
 		t.Fatalf("terminal receipt claim after delivered fallback: ok=%v status=%q", ok, st)
 	}
 
@@ -199,7 +199,7 @@ func TestCardPatchUnknownOutcomeFallbackOnce1106(t *testing.T) {
 		t.Fatalf("fallback notices after unknown patch: %d, want 1", n)
 	}
 	<-fake.replies // drain the delivered notice before later assertions
-	if st, ok := claimStatus1106(t, h, "cardreceipt/finish-om_card1106"); !ok || st != "" {
+	if st, ok := claimStatus1106(t, h, "om_card1106"); !ok || st != "" {
 		t.Fatalf("terminal receipt claim must stay after unknown patch: ok=%v status=%q", ok, st)
 	}
 	patchUnconfirmed := auditFact1106(t, desk, auditEntryCardPatch, auditUnconfirmed)
@@ -235,7 +235,7 @@ func TestCardPatchAndNoticeDefiniteFailureRetry1106(t *testing.T) {
 	if n := sentCount1106(fake); n != 1 {
 		t.Fatalf("fallback attempts: %d, want 1", n)
 	}
-	if _, ok := claimStatus1106(t, h, "cardreceipt/finish-om_card1106"); ok {
+	if _, ok := claimStatus1106(t, h, "om_card1106"); ok {
 		t.Fatalf("terminal receipt claim must be released after total definite failure")
 	}
 
@@ -266,7 +266,7 @@ func TestCardUnknownPatchAndDefiniteNoticeFailureNeverRetries1106(t *testing.T) 
 	if n := sentCount1106(fake); n != 1 {
 		t.Fatalf("fallback attempts: %d, want 1", n)
 	}
-	if st, ok := claimStatus1106(t, h, "cardreceipt/finish-om_card1106"); !ok || st != "" {
+	if st, ok := claimStatus1106(t, h, "om_card1106"); !ok || st != "" {
 		t.Fatalf("claim must stay when the patch outcome is unknown: ok=%v status=%q", ok, st)
 	}
 	patchUnconfirmed := auditFact1106(t, desk, auditEntryCardPatch, auditUnconfirmed)
@@ -345,7 +345,7 @@ func TestCardTerminalReceiptClaimPersistenceFailureRecovery1106(t *testing.T) {
 	if !foundLog {
 		t.Fatalf("log must carry bounded phase/reason for the failed claim: %v", logs)
 	}
-	if _, ok := claimStatus1106(t, h, "cardreceipt/finish-om_card1106"); ok {
+	if _, ok := claimStatus1106(t, h, "om_card1106"); ok {
 		t.Fatalf("failed claim must not remain in memory")
 	}
 
@@ -356,7 +356,7 @@ func TestCardTerminalReceiptClaimPersistenceFailureRecovery1106(t *testing.T) {
 	h.eng.mu.Unlock()
 	h.notifyIssue(receipt1106Done(), receipt1106Comment())
 	fake.waitPatch(t, "om_card1106")
-	if st, ok := claimStatus1106(t, h, "cardreceipt/finish-om_card1106"); !ok || st != "" {
+	if st, ok := claimStatus1106(t, h, "om_card1106"); !ok || st != "" {
 		t.Fatalf("claim must persist after recovery: ok=%v status=%q", ok, st)
 	}
 	h.notifyIssue(receipt1106Done(), receipt1106Comment())
@@ -404,7 +404,112 @@ func TestCardUpdateScopeAndOrdinarySemantics1106(t *testing.T) {
 	fake.waitPatch(t, "om_card1106")
 	h.notifyIssue(partial, receipt1106Comment())
 	fake.waitPatch(t, "om_card1106")
-	if _, ok := claimStatus1106(t, h, "cardreceipt/finish-om_card1106"); ok {
+	if _, ok := claimStatus1106(t, h, "om_card1106"); ok {
 		t.Fatalf("non-terminal deferred outcome must not create a terminal claim")
+	}
+}
+
+// The terminal marker shares the origin event record's exact lifetime: a
+// replay long past the Feishu uuid window is silent while the aged origin
+// remains routable, and once the origin evicts under the existing table
+// pressure rule no replay routes at all — zero provider I/O either way.
+func TestCardTerminalReceiptOriginLifetime1106(t *testing.T) {
+	fake := newCardFake()
+	dir := t.TempDir()
+	h, desk := newCardHub(t, fake, dir)
+	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	seedReceiptClick(t, h, "om_card1106")
+
+	h.notifyIssue(receipt1106Done(), receipt1106Comment())
+	fake.waitPatch(t, "om_card1106")
+
+	// Age the origin record past both the Feishu uuid window and the
+	// event-keep window without evicting it: the route still exists and the
+	// marker alone suppresses the replay.
+	h.eng.mu.Lock()
+	rec := h.eng.st.st.Events[fsDedupMid+"om_card1106"]
+	rec.At = time.Now().Add(-30 * time.Hour)
+	h.eng.st.st.Events[fsDedupMid+"om_card1106"] = rec
+	h.eng.mu.Unlock()
+
+	h.notifyIssue(receipt1106Done(), receipt1106Comment())
+	assertNoMoreFeishuWrites(t, fake, "aged replay with marker present")
+
+	// Table pressure: a flood of fresh receipts forces the existing eviction
+	// round past the table capacity, and the oldest record — the aged origin
+	// — leaves the table first.
+	h.eng.mu.Lock()
+	for i := 0; i < 2*maxEventRecords; i++ {
+		h.eng.st.st.Events[fmt.Sprintf("mid:pressure-%d", i)] = eventRecord{At: time.Now()}
+	}
+	h.eng.mu.Unlock()
+	h.eng.st.evict()
+	h.eng.mu.Lock()
+	_, originGone := h.eng.st.st.Events[fsDedupMid+"om_card1106"]
+	h.eng.mu.Unlock()
+	if originGone {
+		t.Fatalf("origin event should have been evicted under table pressure")
+	}
+
+	// With the origin gone, the routing gate itself stops the replay before
+	// any provider I/O: no PATCH, no notice, and no terminal claim audit —
+	// the untracked deferred receipt simply has no update target left.
+	h.notifyIssue(receipt1106Done(), receipt1106Comment())
+	assertNoMoreFeishuWrites(t, fake, "replay after origin eviction")
+	if n := sentCount1106(fake); n != 0 {
+		t.Fatalf("provider POSTs after origin eviction: %d, want 0", n)
+	}
+	if auditFact1106(t, desk, auditEntryCardPatch, auditDedup) == nil ||
+		auditFact1106(t, desk, auditEntryCardPatch, auditFailed) != nil {
+		t.Fatalf("replay after eviction must neither re-attempt nor fail closed on the terminal path")
+	}
+	if !auditHas1106(t, desk, auditEntryCardPatch, auditDedup, "terminal_receipt_already_attempted") {
+		t.Fatalf("aged replay before eviction must have been suppressed by the marker")
+	}
+}
+
+// The fallback topic notice outcome must be as visible in the log as in the
+// audit trail: one bounded, redacted line names the outcome class and cause.
+func TestCardFallbackOutcomeLogged1106(t *testing.T) {
+	fake := newCardFake()
+	dir := t.TempDir()
+	h, desk := newCardHub(t, fake, dir)
+	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	seedReceiptClick(t, h, "om_card1106")
+	fake.setPatchFailID("om_card1106", true)
+	fake.patchStatus = 400 // definite rejection -> fallback notice fires
+
+	var logMu sync.Mutex
+	var logs []string
+	h.logf = func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+
+	h.notifyIssue(receipt1106Done(), receipt1106Comment())
+	<-fake.patches
+	<-fake.replies
+	logMu.Lock()
+	found := false
+	for _, line := range logs {
+		if strings.Contains(line, "card fallback notice: outcome=sent") {
+			found = true
+			if len([]rune(line)) > 500 {
+				logMu.Unlock()
+				t.Fatalf("fallback log is not bounded: %d runes", len([]rune(line)))
+			}
+			if strings.Contains(line, "已完成") || strings.Contains(line, "card-secret") {
+				logMu.Unlock()
+				t.Fatalf("fallback log leaked result text or secret: %q", line)
+			}
+		}
+	}
+	logMu.Unlock()
+	if !found {
+		t.Fatalf("log must record the fallback outcome: %v", logs)
+	}
+	if auditFact1106(t, desk, auditEntryCardNotice, auditSent) == nil {
+		t.Fatalf("audit must still record the delivered fallback notice")
 	}
 }

@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"strings"
 
@@ -153,44 +154,43 @@ func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardRes
 }
 
 // updateTerminalReceiptCard delivers the closed-and-merged Server approval
-// receipt (#1106) with one durable attempt claim spanning both the in-place
-// patch and its fallback topic notice. Only this terminal path uses the
-// barrier: ordinary Feishu callbacks (including start-issue displays that
-// consume auditConfirmed), #783 approval notices and #624 completion notices
-// keep their existing semantics.
+// receipt (#1106) with one durable attempt marker tied to the origin
+// "mid:<msgID>" event record — the same record that routes every replay of
+// this receipt through notifyIssueTracked (an absent origin reports
+// update_target_missing before this path is ever reached). Only this
+// terminal path uses the barrier: ordinary Feishu callbacks (including
+// start-issue displays that consume auditConfirmed), #783 approval notices
+// and #624 completion notices keep their existing semantics.
 //
-// The claim is the existing outbound event record under
-// "cardreceipt/<eventID>" (eventID is the stable "finish-<receipt id>"); no
-// new state structure or decision field is added. Its existence suppresses
-// every replay — a repeated receipt, a connector restart, or a replay past
-// the Feishu uuid dedup window — without a second write on the confirmed
-// hot path. The record shares the durable outbound table's retention: it is
-// saved atomically with state and can only be evicted by the existing
-// maxEventRecords/eventKeepAfter (5000 records / 25h) pruning under table
-// pressure, the same replay window as #783/#624 outbound claims.
+// The marker lives on the existing origin record — no new state structure,
+// decision field, or second table entry — and is checked and set atomically
+// under eng.mu, rolled back in memory if the save fails. Because marker and
+// routing share one record, the terminal dedup lifetime is exactly the
+// origin's: while the origin is routable the marker suppresses every replay
+// (a repeated receipt, a connector restart, or a replay past the Feishu
+// uuid dedup window) without a second write on the confirmed hot path; once
+// the origin evicts under the existing maxEventRecords/eventKeepAfter
+// (5000 records / 25h) pressure pruning, no replay can route here, so no
+// provider I/O can recur regardless of any marker.
 //
-// If the claim cannot be persisted, this terminal path fails closed before
+// If the marker cannot be persisted, this terminal path fails closed before
 // any provider I/O and records a bounded, redacted phase/reason; a later
-// replay can acquire the claim once persistence recovers. If the patch or
-// fallback notice ends with an unknown outcome the claim stays (never retry
-// an operation that may have reached the provider); only when both the
-// patch and the fallback notice were definitely rejected is the claim
-// released for a later replay to retry the still-missing result.
+// replay can set the marker once persistence recovers. If the patch or
+// fallback notice ends with an unknown outcome the marker stays (never
+// retry an operation that may have reached the provider); only when both
+// the patch and the fallback notice were definitely rejected is the marker
+// cleared for a later replay to retry the still-missing result.
 func (h *feishuHub) updateTerminalReceiptCard(b cardBind, msgID, eventID string, result cardResult) string {
 	base, actionReq := h.cardPatchAuditBase(b, msgID, eventID, result)
-	claimKey := "cardreceipt/" + eventID
-	_, res, claimErr := h.claimOutboundStatus(claimKey)
-	if res == claimExists {
+	attempted, claimErr := h.claimTerminalReceipt(msgID)
+	if attempted {
 		h.audit(auditFact{Project: base.Project, Issue: b.Issue, Entry: auditEntryCardPatch,
 			RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: base.Version,
 			Outcome: auditDedup, Reason: "terminal_receipt_already_attempted"})
 		return auditUnconfirmed
 	}
-	if res == claimFailed {
-		reason := "claim_not_persisted"
-		if claimErr != nil {
-			reason = errMessage(claimErr, h.secrets)
-		}
+	if claimErr != nil {
+		reason := errMessage(claimErr, h.secrets)
 		h.logf("intake: terminal receipt claim: phase=claim reason=%s", reason)
 		h.audit(auditFact{Project: base.Project, Issue: b.Issue, Entry: auditEntryCardPatch,
 			RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: base.Version,
@@ -204,9 +204,64 @@ func (h *feishuHub) updateTerminalReceiptCard(b cardBind, msgID, eventID string,
 	}
 	fbOutcome := h.cardFallbackNotice(base, b, eventID, result, outcome, actionReq)
 	if outcome == auditFailed && fbOutcome == auditFailed {
-		h.releaseOutbound(claimKey)
+		h.releaseTerminalReceipt(msgID)
 	}
 	return outcome
+}
+
+// claimTerminalReceipt atomically checks and sets the terminal-attempt
+// marker on the origin mid:<msgID> event record under eng.mu. It reports
+// attempted=true when the marker was already present (the replay is fully
+// suppressed), and a wrapped, bounded cause when the marker could not be
+// persisted or the origin record is missing — the caller fails closed in
+// both cases before any provider I/O. A failed save is rolled back in
+// memory so a later replay can acquire the marker once persistence
+// recovers.
+func (h *feishuHub) claimTerminalReceipt(msgID string) (bool, error) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	k := fsDedupMid + msgID
+	rec, ok := h.eng.st.st.Events[k]
+	if !ok {
+		// The origin event routes every replay; without it this receipt can
+		// never reach the card again, so there is nothing to claim and no
+		// send may happen either.
+		return false, causef("terminal receipt claim", h.secrets, errors.New("origin event missing"))
+	}
+	if rec.Terminal {
+		return true, nil
+	}
+	prev := rec
+	rec.Terminal = true
+	h.eng.st.st.Events[k] = rec
+	if err := h.eng.st.save(); err != nil {
+		h.eng.st.st.Events[k] = prev
+		return false, causef("保存飞书话题发送记录", h.secrets, err)
+	}
+	return false, nil
+}
+
+// releaseTerminalReceipt clears the terminal-attempt marker on the origin
+// mid:<msgID> event record after both the patch and the fallback notice
+// were definitely rejected: nothing reached the provider, so a later
+// replay of the same receipt may retry both legs. The origin record itself
+// stays — it still routes the replay — and a failed save rolls the marker
+// back so the fail-closed no-resend invariant never regresses.
+func (h *feishuHub) releaseTerminalReceipt(msgID string) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	k := fsDedupMid + msgID
+	rec, ok := h.eng.st.st.Events[k]
+	if !ok || !rec.Terminal {
+		return
+	}
+	prev := rec
+	rec.Terminal = false
+	h.eng.st.st.Events[k] = rec
+	if err := h.eng.st.save(); err != nil {
+		h.eng.st.st.Events[k] = prev
+		h.logf("intake: terminal receipt release: phase=release reason=%s", errMessage(err, h.secrets))
+	}
 }
 
 // cardPatchAuditBase builds the shared audit base for one card patch.
@@ -264,5 +319,11 @@ func (h *feishuHub) cardFallbackNotice(base auditFact, b cardBind, eventID strin
 		nf.Reason = errMessage(sendErr, h.secrets)
 	}
 	h.finishAttempt(natt, nf)
+	// The fallback outcome must be as visible in the log as in the audit
+	// trail: one bounded, redacted line names the outcome class and cause
+	// (the reason is already errMessage-redacted), so every fallback —
+	// including a delivered one on the terminal receipt path — is
+	// diagnosable from the log alone.
+	h.logf("intake: card fallback notice: outcome=%s reason=%s action=%s", nf.Outcome, nf.Reason, actionReq)
 	return nf.Outcome
 }
