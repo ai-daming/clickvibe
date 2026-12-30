@@ -39,10 +39,10 @@ func (a *appAssets) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := "index.html"
-	if esc := r.URL.EscapedPath(); esc != "/" && !consolepath.IsPagePath(r.URL) {
+	if !consolepath.IsPagePath(r.URL) {
 		// Non-page routes are static assets: judge on the escaped path so a
 		// %2F-encoded slash cannot turn into a different embedded file name.
-		if strings.Contains(strings.ToLower(esc), "%2f") {
+		if strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
 			http.NotFound(w, r)
 			return
 		}
