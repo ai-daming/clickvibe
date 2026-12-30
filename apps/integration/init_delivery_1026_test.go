@@ -26,6 +26,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 )
 
 func initEntryEnv(t *testing.T, pathOverride string, extra ...string) ([]string, string) {
@@ -71,6 +73,27 @@ func runDefaultInitEntry(t *testing.T, bin, dir string, env []string, input stri
 		code = exit.ExitCode()
 	}
 	return code, out.String(), errOut.String()
+}
+
+// writeNodeShim installs a hermetic Node.js version shim under dir. The
+// #1023 runtime rule reuses the host's own node on PATH only when a real
+// probe reports the same major version as the managed default, so the
+// hosted CI image's Node.js release (outside the test's control) would
+// otherwise stop the compiled entry at the cli-runtime gate before any
+// Server verification. The shim answers exactly the documented version
+// probe and refuses every other invocation, so it can never silently
+// execute a real script.
+func writeNodeShim(t *testing.T, dir string) {
+	t.Helper()
+	shim := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "v` + execprep.DefaultNodeVersion + `"
+  exit 0
+fi
+echo "unexpected node invocation: $*" >&2
+exit 1
+`
+	writeExecutable(t, filepath.Join(dir, "node"), shim)
 }
 
 func buildDefaultInitEntry(t *testing.T, root string) string {
@@ -253,6 +276,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 echo "completed"
 `
 	writeExecutable(t, filepath.Join(shimDir, "pi"), shim)
+	writeNodeShim(t, shimDir)
 	pathWithShim := shimDir + ":" + os.Getenv("PATH")
 
 	archiveBefore := snapshotTree(t, archive)
