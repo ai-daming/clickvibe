@@ -233,10 +233,12 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 			failures = errors.Join(failures, err)
 			continue
 		}
-		if d.Hold == "closed" && d.Delivery != nil && d.Delivery.Pending == "" && d.FinishNotice != "" {
-			// A settled terminal notice needs no remote read: the decision
-			// already carries the PR and merged branch, so replaying it is
-			// independent of whether the closed issue is still listed.
+		// A settled terminal record needs no remote read at all: the terminal
+		// save itself proved the merge and the closure, so resolvePending
+		// settles the owed receipts and converges the residual approval
+		// fields (#1106) without touching GitHub — and the record goes fully
+		// silent once nothing is owed.
+		if d.Hold == "closed" && d.Delivery != nil && d.Delivery.Pending == "" {
 			s.resolvePending(ctx, pr, p.Issue{ID: r.id, Closed: true}, &d, &failures)
 			unlock()
 			continue
