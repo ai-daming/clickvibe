@@ -32,19 +32,24 @@ import "context"
 // claimCapabilityGate returns the project's runtime capability fact when
 // the authenticated requester may not take the project's model work, and
 // nil when the dispatch may proceed — including when the project imposes
-// no runtime capability requirement at all (no-model compatibility). The
+// no runtime capability requirement at all (no-model compatibility). A
+// fact read failure is fail-closed: the caller receives the error and
+// refuses the dispatch — an unreadable fact never permits model work. The
 // fact is a read-only projection: no lock spans a Host read and nothing is
 // written.
-func (s *Server) claimCapabilityGate(ctx context.Context, project string) *RuntimeCapabilityFact {
+func (s *Server) claimCapabilityGate(ctx context.Context, project string) (*RuntimeCapabilityFact, error) {
 	runner := claimRunnerOf(ctx)
 	fact, err := s.RuntimeCapability(project)
-	if err != nil || !fact.Required() {
-		// An unknown project cannot be claimed anyway; a project without
-		// an active requirement passes every Runner unconditionally.
-		return nil
+	if err != nil {
+		// An unknown project cannot be claimed anyway; any other read
+		// failure refuses rather than permits.
+		return nil, err
+	}
+	if !fact.Required() {
+		return nil, nil
 	}
 	if fact.AllowsRunner(runner.id) {
-		return nil
+		return nil, nil
 	}
-	return &fact
+	return &fact, nil
 }

@@ -1513,7 +1513,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// everything the in-flight Team will judge by travels in the job from
 	// here on. A failure fails this candidate loudly, as the contract
 	// requires — never a degraded or silent start.
-	job, e = s.withIdentitySnapshot(job, pr.Name)
+	job, e = s.withIdentitySnapshot(ctx, job, pr.Name)
 	if e != nil {
 		return p.Job{}, e
 	}

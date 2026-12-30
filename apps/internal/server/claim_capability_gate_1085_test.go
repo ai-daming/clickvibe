@@ -10,6 +10,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -285,5 +286,103 @@ func TestClaimCapabilityGateQueueVerifyApplicability1085(t *testing.T) {
 	vj, err := s.claim(ctx, p.ClaimQueue)
 	if err != nil || vj.Claim == "" || vj.Queue == nil {
 		t.Fatalf("queue verify dispatch must not be model-gated: job=%+v err=%v", vj, err)
+	}
+}
+
+// gateSnapshotModel reads one frozen member's model preference from a claim
+// response.
+func gateSnapshotModel(j p.Job, id string) *p.IdentityModel {
+	if j.IdentitySnapshot == nil {
+		return nil
+	}
+	for _, f := range j.IdentitySnapshot.Identities {
+		if f.ID == id {
+			return f.Model
+		}
+	}
+	return nil
+}
+
+// gateClaimJob performs one authenticated claim and returns the full job.
+func gateClaimJob(t *testing.T, h http.Handler, id string) p.Job {
+	t.Helper()
+	r := httptest.NewRequest("POST", execPath+p.ClaimAny, strings.NewReader(`{}`))
+	r.Header.Set("Authorization", "Bearer exec-secret")
+	r.Header.Set("X-ClickVibe-Runner-ID", id)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("claim route: %d %s", w.Code, w.Body.String())
+	}
+	var j p.Job
+	if err := json.Unmarshal(w.Body.Bytes(), &j); err != nil {
+		t.Fatalf("decode job: %v", err)
+	}
+	return j
+}
+
+// TestClaimCapabilityGateSnapshotCarriesFoldModels1085 pins the
+// admission/execution identity: the outgoing frozen snapshot's member
+// models are exactly the #1082 four-tier fold resolved for the
+// authenticated requesting Runner — project default, global default,
+// Runner default and project overlay tiers all land in the snapshot, so
+// the Team can never silently substitute an unrelated Runner-local
+// fallback for a configured tier.
+func TestClaimCapabilityGateSnapshotCarriesFoldModels1085(t *testing.T) {
+	codex := func(m string) *p.IdentityModel { return &p.IdentityModel{CLI: p.CLIToolCodex, Model: m} }
+
+	// Project default tier: a fresh catalog with no identity model still
+	// freezes the project default into every canonical member.
+	s, h, _, _, _ := gateEnv(t)
+	addCapableRunner(t, s, gateRunnerGood, map[string][]string{p.CLIToolCodex: {"gpt-x"}})
+	if _, err := s.SetProjectDefaultModel("demo", codex("gpt-x")); err != nil {
+		t.Fatalf("set project default: %v", err)
+	}
+	j := gateClaimJob(t, h, gateRunnerGood)
+	for _, id := range p.BaseIdentityIDs {
+		if got := gateSnapshotModel(j, id); got == nil || got.CLI != p.CLIToolCodex || got.Model != "gpt-x" {
+			t.Fatalf("project-default tier: %s frozen model %+v, want codex/gpt-x", id, got)
+		}
+	}
+
+	// Global default tier: with no project default and no identity model,
+	// the global default fills the snapshot.
+	s, h, _, _, _ = gateEnv(t)
+	addCapableRunner(t, s, gateRunnerGood, map[string][]string{p.CLIToolCodex: {"global-x"}})
+	if _, err := s.SetGlobalDefaultModel(codex("global-x")); err != nil {
+		t.Fatalf("set global default: %v", err)
+	}
+	j = gateClaimJob(t, h, gateRunnerGood)
+	if got := gateSnapshotModel(j, "worker"); got == nil || got.Model != "global-x" {
+		t.Fatalf("global-default tier: worker frozen model %+v, want codex/global-x", got)
+	}
+
+	// Runner default tier: the requirement only the requesting Runner's own
+	// default tier resolves is exactly what its snapshot freezes.
+	s, h, _, _, _ = gateEnv(t)
+	addCapableRunner(t, s, gateRunnerGood, map[string][]string{p.CLIToolClaude: {"claude-y"}})
+	if _, err := s.SetRunnerDefaultModel(gateRunnerGood, &p.IdentityModel{CLI: p.CLIToolClaude, Model: "claude-y"}); err != nil {
+		t.Fatalf("set runner default: %v", err)
+	}
+	j = gateClaimJob(t, h, gateRunnerGood)
+	if got := gateSnapshotModel(j, "worker"); got == nil || got.CLI != p.CLIToolClaude || got.Model != "claude-y" {
+		t.Fatalf("runner-default tier: worker frozen model %+v, want claude/claude-y", got)
+	}
+
+	// Project overlay tier: the most specific tier wins the snapshot.
+	s, h, _, _, _ = gateEnv(t)
+	addCapableRunner(t, s, gateRunnerGood, map[string][]string{p.CLIToolCodex: {"gpt-x"}, p.CLIToolPi: {"pi-z"}})
+	if _, err := s.SetProjectDefaultModel("demo", codex("gpt-x")); err != nil {
+		t.Fatalf("set project default: %v", err)
+	}
+	if _, err := s.SetProjectOverlay("demo", "worker", p.IdentityOverlay{Mode: p.IdentityOverlayAppend, Model: &p.IdentityModel{CLI: p.CLIToolPi, Model: "pi-z"}}); err != nil {
+		t.Fatalf("set overlay: %v", err)
+	}
+	j = gateClaimJob(t, h, gateRunnerGood)
+	if got := gateSnapshotModel(j, "worker"); got == nil || got.CLI != p.CLIToolPi || got.Model != "pi-z" {
+		t.Fatalf("overlay tier: worker frozen model %+v, want pi/pi-z", got)
+	}
+	if got := gateSnapshotModel(j, "reviewer"); got == nil || got.Model != "gpt-x" {
+		t.Fatalf("overlay tier keeps other members on the project default: reviewer %+v", got)
 	}
 }

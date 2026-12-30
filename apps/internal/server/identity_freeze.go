@@ -23,6 +23,7 @@ package server
 // never a silent fallback or a partial team.
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -35,7 +36,16 @@ import (
 // returned snapshot has passed p.IdentitySnapshot.Validate, so a consumer
 // can rely on the trio coverage, the concrete models and the role-ceiling
 // tool whitelists without re-deriving any rule.
-func (s *Server) freezeIdentitySnapshot(project string) (p.IdentitySnapshot, error) {
+//
+// The frozen model of every identity is the #1082 four-tier fold resolved
+// for the authenticated requesting Runner (#1085 §4.3.2): admission and
+// execution must run the same resolved models, so the snapshot never leaves
+// a configured tier (project default, Runner default, global default)
+// silently unfilled for the Team to replace with a Runner-local fallback.
+// The same fold drives the runtime capability gate, so the models the gate
+// judged are exactly the models the frozen members will execute.
+func (s *Server) freezeIdentitySnapshot(ctx context.Context, project string) (p.IdentitySnapshot, error) {
+	runner := claimRunnerOf(ctx)
 	s.identitiesLock()
 	cat, err := s.loadIdentitiesLocked()
 	if err != nil {
@@ -43,6 +53,12 @@ func (s *Server) freezeIdentitySnapshot(project string) (p.IdentitySnapshot, err
 		return p.IdentitySnapshot{}, fmt.Errorf("freeze identity snapshot: %s", Safe(err))
 	}
 	pj := cat.Projects[project]
+	// The exact fold the runtime capability gate judged, resolved for this
+	// requesting Runner's own default tier.
+	resolved := map[string]*p.IdentityModel{}
+	for _, r := range projectRequirements(cat, project, cat.RunnerDefaults[runner.id]) {
+		resolved[r.ID] = r.Model
+	}
 	s.identitiesUnlock()
 	// The snippet library has its own lock; the catalog lock never spans
 	// it, matching how the CRUD handlers take the two locks.
@@ -69,6 +85,7 @@ func (s *Server) freezeIdentitySnapshot(project string) (p.IdentitySnapshot, err
 		if skip {
 			return p.IdentitySnapshot{}, fmt.Errorf("freeze identity snapshot: %w: base identity %q is disabled; a project never starts a team without its canonical %s member", p.ErrSnapshotInvalid, id, id)
 		}
+		f.Model = cloneIdentityModel(resolved[id])
 		out = append(out, f)
 	}
 	globals := sortedIdentities(cat.Global)
@@ -81,6 +98,7 @@ func (s *Server) freezeIdentitySnapshot(project string) (p.IdentitySnapshot, err
 			return p.IdentitySnapshot{}, err
 		}
 		if !skip {
+			f.Model = cloneIdentityModel(resolved[g.ID])
 			out = append(out, f)
 		}
 	}
@@ -95,6 +113,7 @@ func (s *Server) freezeIdentitySnapshot(project string) (p.IdentitySnapshot, err
 			return p.IdentitySnapshot{}, err
 		}
 		if !skip {
+			f.Model = cloneIdentityModel(resolved[l.ID])
 			out = append(out, f)
 		}
 	}
@@ -159,8 +178,8 @@ func freezeOneIdentity(identity p.TeamIdentity, overlay *p.IdentityOverlay, proj
 // prepared job. A freeze failure fails the dispatch loudly — the claim
 // machinery turns it into a wait or a blocked diagnostic, never a silently
 // degraded team start.
-func (s *Server) withIdentitySnapshot(job p.Job, project string) (p.Job, error) {
-	snap, err := s.freezeIdentitySnapshot(project)
+func (s *Server) withIdentitySnapshot(ctx context.Context, job p.Job, project string) (p.Job, error) {
+	snap, err := s.freezeIdentitySnapshot(ctx, project)
 	if err != nil {
 		return p.Job{}, err
 	}

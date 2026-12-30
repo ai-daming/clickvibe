@@ -191,7 +191,11 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project, resolved map[st
 	// claim request re-judges against the then-current fleet. Checked once
 	// per pass here and revalidated near admission in dispatchCandidate,
 	// after prepare's slow remote reads.
-	if s.claimCapabilityGate(ctx, pr.Name) != nil {
+	refused, gateErr := s.claimCapabilityGate(ctx, pr.Name)
+	if gateErr != nil {
+		return p.Job{}, errors.Join(failures, gateErr)
+	}
+	if refused != nil {
 		return p.Job{}, failures
 	}
 	job, listErr := s.selectClaim(ctx, pr, records, resolved, &failures, parked, expiredOnly)
@@ -498,7 +502,11 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	// being prepared never receives the lease. Nothing was admitted yet, so
 	// dropping here creates no lease and arms no retry — the candidate stays
 	// claimable in place for the next request.
-	if s.claimCapabilityGate(ctx, pr.Name) != nil {
+	refused, gateErr := s.claimCapabilityGate(ctx, pr.Name)
+	if gateErr != nil {
+		*failures = errors.Join(*failures, gateErr)
+	}
+	if refused != nil || gateErr != nil {
 		unlock()
 		return p.Job{}, nil
 	}
