@@ -426,6 +426,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	if branch == job.Project.Base || slices.Contains(job.Project.ProtectedBranches, branch) {
 		return protocol.Result{}, fmt.Errorf("team: refusing protected branch %s", branch)
 	}
+	// #1086: the Server-frozen identity snapshot is validated before anything
+	// else in the run. A present-but-invalid or over-privileged snapshot
+	// fails here with a diagnosable cause — never a silent fallback or a
+	// partial start; an absent snapshot keeps the local path untouched.
+	models, err = applyIdentitySnapshot(models, job.IdentitySnapshot)
+	if err != nil {
+		return protocol.Result{}, err
+	}
 	// The session marker is derived from the claim, so the Server ties this
 	// run's archived events to the active lease without seeing the claim;
 	// a test with no claim keeps a random marker.
@@ -602,10 +610,18 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		defer reg.SetTeamSnapshot(nil)
 	}
 	// Freeze, once for this run, what each role runs with: the professional
-	// definition snapshot and the resolved command. Conflicts, missing skill
-	// files and over-broad allowlists fail here with a diagnosis, before any
-	// member, worktree or log event exists.
-	binds, err := bindRoles(models, t.skills)
+	// definition snapshot and the resolved command. With a frozen identity
+	// snapshot (#1086) the canonical roles bind from the Server's frozen
+	// identities — the Lead staffs workers and reviewers from the same set;
+	// without one, the legacy Runner-local path binds unchanged. Conflicts,
+	// missing skill files and over-broad allowlists fail here with a
+	// diagnosis, before any member, worktree or log event exists.
+	var binds map[string]*roleBinding
+	if job.IdentitySnapshot != nil {
+		binds, err = bindFrozenRoles(models, t.skills)
+	} else {
+		binds, err = bindRoles(models, t.skills)
+	}
 	if err != nil {
 		return protocol.Result{}, err
 	}
