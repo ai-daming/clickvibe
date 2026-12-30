@@ -9,8 +9,8 @@ package server
 // or the alert lifecycle; the proposed integration seams are documented in
 // docs/design/runtime-capability-1085.md and summarized here.
 //
-// The contract is deliberately built on the existing facts instead of a
-// second capability store:
+// The contract is deliberately scoped to model capability and built on the
+// existing facts instead of a second capability store:
 //
 //   - Required model targets are resolved through #1082's four-tier
 //     projectRequirements fold (GlobalDefault / RunnerDefaults / project
@@ -41,15 +41,16 @@ package server
 // the claim gate must reconcile those two sources deliberately rather than
 // assuming the frozen snapshot already carries the four-tier value.
 //
-// Request-specific wait/platform eligibility: RuntimeCapabilityScope carries
-// the optional platform restriction and #1064 single capability requirement
-// of a platform-stage wait (runtimeCapabilityScopeFromWait). A scope only
-// narrows eligibility; it never reads lease or load state. The request's own
-// declared platform remains the existing #1022 platformDispatchBlock gate.
+// Request-specific eligibility stays outside this fact: the request's own
+// declared platform remains the existing #1022 platformDispatchBlock gate,
+// and a platform-stage wait's capability restriction is checked by the
+// existing #1064 wait checks at their existing entry points. This fact is
+// the model-capability coverage of the project's fleet only; a following
+// wave composes those existing checks instead of a second predicate here.
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -73,9 +74,6 @@ const (
 	RuntimeCapabilityReasonSandboxUnavailable        RuntimeCapabilityReason = "sandbox-unavailable"
 	RuntimeCapabilityReasonModelCatalogUnknown       RuntimeCapabilityReason = "model-catalog-unknown"
 	RuntimeCapabilityReasonModelMissing              RuntimeCapabilityReason = "model-missing"
-	RuntimeCapabilityReasonWaitCapabilityUnavailable RuntimeCapabilityReason = "wait-capability-unavailable"
-	RuntimeCapabilityReasonWaitCapabilityUnknown     RuntimeCapabilityReason = "wait-capability-unknown"
-	RuntimeCapabilityReasonWaitCapabilityInvalid     RuntimeCapabilityReason = "wait-capability-invalid"
 )
 
 // RuntimeCapabilityRequirement is one resolved identity model target: the
@@ -115,35 +113,24 @@ type RuntimeCapabilityRunnerFact struct {
 	Diagnostics []RuntimeCapabilityDiagnostic `json:"diagnostics,omitempty"`
 }
 
-// RuntimeCapabilityScope narrows eligibility without adding a second
-// requirement source: an optional platform (effective platform must match;
-// unknown platform never matches a non-empty platform) and an optional #1064
-// wait capability requirement.
-type RuntimeCapabilityScope struct {
-	Platform       string                   `json:"platform,omitempty"`
-	WaitCapability *p.CapabilityRequirement `json:"wait_capability,omitempty"`
-}
-
 // RuntimeCapabilityFact is the shared read model for one project's
-// runtime capability coverage at one instant. Blocked is true only when the
-// project actually requires something (a resolved model target or a scoped
-// wait capability) and no online Runner satisfies the full requirement under
-// the scope. Runners includes every registered Runner (online and offline)
-// so callers can show the checked fleet without a second registry read.
+// runtime model-capability coverage at one instant. Blocked is true only
+// when the project actually requires resolved model targets and no online
+// Runner satisfies the full requirement. Runners includes every registered
+// Runner (online and offline) so callers can show the checked fleet without
+// a second registry read.
 type RuntimeCapabilityFact struct {
-	Project        string                         `json:"project"`
-	Platform       string                         `json:"platform,omitempty"`
-	WaitCapability *p.CapabilityRequirement       `json:"wait_capability,omitempty"`
-	Requirements   []RuntimeCapabilityRequirement `json:"requirements,omitempty"`
-	Runners        []RuntimeCapabilityRunnerFact  `json:"runners"`
-	Blocked        bool                           `json:"blocked"`
-	Signature      string                         `json:"signature,omitempty"`
+	Project      string                         `json:"project"`
+	Requirements []RuntimeCapabilityRequirement `json:"requirements,omitempty"`
+	Runners      []RuntimeCapabilityRunnerFact  `json:"runners"`
+	Blocked      bool                           `json:"blocked"`
+	Signature    string                         `json:"signature,omitempty"`
 }
 
 // Required reports whether this fact imposed any runtime capability
 // requirement at all. A project with no requirement is never blocked.
 func (f RuntimeCapabilityFact) Required() bool {
-	return len(f.Requirements) > 0 || f.WaitCapability != nil || f.Blocked
+	return len(f.Requirements) > 0 || f.Blocked
 }
 
 // Runner returns one checked Runner's verdict by its existing Runner ID.
@@ -172,7 +159,7 @@ func (f RuntimeCapabilityFact) AllowsRunner(runnerID string) bool {
 // identity catalog and heartbeat registry. Lock order matches the #1082
 // gate: identities.mu -> runnersMu. It does not take the project lock and
 // writes nothing.
-func (s *Server) RuntimeCapability(project string, scope RuntimeCapabilityScope) (RuntimeCapabilityFact, error) {
+func (s *Server) RuntimeCapability(project string) (RuntimeCapabilityFact, error) {
 	if _, ok := s.projects[project]; !ok {
 		return RuntimeCapabilityFact{}, fmt.Errorf("unknown project %q", project)
 	}
@@ -184,25 +171,7 @@ func (s *Server) RuntimeCapability(project string, scope RuntimeCapabilityScope)
 	}
 	online, offline := s.runnerFacts()
 	s.identitiesUnlock()
-	return runtimeCapabilityFact(cat, project, online, offline, scope), nil
-}
-
-// runtimeCapabilityScopeFromWait projects the persisted platform-stage
-// wait's platform/capability restriction into the scope consumed by the
-// predicate. Other waits have no platform-capability constraint.
-func runtimeCapabilityScopeFromWait(w *extWait) RuntimeCapabilityScope {
-	if w == nil || w.Stage != p.WaitStagePlatform {
-		return RuntimeCapabilityScope{}
-	}
-	return RuntimeCapabilityScope{Platform: w.Platform, WaitCapability: cloneCapabilityRequirement(w.Capability)}
-}
-
-func cloneCapabilityRequirement(r *p.CapabilityRequirement) *p.CapabilityRequirement {
-	if r == nil {
-		return nil
-	}
-	cp := *r
-	return &cp
+	return runtimeCapabilityFact(cat, project, online, offline), nil
 }
 
 func runtimeCapabilityRequirementList(reqs []modelRequirement) []RuntimeCapabilityRequirement {
@@ -210,97 +179,68 @@ func runtimeCapabilityRequirementList(reqs []modelRequirement) []RuntimeCapabili
 	for _, r := range activeRequirements(reqs) {
 		out = append(out, RuntimeCapabilityRequirement{Identity: r.ID, CLI: r.Model.CLI, Model: r.Model.Model})
 	}
-	sortRuntimeCapabilityRequirements(out)
-	return slicesCompactRuntimeRequirements(out)
-}
-
-func sortRuntimeCapabilityRequirements(out []RuntimeCapabilityRequirement) {
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Identity != out[j].Identity {
-			return out[i].Identity < out[j].Identity
-		}
-		if out[i].CLI != out[j].CLI {
-			return out[i].CLI < out[j].CLI
-		}
-		return out[i].Model < out[j].Model
-	})
-}
-
-func slicesCompactRuntimeRequirements(in []RuntimeCapabilityRequirement) []RuntimeCapabilityRequirement {
-	if len(in) == 0 {
-		return nil
-	}
-	out := in[:1]
-	for _, r := range in[1:] {
-		if r != out[len(out)-1] {
-			out = append(out, r)
-		}
-	}
 	return out
 }
 
+func compareRuntimeCapabilityRequirements(a, b RuntimeCapabilityRequirement) int {
+	if c := strings.Compare(a.Identity, b.Identity); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.CLI, b.CLI); c != 0 {
+		return c
+	}
+	return strings.Compare(a.Model, b.Model)
+}
+
+// mergeRuntimeCapabilityRequirements is the ordered, deduplicated union of
+// the per-Runner requirement lists behind the stable fact identity.
 func mergeRuntimeCapabilityRequirements(groups ...[]RuntimeCapabilityRequirement) []RuntimeCapabilityRequirement {
 	var all []RuntimeCapabilityRequirement
 	for _, g := range groups {
 		all = append(all, g...)
 	}
-	sortRuntimeCapabilityRequirements(all)
-	return slicesCompactRuntimeRequirements(all)
+	slices.SortFunc(all, compareRuntimeCapabilityRequirements)
+	return slices.Compact(all)
 }
 
-func runtimeCapabilityFact(cat identityCatalog, project string, online []onlineCapabilityEntry, offline []string, scope RuntimeCapabilityScope) RuntimeCapabilityFact {
-	online = append([]onlineCapabilityEntry(nil), online...)
-	offline = append([]string(nil), offline...)
-	sort.Slice(online, func(i, j int) bool { return online[i].ID < online[j].ID })
-	sort.Strings(offline)
+func runtimeCapabilityFact(cat identityCatalog, project string, online []onlineCapabilityEntry, offline []string) RuntimeCapabilityFact {
+	slices.SortFunc(online, func(a, b onlineCapabilityEntry) int { return strings.Compare(a.ID, b.ID) })
+	slices.Sort(offline)
 
 	fact := RuntimeCapabilityFact{
-		Project:        project,
-		Platform:       scope.Platform,
-		WaitCapability: cloneCapabilityRequirement(scope.WaitCapability),
-		Runners:        make([]RuntimeCapabilityRunnerFact, 0, len(online)+len(offline)),
+		Project: project,
+		Runners: make([]RuntimeCapabilityRunnerFact, 0, len(online)+len(offline)),
 	}
 
-	active := scope.WaitCapability != nil
-	baseTargets := runtimeCapabilityRequirementList(projectRequirements(cat, project, nil))
-	if len(baseTargets) > 0 {
-		active = true
+	// The requirement list is the union of the #1082 four-tier fold across
+	// the project and each registered Runner's own default tier; the same
+	// per-Runner fold drives the diagnostics below. Collected unsorted and
+	// ordered once for the stable fact identity.
+	active := false
+	var targetGroups [][]RuntimeCapabilityRequirement
+	appendTargets := func(reqs []modelRequirement) {
+		targets := runtimeCapabilityRequirementList(reqs)
+		if len(targets) > 0 {
+			active = true
+			targetGroups = append(targetGroups, targets)
+		}
 	}
-	onlineTargets := make([][]RuntimeCapabilityRequirement, len(online))
+	appendTargets(projectRequirements(cat, project, nil))
 	onlineReqs := make([][]modelRequirement, len(online))
 	for i, e := range online {
-		reqs := projectRequirements(cat, project, cat.RunnerDefaults[e.ID])
-		onlineReqs[i] = reqs
-		onlineTargets[i] = runtimeCapabilityRequirementList(reqs)
-		if len(onlineTargets[i]) > 0 {
-			active = true
-		}
+		onlineReqs[i] = projectRequirements(cat, project, cat.RunnerDefaults[e.ID])
+		appendTargets(onlineReqs[i])
 	}
-	var allTargets [][]RuntimeCapabilityRequirement
-	allTargets = append(allTargets, baseTargets)
-	allTargets = append(allTargets, onlineTargets...)
 	if active {
 		for _, id := range offline {
-			allTargets = append(allTargets, runtimeCapabilityRequirementList(projectRequirements(cat, project, cat.RunnerDefaults[id])))
+			appendTargets(projectRequirements(cat, project, cat.RunnerDefaults[id]))
 		}
-		fact.Requirements = mergeRuntimeCapabilityRequirements(allTargets...)
+		fact.Requirements = mergeRuntimeCapabilityRequirements(targetGroups...)
 	}
 
 	for i, e := range online {
 		rf := RuntimeCapabilityRunnerFact{ID: e.ID, Online: true, Platform: e.Platform}
-		platformOK := true
-		if active && scope.Platform != "" && e.Platform != scope.Platform {
-			platformOK = false
-			if d := runtimePlatformScopeDiagnostic(e.ID, e.Platform, scope.Platform); d != nil {
-				rf.Diagnostics = append(rf.Diagnostics, *d)
-			}
-		}
-		if platformOK && scope.WaitCapability != nil {
-			if d := runtimeCapabilityWaitDiagnostic(e.ID, e.Capabilities, *scope.WaitCapability); d != nil {
-				rf.Diagnostics = append(rf.Diagnostics, *d)
-			}
-		}
-		if platformOK && active {
+		if active {
 			for _, r := range activeRequirements(onlineReqs[i]) {
 				if ok, fail := modelCapabilityFailure(e.Capabilities, r.Model); !ok {
 					rf.Diagnostics = append(rf.Diagnostics, RuntimeCapabilityDiagnostic{
@@ -364,12 +304,6 @@ func runtimeCapabilitySignature(fact RuntimeCapabilityFact) string {
 		b.WriteByte('\n')
 	}
 	line("project", fact.Project)
-	line("platform", fact.Platform)
-	if fact.WaitCapability != nil {
-		line("wait", fact.WaitCapability.Kind, fact.WaitCapability.ID)
-	} else {
-		line("wait")
-	}
 	line("blocked", strconv.FormatBool(fact.Blocked))
 	for _, r := range fact.Requirements {
 		line("req", r.Identity, r.CLI, r.Model)

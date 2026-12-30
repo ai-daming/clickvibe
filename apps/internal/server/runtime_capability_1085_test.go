@@ -27,9 +27,9 @@ func runtimeOnlineRunner(t *testing.T, s *Server, id string) {
 	s.runners[id] = rec
 }
 
-func runtimeFactFor(t *testing.T, s *Server, project string, scope RuntimeCapabilityScope) RuntimeCapabilityFact {
+func runtimeFactFor(t *testing.T, s *Server, project string) RuntimeCapabilityFact {
 	t.Helper()
-	fact, err := s.RuntimeCapability(project, scope)
+	fact, err := s.RuntimeCapability(project)
 	if err != nil {
 		t.Fatalf("RuntimeCapability(%s): %v", project, err)
 	}
@@ -193,7 +193,7 @@ func TestRuntimeCapabilityFactBlockedOfflineRecovery1085(t *testing.T) {
 	s.runners[badID] = badRec
 	s.runnersMu.Unlock()
 
-	fact := runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{})
+	fact := runtimeFactFor(t, s, "demo")
 	if fact.Blocked {
 		t.Fatalf("a capable online Runner must clear the block: %+v", fact)
 	}
@@ -247,7 +247,7 @@ func TestRuntimeCapabilityFactBlockedOfflineRecovery1085(t *testing.T) {
 		s.leases.Unlock()
 	})
 
-	busyFact := runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{})
+	busyFact := runtimeFactFor(t, s, "demo")
 	if busyFact.Blocked || !busyFact.AllowsRunner(goodID) || busyFact.Signature != fact.Signature {
 		t.Fatalf("busy/lease state changed runtime capability health: before=%+v after=%+v", fact, busyFact)
 	}
@@ -255,7 +255,7 @@ func TestRuntimeCapabilityFactBlockedOfflineRecovery1085(t *testing.T) {
 	// The only capable Runner goes offline; the remaining online Runner is
 	// incompatible, so the project blocks with both diagnostics named.
 	runtimeOfflineRunner(t, s, goodID)
-	blocked := runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{})
+	blocked := runtimeFactFor(t, s, "demo")
 	if !blocked.Blocked {
 		t.Fatalf("offline capable Runner must block: %+v", blocked)
 	}
@@ -272,12 +272,12 @@ func TestRuntimeCapabilityFactBlockedOfflineRecovery1085(t *testing.T) {
 
 	// Repeated identical observations keep one signature; a Runner coming
 	// back online restores dispatchability and changes the signature again.
-	again := runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{})
+	again := runtimeFactFor(t, s, "demo")
 	if again.Signature != blocked.Signature || !again.Blocked {
 		t.Fatalf("unchanged fact changed signature: %+v vs %+v", blocked, again)
 	}
 	runtimeOnlineRunner(t, s, goodID)
-	recovered := runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{})
+	recovered := runtimeFactFor(t, s, "demo")
 	if recovered.Blocked || !recovered.AllowsRunner(goodID) {
 		t.Fatalf("Runner recovery did not restore capability: %+v", recovered)
 	}
@@ -312,7 +312,7 @@ func TestRuntimeCapabilityRunnerDefaultFold1085(t *testing.T) {
 	if _, err := s.SetRunnerDefaultModel(bID, &p.IdentityModel{CLI: p.CLIToolClaude, Model: "claude-b"}); err != nil {
 		t.Fatalf("set runner b default: %v", err)
 	}
-	fact := runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{})
+	fact := runtimeFactFor(t, s, "demo")
 	if fact.Blocked {
 		t.Fatalf("two per-Runner folds must both pass: %+v", fact)
 	}
@@ -329,123 +329,9 @@ func TestRuntimeCapabilityRunnerDefaultFold1085(t *testing.T) {
 		t.Fatalf("requirements missed per-Runner folds: %+v", fact.Requirements)
 	}
 	runtimeOfflineRunner(t, s, aID)
-	fact = runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{})
+	fact = runtimeFactFor(t, s, "demo")
 	if fact.Blocked || !fact.AllowsRunner(bID) {
 		t.Fatalf("remaining Runner fold must keep the project dispatchable: %+v", fact)
-	}
-}
-
-// TestRuntimeCapabilityScopePlatformAndWait1085 covers request-specific
-// wait/platform eligibility: a platform scope excludes mismatched and
-// platform-unknown Runners, and an existing #1064 wait capability is
-// evaluated with its own stable reason codes without reading load state.
-func TestRuntimeCapabilityScopePlatformAndWait1085(t *testing.T) {
-	t.Parallel()
-	s, _, _, _, _ := modelEnv(t)
-	const darwinID = "cccccccccccccccc"
-	const linuxID = "dddddddddddddddd"
-	const unknownPlatID = "eeeeeeeeeeeeeeee"
-
-	addCapableRunner(t, s, darwinID, map[string][]string{p.CLIToolCodex: {"gpt-x"}})
-	addCapableRunner(t, s, linuxID, map[string][]string{p.CLIToolCodex: {"gpt-x"}})
-	addCapableRunner(t, s, unknownPlatID, map[string][]string{p.CLIToolCodex: {"gpt-x"}})
-	s.runnersMu.Lock()
-	for _, id := range []string{darwinID, linuxID, unknownPlatID} {
-		rec := s.runners[id]
-		rec.snap.Capabilities.Platform = capPlatform(t, "darwin/arm64")
-		if id == linuxID {
-			rec.snap.Capabilities.Platform = capPlatform(t, "linux/amd64")
-		}
-		if id == unknownPlatID {
-			rec.snap.Capabilities.Platform = nil
-			rec.platform = ""
-		}
-		s.runners[id] = rec
-	}
-	s.runnersMu.Unlock()
-	if _, err := s.SetProjectDefaultModel("demo", &p.IdentityModel{CLI: p.CLIToolCodex, Model: "gpt-x"}); err != nil {
-		t.Fatalf("set project default: %v", err)
-	}
-
-	// No scope: all three healthy Runners satisfy.
-	if fact := runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{}); fact.Blocked || !fact.AllowsRunner(unknownPlatID) {
-		t.Fatalf("unscoped fact blocked: %+v", fact)
-	}
-
-	linuxScope := RuntimeCapabilityScope{Platform: "linux/amd64"}
-	fact := runtimeFactFor(t, s, "demo", linuxScope)
-	if fact.Blocked || !fact.AllowsRunner(linuxID) || fact.AllowsRunner(darwinID) || fact.AllowsRunner(unknownPlatID) {
-		t.Fatalf("linux scope predicate = %+v", fact)
-	}
-	darwinFact, ok := fact.Runner(darwinID)
-	if !ok || darwinFact.Satisfied {
-		t.Fatalf("darwin runner under linux scope = %+v", darwinFact)
-	}
-	if d, ok := runtimeDiagnosticFor(darwinFact.Diagnostics, "", RuntimeCapabilityReasonPlatformMismatch); !ok || !strings.Contains(d.Message, "linux/amd64") {
-		t.Fatalf("platform mismatch diagnostic = %+v", darwinFact.Diagnostics)
-	}
-	unknownFact, ok := fact.Runner(unknownPlatID)
-	if !ok || unknownFact.Satisfied {
-		t.Fatalf("unknown-platform runner under scope = %+v", unknownFact)
-	}
-	if d, ok := runtimeDiagnosticFor(unknownFact.Diagnostics, "", RuntimeCapabilityReasonPlatformUnknown); !ok || d.State != p.CapabilityUnknown {
-		t.Fatalf("platform unknown diagnostic = %+v", unknownFact.Diagnostics)
-	}
-
-	noMatch := runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{Platform: "windows/amd64"})
-	if !noMatch.Blocked || noMatch.AllowsRunner(darwinID) || noMatch.AllowsRunner(linuxID) {
-		t.Fatalf("empty platform scope must block: %+v", noMatch)
-	}
-
-	// Wait capability from #1064: a ready model login narrows to that
-	// Runner; unavailable/unknown states produce stable reason codes.
-	s.runnersMu.Lock()
-	rec := s.runners[linuxID]
-	for i := range rec.snap.Capabilities.ModelLogins {
-		_ = i
-	}
-	rec.snap.Capabilities.ModelLogins = []p.ModelLoginCapability{
-		{ID: "anthropic", State: p.CapabilityReady},
-	}
-	s.runners[linuxID] = rec
-	rec = s.runners[darwinID]
-	rec.snap.Capabilities.ModelLogins = []p.ModelLoginCapability{
-		{ID: "anthropic", State: p.CapabilityUnavailable},
-	}
-	s.runners[darwinID] = rec
-	s.runnersMu.Unlock()
-
-	waitScope := RuntimeCapabilityScope{Platform: "darwin/arm64", WaitCapability: &p.CapabilityRequirement{Kind: p.CapabilityKindModelLogin, ID: "anthropic"}}
-	waitFact := runtimeFactFor(t, s, "demo", waitScope)
-	if !waitFact.Blocked || waitFact.AllowsRunner(darwinID) {
-		t.Fatalf("darwin scope lacks ready anthropic login: %+v", waitFact)
-	}
-	if d, ok := runtimeDiagnosticFor(runtimeRunnerDiagnostics(waitFact, darwinID), "", RuntimeCapabilityReasonWaitCapabilityUnavailable); !ok || d.State != p.CapabilityUnavailable {
-		t.Fatalf("wait capability diagnostic = %+v", runtimeRunnerDiagnostics(waitFact, darwinID))
-	}
-	if waitFact.WaitCapability == nil || waitFact.WaitCapability.ID != "anthropic" {
-		t.Fatalf("scope wait capability missing from fact: %+v", waitFact)
-	}
-
-	// The persisted platform-stage wait projects into the same scope; other
-	// waits carry no platform/capability constraint.
-	w := &extWait{Stage: p.WaitStagePlatform, Platform: "darwin/arm64", Capability: &p.CapabilityRequirement{Kind: p.CapabilityKindModelLogin, ID: "anthropic"}}
-	scoped := runtimeCapabilityScopeFromWait(w)
-	if scoped.Platform != "darwin/arm64" || scoped.WaitCapability == nil || scoped.WaitCapability.ID != "anthropic" {
-		t.Fatalf("wait scope projection = %+v", scoped)
-	}
-	w.Stage = p.WaitStageModelService
-	if got := runtimeCapabilityScopeFromWait(w); got.Platform != "" || got.WaitCapability != nil {
-		t.Fatalf("non-platform wait gained a scope: %+v", got)
-	}
-
-	invalidScope := RuntimeCapabilityScope{WaitCapability: &p.CapabilityRequirement{Kind: p.CapabilityKindModelLogin, ID: "untrusted"}}
-	invalidFact := runtimeFactFor(t, s, "demo", invalidScope)
-	if !invalidFact.Blocked {
-		t.Fatalf("invalid wait capability must fail closed: %+v", invalidFact)
-	}
-	if d, ok := runtimeDiagnosticFor(runtimeRunnerDiagnostics(invalidFact, linuxID), "", RuntimeCapabilityReasonWaitCapabilityInvalid); !ok || !strings.Contains(d.Message, "无效") {
-		t.Fatalf("invalid wait capability diagnostic = %+v", runtimeRunnerDiagnostics(invalidFact, linuxID))
 	}
 }
 
@@ -456,7 +342,7 @@ func TestRuntimeCapabilityEmptyAndSignatureContract1085(t *testing.T) {
 	t.Parallel()
 	s, _, _, _, _ := modelEnv(t)
 
-	empty := runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{})
+	empty := runtimeFactFor(t, s, "demo")
 	if empty.Required() || empty.Blocked || len(empty.Requirements) != 0 || len(empty.Runners) != 0 {
 		t.Fatalf("empty project fact = %+v", empty)
 	}
@@ -466,34 +352,48 @@ func TestRuntimeCapabilityEmptyAndSignatureContract1085(t *testing.T) {
 	if len(empty.Signature) != 64 {
 		t.Fatalf("empty fact signature = %q, want a stable hash", empty.Signature)
 	}
-	if _, err := s.RuntimeCapability("missing", RuntimeCapabilityScope{}); err == nil {
+	if _, err := s.RuntimeCapability("missing"); err == nil {
 		t.Fatal("unknown project must error")
 	} else if !strings.Contains(err.Error(), "unknown project") {
 		t.Fatalf("unknown project error = %v", err)
 	}
 
-	// A wait capability alone is a requirement even with no model targets.
+	// A fact whose only capable Runner lacks the required model blocks with
+	// a stable, structured diagnostic. This fact drives the JSON contract
+	// and signature assertions below.
 	const readyID = "ffffffffffffffff"
-	addCapableRunner(t, s, readyID, nil)
+	addCapableRunner(t, s, readyID, map[string][]string{p.CLIToolCodex: {"gpt-x"}})
+	if _, err := s.SetProjectDefaultModel("demo", &p.IdentityModel{CLI: p.CLIToolCodex, Model: "gpt-x"}); err != nil {
+		t.Fatalf("set project default: %v", err)
+	}
+	// Keep only the claude CLI probe so the Runner no longer satisfies the
+	// codex/gpt-x requirement; the Runner stays online and unknown.
 	s.runnersMu.Lock()
 	rec := s.runners[readyID]
-	rec.snap.Capabilities.ModelLogins = []p.ModelLoginCapability{{ID: "zhipu", State: p.CapabilityUnknown, Reason: p.CapabilityReasonProbeFailed}}
+	kept := rec.snap.Capabilities.CLITools[:0]
+	for _, tool := range rec.snap.Capabilities.CLITools {
+		if tool.Name == p.CLIToolClaude {
+			kept = append(kept, tool)
+		}
+	}
+	rec.snap.Capabilities.CLITools = kept
+	rec.snap.Capabilities.ModelCatalog = nil
 	s.runners[readyID] = rec
 	s.runnersMu.Unlock()
-	waitOnly := runtimeFactFor(t, s, "demo", RuntimeCapabilityScope{WaitCapability: &p.CapabilityRequirement{Kind: p.CapabilityKindModelLogin, ID: "zhipu"}})
-	if !waitOnly.Required() || !waitOnly.Blocked || len(waitOnly.Requirements) != 0 {
-		t.Fatalf("wait-only fact = %+v", waitOnly)
+	blocked := runtimeFactFor(t, s, "demo")
+	if !blocked.Required() || !blocked.Blocked {
+		t.Fatalf("fact without a capable Runner = %+v", blocked)
 	}
-	if d, ok := runtimeDiagnosticFor(runtimeRunnerDiagnostics(waitOnly, readyID), "", RuntimeCapabilityReasonWaitCapabilityUnknown); !ok || d.Cause != p.CapabilityReasonProbeFailed {
-		t.Fatalf("wait-only diagnostic = %+v", runtimeRunnerDiagnostics(waitOnly, readyID))
+	if d, ok := runtimeDiagnosticFor(runtimeRunnerDiagnostics(blocked, readyID), "", RuntimeCapabilityReasonCLIUnknown); !ok || d.State != p.CapabilityUnknown {
+		t.Fatalf("blocked diagnostic = %+v", runtimeRunnerDiagnostics(blocked, readyID))
 	}
 
 	// The JSON contract is self-describing and round-trips.
-	raw, err := json.Marshal(waitOnly)
+	raw, err := json.Marshal(blocked)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{`"project":"demo"`, `"blocked":true`, `"runners"`, `"signature"`, `"reason":"wait-capability-unknown"`, `"cause":"probe-failed"`} {
+	for _, key := range []string{`"project":"demo"`, `"blocked":true`, `"runners"`, `"signature"`, `"reason":"cli-unknown"`, `"model":"gpt-x"`} { {
 		if !strings.Contains(string(raw), key) {
 			t.Errorf("fact JSON misses %s: %s", key, raw)
 		}
@@ -502,15 +402,15 @@ func TestRuntimeCapabilityEmptyAndSignatureContract1085(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("fact JSON decode: %v", err)
 	}
-	if decoded.Signature != waitOnly.Signature || decoded.Blocked != waitOnly.Blocked {
-		t.Fatalf("fact JSON drift: %+v vs %+v", decoded, waitOnly)
+	if decoded.Signature != blocked.Signature || decoded.Blocked != blocked.Blocked {
+		t.Fatalf("fact JSON drift: %+v vs %+v", decoded, blocked)
 	}
 
 	// Signature hashes structured codes, not display wording.
-	a := waitOnly
-	b := waitOnly
-	b.Runners = append([]RuntimeCapabilityRunnerFact(nil), waitOnly.Runners...)
-	b.Runners[0].Diagnostics = append([]RuntimeCapabilityDiagnostic(nil), waitOnly.Runners[0].Diagnostics...)
+	a := blocked
+	b := blocked
+	b.Runners = append([]RuntimeCapabilityRunnerFact(nil), blocked.Runners...)
+	b.Runners[0].Diagnostics = append([]RuntimeCapabilityDiagnostic(nil), blocked.Runners[0].Diagnostics...)
 	b.Runners[0].Diagnostics[0].Message = "different display wording"
 	if runtimeCapabilitySignature(a) != runtimeCapabilitySignature(b) {
 		t.Fatal("display wording changed the dedup signature")
@@ -520,4 +420,5 @@ func TestRuntimeCapabilityEmptyAndSignatureContract1085(t *testing.T) {
 		t.Fatal("structured cause change kept the dedup signature")
 	}
 
+}
 }
