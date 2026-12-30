@@ -267,12 +267,31 @@ func TestInitStartupRunnerConsumesResolvedModelAndNode(t *testing.T) {
 	gitMarker := filepath.Join(root, "git-used.log")
 	decoyMarker := filepath.Join(root, "decoy-used.log")
 
+	// The backing node binary must live inside the resolved runtime dir:
+	// the model runs inside the Runner's bwrap sandbox, and exec'ing the
+	// host node by its absolute path would read outside the authorized
+	// tree. The node binary is self-contained (standard library compiled
+	// in), so a dereferenced copy inside the resolved dir delegates fully.
+	realNodePath, err := filepath.EvalSymlinks(realNode)
+	if err != nil {
+		t.Fatalf("resolve real node path: %v", err)
+	}
+	backingNode := filepath.Join(runtimeDir, "node-real")
+	if err := os.MkdirAll(runtimeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(realNodePath); err != nil {
+		t.Fatalf("read backing node %s: %v", realNodePath, err)
+	} else if err := os.WriteFile(backingNode, data, 0o755); err != nil {
+		t.Fatalf("copy backing node: %v", err)
+	}
 	// Node runtime wrapper: answers the compatibility probe like the
-	// default managed release, logs real model execution, and delegates.
+	// default managed release, logs real model execution, and delegates
+	// to the authorized backing binary inside the resolved dir.
 	writeExecutable(t, filepath.Join(runtimeDir, "node"), "#!/bin/sh\n"+
 		"if [ \"$1\" = \"--version\" ]; then echo v26.13.0; exit 0; fi\n"+
 		"export RESOLVED_NODE_WRAPPER=used\n"+
-		"exec "+shQuoteForTest(realNode)+" \"$@\"\n")
+		"exec "+shQuoteForTest(backingNode)+" \"$@\"\n")
 	// Git wrapper logs and delegates (runner's claim fetch uses service PATH).
 	writeExecutable(t, filepath.Join(gitDir, "git"), "#!/bin/sh\n"+
 		"printf '%s\\n' \"$*\" >> "+shQuoteForTest(gitMarker)+"\n"+

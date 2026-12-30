@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,17 +17,17 @@ import (
 // qualification invoke (its prompt carries the <<<RELAY marker) grants the
 // authorization, and any other round answers as a plain question.
 //
-// The scratch file is minted inside the fixture's own writable directory
-// (dump, under t.TempDir()); a bare mktemp would target the ambient TMPDIR,
-// which is restricted in the managed worker environment. Every invoke's full
-// prompt is appended to dump, so a failure keeps its input evidence.
+// The scratch file is minted inside the sandbox's own managed TMPDIR (a
+// bare mktemp targets the per-call work directory the production model
+// entry grants); every invoke's full prompt is appended to the fixture
+// sink over loopback, so a failure keeps its input evidence.
 func relayRoundScript(t *testing.T, issue string) []string {
 	t.Helper()
-	dump := filepath.Join(t.TempDir(), "relay-prompt.log")
+	sink := newFixtureSink(t)
 	args := `{"issue":"` + issue + `","text":"上传还要支持 HEIC"}`
 	body := `set -eu
-P=$(mktemp "$(dirname "$1")/p.XXXXXX"); cat > "$P"
-{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+P=$(mktemp); cat > "$P"
+curl -fsS --noproxy '*' --data-binary @"$P" "$1/invoke/relay" >/dev/null
 if grep -q '<<<RELAY' "$P"; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_relay","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   printf '已核对转交授权。'
@@ -40,7 +39,7 @@ else
 fi
 rm -f "$P"
 `
-	return []string{"/bin/sh", "-c", body, "relay", dump}
+	return []string{"/bin/sh", "-c", body, "relay", sink.url}
 }
 
 // issueTestShellQuoteLocal embeds a JSON fragment into a single-quoted shell

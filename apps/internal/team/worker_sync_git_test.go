@@ -40,6 +40,7 @@ func syncTestWorkspace(t *testing.T) (repo, wt, base string) {
 	base = headSHA(t, repo)
 	wt = filepath.Join(t.TempDir(), "wt")
 	syncTestRun(t, "", "clone", "--shared", "--no-checkout", "--", repo, wt)
+	recordTrustedClone(repo, wt)
 	// Mirror preparePrivateRepo: the private clone keeps no remote.
 	syncTestRun(t, wt, "remote", "remove", "origin")
 	syncTestRun(t, wt, "checkout", "--detach", base)

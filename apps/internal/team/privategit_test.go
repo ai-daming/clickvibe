@@ -252,6 +252,7 @@ func TestPrivateGitCaptureIdentityWithoutGlobalConfig(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	wt := filepath.Join(t.TempDir(), "private-clone")
 	privateGitTestRun(t, repo, "clone", "--shared", "--", repo, wt)
+	recordTrustedClone(repo, wt)
 	if err := os.WriteFile(filepath.Join(wt, "base.txt"), []byte("legacy\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

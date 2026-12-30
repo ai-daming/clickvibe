@@ -20,9 +20,9 @@ import (
 // The scripted CLI records argv/state and writes the response into its
 // native state file like a real CLI, so disclosure can be checked across
 // two members and across generation rebuild/resume.
-const chainClaudeBody = `cat > "$PROMPT_DUMP"
-echo "ARGV $*" >> "$FAKE_LOG"
-echo "STATE $CLAUDE_CONFIG_DIR" >> "$FAKE_LOG"
+const chainClaudeBody = `curl -fsS --noproxy '*' -X PUT --data-binary @- "$SINK/file/prompt" >/dev/null
+printf 'ARGV %s\n' "$*" | curl -fsS --noproxy '*' --data-binary @- "$SINK/append/log" >/dev/null
+printf 'STATE %s\n' "$CLAUDE_CONFIG_DIR" | curl -fsS --noproxy '*' --data-binary @- "$SINK/append/log" >/dev/null
 mode=""; id=""; mcp=""; prev=""
 for a in "$@"; do
   case "$prev" in
@@ -42,7 +42,7 @@ if [ "$mode" = "resume" ] && [ ! -f "$proj/$id.jsonl" ]; then
   echo "No conversation found with session ID: $id" >&2
   exit 1
 fi
-resp=$(cat "$CHAIN_RESPONSE_FILE")
+resp=$(curl -fsS --noproxy '*' "$SINK/file/chain-resp")
 case "$resp" in
   PREPARE:*)
     resp=${resp#PREPARE:}
@@ -56,10 +56,8 @@ printf '%s' "$resp"
 `
 
 type chainFixture struct {
-	ft         *feishuTest
-	logPath    string
-	promptPath string
-	respPath   string
+	ft   *feishuTest
+	sink *fixtureSink
 }
 
 func newChainFixture(t *testing.T) *chainFixture {
@@ -67,20 +65,13 @@ func newChainFixture(t *testing.T) *chainFixture {
 	if runtime.GOOS == "windows" {
 		t.Skip("scripted CLI fake requires a POSIX shell")
 	}
-	dir := t.TempDir()
-	logPath := filepath.Join(t.TempDir(), "fake.log")
-	promptPath := filepath.Join(t.TempDir(), "prompt.txt")
-	respPath := filepath.Join(t.TempDir(), "response.txt")
-	// The fixture channels are explicit file paths baked into the generated
-	// script, not parent environment variables: the managed model
+	// The fixture channels are sink URLs baked into the generated script as
+	// a literal, not parent environment variables: the managed model
 	// environment (#1015) is a closed allowlist and never inherits arbitrary
-	// parent test variables.
-	script := filepath.Join(dir, "claude")
-	header := fmt.Sprintf("#!/bin/sh\nFAKE_LOG=%q\nPROMPT_DUMP=%q\nCHAIN_RESPONSE_FILE=%q\n",
-		logPath, promptPath, respPath)
-	if err := os.WriteFile(script, []byte(header+chainClaudeBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// parent test variables, and the sandbox boundary (#1017) cannot touch
+	// host temp files.
+	sink := newFixtureSink(t)
+	script := writeScript(t, "claude", fmt.Sprintf("SINK=%q\n", sink.url)+chainClaudeBody)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 
@@ -104,31 +95,22 @@ func newChainFixture(t *testing.T) *chainFixture {
 	ft.eng = eng
 	ft.hub = newFeishuHub(eng, cfg.Feishu)
 	ft.srv = newFeishuWebhookServer(t, ft.hub)
-	return &chainFixture{ft: ft, logPath: logPath, promptPath: promptPath, respPath: respPath}
+	return &chainFixture{ft: ft, sink: sink}
 }
 
 func (f *chainFixture) setResponse(t *testing.T, text string) {
 	t.Helper()
-	if err := os.WriteFile(f.respPath, []byte(text), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	f.sink.set(t, "chain-resp", text)
 }
 
 func (f *chainFixture) readPrompt(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile(f.promptPath)
-	if err != nil {
-		t.Fatalf("read prompt: %v", err)
-	}
-	return string(raw)
+	return f.sink.get(t, "prompt")
 }
 
 func (f *chainFixture) logLines(t *testing.T, prefix string) []string {
 	t.Helper()
-	raw, err := os.ReadFile(f.logPath)
-	if err != nil {
-		t.Fatalf("read fake log: %v", err)
-	}
+	raw := f.sink.get(t, "log")
 	var out []string
 	for _, line := range strings.Split(string(raw), "\n") {
 		if strings.HasPrefix(line, prefix) {
@@ -243,8 +225,7 @@ func TestSharedDisclosureTruncatedTailNeverEntersLedgerOrResume999(t *testing.T)
 		t.Fatalf("event B: %d", res)
 	}
 	if reqB := f.ft.feishu.waitReply(t); !strings.Contains(reqB.text, "第二轮公开回复B_999") {
-		raw, _ := os.ReadFile(f.logPath)
-		t.Fatalf("member B reply: %q log=%s", reqB.text, raw)
+		t.Fatalf("member B reply: %q log=%s", reqB.text, f.sink.get(t, "log"))
 	}
 	waitHubIdle999(t, f.ft.hub)
 	waitSharedFlagState999(t, f.ft.eng, key, false)
@@ -308,8 +289,7 @@ func TestSharedDisclosureReplacedModelOutputInvalidatesNativeGeneration999(t *te
 		t.Fatalf("event A: %d", res)
 	}
 	if req := f.ft.feishu.waitReply(t); !strings.Contains(req.text, "第一轮正常公开回复A_999") {
-		raw, _ := os.ReadFile(f.logPath)
-		t.Fatalf("round A reply: %q log=%s", req.text, raw)
+		t.Fatalf("round A reply: %q log=%s", req.text, f.sink.get(t, "log"))
 	}
 	waitHubIdle999(t, f.ft.hub)
 	key := gateKey("om_a")
@@ -323,8 +303,7 @@ func TestSharedDisclosureReplacedModelOutputInvalidatesNativeGeneration999(t *te
 	}
 	reqB := f.ft.feishu.waitReply(t)
 	if strings.Contains(reqB.text, hidden) || !strings.Contains(reqB.text, "没有完成建单提交") {
-		raw, _ := os.ReadFile(f.logPath)
-		t.Fatalf("replacement reply must be the system notice, got %q log=%s", reqB.text, raw)
+		t.Fatalf("replacement reply must be the system notice, got %q log=%s", reqB.text, f.sink.get(t, "log"))
 	}
 	waitHubIdle999(t, f.ft.hub)
 	// Fully confirmed replacement reply must NOT clear the pending flag.

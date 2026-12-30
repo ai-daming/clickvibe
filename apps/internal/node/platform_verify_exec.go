@@ -157,15 +157,16 @@ func verifyEnvWithout(env []string, key string) []string {
 	return slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, prefix) })
 }
 
-// verifySandboxArgv wraps one acceptance command in the same filesystem
-// write boundary the project checks run under, with the command's exact
-// selected executable granted as an explicit read grant (#1016): the
-// granted program is team.SandboxExecutable's resolution of the already
-// selected argv[0] against the same environment the command receives, so
-// the granted file is the file the exec runs. The sandbox grants the
-// working directory itself; no extra writable directory is ever added, so
-// the ambient TMPDIR — which on a managed worker hosts every sibling
-// attempt's workspace — stays out of reach.
+// verifySandboxArgv is the per-platform acceptance-command filesystem
+// boundary; see platform_verify_exec_sandbox_linux.go (fsbox) and
+// platform_verify_exec_sandbox_other.go (team sandbox).
+// On macOS the boundary keeps the #1016 contract: the command's exact
+// selected executable is granted as an explicit read grant — team
+// .SandboxExecutable's resolution of the already selected argv[0], so the
+// granted file is the file the exec runs. The sandbox grants the working
+// directory itself; no extra writable directory is ever added, so the
+// ambient TMPDIR — which on a managed worker hosts every sibling attempt's
+// workspace — stays out of reach.
 
 // verifyCommandLauncher starts the already-isolated argv through the
 // platform process-group launcher. It is a variable so a failure-path test
@@ -296,7 +297,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	// the ambient TMPDIR — which on a managed worker hosts every sibling
 	// attempt's workspace — stays out of reach.
 	readable := verifyReadGrants(accepted)
-	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, cmdEnv, readable)
+	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, toolPath, readable)
 	if err != nil {
 		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+err.Error())
 	}
@@ -332,7 +333,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 			}
 			restoreLaunch[0] = exe0
 		}
-		restoreBoxed, rerr := verifySandboxArgv(restoreLaunch, work, []string{scratch}, cmdEnv, readable)
+		restoreBoxed, rerr := verifySandboxArgv(restoreLaunch, work, []string{scratch}, toolPath, readable)
 		if rerr != nil {
 			return preStartVerifyCommand(cmd, verifyPrepPrefix,
 				"dependency restore filesystem isolation unavailable: "+rerr.Error()+"; original command did not run")

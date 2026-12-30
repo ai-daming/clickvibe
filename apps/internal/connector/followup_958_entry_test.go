@@ -25,7 +25,6 @@ package connector
 import (
 	"encoding/json"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -279,18 +278,19 @@ func TestFollowup958WebEntrySnapshotReadBack(t *testing.T) {
 	desk := newMockDesk()
 	desk.addItem("demo", moved)
 
-	promptDump := t.TempDir() + "/prompt.txt"
-	dbg := t.TempDir() + "/model958.sh"
-	// The managed model environment is allowlisted (procenv.BaseEnv), so the
-	// dump path is baked into the script text instead of passed by env.
-	body := `prompt=$(cat)
-printf '%s' "$prompt" > ` + promptDump + `
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_issue_version","arguments":{"id":"42","version":"head-v1-42"}}}' "$CLICKVIBE_MCP" > ` + promptDump + `.tool || exit 21
-printf '%s' "回查完成"`
-	if err := os.WriteFile(dbg, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cfg := testIntake(t, []string{dbg})
+	// Prompt capture and tool-output capture move over the test-only loopback
+	// sink: the sandboxed model CLI can neither read nor write host t.TempDir
+	// paths under the shared Linux isolation (#1017). Per-call scratch uses
+	// the sandbox's own managed TMPDIR (mktemp).
+	sink := newFixtureSink(t)
+	cfg := testIntake(t, []string{"/bin/sh", "-c", `set -eu
+prompt=$(cat)
+curl -fsS --noproxy '*' --data-binary "$prompt" "$1" >/dev/null
+T=$(mktemp)
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_issue_version","arguments":{"id":"42","version":"head-v1-42"}}}' "$CLICKVIBE_MCP" > "$T" || exit 21
+curl -fsS --noproxy '*' --data-binary @"$T" "$2" >/dev/null
+rm -f "$T"
+printf '%s' "回查完成"`, "fixture", sink.captureURL("prompt"), sink.captureURL("prompt.tool")})
 	h, err := New(desk, cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -336,12 +336,9 @@ printf '%s' "回查完成"`
 	if len(desk.created) != 0 || len(desk.acts) != 0 || len(desk.comments) != 0 {
 		t.Fatalf("snapshot question wrote to the desk: %+v", desk.created)
 	}
-	prompt, err := os.ReadFile(promptDump)
-	if err != nil {
-		t.Fatal(err)
-	}
+	prompt := sink.get(t, "prompt")
 	for _, want := range []string{"已结算交付版本快照", "工单 42", "pr_head=head-v1-42"} {
-		if !strings.Contains(string(prompt), want) {
+		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
 	}

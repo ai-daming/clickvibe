@@ -89,8 +89,11 @@ func assertCompatEnv(t *testing.T, path, label, stateKey, state, teamDir string)
 	if !dumpContains(t, path, label, stateKey+"="+state) {
 		t.Fatalf("%s does not see its private CLI state %s=%s", label, stateKey, state)
 	}
-	if !dumpContains(t, path, label, "HOME="+filepath.Join(teamDir, "home", "worker-1")) {
-		t.Fatalf("%s does not see the managed identity home %s", label, filepath.Join(teamDir, "home", "worker-1"))
+	if !dumpContains(t, path, label, "HOME=/home/worker-1") {
+		// The managed identity home is pinned at its short sandbox spelling
+		// (writable box alias): sandboxed processes only see /home/<member>,
+		// never the long host path.
+		t.Fatalf("%s does not see the managed identity home alias /home/worker-1", label)
 	}
 	if !dumpContains(t, path, label, "CLICKVIBE_MCP=http://127.0.0.1:1/mcp") {
 		t.Fatalf("%s does not see the tool endpoint", label)

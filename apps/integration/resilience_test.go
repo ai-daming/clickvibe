@@ -153,6 +153,47 @@ func resServe(t *testing.T, url, runtime string, models p.Models, patterns ...st
 	return captured
 }
 
+// resilienceFlags is a localhost fixture endpoint for pass arming and the
+// injected failure state. The managed model-launch environment is an explicit
+// allowlist (#1015): host temp files are outside the sandbox grants, so the
+// fixture scripts read these values through a URL baked into the script as a
+// literal instead of an ambient host path.
+type resilienceFlags struct {
+	server    *httptest.Server
+	limit     atomic.Bool
+	secondary atomic.Bool
+	head      atomic.Value // string
+}
+
+func newResilienceFlags(t *testing.T) *resilienceFlags {
+	t.Helper()
+	f := &resilienceFlags{}
+	f.head.Store("")
+	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/limit":
+			if f.limit.Load() {
+				_, _ = w.Write([]byte("1"))
+			} else {
+				_, _ = w.Write([]byte("0"))
+			}
+		case "/secondary":
+			if f.secondary.Load() {
+				_, _ = w.Write([]byte("1"))
+			} else {
+				_, _ = w.Write([]byte("0"))
+			}
+		case "/head":
+			h, _ := f.head.Load().(string)
+			_, _ = w.Write([]byte(h))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
 func TestResilienceRateLimitAutoWaitRecovery(t *testing.T) {
 	ctx := t.Context()
 	pr := repo(t) // checks: test -f feature.txt
@@ -162,23 +203,21 @@ func TestResilienceRateLimitAutoWaitRecovery(t *testing.T) {
 	defer httpd.Close()
 
 	bin := t.TempDir()
-	// The managed model-launch environment is an explicit allowlist (#1015):
-	// the pass arming flags travel to the fixture scripts through marker
-	// files whose paths are baked into the scripts, created and removed as
-	// each pass arms and disarms them. The first pass arms LIMITFLAG: the
-	// Lead model CLI then fails with a typed 429 rate limit on its stderr.
-	// Later passes run the real delivery. The second pass arms
-	// SECONDARYFLAG: that unit's worker writes a distinct file so the first
-	// unit's recovery produces a real change against the updated base
-	// instead of a no-op re-merge. Each Lead distinguishes its own new
-	// assignment from a follow-up review by its member TMPDIR flag file —
-	// never by prompt history.
-	limitFlag := filepath.Join(t.TempDir(), "limit-armed")
-	secondaryFlag := filepath.Join(t.TempDir(), "secondary-armed")
-	flagRef := strings.NewReplacer("@LIMITFLAG@", limitFlag, "@SECONDARYFLAG@", secondaryFlag)
+	// The pass arming flags travel to the fixture scripts through the
+	// localhost fixture endpoint baked into the scripts, set and cleared as
+	// each pass arms and disarms them. The first pass arms /limit: the Lead
+	// model CLI then fails with a typed 429 rate limit on its stderr. Later
+	// passes run the real delivery. The second pass arms /secondary: that
+	// unit's worker writes a distinct file so the first unit's recovery
+	// produces a real change against the updated base instead of a no-op
+	// re-merge. Each Lead distinguishes its own new assignment from a
+	// follow-up review by its member TMPDIR flag file — never by prompt
+	// history.
+	flags := newResilienceFlags(t)
+	flagRef := strings.NewReplacer("@FLAGS@", flags.server.URL)
 	lead := fake(t, bin, "lead", flagRef.Replace(`in=$(mktemp "$TMPDIR/lead-in-XXXXXXXX")
 cat > "$in" || exit 22
-if [ -f "@LIMITFLAG@" ]; then
+if [ "$(curl -fsS --noproxy '*' @FLAGS@/limit)" = 1 ]; then
   echo 'API Error: 429 rate limit exceeded' >&2
   exit 1
 fi
@@ -194,7 +233,7 @@ fi
 	worker := fake(t, bin, "worker", flagRef.Replace(`input=$(cat)
 case "$input" in
  *'produce feature.txt now'*)
-   if [ -f "@SECONDARYFLAG@" ]; then echo secondary > feature.txt
+   if [ "$(curl -fsS --noproxy '*' @FLAGS@/secondary)" = 1 ]; then echo secondary > feature.txt
    else echo complete > feature.txt; fi ;;
  *) exit 21 ;;
 esac
@@ -215,9 +254,9 @@ echo 'I finished this turn.'
 	if e != nil {
 		t.Fatal(e)
 	}
-	os.WriteFile(limitFlag, nil, 0o600)
+	flags.limit.Store(true)
 	resServe(t, httpd.URL, runtime, models)
-	os.Remove(limitFlag)
+	flags.limit.Store(false)
 
 	// The failed unit reads as an automatic wait — reason, attempt count,
 	// absolute next retry, no human to-do, slot released.
@@ -278,9 +317,9 @@ echo 'I finished this turn.'
 	if e != nil {
 		t.Fatal(e)
 	}
-	os.WriteFile(secondaryFlag, nil, 0o600)
+	flags.secondary.Store(true)
 	resServe(t, httpd.URL, runtime, models)
-	os.Remove(secondaryFlag)
+	flags.secondary.Store(false)
 	if closed, e := desk.Item(ctx, pr.Name, b.ID); e != nil || closed.Status != "closed" {
 		t.Fatalf("the second unit must complete serially while the first waits: %+v %v", closed, e)
 	}
@@ -385,18 +424,18 @@ func TestResilienceHostedCIFailureFixAndMerge(t *testing.T) {
 	defer httpd.Close()
 
 	bin := t.TempDir()
-	// The managed model-launch environment is an explicit allowlist (#1015):
-	// the failed head travels to the fixture scripts through a file whose
-	// path is baked into the scripts, written once the failure is observed.
-	headFile := filepath.Join(t.TempDir(), "failed-head")
-	headFileRef := strings.NewReplacer("@HEADFILE@", headFile)
+	// The failed head travels to the fixture scripts through the localhost
+	// fixture endpoint baked into the scripts, written once the failure is
+	// observed.
+	flags := newResilienceFlags(t)
+	flagRef := strings.NewReplacer("@FLAGS@", flags.server.URL)
 	// The Lead distinguishes its own new assignment from a follow-up review
 	// by its member TMPDIR flag files — never by prompt history — and the
 	// fix round refuses to dispatch until the diagnosis with the failed
 	// job, its root-cause tail and the bound head is really in its input.
-	lead := fake(t, bin, "lead", headFileRef.Replace(`in=$(mktemp "$TMPDIR/lead-in-XXXXXXXX")
+	lead := fake(t, bin, "lead", flagRef.Replace(`in=$(mktemp "$TMPDIR/lead-in-XXXXXXXX")
 cat > "$in" || exit 22
-failed_head=$(cat "@HEADFILE@" 2>/dev/null || true)
+failed_head=$(curl -fsS --noproxy '*' @FLAGS@/head || true)
 marker="$TMPDIR/assigned-$failed_head"
 if test -f "$marker"; then
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"integrate the fix"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
@@ -427,9 +466,9 @@ echo 'I finished this turn.'
 	// The reviewer approves the first real candidate once; on every later
 	// review of the same issue it confirms the real fix content before
 	// approving — never a stale candidate.
-	reviewer := fake(t, bin, "reviewer", headFileRef.Replace(`in=$(mktemp "$TMPDIR/reviewer-in-XXXXXXXX")
+	reviewer := fake(t, bin, "reviewer", flagRef.Replace(`in=$(mktemp "$TMPDIR/reviewer-in-XXXXXXXX")
 cat > "$in" || exit 22
-failed_head=$(cat "@HEADFILE@" 2>/dev/null || true)
+failed_head=$(curl -fsS --noproxy '*' @FLAGS@/head || true)
 test -f feature.txt || exit 22
 if test -n "$failed_head"; then
   grep -q fix feature.txt || exit 25
@@ -446,15 +485,13 @@ echo 'I finished this turn.'
 	if e != nil {
 		t.Fatal(e)
 	}
-	os.WriteFile(headFile, nil, 0o600) // empty: replaced after the failure is observed
-
 	// Round 1: the hosted gate fails exactly once on the published candidate.
 	resServe(t, httpd.URL, runtime, models)
 	failedHead, _ := wrapped.head.Load().(string)
 	if failedHead == "" {
 		t.Fatal("the injected failure never saw a candidate head")
 	}
-	os.WriteFile(headFile, []byte(failedHead), 0o600)
+	flags.head.Store(failedHead)
 	if _, e := gitE(t, pr.Path, "show", "main:feature.txt"); e == nil {
 		t.Fatal("a failed hosted CI must never merge")
 	}
