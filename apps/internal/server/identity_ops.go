@@ -331,34 +331,9 @@ func resolvedGlobalIdentity(g p.TeamIdentity, o p.IdentityOverlay) p.TeamIdentit
 // the old CLI). effort-only or model-only overlays keep the global CLI and
 // the other fields.
 func resolveEffectiveModel(base, over *p.IdentityModel) *p.IdentityModel {
-	if over == nil {
-		if base == nil {
-			return nil
-		}
-		cp := *base
-		return &cp
-	}
-	out := p.IdentityModel{}
-	if over.CLI != "" && (base == nil || over.CLI != base.CLI) {
-		// Explicit CLI switch: no model/effort inheritance from the old CLI.
-		out.CLI = over.CLI
-		out.Model = over.Model
-		out.Effort = over.Effort
-		return &out
-	}
-	if base != nil {
-		out = *base
-	}
-	if over.CLI != "" {
-		out.CLI = over.CLI
-	}
-	if over.Model != "" {
-		out.Model = over.Model
-	}
-	if over.Effort != "" {
-		out.Effort = over.Effort
-	}
-	return &out
+	// The generic protocol fold (#1082 wave 1) implements exactly this
+	// rule set, so every tiered consumer shares one fact source.
+	return p.ResolveModelOver(base, over)
 }
 
 func firstNonEmpty(a, b string) string {
