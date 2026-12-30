@@ -146,8 +146,11 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 		}
 		return protocol.Result{}, err
 	}
-	if err := t.verifyCandidate(wt, synth); err != nil {
-		return protocol.Result{}, fmt.Errorf("queue verify: %v", err)
+	// The typed classification survives wrapping (%w): a typed transient
+	// exhaustion stays decidable upstream, and a permanent failure keeps
+	// its real cause for the queue report.
+	if err := t.verifyCandidate(ctx, wt, synth); err != nil {
+		return protocol.Result{}, fmt.Errorf("queue verify: %w", err)
 	}
 	if t.checksDesc == "" {
 		t.checksDesc = "checks: none configured"
