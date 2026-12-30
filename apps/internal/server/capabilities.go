@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -44,7 +45,121 @@ func cloneRunnerCapabilities(c *p.RunnerCapabilities) *p.RunnerCapabilities {
 		out.Entries = make([]p.EntryCapability, len(c.Entries))
 		copy(out.Entries, c.Entries)
 	}
+	// #1079 additive blocks: every nested slice and sub-observation pointer
+	// is copied so the stored block shares no mutable memory with the
+	// caller's snapshot. A nil stays nil and an explicitly present empty
+	// slice stays non-nil empty, matching the #1064 slices and the existing
+	// encoding (a non-nil empty list and nil both omit on the wire).
+	if c.CLITools != nil {
+		out.CLITools = make([]p.CLIToolObservation, len(c.CLITools))
+		for i, o := range c.CLITools {
+			o.Auth = cloneCLIToolAuth(o.Auth)
+			o.Sandbox = cloneSandboxObservation(o.Sandbox)
+			out.CLITools[i] = o
+		}
+	}
+	if c.ModelCatalog != nil {
+		out.ModelCatalog = make([]p.CLIModels, len(c.ModelCatalog))
+		for i, m := range c.ModelCatalog {
+			if m.Models != nil {
+				m.Models = append(make([]string, 0, len(m.Models)), m.Models...)
+			}
+			out.ModelCatalog[i] = m
+		}
+	}
+	if c.CustomPaths != nil {
+		out.CustomPaths = make([]p.PathObservation, len(c.CustomPaths))
+		for i, o := range c.CustomPaths {
+			if o.Tools != nil {
+				o.Tools = append(make([]p.PathTool, 0, len(o.Tools)), o.Tools...)
+			}
+			out.CustomPaths[i] = o
+		}
+	}
 	return out
+}
+
+func cloneCLIToolAuth(a *p.CLIToolAuth) *p.CLIToolAuth {
+	if a == nil {
+		return nil
+	}
+	out := *a
+	return &out
+}
+
+func cloneSandboxObservation(s *p.SandboxObservation) *p.SandboxObservation {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	return &out
+}
+
+// capabilitiesCarryCredential reports whether any field of a capability
+// block carries cred. It is the scan the heartbeat runs before storing a
+// report, and it follows the same fixed-token semantics the runner
+// snapshot uses: a fixed enum or trusted identifier is compared by exact
+// equality only (a short credential that merely appears inside one is not
+// a leak), while a free-form value — a CLI or tool version, a model name,
+// a logical tool name — is compared by substring, because a credential
+// embedded inside such text would reach the wire verbatim. A credential
+// equal to a fixed value (for example a short admin password that happens
+// to be "available") is still refused: the report cannot be stored
+// without echoing the credential.
+func capabilitiesCarryCredential(c *p.RunnerCapabilities, cred string) bool {
+	if c == nil || cred == "" {
+		return false
+	}
+	eq := func(v string) bool { return v != "" && v == cred }
+	has := func(v string) bool { return v != "" && strings.Contains(v, cred) }
+	if c.Platform != nil && (eq(c.Platform.GOOS) || eq(c.Platform.GOARCH) || eq(c.Platform.String())) {
+		return true
+	}
+	for _, m := range c.ModelLogins {
+		if eq(m.ID) || eq(m.State) || eq(m.Reason) {
+			return true
+		}
+	}
+	for _, e := range c.Entries {
+		if eq(e.ID) || eq(e.State) || eq(e.Reason) {
+			return true
+		}
+	}
+	if c.Intake != nil && (eq(c.Intake.State) || eq(c.Intake.Reason)) {
+		return true
+	}
+	for _, o := range c.CLITools {
+		if eq(o.Name) || eq(o.State) || eq(o.Reason) || has(o.Version) {
+			return true
+		}
+		if o.Auth != nil && (eq(o.Auth.State) || eq(o.Auth.Reason)) {
+			return true
+		}
+		if o.Sandbox != nil && (eq(o.Sandbox.State) || eq(o.Sandbox.Reason)) {
+			return true
+		}
+	}
+	for _, m := range c.ModelCatalog {
+		if eq(m.CLI) {
+			return true
+		}
+		for _, name := range m.Models {
+			if has(name) {
+				return true
+			}
+		}
+	}
+	for _, o := range c.CustomPaths {
+		if eq(o.Kind) || eq(o.State) || eq(o.Reason) {
+			return true
+		}
+		for _, t := range o.Tools {
+			if has(t.Name) || has(t.Version) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isRunnerOnline(rec runnerRecord, now time.Time) bool {

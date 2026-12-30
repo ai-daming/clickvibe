@@ -248,6 +248,20 @@ cv-demo/
 
 也可改用 [Pi 的 Runner 示例](../apps/examples/runner-pi.json)，保存为 `runner.json`，先确认 `pi` 可用，三个角色的供应商和模型均已授权。这只更换 Runner，Intake 的模型单独配置。Windows 上实际用 Pi 完成过[一张样例工单](design/windows-runner-stage2-acceptance.zh-CN.md)，其中记录了可用的 Shell 设置。不同模型和 CLI 的兼容性要单独确认。
 
+### 本机工具与 CLI 路径
+
+`runner.json` 可以声明两个可选的本地路径列表，由 Runner 的能力心跳上报（版本、沙箱可拉起性与各 CLI 的可用模型）。两者均接受绝对路径或 `~/` 开头的路径，只在 Runner 本机解析——配置的路径本身不会发送到 Server；上报结果按列表顺序与声明对应。
+
+- `toolchain_paths`——开发工具目录，例如 `~/tools/jdk-21/bin`。探针只识别受支持的工具（`go`、`java`、`node`、`git` 等）及其版本；工具目录不会被当作 AI CLI 身份。
+- `cli_paths`——AI CLI 可执行文件或包含它的目录，例如 `~/.local/bin/codex`。其中的 `claude` / `codex` / `pi` 会解析到对应 CLI 的探测，并优先于 `PATH`。
+
+```json
+"toolchain_paths": ["~/tools/jdk-21/bin"],
+"cli_paths": ["~/.local/bin/codex"]
+```
+
+无效、不存在或不可读的声明会在对应下标上报为 `unavailable` + 固定原因 `path-invalid`，不会阻塞启动或心跳。`PATH` 上的 `claude`、`codex`、`pi` 会自动探测；每个 CLI 的可拉起性在 Runner 真实沙箱（macOS `sandbox-exec`、Linux `bwrap`）内自检，沙箱无法拉起时上报 `unavailable` + `sandbox-refused`，不带版本。
+
 ### 在 Server 机器创建样例
 
 Linux 和 Mac 进入 `cd "$HOME/cv-demo"`，Windows 用 `Set-Location "$HOME\cv-demo"`。确保这里没有已有的 `demo` 项目。下面的身份只写入样例仓库，使用真实项目时沿用项目自己的提交身份。

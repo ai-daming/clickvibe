@@ -325,6 +325,90 @@ func TestSandboxArgvReadGrantsCarryExactFiles(t *testing.T) {
 	}
 }
 
+// TestSandboxArgvReadLaunchCarriesNativeLaunchGrants proves the version
+// probe's boundary (#1079) carries exactly the verified native launch grants
+// for the same argv and probe environment: the Pi runtime reads (the release
+// pointer and the pointed release) appear as explicit read grants, the exec
+// program is the granted exact executable file, and a pi install WITHOUT the
+// runtime layout keeps the entry-file-only grant — never a widened one.
+// Actual native grant derivation and boundary construction; the command is
+// not executed (nested hosts deny sandbox_apply at exec).
+func TestSandboxArgvReadLaunchCarriesNativeLaunchGrants(t *testing.T) {
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	base := realPath(t, t.TempDir())
+	pi := filepath.Join(base, "bin", "pi")
+	if err := os.MkdirAll(filepath.Dir(pi), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutableFile(t, pi)
+	nodeDir := filepath.Join(base, "tools")
+	if err := os.MkdirAll(nodeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutableFile(t, filepath.Join(nodeDir, "node"))
+	env := []string{"PATH=" + nodeDir, "HOME=" + base}
+
+	// Without the managed Pi runtime layout: the entry file only, granted
+	// as an exact read file.
+	boxed, err := SandboxArgvReadLaunch([]string{pi, "--version"}, base, []string{base}, env)
+	if err != nil {
+		t.Fatalf("SandboxArgvReadLaunch without a runtime layout: %v", err)
+	}
+	if got := boxed[len(boxed)-2]; got != pi {
+		t.Fatalf("exec program = %q, want the granted exact executable %q", got, pi)
+	}
+	for _, a := range boxed {
+		if strings.Contains(a, "current-version") || strings.Contains(a, "releases") || strings.Contains(a, "tools/node") {
+			t.Fatalf("runtime grant leaked without a runtime layout: %v", boxed)
+		}
+	}
+
+	// With the managed Pi runtime layout: the pointer, the pointed release
+	// and the PATH-selected node join the grants, still read-only.
+	inst := filepath.Join(base, "install")
+	if err := os.MkdirAll(filepath.Join(inst, "releases", "9.9.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pointer := filepath.Join(inst, "current-version")
+	if err := os.WriteFile(pointer, []byte("9.9.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	release := filepath.Join(inst, "releases", "9.9.1")
+	boxed, err = SandboxArgvReadLaunch([]string{pi, "--version"}, base, []string{base}, env)
+	if err != nil {
+		t.Fatalf("SandboxArgvReadLaunch with a runtime layout: %v", err)
+	}
+	if got := boxed[len(boxed)-2]; got != pi {
+		t.Fatalf("exec program = %q, want the granted exact executable %q", got, pi)
+	}
+	var reads []string
+	for i, a := range boxed {
+		if a == "-D" && i+1 < len(boxed) {
+			if key, v, ok := strings.Cut(boxed[i+1], "="); ok && (strings.HasPrefix(key, "R") || strings.HasPrefix(key, "F")) {
+				reads = append(reads, v)
+			}
+		}
+	}
+	for _, want := range []string{pi, pointer, release, filepath.Join(nodeDir, "node")} {
+		if !slices.Contains(reads, want) {
+			t.Fatalf("runtime read %q missing from grants %v (argv %v)", want, reads, boxed)
+		}
+	}
+	for i, a := range boxed {
+		if a == "-D" && i+1 < len(boxed) {
+			if key, v, ok := strings.Cut(boxed[i+1], "="); ok && strings.HasPrefix(key, "W") && (v == pointer || v == release) {
+				t.Fatalf("runtime read leaked into the writable set: %v", boxed)
+			}
+		}
+	}
+
+	// An unresolvable program refuses the probe boundary before anything
+	// starts.
+	if _, err := SandboxArgvReadLaunch([]string{"definitely-missing-tool", "--version"}, base, []string{base}, env); err == nil {
+		t.Fatalf("unresolvable probe program did not refuse")
+	}
+}
+
 // TestSandboxCommandCarriesToolReadGrants proves a launch whose context
 // carries selected tool grants reads them into the boundary's explicit
 // read-grant flow: a managed release directory becomes a recursive read

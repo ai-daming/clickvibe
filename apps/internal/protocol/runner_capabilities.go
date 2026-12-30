@@ -158,6 +158,22 @@ type RunnerCapabilities struct {
 	// Unknown entries are absent; an absent list means no entry state was
 	// reported at all.
 	Entries []EntryCapability `json:"entries,omitempty"`
+
+	// CLITools lists the probed AI CLI observations (#1079): availability,
+	// version, auth/config state and sandbox launchability per trusted CLI
+	// (claude / codex / pi). Absent list reads as not reported. All fields
+	// omitempty for backward compatibility with both older Runners and
+	// older Servers.
+	CLITools []CLIToolObservation `json:"cli_tools,omitempty"`
+	// ModelCatalog lists each CLI's observed available models, the
+	// "Agent CLI tool → models" two-level structure (#1079). Absent list
+	// reads as not reported; a present entry with an empty Models slice
+	// reads as "no models observed".
+	ModelCatalog []CLIModels `json:"model_catalog,omitempty"`
+	// CustomPaths lists observations of locally declared custom path
+	// supplements (#1079), correlated by Kind plus zero-based
+	// configuration Index; the configured paths themselves never travel.
+	CustomPaths []PathObservation `json:"custom_paths,omitempty"`
 }
 
 // Validate checks one capability block's structure. It reports the first
@@ -199,6 +215,9 @@ func (c RunnerCapabilities) Validate() error {
 		if err := validateCapabilityObservation(e.State, e.Reason); err != nil {
 			return err
 		}
+	}
+	if err := extendRunnerCapabilitiesValidate(c); err != nil {
+		return err
 	}
 	return nil
 }

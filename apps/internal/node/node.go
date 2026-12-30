@@ -43,6 +43,24 @@ type Config struct {
 	GoCacheRetainDays int      `json:"go_build_cache_retain_days,omitempty"`
 	Models            p.Models `json:"models"`
 
+	// ToolchainPaths declares local custom development-tool directories for
+	// the capability probe (#1079), e.g. a private JDK under
+	// ~/tools/jdk-21/bin: the probe reports which supported development
+	// tools (never an AI CLI identity) and versions resolve there. CLIPaths
+	// declares local custom AI CLI binaries or directories, e.g. a codex
+	// under ~/.local/bin: a known claude/codex/pi binary there resolves
+	// into that CLI's own probe and takes precedence over PATH. Each entry
+	// is an absolute path or a home-anchored ~/ path, resolved locally by
+	// ResolveDeclaredPath (probe_paths.go); an invalid or unresolvable
+	// declaration is reported as unavailable/path-invalid at its index and
+	// never blocks startup or heartbeats. The zero-based order within each
+	// slice is the correlation key the probe reports back
+	// (PathObservation.Kind + Index), so reordering the declared list
+	// changes report correlation. The paths themselves stay local: they are
+	// never sent to the Server and never appear in any report.
+	ToolchainPaths []string `json:"toolchain_paths,omitempty"`
+	CLIPaths       []string `json:"cli_paths,omitempty"`
+
 	// These test hooks exercise
 	// the storage collector's I/O and session-failure paths and for the
 	// sweep's journal-recovery delivery, so the failures are exercised
@@ -266,6 +284,11 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			// reports the true occupancy; later beats just read the atomic.
 			beating = true
 			go storageLoop(beatCtx, client, c, facts, logger)
+			// #1079: the AI CLI / custom path probe rides its own slow loop
+			// beside the claim loop; the heartbeat only reads its latest
+			// completed result, so a probe pass never delays a claim or a
+			// beat.
+			go cliProbeLoop(beatCtx, client, c)
 			go reportLoop(beatCtx, client, p.RunnerSnapshot{
 				ID:        client.runnerID,
 				Name:      client.runnerName,
