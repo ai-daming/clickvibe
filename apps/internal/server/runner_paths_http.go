@@ -115,9 +115,17 @@ func (s *Server) runnerPathsGet(w http.ResponseWriter, id, user, secret, passwor
 // a credential, in which case only the path is redacted. Unlike
 // snapshotText it accepts absolute paths, tildes, spaces and any other
 // protocol-valid host path: a single-token display grammar must not
-// redact the admin's own valid configuration.
+// redact the admin's own valid configuration. Two refusal gates cover the
+// credential cases: the shared protocol credential pattern (generic
+// secret-shaped text such as sk- tokens, regardless of what the Server
+// currently has configured), and the write-side guard's exact check — a
+// stored path may only echo credentials that are currently configured on
+// this Server, so a value written before a credential rotation is caught
+// only when it still matches a current credential; arbitrary historical
+// secret values are unidentifiable to the read side.
 func adminPathText(path, token, password string) string {
-	if path == "" || claimKeyPattern.MatchString(path) || carriesCredential(path, token, password) {
+	if path == "" || claimKeyPattern.MatchString(path) || p.CarriesCredentialPattern(path) ||
+		carriesCredentialExact(path, token, password) {
 		return "[redacted]"
 	}
 	return path
