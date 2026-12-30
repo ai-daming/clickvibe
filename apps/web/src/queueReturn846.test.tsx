@@ -174,7 +174,7 @@ describe('V4 merge queue to issue round trip (#846)', () => {
     render(<App />)
     await screen.findByLabelText('选择项目')
 
-    await user.click(screen.getByRole('tab', { name: '系统中心' }))
+    await user.click(screen.getByRole('tab', { name: 'Runner 与 Team' }))
     await user.click(screen.getByRole('tab', { name: '系统总览' }))
     const betaCard = await screen.findByRole('article', { name: 'beta' })
     const betaRow = within(betaCard).getAllByTestId('runtime-queue-row')[0]

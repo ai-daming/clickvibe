@@ -36,7 +36,7 @@ it('Intake failure affects new discussion and leaves existing issues available',
     feishu: { state: 'webhook' },
   })
   expect(intake).toHaveTextContent('新需求讨论可能受影响')
-  expect(screen.getByText('已有工单仍可在项目工作台处理。')).toBeVisible()
+  expect(screen.getByText('已有工单仍可在工作台处理。')).toBeVisible()
   expect(feishu).toHaveTextContent('Webhook')
   expect(feishu).toHaveTextContent('未提供连通性观测')
   expect(screen.queryByText(/延迟|连接组数/)).not.toBeInTheDocument()

@@ -25,12 +25,13 @@ function stubFetch() {
 }
 
 describe('App shell', () => {
-  it('renders the logo and the two navigation views', async () => {
+  it('renders the logo and the five navigation entries', async () => {
     stubFetch()
     render(<App />)
     expect(screen.getByRole('img', { name: 'ClickVibe 标志' })).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: '项目工作台' })).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: '系统中心' })).toBeInTheDocument()
+    for (const entry of ['工作台', 'Runner 与 Team', '留言板', '团队与规范', '系统与管理']) {
+      expect(screen.getByRole('tab', { name: entry })).toBeInTheDocument()
+    }
     // The workspace boots: the starter page is the default landing.
     expect(await screen.findByRole('button', { name: /新建需求/ })).toBeInTheDocument()
   })
@@ -39,10 +40,10 @@ describe('App shell', () => {
     stubFetch()
     const user = userEvent.setup()
     render(<App />)
-    await user.click(screen.getByRole('tab', { name: '系统中心' }))
+    await user.click(screen.getByRole('tab', { name: '系统与管理' }))
     expect(screen.getByLabelText('运维与观察')).toBeInTheDocument()
     expect(screen.queryByRole('complementary', { name: '会话列表' })).not.toBeInTheDocument()
-    await user.click(screen.getByRole('tab', { name: '项目工作台' }))
+    await user.click(screen.getByRole('tab', { name: '工作台' }))
     expect(screen.getByLabelText('会话列表')).toBeInTheDocument()
   })
 })
