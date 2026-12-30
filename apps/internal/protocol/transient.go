@@ -238,6 +238,20 @@ func transientSummary(text string) string {
 	return ""
 }
 
+// RefusalWording reports whether one bounded failure cause carries a
+// deterministic refusal — a permanent pattern, or a 403 frame without the
+// explicit limit statement. It is the refusal tier of transientSummary
+// alone: a host that observes its command canceled mid-flight uses it to
+// keep the refusal the remote actually issued ahead of the cancellation —
+// the two can race, and the refusal is the real verdict, never wrapped as
+// a mere transport interruption.
+func RefusalWording(text string) bool {
+	if permanentPatterns.MatchString(text) {
+		return true
+	}
+	return refusedStatus403.MatchString(text) && !explicitLimitMarkers.MatchString(text)
+}
+
 // TransientWording reports whether one bounded failure cause matches the
 // known transient-failure wordings of the external tools. It is the
 // classifier the sources call while building their typed errors; nothing

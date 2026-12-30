@@ -205,6 +205,10 @@ func serve(file string) (serveErr error) {
 	defer func() { finishStorageProcess(serveErr) }()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
+	// (#1133) Claims drive deliveries under the server lifecycle, not the
+	// Runner poll connection: shutdown cancels them, a poll disconnect does
+	// not.
+	s.SetLifecycle(ctx)
 	// #597: the read-only storage scope collector runs off its own
 	// context; a GET never scans. Issue-archive maintenance runs on the
 	// server's own lifecycle: hourly, started before serving, ended with
