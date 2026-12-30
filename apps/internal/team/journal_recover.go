@@ -311,7 +311,14 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 	// a record that silently loses the only local copy. An absent source
 	// is the genuine gap it names, and a successful harvest archives.
 	cause, keepSource := harvestNativeSource(dir, meta)
-	meta.Gaps = appendGapUnique(meta.Gaps, cause)
+	// Only a named gap travels: a retry re-reads the archive-form meta.json
+	// an earlier attempt persisted (NativeSource already dropped), so the
+	// harvest legitimately finds nothing to recover and returns an empty
+	// cause. Appending that empty string would grow the persisted bytes and
+	// change the summary event replay logs under the same deterministic ID.
+	if cause != "" {
+		meta.Gaps = appendGapUnique(meta.Gaps, cause)
+	}
 	if keepSource {
 		c.note(meta.Member, "Journal spool "+name+" native session source harvest failed and the spool is kept with its recorded source for a later attempt: "+c.redactClaim(protocol.Diagnostic(cause)))
 		return

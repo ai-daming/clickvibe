@@ -132,6 +132,81 @@ func TestJournalSalvageEmptyMemberKeepsSpool(t *testing.T) {
 
 // A recorded source that no longer exists is an honest named gap, not a
 // silent hole in the interrupted summary.
+// A salvage retried after a failed handoff must reproduce the exact
+// persisted metadata: the first attempt rewrote meta.json in its archive
+// form (NativeSource dropped, the vanished source named as a gap), and the
+// retry reads that clean copy — harvestNativeSource then returns an empty
+// cause, which must not be appended as a trailing empty gap line. A grown
+// meta.json changes the serialized bytes of the deterministic summary
+// event replay logs under the same event ID.
+func TestJournalSalvageRetryPreservesPersistedMetaBytes(t *testing.T) {
+	t.Parallel()
+	tm, sink, dir := journalTeam(t)
+	j := &durableJournal{t: tm}
+	state, _ := fakeState(t, "codex")
+	id := ident(20, 1)
+	if err := j.SpoolBegin(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.SpoolSource(id, []string{"codex"}, state); err != nil {
+		t.Fatal(err)
+	}
+	// A fragment gives the handoff something to publish, so the injected
+	// store failure actually fails the handoff and keeps the spool.
+	if err := j.SpoolFragment(id, "bodies/input.txt", []byte("partial prompt\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(state); err != nil {
+		t.Fatal(err)
+	}
+	sp := filepath.Join(dir, protocol.JournalRoot, dirName(id))
+	metaPath := filepath.Join(sp, protocol.JournalMetaName)
+	// First salvage: the archive-form meta.json is persisted, but the
+	// handoff fails, so the spool stays for a later attempt.
+	sink.artifactErr = errors.New("original store temporarily unavailable")
+	newDurableJournal(tm)
+	first, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("first salvage must persist the archive-form meta: %v", err)
+	}
+	var fm protocol.JournalSummary
+	if err := json.Unmarshal(first, &fm); err != nil {
+		t.Fatal(err)
+	}
+	if fm.NativeSource != "" {
+		t.Fatalf("persisted archive meta must drop the native source: %+v", fm)
+	}
+	// Retry: the same spool is salvaged again from its own persisted copy,
+	// with the store still failing so the spool stays for comparison.
+	newDurableJournal(tm)
+	second, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatalf("retry must keep the spool's meta: %v", err)
+	}
+	if string(first) != string(second) {
+		t.Fatalf("retry changed the persisted meta bytes (%d -> %d):\nfirst:  %s\nsecond: %s", len(first), len(second), first, second)
+	}
+	var sm protocol.JournalSummary
+	if err := json.Unmarshal(second, &sm); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range sm.Gaps {
+		if g == "" {
+			t.Fatalf("the replayed meta carries an empty gap line: %+v", sm.Gaps)
+		}
+	}
+	_, summaryEvents := journalSummaryEvents(sink)
+	if len(summaryEvents) < 2 || summaryEvents[0].Text != summaryEvents[len(summaryEvents)-1].Text {
+		t.Fatalf("the retried summary must keep its exact serialized bytes: %+v", summaryEvents)
+	}
+	// With the store healthy again, the retried spool is reclaimed.
+	sink.artifactErr = nil
+	newDurableJournal(tm)
+	if _, err := os.Stat(sp); !os.IsNotExist(err) {
+		t.Fatalf("the retried spool must still be reclaimed after a clean handoff: %v", err)
+	}
+}
+
 func TestJournalSourceGoneRecordedAsGap(t *testing.T) {
 	t.Parallel()
 	tm, sink, _ := journalTeam(t)
