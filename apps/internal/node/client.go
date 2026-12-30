@@ -468,7 +468,13 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, su
 				(op == "issue" || op == "base" || op == "comments"),
 		}
 		if readErr == nil && len(b) <= failureBodyMax {
-			failure.eventIDConflict = resp.StatusCode == http.StatusUnprocessableEntity &&
+			// The typed conflict fact belongs to the event endpoint alone:
+			// a tick answering the same text during a lease-expired recovery
+			// (sendWithCapability, transferArtifact) is not a refusal of the
+			// pending entry the caller is replaying, so it stays transient
+			// and keeps the entry durably pending.
+			failure.eventIDConflict = opName(op) == "event" &&
+				resp.StatusCode == http.StatusUnprocessableEntity &&
 				strings.TrimSpace(string(b)) == "event ID conflict"
 		}
 		failure.msg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, b)
