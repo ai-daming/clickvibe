@@ -28,7 +28,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
@@ -250,16 +249,13 @@ func (f *compatOldServer) serve(w http.ResponseWriter, r *http.Request) {
 func TestCompat1090NewRunnerOldServerLocalFallback(t *testing.T) {
 	repo, base := compatRepo(t)
 	// The fixture scripts must live inside the run's sandbox-writable set:
-	// the team resolves the inherited GOCACHE first, so the fake-bin tree
-	// roots there (the same convention the team package's fixtures use).
-	cacheRoot := os.Getenv("GOCACHE")
-	if cacheRoot == "" {
-		layout, err := gocache.Resolve("", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		cacheRoot = layout.Path
-	}
+	// the team serves the inherited GOCACHE, so the fake-bin tree roots in
+	// a test-owned GOCACHE — including on CI, where the Go tool's default
+	// cache is not exported to the test process and resolving it would
+	// point at a directory that does not exist (the same isolation the
+	// e2e recovery fixtures use).
+	cacheRoot := t.TempDir()
+	t.Setenv("GOCACHE", cacheRoot)
 	bin, err := os.MkdirTemp(cacheRoot, "compat1090-bin-")
 	if err != nil {
 		t.Fatal(err)
