@@ -22,6 +22,7 @@ package server
 // pass.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -50,10 +51,14 @@ type runnerPathConfig struct {
 }
 
 // runnerPathReport is the latest accepted uplink retest report of one
-// Runner, memory only.
+// Runner, memory only. StartedAt is the Runner process (its heartbeat
+// started_at) that produced the report: a Runner restart invalidates every
+// earlier report, because the new process no longer holds the probed
+// configuration in memory.
 type runnerPathReport struct {
-	Report p.RemotePathReport
-	At     time.Time
+	Report    p.RemotePathReport
+	StartedAt time.Time
+	At        time.Time
 }
 
 // pathLibrary is the in-memory state behind the durable file and the report
@@ -69,9 +74,10 @@ type pathLibrary struct {
 // retest results; "offline" and "timeout" carry a diagnostic instead and
 // never claim a probe that did not happen.
 const (
-	pathStatusProbed  = "probed"
-	pathStatusOffline = "offline"
-	pathStatusTimeout = "timeout"
+	pathStatusProbed    = "probed"
+	pathStatusOffline   = "offline"
+	pathStatusTimeout   = "timeout"
+	pathStatusCancelled = "cancelled"
 )
 
 func (s *Server) runnerPathsPath() string { return filepath.Join(s.root, "runner_paths.json") }
@@ -128,14 +134,21 @@ type RunnerPathWriteResult struct {
 // when the Runner is online and supports the contract — waits for the
 // matching retest report. The configured paths are validated before anything
 // is written, so an invalid path never reaches storage or the Runner.
-func (s *Server) SetRunnerPaths(id string, in []RunnerPathInput) (RunnerPathWriteResult, error) {
+func (s *Server) SetRunnerPaths(ctx context.Context, id string, in []RunnerPathInput, creds ...string) (RunnerPathWriteResult, error) {
 	out := RunnerPathWriteResult{RunnerID: id}
 	// Validate first: kind, length and character rules are the wire rules
-	// the Runner's probe echoes back against.
+	// the Runner's probe echoes back against. A configured path must also
+	// never carry a Server credential: the path travels in the downlink and
+	// is stored durably, so the GET-side scrubbing alone cannot be the guard.
 	paths := buildExpectedPaths(in)
 	for _, e := range paths {
 		if err := e.Validate(); err != nil {
 			return out, errors.New("invalid path: " + err.Error())
+		}
+		for _, cred := range creds {
+			if cred != "" && strings.Contains(e.Path, cred) {
+				return out, errors.New("configured path must not carry a Server credential")
+			}
 		}
 	}
 
@@ -180,18 +193,20 @@ func (s *Server) SetRunnerPaths(id string, in []RunnerPathInput) (RunnerPathWrit
 		out.Status = pathStatusTimeout
 		out.Diagnostic = "Runner 在线但未声明路径探测支持（paths-v1）：配置已保存，需升级 Runner 后探测"
 	default:
-		return s.waitForPathReport(out, config)
+		return s.waitForPathReport(ctx, out, config)
 	}
 	return out, nil
 }
 
 // waitForPathReport polls the accepted reports until one covers the saved
-// revision completely, or the (injectable) wait elapses. The revision echo
-// is the only correlation: revisions strictly increase per save, so a report
-// from before this save can never match it, and the deadline runs on real
-// time — a test shrinks s.pathProbeWait and s.pathProbePoll instead of
-// driving the wait loop's clock.
-func (s *Server) waitForPathReport(out RunnerPathWriteResult, config runnerPathConfig) (RunnerPathWriteResult, error) {
+// revision completely, the (injectable) wait elapses, or the save request's
+// context is cancelled. The revision echo is the only correlation:
+// revisions strictly increase per save, so a report from before this save
+// can never match it, and the deadline runs on real time — a test shrinks
+// s.pathProbeWait and s.pathProbePoll instead of driving the wait loop's
+// clock. Cancellation only abandons the wait: the configuration itself was
+// already persisted before the wait began.
+func (s *Server) waitForPathReport(ctx context.Context, out RunnerPathWriteResult, config runnerPathConfig) (RunnerPathWriteResult, error) {
 	deadline := time.Now().Add(s.pathProbeWait)
 	for {
 		s.runnerPaths.mu.Lock()
@@ -203,6 +218,13 @@ func (s *Server) waitForPathReport(out RunnerPathWriteResult, config runnerPathC
 				out.Results = obs
 				return out, nil
 			}
+		}
+		select {
+		case <-ctx.Done():
+			out.Status = pathStatusCancelled
+			out.Diagnostic = "等待已取消：配置已保存，结果以路径心跳后续上报为准"
+			return out, nil
+		default:
 		}
 		if !time.Now().Before(deadline) {
 			break
@@ -248,6 +270,19 @@ func coversExpectedPaths(obs []p.PathObservation, expected []p.ExpectedPath) boo
 	return true
 }
 
+// runnerStartedAt reads the Runner process the registry currently knows:
+// the heartbeat started_at of its live record. A zero time means the Runner
+// is unknown or offline — no stored report can then count as current.
+func (s *Server) runnerStartedAt(id string) (time.Time, bool) {
+	s.runnersMu.Lock()
+	rec, ok := s.runners[id]
+	s.runnersMu.Unlock()
+	if !ok || !isRunnerOnline(rec, s.now()) || rec.snap.StartedAt.IsZero() {
+		return time.Time{}, false
+	}
+	return rec.snap.StartedAt, true
+}
+
 // runnerContract reports whether the Runner is online and whether its latest
 // snapshot declares the path-push contract. A Runner never seen by the
 // registry is offline.
@@ -263,9 +298,11 @@ func (s *Server) runnerContract(id string) (online, supports bool) {
 
 // heartbeatPaths is the dedicated exec operation behind the path contract:
 // it validates and records the Runner's optional retest report, refreshes
-// the Runner's liveness, and answers with the current pushed configuration
-// whenever the Runner has not yet reported under that revision. An omitted
-// expected_paths field means "no update".
+// the Runner's liveness with the capability-routing semantics (an omitted
+// capability block on this route is the Runner's current unknown report,
+// never a carryover of an older same-process report), and answers with the
+// current pushed configuration unless the current request itself echoes the
+// revision completely. An omitted expected_paths field means "no update".
 func (s *Server) heartbeatPaths(snap p.RunnerSnapshot, headerID, execToken, adminPassword string) (p.HeartbeatPathsResponse, error) {
 	var resp p.HeartbeatPathsResponse
 	if !runnerIDPattern.MatchString(headerID) || headerID != snap.ID {
@@ -284,53 +321,80 @@ func (s *Server) heartbeatPaths(snap p.RunnerSnapshot, headerID, execToken, admi
 	// Liveness rides the same registry rules as any heartbeat; the support
 	// marker survives (it is a declaration, heartbeatReport drops anything
 	// else), the report never enters the registry snapshot, so the status
-	// view never shows it.
+	// view never shows it. The route replaces heartbeat-capabilities, so an
+	// omitted capability block reads as the current unknown report (routing
+	// semantics), never as a same-process carryover.
 	live := snap
 	live.RemotePaths = nil
-	if err := s.heartbeatReport(live, execToken, adminPassword, false); err != nil {
+	if err := s.heartbeatReport(live, execToken, adminPassword, true); err != nil {
 		return resp, err
 	}
-	if snap.RemotePaths != nil {
-		s.runnerPaths.mu.Lock()
-		if err := s.loadPathsLocked(); err != nil {
-			s.runnerPaths.mu.Unlock()
-			return resp, err
-		}
-		if s.runnerPaths.reports == nil {
-			s.runnerPaths.reports = map[string]runnerPathReport{}
-		}
-		s.runnerPaths.reports[snap.ID] = runnerPathReport{Report: cloneRemotePathReport(*snap.RemotePaths), At: s.now()}
-		cfg, ok := s.runnerPaths.file.Runners[snap.ID]
-		if !ok {
-			s.runnerPaths.mu.Unlock()
-			return resp, nil
-		}
-		if s.runnerPaths.reports[snap.ID].Report.Revision == cfg.Revision {
-			// Already probed under the current revision: no update.
-			s.runnerPaths.mu.Unlock()
-			return resp, nil
-		}
-		resp.ExpectedPaths = &p.ExpectedPathConfig{Revision: cfg.Revision, Paths: cloneExpectedPaths(cfg.Paths)}
-		s.runnerPaths.mu.Unlock()
-		return resp, nil
-	}
-	// No report on this beat: answer with the current configuration when the
-	// Runner has not confirmed probing under it yet.
+	started, online := s.runnerStartedAt(snap.ID)
+
 	s.runnerPaths.mu.Lock()
 	defer s.runnerPaths.mu.Unlock()
 	if err := s.loadPathsLocked(); err != nil {
 		return resp, err
 	}
-	cfg, ok := s.runnerPaths.file.Runners[snap.ID]
-	if !ok {
+	if s.runnerPaths.reports == nil {
+		s.runnerPaths.reports = map[string]runnerPathReport{}
+	}
+	cfg, hasCfg := s.runnerPaths.file.Runners[snap.ID]
+
+	// A stored report only counts while it was produced by the Runner
+	// process the registry currently knows, probed completely under the
+	// current revision. Everything else is stale or incomplete and can
+	// never suppress the downlink nor override a valid report.
+	storedValid := false
+	if rep, ok := s.runnerPaths.reports[snap.ID]; ok && hasCfg && online &&
+		rep.StartedAt.Equal(started) && rep.Report.Revision == cfg.Revision &&
+		coversExpectedPaths(rep.Report.Results, cfg.Paths) {
+		storedValid = true
+	}
+
+	if snap.RemotePaths != nil {
+		complete := hasCfg && snap.RemotePaths.Revision == cfg.Revision && coversExpectedPaths(snap.RemotePaths.Results, cfg.Paths)
+		// A stale or incomplete report never overrides a valid stored one;
+		// otherwise it replaces the observation (a report is an
+		// observation, and unavailable/path-invalid results are kept).
+		if !storedValid || complete {
+			s.runnerPaths.reports[snap.ID] = runnerPathReport{Report: cloneRemotePathReport(*snap.RemotePaths), StartedAt: started.UTC(), At: s.now()}
+		}
+		// The downlink decision is the current request's own echo: only a
+		// complete report under the current revision confirms the Runner
+		// holds the configuration. A stale or incomplete echo — including a
+		// mid-probe partial one — re-receives the authoritative downlink.
+		if complete {
+			return resp, nil
+		}
+	} else if storedValid {
+		// No report on this beat: the current process already confirmed the
+		// complete probe under the current revision, so no update.
 		return resp, nil
 	}
-	if rep, ok := s.runnerPaths.reports[snap.ID]; ok && rep.Report.Revision == cfg.Revision {
-		// Already probed under the current revision: no update.
+	if !hasCfg {
 		return resp, nil
 	}
 	resp.ExpectedPaths = &p.ExpectedPathConfig{Revision: cfg.Revision, Paths: cloneExpectedPaths(cfg.Paths)}
 	return resp, nil
+}
+
+// currentPathReportLocked marks whether the Runner's stored report is the
+// current result: produced by the Runner process the registry knows, probed
+// completely under the stored configuration's revision. A stale (previous
+// process, previous revision) or incomplete report is history, never a
+// current result. The caller holds s.runnerPaths.mu.
+func (s *Server) currentPathReportLocked(id string, cfg runnerPathConfig) (*runnerPathReport, bool) {
+	rep, ok := s.runnerPaths.reports[id]
+	if !ok {
+		return nil, false
+	}
+	started, online := s.runnerStartedAt(id)
+	current := online && rep.StartedAt.Equal(started) && cfg.Revision > 0 &&
+		rep.Report.Revision == cfg.Revision && coversExpectedPaths(rep.Report.Results, cfg.Paths)
+	cp := rep
+	cp.Report = cloneRemotePathReport(rep.Report)
+	return &cp, current
 }
 
 // GetRunnerPaths reads one Runner's stored configuration and its latest
@@ -344,12 +408,7 @@ func (s *Server) GetRunnerPaths(id string) (runnerPathConfig, *runnerPathReport,
 	}
 	cfg := s.runnerPaths.file.Runners[id]
 	cfg.Paths = cloneExpectedPaths(cfg.Paths)
-	var rep *runnerPathReport
-	if r, ok := s.runnerPaths.reports[id]; ok {
-		cp := r
-		cp.Report = cloneRemotePathReport(r.Report)
-		rep = &cp
-	}
+	rep, _ := s.currentPathReportLocked(id, cfg)
 	return cfg, rep, nil
 }
 

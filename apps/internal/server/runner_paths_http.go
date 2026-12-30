@@ -56,7 +56,7 @@ func (s *Server) serveRunnerPaths(w http.ResponseWriter, r *http.Request, secret
 			writeSnippetErr(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		s.runnerPathsPut(w, r, id)
+		s.runnerPathsPut(w, r, id, secret, password)
 	default:
 		if id == "" {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -86,6 +86,7 @@ func (s *Server) runnerPathsGet(w http.ResponseWriter, id, user, secret, passwor
 		writeSnippetErr(w, http.StatusInternalServerError, obs.HTTPError(w, err.Error()))
 		return
 	}
+	_, current := s.currentPathReportLocked(id, cfg)
 	online, supports := s.runnerContract(id)
 	// The configured path strings are the admin's own input, but they still
 	// pass the credential scrubber before reaching a response.
@@ -101,7 +102,9 @@ func (s *Server) runnerPathsGet(w http.ResponseWriter, id, user, secret, passwor
 		"paths":         paths,
 	}
 	if rep != nil {
-		view["last_report"] = map[string]any{"revision": rep.Report.Revision, "results": rep.Report.Results, "at": rep.At}
+		// A stale (previous Runner process or revision) or incomplete report
+		// is history, never the current result: the flag says which it is.
+		view["last_report"] = map[string]any{"revision": rep.Report.Revision, "results": rep.Report.Results, "at": rep.At, "current": current}
 	}
 	writeSnippetJSON(w, http.StatusOK, view)
 }
@@ -113,18 +116,27 @@ type runnerPathsPutBody struct {
 	} `json:"paths"`
 }
 
-func (s *Server) runnerPathsPut(w http.ResponseWriter, r *http.Request, id string) {
+func (s *Server) runnerPathsPut(w http.ResponseWriter, r *http.Request, id, secret, password string) {
 	if !runnerIDPattern.MatchString(id) {
 		writeSnippetErr(w, http.StatusBadRequest, "runner id must be 16 lowercase hex characters")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, identityMaxBody)
+	// One strict decoder: unknown fields and a missing paths field are
+	// refused, so clearing stays an explicit `"paths": []` and `{}` or null
+	// can never silently wipe a Runner's configuration.
 	var body runnerPathsPutBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
 		writeSnippetErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if err := json.NewDecoder(r.Body).Decode(new(any)); err != io.EOF {
+	if body.Paths == nil {
+		writeSnippetErr(w, http.StatusBadRequest, "paths must be an explicit array: [] clears the configuration")
+		return
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
 		writeSnippetErr(w, http.StatusBadRequest, "trailing payload")
 		return
 	}
@@ -132,7 +144,9 @@ func (s *Server) runnerPathsPut(w http.ResponseWriter, r *http.Request, id strin
 	for _, e := range body.Paths {
 		in = append(in, RunnerPathInput{Kind: e.Kind, Path: e.Path})
 	}
-	res, err := s.SetRunnerPaths(id, in)
+	// The wait honours the request's cancellation; the save itself persists
+	// before any wait begins.
+	res, err := s.SetRunnerPaths(r.Context(), id, in, secret, password)
 	if err != nil {
 		writeSnippetErr(w, http.StatusUnprocessableEntity, obs.HTTPError(w, err.Error()))
 		return

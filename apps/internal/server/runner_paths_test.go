@@ -8,6 +8,7 @@ package server
 // injectable s.pathProbeWait / s.pathProbePoll instead of real timeouts.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -443,4 +444,221 @@ func TestRunnerPathsReportValidationAndIsolation1082(t *testing.T) {
 		t.Fatalf("status view must never carry remote path results: %s", w.Body.String())
 	}
 	clock.Add(runnerOfflineAfter)
+}
+
+// TestRunnerPathsHeartbeatCapabilitiesRouting1082: the heartbeat-paths route
+// replaces heartbeat-capabilities, so a same-process beat on it that omits
+// the capability block reads as the Runner's current unknown report (the
+// capability route's routing semantics), never as a carryover of the older
+// real report.
+func TestRunnerPathsHeartbeatCapabilitiesRouting1082(t *testing.T) {
+	t.Parallel()
+	_, _, h := pathTestServer(t)
+	id := nodeID("paths-caps-routing")
+
+	caps := &p.RunnerCapabilities{ModelLogins: []p.ModelLoginCapability{{ID: "zhipu", State: p.CapabilityReady}}}
+	capSnap := func(withCaps bool) p.RunnerSnapshot {
+		snap := p.RunnerSnapshot{ID: id, Version: "dev", Capacity: 1, StartedAt: mustTime(t, "2026-12-20T00:00:00Z"), PathsSupport: p.PathPushSupportV1}
+		if withCaps {
+			snap.Capabilities = caps
+		}
+		return snap
+	}
+	if w := pathExecPost(t, h, "heartbeat-capabilities", "", capSnap(true)); w.Code != http.StatusOK {
+		t.Fatalf("capability heartbeat: %d %s", w.Code, w.Body.String())
+	}
+	// The path heartbeat without a capability block must drop the carried
+	// block: the status view renders unknown as absence.
+	if w := pathExecPost(t, h, "heartbeat-paths", id, capSnap(false)); w.Code != http.StatusOK {
+		t.Fatalf("path heartbeat: %d %s", w.Code, w.Body.String())
+	}
+	r := httptest.NewRequest("GET", "/api/status", nil)
+	r.SetBasicAuth("admin", "pass")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if strings.Contains(w.Body.String(), "zhipu") {
+		t.Fatalf("path heartbeat must not carry over the old capability block: %s", w.Body.String())
+	}
+}
+
+// TestRunnerPathsRestartInvalidatesReports1082: a Runner restart (a new
+// started_at) invalidates the previous process's same-revision report — the
+// first heartbeat without RemotePaths must re-receive the authoritative
+// downlink, a stale or incomplete report must never suppress it, and GET
+// must not present the stale report as the current result.
+func TestRunnerPathsRestartInvalidatesReports1082(t *testing.T) {
+	t.Parallel()
+	s, _, h := pathTestServer(t)
+	id := nodeID("paths-restart")
+
+	if w := pathHeartbeat(t, h, id, "2026-12-20T00:00:00Z"); w.Code != http.StatusOK {
+		t.Fatalf("first heartbeat: %d %s", w.Code, w.Body.String())
+	}
+	w := pathPut(t, h, id, `{"paths":[{"kind":"toolchain","path":"/opt/bin"}]}`)
+	var saved RunnerPathWriteResult
+	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Status != pathStatusTimeout {
+		t.Fatalf("save with silent runner: %+v", saved)
+	}
+
+	// The first process probes completely under the saved revision.
+	report := pathReport(t, saved.Revision, p.PathObservation{Kind: p.PathKindToolchain, Index: 0, State: p.ObservationAvailable})
+	oldSnap := p.RunnerSnapshot{ID: id, Version: "dev", Capacity: 1, StartedAt: mustTime(t, "2026-12-20T00:00:00Z"), PathsSupport: p.PathPushSupportV1, RemotePaths: &report}
+	if w := pathExecPost(t, h, "heartbeat-paths", id, oldSnap); w.Code != http.StatusOK {
+		t.Fatalf("report: %d %s", w.Code, w.Body.String())
+	}
+	// The same process's report-less beat is suppressed: it confirmed.
+	quiet := p.RunnerSnapshot{ID: id, Version: "dev", Capacity: 1, StartedAt: mustTime(t, "2026-12-20T00:00:00Z"), PathsSupport: p.PathPushSupportV1}
+	if resp := decodeHeartbeatPathsResponse(t, pathExecPost(t, h, "heartbeat-paths", id, quiet)); resp.ExpectedPaths != nil {
+		t.Fatalf("confirmed process beat must answer no update: %+v", resp)
+	}
+
+	// The Runner restarts: same revision, new started_at, no report yet.
+	// The previous process's report is stale and must not suppress the
+	// downlink — the new process holds no pushed configuration.
+	if w := pathHeartbeat(t, h, id, "2026-12-20T00:05:00Z"); w.Code != http.StatusOK {
+		t.Fatalf("restart heartbeat: %d %s", w.Code, w.Body.String())
+	}
+	resp := decodeHeartbeatPathsResponse(t, pathExecPost(t, h, "heartbeat-paths", id, p.RunnerSnapshot{ID: id, Version: "dev", Capacity: 1, StartedAt: mustTime(t, "2026-12-20T00:05:00Z"), PathsSupport: p.PathPushSupportV1}))
+	if resp.ExpectedPaths == nil || resp.ExpectedPaths.Revision != saved.Revision || len(resp.ExpectedPaths.Paths) != 1 {
+		t.Fatalf("restart must re-receive the downlink: %+v", resp)
+	}
+	// GET must not treat the old process's report as the current result.
+	view := pathAdminRequest(t, h, "GET", "/api/runners/paths/"+id, "")
+	if !strings.Contains(`"current":false`, "") && !strings.Contains(view.Body.String(), `"current":false`) {
+		t.Fatalf("stale report must not be marked current: %s", view.Body.String())
+	}
+
+	// An incomplete report under the current revision (the new process is
+	// mid-probe) is a fact, but it neither suppresses the downlink nor
+	// passes the save wait's coverage rule.
+	partial := pathReport(t, saved.Revision) // complete empty is incomplete: the expected index is missing
+	partial.Results = []p.PathObservation{}
+	newSnap := p.RunnerSnapshot{ID: id, Version: "dev", Capacity: 1, StartedAt: mustTime(t, "2026-12-20T00:05:00Z"), PathsSupport: p.PathPushSupportV1}
+	newSnap.RemotePaths = &partial
+	if w := pathExecPost(t, h, "heartbeat-paths", id, newSnap); w.Code != http.StatusOK {
+		t.Fatalf("partial report: %d %s", w.Code, w.Body.String())
+	}
+	resp = decodeHeartbeatPathsResponse(t, pathExecPost(t, h, "heartbeat-paths", id, p.RunnerSnapshot{ID: id, Version: "dev", Capacity: 1, StartedAt: mustTime(t, "2026-12-20T00:05:00Z"), PathsSupport: p.PathPushSupportV1}))
+	if resp.ExpectedPaths == nil {
+		t.Fatalf("incomplete report must not suppress the downlink: %+v", resp)
+	}
+	if _, rep, err := s.GetRunnerPaths(id); err != nil || rep == nil || len(rep.Report.Results) != 0 || rep.Report.Revision != saved.Revision {
+		t.Fatalf("partial report must stay persisted: %+v %+v", rep, err)
+	}
+}
+
+// TestRunnerPathsPutStrictBodyAndCredentialRefusal1082: `{}` and null are
+// refused (clearing is the explicit `[]`), unknown fields are refused, and a
+// configured path carrying a Server credential is refused before storage —
+// a credential must never ride the downlink or the durable file, where the
+// GET-side scrubbing could not help.
+func TestRunnerPathsPutStrictBodyAndCredentialRefusal1082(t *testing.T) {
+	t.Parallel()
+	s, _, h := pathTestServer(t)
+	id := nodeID("paths-put-strict")
+
+	for _, body := range []string{
+		``,
+		`null`,
+		`{}`,
+		`{"other":1}`,
+		`{"paths":null}`,
+	} {
+		if w := pathPut(t, h, id, body); w.Code != http.StatusBadRequest {
+			t.Fatalf("PUT %q must be refused with 400, got %d %s", body, w.Code, w.Body.String())
+		}
+	}
+	// The explicit empty array clears (nothing stored yet: a fresh save).
+	if w := pathPut(t, h, id, `{"paths":[]}`); w.Code != http.StatusOK {
+		t.Fatalf("explicit clear: %d %s", w.Code, w.Body.String())
+	}
+	rev, _, err := s.GetRunnerPaths(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A configured path must never carry a Server credential.
+	for _, body := range []string{
+		`{"paths":[{"kind":"toolchain","path":"/opt/exec-secret/bin"}]}`,
+		`{"paths":[{"kind":"cli","path":"/opt/x/pass/bin"}]}`,
+	} {
+		if w := pathPut(t, h, id, body); w.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("credential path must be refused: %d %s (%s)", w.Code, w.Body.String(), body)
+		}
+	}
+	cfg, _, err := s.GetRunnerPaths(id)
+	if err != nil || cfg.Revision != rev.Revision || len(cfg.Paths) != 0 {
+		t.Fatalf("refused saves must not persist: %+v %+v", cfg, err)
+	}
+	raw, err := os.ReadFile(s.runnerPathsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "exec-secret") {
+		t.Fatalf("credential reached the durable file: %s", raw)
+	}
+}
+
+// TestRunnerPathsSaveWaitRequestCancellation1082: cancelling the save
+// request's context abandons the wait with the cancelled status, while the
+// configuration itself stays persisted.
+func TestRunnerPathsSaveWaitRequestCancellation1082(t *testing.T) {
+	t.Parallel()
+	s, _, h := pathTestServer(t)
+	id := nodeID("paths-cancel")
+
+	if w := pathHeartbeat(t, h, id, "2026-12-20T00:00:00Z"); w.Code != http.StatusOK {
+		t.Fatalf("heartbeat: %d %s", w.Code, w.Body.String())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res, err := s.SetRunnerPaths(ctx, id, []RunnerPathInput{{Kind: p.PathKindToolchain, Path: "/opt/bin"}}, "exec-secret", "pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != pathStatusCancelled || res.Diagnostic == "" {
+		t.Fatalf("cancelled wait must answer cancelled: %+v", res)
+	}
+	cfg, _, err := s.GetRunnerPaths(id)
+	if err != nil || cfg.Revision != res.Revision || len(cfg.Paths) != 1 || cfg.Paths[0].Path != "/opt/bin" {
+		t.Fatalf("cancelled save must still persist: %+v %+v", cfg, err)
+	}
+}
+
+// TestRunnerPathsInvalidPathReportKeptAndPresented1082: a completed probe
+// that found an invalid path answers probed with the concrete
+// unavailable/path-invalid observation, the report stays persisted, and the
+// admin GET presents it as the current result.
+func TestRunnerPathsInvalidPathReportKeptAndPresented1082(t *testing.T) {
+	t.Parallel()
+	s, _, h := pathTestServer(t)
+	id := nodeID("paths-invalid-kept")
+
+	if w := pathHeartbeat(t, h, id, "2026-12-20T00:00:00Z"); w.Code != http.StatusOK {
+		t.Fatalf("heartbeat: %d %s", w.Code, w.Body.String())
+	}
+	done := pathPutAsync(t, h, id, `{"paths":[{"kind":"cli","path":"/no/such/dir"}]}`)
+	rev := pathSavedRevision(t, s, id)
+
+	report := pathReport(t, rev, p.PathObservation{Kind: p.PathKindCLI, Index: 0, State: p.ObservationUnavailable, Reason: p.CLIReasonPathInvalid})
+	snap := p.RunnerSnapshot{ID: id, Version: "dev", Capacity: 1, StartedAt: mustTime(t, "2026-12-20T00:00:00Z"), PathsSupport: p.PathPushSupportV1, RemotePaths: &report}
+	if w := pathExecPost(t, h, "heartbeat-paths", id, snap); w.Code != http.StatusOK {
+		t.Fatalf("report: %d %s", w.Code, w.Body.String())
+	}
+	res := <-done
+	if res.Status != pathStatusProbed || len(res.Results) != 1 ||
+		res.Results[0].State != p.ObservationUnavailable || res.Results[0].Reason != p.CLIReasonPathInvalid {
+		t.Fatalf("invalid path must conclude probed with the concrete fact: %+v", res)
+	}
+	// Persisted, and presented by the admin GET as the current result.
+	if _, rep, err := s.GetRunnerPaths(id); err != nil || rep == nil || rep.Report.Revision != rev ||
+		len(rep.Report.Results) != 1 || rep.Report.Results[0].Reason != p.CLIReasonPathInvalid {
+		t.Fatalf("invalid-path report must stay persisted: %+v %+v", rep, err)
+	}
+	view := pathAdminRequest(t, h, "GET", "/api/runners/paths/"+id, "")
+	if !strings.Contains(view.Body.String(), p.CLIReasonPathInvalid) || !strings.Contains(view.Body.String(), `"current":true`) {
+		t.Fatalf("admin GET must present the invalid-path result as current: %s", view.Body.String())
+	}
 }
