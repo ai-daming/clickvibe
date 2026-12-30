@@ -356,14 +356,14 @@ describe('source-less direct entry ticket detail', () => {
     expect(screen.getByLabelText('需求讨论输入框')).toBeDisabled()
 
     fireEvent.click(screen.getByTestId('ticket-quote-event-e1'))
-    expect(screen.getByTestId('ticket-detail-quote')).toHaveTextContent('将引用：事件 start')
+    expect(screen.getByTestId('ticket-detail-quote')).toHaveTextContent('将引用：开始工作')
     fireEvent.click(screen.getByTestId('ticket-quote-ask-new'))
 
     // The start page shows the removable chip; the first message carries
     // the record reference — no ticket-comment write happens.
     await advance(0)
     const chip = screen.getByTestId('start-quote')
-    expect(chip).toHaveTextContent('demo #42 · 事件 start')
+    expect(chip).toHaveTextContent('demo #42 · 开始工作')
     fireEvent.change(screen.getByLabelText('需求描述'), { target: { value: '就这个事件继续问' } })
     fireEvent.click(screen.getByRole('button', { name: '发送需求，开始讨论' }))
     await advance(0)
