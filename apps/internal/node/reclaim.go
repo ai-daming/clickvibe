@@ -78,41 +78,52 @@ func sweepResidue(dir, label string, now time.Time, grace time.Duration, note fu
 
 // reclaimClaim removes a dead claim tree while its spool lock is held:
 // every child except the lock itself is removed first, and the lock file
-// and the claim directory are unlinked only once every child is gone. A
-// removal failure therefore never leaves the tree without its lock — the
-// next sweep retries through the normal mechanism.
+// and the claim directory are unlinked only once every child is gone.
+// Each child is attempted independently: one undeletable path — a foreign
+// user's directory the current account cannot remove — never blocks the
+// removal of the remaining reclaimable space. When any child fails, the
+// first failure is returned and the lock and directory stay in place, so
+// the next sweep retries through the normal mechanism and nothing is
+// removed without its lock.
 func reclaimClaim(dir string, remove func(string) error, lock *os.File) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
+	var firstErr error
 	for _, e := range entries {
 		if e.Name() == "spool.lock" {
 			continue
 		}
-		if err := removeTree(filepath.Join(dir, e.Name()), remove); err != nil {
-			return err
+		if err := removeTree(filepath.Join(dir, e.Name()), remove); err != nil && firstErr == nil {
+			firstErr = err
 		}
+	}
+	if firstErr != nil {
+		return firstErr
 	}
 	return removeClaimDirectory(dir, lock)
 }
 
 // removeTree removes one child tree of a claim under its spool lock. The
-// retry grants owner write to directories only — regular files never need
-// their own write bit to be unlinked, and no symlink is followed — so no
-// file outside the tree is ever touched. It is never called on the claim
-// directory itself, so its first plain attempt can never drop the spool
-// lock. A failure stays retryable: nothing but directory permission bits
-// inside this tree has changed.
+// retry grants owner write and execute to directories only — regular files
+// never need their own write bit to be unlinked, and no symlink is followed
+// — so no file outside the tree is ever touched. The grant is best effort:
+// one inaccessible path never stops the walk from restoring the others, and
+// the retry frees everything it can. It is never called on the locked claim
+// root itself, so its first plain attempt can never drop the spool lock. A
+// failure stays retryable: nothing but directory permission bits inside
+// this tree has changed.
 func removeTree(root string, remove func(string) error) error {
 	err := remove(root)
 	if err == nil {
 		return nil
 	}
-	if grantErr := grantTreeDirWrite(root); grantErr != nil {
-		return err // the original cause is the diagnostic that matters
+	_ = grantTreeDirWrite(root)
+	if retryErr := remove(root); retryErr == nil {
+		return nil
 	}
-	return remove(root)
+	return err // the original cause is the diagnostic that matters
 }
 
 // moduleDirRe matches a real Go module directory name: a module path
@@ -295,21 +306,31 @@ func lstatDir(path string) (*residueInfo, error) {
 	return s, nil
 }
 
-// grantTreeDirWrite adds owner write to every directory directly under
+// grantTreeDirWrite adds owner write and execute to every directory under
 // root. The walk never follows symlinks, and each chmod targets the opened
-// directory only after re-confirming it is the exact inode the walk
-// listed, still a directory, still the current user's, and actually
-// missing the bit. Regular files are never chmod'ed.
+// directory only after re-confirming it is the exact inode the walk listed,
+// still a directory, still the current user's, and actually missing the
+// bits. One inaccessible path is skipped so the rest of the tree is still
+// granted; the first such failure is returned after the walk finishes.
+// Regular files are never chmod'ed.
 func grantTreeDirWrite(root string) error {
-	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	var firstErr error
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			return nil // keep walking the siblings this process can restore
 		}
 		if !d.IsDir() { // symlinks list as non-directories and are skipped
 			return nil
 		}
-		return grantOwnerWrite(path, d)
+		if grantErr := grantOwnerWrite(path, d); grantErr != nil && firstErr == nil {
+			firstErr = grantErr
+		}
+		return nil
 	})
+	return firstErr
 }
 
 func grantOwnerWrite(path string, listed fs.DirEntry) error {
@@ -331,11 +352,11 @@ func grantOwnerWrite(path string, listed fs.DirEntry) error {
 	if !os.SameFile(now, fi) {
 		return errors.New("directory changed under the reclamation")
 	}
-	if !now.Mode().IsDir() || now.Mode().Perm()&0o200 != 0 {
+	if !now.Mode().IsDir() || !dirNeedsOwnerAccess(now.Mode()) {
 		return nil
 	}
 	if !canGrantDirWrite(f, now) {
 		return nil // never widen a directory this process does not own
 	}
-	return f.Chmod(now.Mode() | 0o200)
+	return f.Chmod(dirWithOwnerAccess(now.Mode()))
 }

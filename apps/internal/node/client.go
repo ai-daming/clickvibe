@@ -47,6 +47,12 @@ type serverFailure struct {
 	msg       string
 	status    int
 	transient bool
+	// eventIDConflict is the typed fact decided from the exact trimmed
+	// response body before any formatting: the archive endpoint answers
+	// the body "event ID conflict" and nothing else for a colliding event
+	// ID. Sanitization and the diagnostic bound may alter msg afterwards,
+	// never this fact; a truncated or unreadable body carries no fact.
+	eventIDConflict bool
 }
 
 func (e *serverFailure) Error() string   { return e.msg }
@@ -450,13 +456,29 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, su
 	// the restart marker above keeps its priority, every other op and every
 	// other status keeps the plain failure semantics.
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return &serverFailure{
-			msg:    fmt.Sprintf("HTTP %d: %s", resp.StatusCode, b),
+		// One extra byte proves truncation: only a fully read body whose
+		// exact trimmed text is the conflict diagnostic carries the typed
+		// fact. The message keeps the raw bounded bytes for the log; the
+		// classification never runs on formatted or sanitized text.
+		const failureBodyMax = 512
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, failureBodyMax+1))
+		failure := &serverFailure{
 			status: resp.StatusCode,
 			transient: resp.StatusCode == 503 && resp.Header.Get("X-ClickVibe-Transient") == "1" &&
 				(op == "issue" || op == "base" || op == "comments"),
 		}
+		if readErr == nil && len(b) <= failureBodyMax {
+			// The typed conflict fact belongs to the event endpoint alone:
+			// a tick answering the same text during a lease-expired recovery
+			// (sendWithCapability, transferArtifact) is not a refusal of the
+			// pending entry the caller is replaying, so it stays transient
+			// and keeps the entry durably pending.
+			failure.eventIDConflict = opName(op) == "event" &&
+				resp.StatusCode == http.StatusUnprocessableEntity &&
+				strings.TrimSpace(string(b)) == "event ID conflict"
+		}
+		failure.msg = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, b)
+		return failure
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 16<<20+1))
 	if e != nil {
@@ -721,13 +743,19 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 	if e != nil {
 		return e
 	}
-	// A refused entry must not hold the queue: the spool is drained oldest
-	// first, so one archive the Server declines — an old claim's PUT for
-	// evidence it has not registered as pending — would otherwise keep
-	// every later entry undelivered forever. The declined entry stays
-	// durably pending (its content is never written, so it can never be
-	// published as saved) and the refusal is still reported at the end.
-	var refused error
+	// A permanently refused entry must not hold the queue, and retrying it
+	// can never succeed: the Server states the refusal is final — the claim
+	// is revoked (ErrRevoked) or the event ID collides with a different
+	// stored event (the typed 422 "event ID conflict" fact). Such an entry
+	// leaves the retry queue; the retirement is logged once, with a fixed
+	// sanitized reason and without the entry's own name (a pending entry's
+	// basename may carry arbitrary tokens). A retired conflict does not
+	// resurface as an "archive pending" failure — nothing is pending about
+	// it — and refusals are never joined, so any number of them stays one
+	// bounded signal. An active revocation keeps its own signal: ErrRevoked
+	// is returned to the caller after the pass. Every transient failure
+	// still keeps its entry durably pending for the next drain.
+	var revoked bool
 	for _, f := range files {
 		if !pendingEntry(f.Name()) {
 			continue
@@ -745,24 +773,35 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 		if err := load(record, &event); err != nil {
 			return err
 		}
+		retire := func(err error) error {
+			// The entry leaves the queue first: a failed removal keeps it
+			// durably pending for the next drain, never silently dropped.
+			if err := retirePendingEntry(c.dir, path, publish); err != nil {
+				return err
+			}
+			if errors.Is(err, ErrRevoked) {
+				revoked = true
+			}
+			c.bgLog.Warn("pending entry retired after permanent server refusal",
+				"reason", refusalReason(err), "err", c.localFailure(err))
+			return nil
+		}
 		if publish {
 			if err := c.uploadArtifact(ctx, event, path, wait); err != nil {
-				if errors.Is(err, ErrRevoked) {
-					refused = err
+				if permanentRefusal(err) {
+					if err := retire(err); err != nil {
+						return err
+					}
 					continue
 				}
 				return err
 			}
 		}
 		var err = c.send(ctx, "event", event, nil, wait)
-		if errors.Is(err, ErrRevoked) {
-			// A plain event the Server declines (its claim no longer holds,
-			// e.g. a worker-done event rejected by validateWorkerProgressEvent
-			// after a cross-machine takeover) must not block the drain
-			// either: the entry stays durably pending, later evidence
-			// continues, and the refusal is reported at the end — the same
-			// semantics as the declined artifact above.
-			refused = err
+		if permanentRefusal(err) {
+			if err := retire(err); err != nil {
+				return err
+			}
 			continue
 		}
 		if err != nil {
@@ -783,7 +822,10 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 			return err
 		}
 	}
-	return refused
+	if revoked {
+		return ErrRevoked
+	}
+	return nil
 }
 
 func (c *Client) retryPendingLogs(ctx context.Context) {

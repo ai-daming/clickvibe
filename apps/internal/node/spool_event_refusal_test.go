@@ -4,9 +4,11 @@ package node
 // validateWorkerProgressEvent after a cross-machine takeover has taken the
 // claim — must not hold the queue either. Before this fix the drain
 // returned on the first event 409, so every later entry (reviewer journal
-// summaries, originals) stayed undelivered forever. The declined entry
-// stays durably pending and each drain still reports the refusal, but the
-// entries behind it are retired once and never resent.
+// summaries, originals) stayed undelivered forever. Since #1126 the
+// refused entry itself leaves the retry queue — a final ErrRevoked is
+// never retryable — with the refusal still reported, so the entries
+// behind it are retired once and the dead claim's directory can be
+// reclaimed.
 
 import (
 	"context"
@@ -76,23 +78,15 @@ func TestFlushRetiresEventsBehindARefusedEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(left) != 1 {
-		t.Errorf("spool after flush = %v, want only the refused entry", left)
-	} else {
-		var ev p.Event
-		if err := load(left[0], &ev); err != nil {
-			t.Fatal(err)
-		}
-		if ev.ID != refused.ID {
-			t.Errorf("remaining entry = %s, want the refused event %s", ev.ID, refused.ID)
-		}
+	if len(left) != 0 {
+		t.Errorf("spool after flush = %v, want the permanently refused entry retired", left)
 	}
 
-	// A consecutive drain retries the refused entry but never resends an
-	// already confirmed one.
+	// A consecutive drain has nothing left to send: the refused entry left
+	// the queue and the confirmed one was acknowledged once.
 	err = c.flush(ctx)
-	if !errors.Is(err, ErrRevoked) {
-		t.Fatalf("second flush must still report the refusal, got %v", err)
+	if err != nil {
+		t.Fatalf("second flush has an empty spool, got %v", err)
 	}
 	if published := confirmedPublished(published, confirmed.ID); published != 1 {
 		t.Errorf("confirmed event publishes = %d, want exactly 1", published)

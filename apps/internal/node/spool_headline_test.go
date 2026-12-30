@@ -5,8 +5,8 @@ package node
 // an old claim's PUT for evidence it has not registered as pending — the
 // drain must still retire the entries behind it, because a head-of-line
 // refusal would otherwise keep every later bound original undelivered
-// forever. The refused entry itself stays durably pending and the flush
-// reports the refusal.
+// forever. Since #1126 the refused entry — a final ErrRevoked — itself
+// leaves the retry queue and the flush still reports the refusal.
 
 import (
 	"context"
@@ -97,8 +97,8 @@ func TestFlushRetiresEntriesBehindARefusedOriginal(t *testing.T) {
 	if putRefused != 1 {
 		t.Errorf("refused original: content PUTs = %d, want exactly 1 (no blind replay)", putRefused)
 	}
-	if left := pendingArtifacts(t, dir); len(left) != 1 || filepath.Base(left[0]) != refusedName {
-		t.Errorf("spool after flush = %v, want only the refused entry %s", left, refusedName)
+	if left := pendingArtifacts(t, dir); len(left) != 0 {
+		t.Errorf("spool after flush = %v, want the refused entry %s retired", left, refusedName)
 	}
 	if len(published) != 1 || published[0] != boundID {
 		t.Errorf("published events = %v, want exactly %s", published, boundID)
