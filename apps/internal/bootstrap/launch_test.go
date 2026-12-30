@@ -260,13 +260,16 @@ func shortenLaunchWaits(t *testing.T) {
 	})
 }
 
-// stopHelpers flips every helper's done file at cleanup so no fake service
-// outlives the test.
+// stopHelpers flips every helper's done file at cleanup and holds the
+// window open briefly, so the detached helpers' 50ms poll observes it
+// before t.TempDir removes the directory; no fake service outlives the
+// test.
 func stopHelpers(t *testing.T, h *launchTestHarness) {
 	t.Helper()
 	t.Cleanup(func() {
 		_ = os.WriteFile(filepath.Join(h.root, "helper.done"), []byte("bye"), 0o600)
 		_ = os.WriteFile(filepath.Join(h.root, "helper2.done"), []byte("bye"), 0o600)
+		time.Sleep(700 * time.Millisecond)
 	})
 }
 
