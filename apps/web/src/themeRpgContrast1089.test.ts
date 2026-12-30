@@ -3,10 +3,13 @@ import { describe, expect, it } from 'vitest'
 
 // Regression evidence for the Issue #1089 review blocker: the RPG accent
 // color must keep >= 4.5:1 (WCAG AA, normal text — the standard the change
-// itself adopted for .cv-primary) both as text on the lightest relevant
-// parchment backgrounds and under white labels on bg-accent buttons,
-// including the hover:opacity-90 composite over each of those backgrounds.
-// Reads the real stylesheet values, no generic color-test framework.
+// itself adopted for .cv-primary) both as text on the real light parchment
+// backgrounds of theme-rpg.css and under white labels on bg-accent buttons,
+// including the hover:opacity-90 composite (CSS opacity composites the whole
+// button — background AND white label — over the page background, so both
+// layers are composited here). Reads the real stylesheet values, asserts
+// only contrast outcomes; the accent may be any color that passes.
+// No generic color-test framework.
 
 const css = readFileSync('src/theme-rpg.css', 'utf8')
 
@@ -36,23 +39,26 @@ function composite(fg: string, bg: string, alpha: number): string {
 }
 
 const accent = cssVar('--cv-accent')
-const accentSoft = cssVar('--cv-accent-soft')
-// Light backgrounds accent-colored text can sit on: theme variables plus the
-// hardcoded parchment room and warm-gold highlight used in theme-rpg.css.
+// Real light backgrounds accent-colored text or bg-accent buttons can sit on
+// in theme-rpg.css. Dark parchment tints are the worst case for dark text,
+// so the darker representatives are included explicitly.
 const lightBackgrounds: Record<string, string> = {
-  '--cv-surface': cssVar('--cv-surface'),
   '--cv-surface-raised': cssVar('--cv-surface-raised'),
-  '--cv-accent-soft': accentSoft,
+  '--cv-surface': cssVar('--cv-surface'),
+  '--cv-accent-soft': cssVar('--cv-accent-soft'),
   'parchment body #ecd9b4': '#ecd9b4',
+  'parchment body dot #dcc394': '#dcc394',
+  'panel #efe0c0': '#efe0c0',
+  'panel #e9d7b3': '#e9d7b3',
+  'panel #ebd9b7': '#ebd9b7',
+  'panel #f2e4c7': '#f2e4c7',
+  'panel #fbf4e4': '#fbf4e4',
+  'gold press #e8c374': '#e8c374',
   'warm gold #ffd97d': '#ffd97d',
 }
 
 describe('RPG accent contrast (#1089 blocker regression)', () => {
-  it('uses the dark amber accent, not the low-contrast bright orange', () => {
-    expect(accent.toLowerCase()).toBe('#8c4614')
-  })
-
-  it('keeps accent text >= 4.5:1 on every light parchment background', () => {
+  it('keeps accent text >= 4.5:1 on every real light parchment background', () => {
     for (const [name, bg] of Object.entries(lightBackgrounds)) {
       expect(contrast(accent, bg), `${accent} on ${name}`).toBeGreaterThanOrEqual(4.5)
     }
@@ -61,10 +67,13 @@ describe('RPG accent contrast (#1089 blocker regression)', () => {
   it('keeps white labels on bg-accent >= 4.5:1, incl. hover:opacity-90 composites', () => {
     expect(contrast(accent, '#ffffff')).toBeGreaterThanOrEqual(4.5)
     for (const [name, bg] of Object.entries(lightBackgrounds)) {
-      const hover = composite(accent, bg, 0.9)
+      // opacity:0.9 composites the button's accent background over the page,
+      // then the white label over that composited button background.
+      const btn = composite(accent, bg, 0.9)
+      const label = composite('#ffffff', btn, 0.9)
       expect(
-        contrast(hover, '#ffffff'),
-        `white on ${hover} (accent 90% over ${name})`,
+        contrast(label, btn),
+        `white on ${btn} (accent 90% over ${name})`,
       ).toBeGreaterThanOrEqual(4.5)
     }
   })

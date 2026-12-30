@@ -11,11 +11,11 @@
   --cv-ink: #362417;
   --cv-ink-muted: #6e5239;
   --cv-line: #cbb082;
-  /* Deep amber (the prototype's text amber): kept dark enough that both
-     text-accent on the lightest relevant parchment backgrounds and white
-     labels on bg-accent (incl. hover:opacity-90 composites) stay >= 4.5:1.
-     Asserted by src/themeRpgContrast1089.test.ts against the real values. */
-  --cv-accent: #8c4614;
+  /* Deep amber: kept dark enough that accent-colored text on the darkest
+     real parchment tint (the body dot #dcc394) and white labels on bg-accent
+     (incl. hover:opacity-90 composites) all stay >= 4.5:1. Asserted by
+     src/themeRpgContrast1089.test.ts against the real values. */
+  --cv-accent: #7a3a10;
   --cv-accent-soft: #f3dfb6;
   --cv-danger: #b52b21;
   --cv-ok: #246b38;
