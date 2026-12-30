@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import { flushInitialLoad, jsonResponse, makeConv, makeItem } from './test/helpers'
 import {
@@ -148,21 +149,54 @@ describe('workbench 待我处理 strip (#1084)', () => {
 
 describe('workbench issue views (#1084)', () => {
   it('switches list → dependency graph → merge queue, with a live detail panel on the list', async () => {
-    await openWorkbench(twoProjectRoutes())
+    // Seed demo 42's run clock 2s below the next minute so the shared clock's
+    // tick is visible in the graph's 时长 label within a few seconds.
+    const clockItem = item('demo', '42', { run_seconds: 118, run_started_at: new Date().toISOString() })
+    await openWorkbench(twoProjectRoutes({
+      '/api/items': (path: string) => {
+        const project = new URLSearchParams(path.split('?')[1] ?? '').get('project') ?? ''
+        const items = project === 'beta' ? [item('beta', '9')] : [clockItem, item('demo', '43', { status: 'approval' })]
+        return { items }
+      },
+    }))
     await waitFor(() => expect(screen.getByTestId('workbench-live-detail')).toBeTruthy())
-    // Select the demo row: the panel shows the shared clock and live team activity.
-    fireEvent.click(screen.getByText('demo 工单 42').closest('li') as HTMLElement)
+    // Select the demo row through its named 预览 button: the panel shows the
+    // shared clock and live team activity, and the workbench stays mounted.
+    fireEvent.click(screen.getByTestId('preview-issue-demo-42'))
+    expect(screen.getByTestId('workbench-home')).toBeTruthy()
     await waitFor(() => expect(screen.getByTestId('workbench-detail-clock').textContent).not.toBe(''))
     expect(screen.getByTestId('workbench-detail-activity').textContent).toContain('核对验收项')
     expect(screen.getByTestId('workbench-detail-open')).toBeTruthy()
-    // Dependency graph over the scoped open items.
+    expect(screen.getByTestId('preview-issue-demo-42').getAttribute('aria-pressed')).toBe('true')
+    // Keyboard users reach the same control: focus + Enter selects the row.
+    const user = userEvent.setup()
+    screen.getByTestId('preview-issue-demo-43').focus()
+    await user.keyboard('{Enter}')
+    await waitFor(() =>
+      expect(screen.getByTestId('preview-issue-demo-43').getAttribute('aria-pressed')).toBe('true'),
+    )
+    expect(screen.getByTestId('preview-issue-demo-42').getAttribute('aria-pressed')).toBe('false')
+    expect(screen.getByTestId('workbench-live-detail').textContent).toContain('#43')
+    // Dependency graph over the scoped open items, sharing the same clock.
     fireEvent.click(screen.getByTestId('workbench-view-graph'))
     await waitFor(() => expect(screen.getByTestId('dependency-graph')).toBeTruthy())
+    const facts = screen.getByTestId('node-facts-demo#42')
+    const before = facts.textContent
+    await waitFor(() => expect(screen.getByTestId('node-facts-demo#42').textContent).not.toBe(before), { timeout: 4000 })
     // Merge queue from the runtime snapshot.
     fireEvent.click(screen.getByTestId('workbench-view-queue'))
     await waitFor(() => expect(screen.getByTestId('workbench-queue')).toBeTruthy())
     expect(screen.getByTestId('workbench-queue').textContent).toContain('demo')
     expect(screen.getByTestId('queue-open-issue-42')).toBeTruthy()
+  })
+
+  it('a row click outside the preview control still opens the full issue and leaves the workbench', async () => {
+    await openWorkbench(twoProjectRoutes())
+    await waitFor(() => expect(screen.getByTestId('preview-issue-demo-42')).toBeTruthy())
+    // The title button keeps its open contract.
+    const opens = screen.getAllByTestId('open-issue')
+    fireEvent.click(opens.find((b) => b.textContent === 'demo 工单 42') as HTMLElement)
+    await waitFor(() => expect(screen.queryByTestId('workbench-home')).toBeNull())
   })
 })
 
@@ -238,6 +272,37 @@ describe('workbench refresh failure contract (#1084)', () => {
     failStatus = false
     fireEvent.click(screen.getByText('重试'))
     await waitFor(() => expect(screen.queryByTestId('workbench-status-error')).toBeNull())
+  })
+
+  it('an empty successful conversations read shows the empty state, not the loading text', async () => {
+    await openWorkbench(twoProjectRoutes({ '/api/conversations': () => ({ conversations: [] }) }))
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    await waitFor(() => expect(screen.getByText('当前范围内暂无需求讨论会话，可新建一个。')).toBeTruthy())
+    expect(screen.queryByText('正在读取会话列表…')).toBeNull()
+  })
+
+  it('an initial conversations failure shows the retryable error without a loading label, then recovers', async () => {
+    let failConvs = true
+    await openWorkbench(twoProjectRoutes({
+      '/api/conversations': () => {
+        if (failConvs) throw new Error('会话服务不可用')
+        return {
+          conversations: [
+            makeConv({ id: 'c-demo', project: 'demo', messages: [{ id: 'm1', role: 'user', text: '帮我做一个登录页。', at: '' }] }),
+            makeConv({ id: 'c-beta', project: 'beta' }),
+          ],
+        }
+      },
+    }))
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    const error = await screen.findByTestId('workbench-convs-error')
+    expect(error.textContent).toContain('网络异常')
+    expect(screen.queryByText('正在读取会话列表…')).toBeNull()
+    failConvs = false
+    fireEvent.click(screen.getByText('重试'))
+    await waitFor(() => expect(screen.queryByTestId('workbench-convs-error')).toBeNull())
+    expect(screen.getByTestId('workbench-session-c-demo')).toBeTruthy()
+    expect(screen.getByTestId('workbench-session-c-beta')).toBeTruthy()
   })
 
   it('a failed conversations read keeps the Intake error retryable and recovers the sessions', async () => {

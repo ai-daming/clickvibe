@@ -58,7 +58,7 @@ export default function WorkbenchHome({
   const [view, setView] = useState<IssueView>('list')
   const [selected, setSelected] = useState<string | null>(null)
   const data = useWorkbenchData({ projects, scope, active })
-  const clockActive = active && area === 'issues' && view === 'list'
+  const clockActive = active && area === 'issues' && view !== 'queue'
   const now = useRunClock(clockActive)
   const scopeProjects = useMemo(() => scopedProjects(projects, scope), [projects, scope])
   const strip = useMemo(() => pendingStrip(data.items), [data.items])
@@ -175,7 +175,7 @@ export default function WorkbenchHome({
           scopeAll={!scope}
           error={data.convsError}
           stale={data.convsStale}
-          loaded={data.convs.length > 0 || !!data.convsError}
+          loaded={data.convsLoaded}
           onOpenSession={(row) => onOpenSession(row.project, row.conv.id, row.conv.issue_id)}
           onSwitchProject={onSwitchProject}
           onNewSession={onNewSession}
@@ -242,9 +242,13 @@ export default function WorkbenchHome({
                             : 'ring-line'
                         }`}
                       >
-                        <div onClick={() => setSelected(workbenchItemKey(it))}>
-                          <ProjectIssueRow item={it} now={now} onOpen={onOpenIssue} />
-                        </div>
+                      <ProjectIssueRow
+                        item={it}
+                        now={now}
+                        onOpen={onOpenIssue}
+                        onPreview={() => setSelected(workbenchItemKey(it))}
+                        previewing={selectedItem ? workbenchItemKey(selectedItem) === workbenchItemKey(it) : false}
+                      />
                       </li>
                     ))}
                   </ul>
@@ -330,13 +334,7 @@ function IntakeSessions({
           </button>
         </p>
       )}
-      {sessions.length === 0 && loaded && !error ? (
-        <p role="status" className="text-sm text-inkMuted">
-          当前范围内暂无需求讨论会话，可新建一个。
-        </p>
-      ) : sessions.length === 0 ? (
-        <p role="status" className="text-sm text-inkMuted">正在读取会话列表…</p>
-      ) : (
+      {sessions.length > 0 ? (
         <ul className="space-y-2" aria-label="需求讨论会话">
           {sessions.map(({ conv, title, project }) => (
             <li key={conv.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-surfaceRaised p-3 ring-1 ring-line">
@@ -363,7 +361,13 @@ function IntakeSessions({
             </li>
           ))}
         </ul>
-      )}
+      ) : loaded && !error ? (
+        <p role="status" className="text-sm text-inkMuted">
+          当前范围内暂无需求讨论会话，可新建一个。
+        </p>
+      ) : !loaded && !error ? (
+        <p role="status" className="text-sm text-inkMuted">正在读取会话列表…</p>
+      ) : null}
     </section>
   )
 }

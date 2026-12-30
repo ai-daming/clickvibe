@@ -25,6 +25,8 @@ export interface WorkbenchData {
   convs: ConvView[]
   convsStale: boolean
   convsError: string | null
+  /** A conversations read completed successfully at least once. */
+  convsLoaded: boolean
   refreshConvs: () => void
   status: RuntimeStatus | null
   statusStale: boolean
@@ -156,6 +158,7 @@ export function useWorkbenchData(args: { projects: string[]; scope: string; acti
     convs,
     convsStale: convsHadResult && !!convsError,
     convsError,
+    convsLoaded: convsHadResult,
     refreshConvs: () => void refreshConvs(),
     status,
     statusStale: status !== null && !!statusError,
