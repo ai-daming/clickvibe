@@ -3,17 +3,25 @@
 // server) and failures surface as a redacted, readable ApiError instead of
 // an uncaught exception: no stack traces, no tokens, no server internals.
 
+import { parseCapabilityFailure, type CapabilityFailure } from './capabilityFailure'
+
 export class ApiError extends Error {
   readonly status: number
   // The server's additive machine-readable failure phase (#952 contract),
   // when present and well-formed. Never displayed; only compared so a
   // caller can distinguish failure kinds without parsing localized text.
   readonly phase?: string
-  constructor(status: number, message: string, phase?: string) {
+  // The structured #1082 capability-gate refusal attached only to a 422
+  // JSON response matching the documented {error, runners} contract. The
+  // UI displays these bounded fields explicitly; other error bodies are
+  // still cancelled without being read.
+  readonly capability?: CapabilityFailure
+  constructor(status: number, message: string, phase?: string, capability?: CapabilityFailure) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.phase = phase
+    this.capability = capability
   }
 }
 
@@ -70,6 +78,7 @@ async function apiFetch<T>(
   init?: RequestInit,
   timeoutMs = TIMEOUT_MS,
   read: (res: Response) => Promise<T> = readJson<T>,
+  capability422 = false,
 ): Promise<T> {
   const nativeTimeout = typeof AbortSignal.timeout === 'function'
   const ctrl = nativeTimeout ? null : new AbortController()
@@ -97,15 +106,56 @@ async function apiFetch<T>(
       // Error bodies can contain private diagnostics and may never complete:
       // the classification comes from the bounded header synchronously, the
       // wording from the local status map, and the body is cancelled without
-      // being awaited. Nothing from the body is ever read or shown.
+      // being awaited. The one exception is the model-bearing writes that
+      // run the #1082 capability gate (identity create/update/overlay and
+      // the project fallback PUT/DELETE): their 422 publishes the bounded
+      // {error, runners} contract, so only those opt-in requests read a
+      // bounded JSON body and extract the documented fields. Every other
+      // 422 keeps the generic immediate-cancel behaviour.
       const phase = headerPhase(res)
-      void res.body?.cancel().catch(() => {})
-      throw new ApiError(res.status, friendly(res.status), phase)
+      const capability = capability422 && res.status === 422 ? await readCapabilityFailure(res) : undefined
+      if (!capability) void res.body?.cancel().catch(() => {})
+      throw new ApiError(res.status, friendly(res.status), phase, capability)
     }
     return await read(res)
   } finally {
     // The fallback timer must not outlive the response body read.
     if (timer !== null) clearTimeout(timer)
+  }
+}
+
+// The 422 capability body is documented as a tiny {error, runners} object;
+// the read is byte-bounded so a broken or oversized stream can neither grow
+// the read without end nor hold the error classification hostage: once the
+// limit is crossed the stream is cancelled and the local 422 wording wins.
+const CAPABILITY_BODY_LIMIT = 64 * 1024
+
+async function readCapabilityFailure(res: Response): Promise<CapabilityFailure | undefined> {
+  const ct = res.headers.get('Content-Type') ?? ''
+  if (!ct.includes('json')) return undefined
+  const body = res.body
+  if (!body || typeof body.getReader !== 'function') return undefined
+  const reader = body.getReader()
+  try {
+    const decoder = new TextDecoder()
+    let total = 0
+    let text = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > CAPABILITY_BODY_LIMIT) {
+        // Over limit: stop consuming immediately and cancel the rest of
+        // the stream without waiting for further chunks or completion.
+        void reader.cancel().catch(() => {})
+        return undefined
+      }
+      text += decoder.decode(value, { stream: true })
+    }
+    text += decoder.decode()
+    return parseCapabilityFailure(JSON.parse(text))
+  } catch {
+    return undefined
   }
 }
 
@@ -140,8 +190,25 @@ export function discussionQuery(project: string, issue: string): string {
   return `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`
 }
 
-export function apiGetNDJSON(path: string): Promise<Blob> {
-  return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
+// Generic JSON write helpers for the management APIs (#1087): PUT replaces
+// a resource, DELETE removes one. They reuse apiFetch so the ApiError
+// contract (status, phase, friendly wording) stays identical everywhere.
+// `capability422` opts a write into the #1082 capability-gate diagnostics:
+// only the model-bearing management writes pass true; every other caller
+// keeps the generic contract (error body cancelled without being read).
+export async function apiPut<T>(path: string, body: unknown, capability422 = false): Promise<T> {
+  return apiFetch<T>(path, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  }, undefined, undefined, capability422)
+}
+
+export async function apiDelete<T>(path: string, capability422 = false): Promise<T> {
+  return apiFetch<T>(path, { method: 'DELETE' }, undefined, undefined, capability422)
+}
+
+export function apiGetNDJSON(path: string): Promise<Blob> {  return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
     const type = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
     if (type !== 'application/x-ndjson') {
       void res.body?.cancel().catch(() => {})
@@ -161,13 +228,13 @@ export function apiGetNDJSON(path: string): Promise<Blob> {
 export async function apiPost<T>(
   path: string,
   body?: unknown,
-  { timeoutMs, ...init }: RequestInit & { timeoutMs?: number } = {},
+  { timeoutMs, capability422, ...init }: RequestInit & { timeoutMs?: number; capability422?: boolean } = {},
 ): Promise<T> {
   // The browser supplies the multipart boundary for FormData.
   const data = body instanceof FormData
     ? { body }
     : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }
-  return apiFetch<T>(path, { method: 'POST', ...data, ...init }, timeoutMs)
+  return apiFetch<T>(path, { method: 'POST', ...data, ...init }, timeoutMs, undefined, capability422 ?? false)
 }
 
 // The server reads uploads for up to 60s before starting the round.
