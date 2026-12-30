@@ -64,6 +64,10 @@ func TestTransientWording(t *testing.T) {
 		{"gh: HTTP 429: Too Many Requests (rate limit exceeded)", true},
 		{"API rate limit exceeded for 93.1.2.3. (But here's the good news: Authenticated requests get a higher rate limit.)", true},
 		{"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.", true},
+		// GitHub GraphQL's "already" phrasing (issue #1115), alone and riding
+		// an HTTP 403 frame.
+		{"GraphQL: API rate limit already exceeded for user ID 287653203.", true},
+		{"gh: HTTP 403: GraphQL: API rate limit already exceeded for user ID 287653203.", true},
 		{"HTTP 403: You have exceeded a secondary rate limit", true},
 		{"gh: HTTP 502: Server Error", true},
 		{"HTTP 503: Service Unavailable", true},
@@ -148,6 +152,13 @@ func TestTransientWording(t *testing.T) {
 		{"HTTP 422: rate limit exceeded while validating the payload", false},
 		{"fatal: unable to access 'https://github.com/acme/demo.git/': The requested URL returned error: 401 (secondary rate limit)", false},
 		{"Error: your account has insufficient balance for this request", false},
+		// The GraphQL "already" phrasing never outranks a deterministic refusal
+		// named in the same text.
+		{"GraphQL: API rate limit already exceeded for user ID 287653203. (HTTP 401: Bad credentials)", false},
+		{"GraphQL: API rate limit already exceeded for user ID 287653203. (HTTP 404: Not Found)", false},
+		{"GraphQL: API rate limit already exceeded for user ID 287653203. (HTTP 422: Validation Failed)", false},
+		{"GraphQL: API rate limit already exceeded (bad credentials)", false},
+		{"GraphQL: API rate limit already exceeded (billing: your plan is exhausted)", false},
 		// A pure 403 waits only when the remote's own explicit limit
 		// statement rides it; a bare 403 frame stays a refusal.
 		{"fatal: unable to access 'https://github.com/acme/demo.git/': The requested URL returned error: 403 (API rate limit exceeded)", true},
@@ -155,6 +166,11 @@ func TestTransientWording(t *testing.T) {
 		// a URL carrying 429, a log line mentioning a rate limit, a plain
 		// usage-limit note and a plain resource exhaustion never wait.
 		{"see https://api.github.com/rate_limit for the current budget", false},
+		// The "already exceeded" marker only matches the remote's own explicit
+		// limit statement: ordinary text reusing the words never waits, and the
+		// URL stays text.
+		{"the usage report already exceeded the forecast for the endpoint", false},
+		{"see https://api.github.com/rate_limit; the report already exceeded the budget", false},
 		{"the retried endpoint https://api.acme.com/429/status kept the path", false},
 		{"the run log mentions a rate limit for the models endpoint", false},
 		{"the panel shows a usage limit warning", false},

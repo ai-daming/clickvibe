@@ -58,7 +58,8 @@ func WriteWasAttempted(err error) bool {
 //     this frame waits only when the explicit limit statement sits in the
 //     same text; every other 403 is the refusal.
 //  3. explicitLimitMarkers: the remote's own statement of the temporary
-//     limit — "rate limit exceeded", "secondary rate limit". No broader
+//     limit — "rate limit exceeded", "rate limit already exceeded"
+//     (GitHub GraphQL), "secondary rate limit". No broader
 //     limit fragment does: a URL path named /rate_limit, a URL carrying
 //     429 or a log line mentioning a rate limit never waits.
 //  4. the remaining conservative matchers: the plain "rate_limited"/
@@ -73,7 +74,7 @@ func WriteWasAttempted(err error) bool {
 const transientRateSummary = "触发 API 速率限制，等待限制窗口重置。"
 
 var explicitLimitMarkers = regexp.MustCompile(`(?i)` + strings.Join([]string{
-	`rate limit exceeded`, `secondary rate limit`,
+	`rate limit already exceeded`, `rate limit exceeded`, `secondary rate limit`,
 }, "|"))
 
 // refusedStatus403 frames the one status that is not a plain refusal:
