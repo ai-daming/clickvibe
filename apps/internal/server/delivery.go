@@ -1688,6 +1688,14 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	// converge on this path, so every real closure marks the same way.
 	s.markIssueEnd(pr.Name, i.ID, s.now())
 	s.retireDeliveredProgress(ctx, pr, i.ID, x.PR.Head, true)
+	// The terminal decision is durable: the issue's own local task branch is
+	// reclaimed now — under the repository lock this delivery pass already
+	// holds issue authority for — instead of waiting for the weekly round
+	// (#1127). A failure here never touches the settled delivery: the branch
+	// stays for maintenance and the cause is one bounded, redacted
+	// diagnostic. When the closing lease is still live on this pass the
+	// release that follows the durable close retries the cleanup.
+	s.closeTaskBranch(ctx, pr, i.ID, *d)
 	if receipt != "" {
 		// The close was confirmed above; the item the receipt travels with
 		// must render the settled terminal state, not the stale pre-close
