@@ -310,9 +310,17 @@ func (s *Server) onIssueMessage(notify func(p.Item, p.Comment), deferred bool) {
 		prev := last
 		done := make(chan struct{})
 		last = done
+		s.notifyPending++
+		s.notifyBackgroundChanged()
 		s.notifyMu.Unlock()
 		go func() {
 			defer close(done)
+			defer func() {
+				s.notifyMu.Lock()
+				s.notifyPending--
+				s.notifyMu.Unlock()
+				s.notifyBackgroundChanged()
+			}()
 			if prev != nil {
 				<-prev
 			}
@@ -357,9 +365,17 @@ func (s *Server) onApprovalNotice(notify func(p.Item, p.Comment) p.NoticeReceipt
 		done := make(chan struct{})
 		rc := make(chan p.NoticeReceipt, 1)
 		last = done
+		s.notifyPending++
+		s.notifyBackgroundChanged()
 		s.notifyMu.Unlock()
 		go func() {
 			defer close(done)
+			defer func() {
+				s.notifyMu.Lock()
+				s.notifyPending--
+				s.notifyMu.Unlock()
+				s.notifyBackgroundChanged()
+			}()
 			if prev != nil {
 				<-prev
 			}
