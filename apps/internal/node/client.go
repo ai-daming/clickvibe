@@ -28,6 +28,8 @@ import (
 
 var errLeaseExpired = errors.New("execution lease expired")
 
+// heartbeatGrace bounds the Runner's claim-renewal window, the tick
+// attempt, and the send loop's default time-since-contact bound.
 const heartbeatGrace = 50 * time.Second
 
 type revokedError struct{}
@@ -60,6 +62,50 @@ func (e *serverFailure) LogValue() slog.Value {
 	return slog.StringValue(fmt.Sprintf("HTTP %d", e.status))
 }
 
+// attemptTimeout reports a single request attempt's own client-side
+// deadline firing while the caller's parent context stayed alive (#1110).
+// doOnce builds the typed value at the two sources where the child
+// context can end the attempt — the HTTP round trip and the body read of
+// a successful response — so only the real per-attempt deadline ever
+// classifies this way; a transport-internal os.ErrDeadlineExceeded under
+// a live child context is a foreign deadline and keeps its existing
+// transport handling.
+type attemptTimeout struct{ cause error }
+
+func (e *attemptTimeout) Error() string { return e.cause.Error() }
+func (e *attemptTimeout) Unwrap() error { return e.cause }
+
+// attemptDeadlineFired reports that the per-attempt child context expired
+// of its own deadline while the parent context stayed live.
+func attemptDeadlineFired(parent, child context.Context) bool {
+	return child.Err() == context.DeadlineExceeded && parent.Err() == nil
+}
+
+// readTimeoutError is one of the three idempotent project-state reads
+// (comments, issue, base) whose bounded attempts all timed out
+// client-side. The typed transient marker routes it to the Team's
+// existing auto-wait recovery; a read never claims a write was attempted,
+// and WriteWasAttempted stays false by construction (#1110).
+type readTimeoutError struct{ msg string }
+
+func (e *readTimeoutError) Error() string   { return e.msg }
+func (e *readTimeoutError) Transient() bool { return true }
+
+// timedOutRead reports an exhausted per-attempt deadline on one of the
+// three idempotent project-state reads. A timed-out write is never
+// replayed, so only these operations gain the bounded timeout retry and
+// the typed transient marker (#1110).
+func timedOutRead(op string, err error) bool {
+	if _, ok := err.(*attemptTimeout); !ok {
+		return false
+	}
+	switch opName(op) {
+	case "comments", "issue", "base":
+		return true
+	}
+	return false
+}
+
 type Client struct {
 	runnerID        string
 	runnerName      string
@@ -82,6 +128,14 @@ type Client struct {
 	// capProbe memoizes the platform-verify entry observation (#1064),
 	// re-probed at most once per TTL so the heartbeat loop never launches
 	// a probe process every beat.
+	// attemptTimeout, retryWindow: focused-test seams, private to this
+	// package. attemptTimeout overrides the ordinary per-attempt request
+	// bound in doOnce; retryWindow overrides the send loop's
+	// time-since-contact bound. Zero means the production default, and
+	// production code never writes either field (#1110).
+	attemptTimeout time.Duration
+	retryWindow    time.Duration
+
 	capProbeMu     sync.Mutex
 	capProbeState  string
 	capProbeReason string
@@ -165,6 +219,13 @@ func opName(op string) string {
 // for every operation — nothing was written — while ambiguous writes
 // (spec, propose, review, result) are never replayed.
 func canRetry(op string, err error) bool {
+	// An observed attempt deadline is exclusive of the legacy transport
+	// replay: its cause may be EOF/reset/refused/dial-shaped (Unwrap
+	// exposes it), but the attempt already consumed its own bounded
+	// window, so only timedOutRead may ever route it again (#1110).
+	if _, deadline := err.(*attemptTimeout); deadline {
+		return false
+	}
 	transport := errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) ||
@@ -233,21 +294,41 @@ func (c *Client) sendWithCapability(ctx context.Context, op string, in, out any,
 		if err == errRestart {
 			lastContact = time.Now()
 		}
-		if !wait || time.Since(lastContact) >= heartbeatGrace ||
-			(err != errRestart && !canRetry(op, err)) || time.Now().After(deadline) {
-			// The final failure is the sanitized, bounded message; a typed
-			// transient cause underneath stays reachable through the
-			// redaction, so no caller ever re-classifies from wording.
-			msg := fmt.Sprintf("%s: %s", op, cleanFailure(err.Error(), c.token))
+		if !wait || time.Since(lastContact) >= c.sendGrace() ||
+			(err != errRestart && !canRetry(op, err) && !timedOutRead(op, err)) || time.Now().After(deadline) {
+			// The final failure is the sanitized, bounded message that keeps
+			// both ends — the op at the head and the real cause at the tail —
+			// inside the shared diagnostic bound. The token is redacted here,
+			// before the shared helper sees any text, in the same order as
+			// cleanFailure: the claim-shaped path pattern keeps its generic
+			// masking, and a hex shared token contains a 48-hex run it would
+			// otherwise partially consume, so the token can never wait for the
+			// helper's own explicit-secret pass (#1110).
+			//
 			// The claim never survives in a failure either. Only a real
-			// claim-shaped key is replaced, so a short claim like a test's
-			// "id" can never mangle arbitrary words in the cause.
-			if validClaimName(c.key) {
-				msg = strings.ReplaceAll(msg, c.key, "[redacted]")
+			// claim-shaped key is passed as an explicit secret, so a short
+			// claim like a test's "id" can never mangle arbitrary words in
+			// the cause.
+			cause := err.Error()
+			if c.token != "" {
+				cause = strings.ReplaceAll(cause, c.token, "[redacted]")
 			}
+			var secrets []string
+			if validClaimName(c.key) {
+				secrets = append(secrets, c.key)
+			}
+			msg := fmt.Sprintf("%s: %s", op, p.ExecutionDiagnosticSummary(cause, 400-len([]rune(op))-2, secrets...))
 			if failure, ok := err.(*serverFailure); ok {
 				failure.msg = msg
 				return failure
+			}
+			// #1110: the three idempotent project-state reads whose bounded
+			// attempts all hit their own client-side deadline carry the typed
+			// transient marker, so the Team's existing auto-wait recovery runs
+			// instead of a hard failure. A read never claims a write was
+			// attempted; any other operation keeps the plain failure.
+			if timedOutRead(op, err) {
+				return &readTimeoutError{msg: msg}
 			}
 			return errors.New(msg)
 		}
@@ -267,19 +348,36 @@ func (c *Client) setRunner(cfg Config) {
 	c.models = cfg.Models
 }
 
+// defaultAttemptTimeout is the ordinary request's per-attempt bound in
+// doOnce; the private per-Client attemptTimeout field can shrink it for
+// a focused regression in this package (#1110).
+const defaultAttemptTimeout = 30 * time.Second
+
+// sendGrace is the send loop's effective time-since-contact bound: the
+// per-Client test seam when set, the heartbeatGrace constant otherwise.
+func (c *Client) sendGrace() time.Duration {
+	if c.retryWindow > 0 {
+		return c.retryWindow
+	}
+	return heartbeatGrace
+}
+
 func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, supportsParallelProgress bool) error {
 	restricted := op == p.ClaimQueue || op == p.ClaimWork
 	claim := op == p.ClaimAny || restricted
-	timeout := 30 * time.Second
+	timeout := defaultAttemptTimeout
+	if c.attemptTimeout > 0 {
+		timeout = c.attemptTimeout
+	}
 	switch {
 	case claim:
 		timeout = 120 * time.Second
 	case opName(op) == "result":
 		timeout = 31 * time.Minute
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, e := http.NewRequestWithContext(ctx, http.MethodPost, c.server+"/api/v1/exec/"+op, bytes.NewReader(data))
+	req, e := http.NewRequestWithContext(attemptCtx, http.MethodPost, c.server+"/api/v1/exec/"+op, bytes.NewReader(data))
 	if e != nil {
 		return e
 	}
@@ -305,6 +403,13 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, su
 	}
 	resp, e := c.http.Do(req)
 	if e != nil {
+		// #1110: mark the attempt only when this attempt's own deadline
+		// ended it and the caller's context stayed live; a cancelled or
+		// expired parent, or a foreign transport deadline under a live
+		// child, keeps the plain transport error.
+		if attemptDeadlineFired(ctx, attemptCtx) {
+			return &attemptTimeout{cause: e}
+		}
 		return e
 	}
 	defer resp.Body.Close()
@@ -346,6 +451,11 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, su
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 16<<20+1))
 	if e != nil {
+		// The second source of an attempt deadline: the Server answered
+		// 200 but the body read hit this attempt's own bound (#1110).
+		if attemptDeadlineFired(ctx, attemptCtx) {
+			return &attemptTimeout{cause: e}
+		}
 		return e
 	}
 	if len(b) > 16<<20 {

@@ -278,7 +278,9 @@ func (c *checkDeadlineContext) cancel() {
 }
 
 func TestCheckEvidenceTimeoutStreamsLiveAndNeverReruns(t *testing.T) {
-	t.Parallel()
+	if !useSandboxStandinIfNestedDenied(t) {
+		t.Parallel()
+	}
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	ident := checkEvidenceIdent(4)

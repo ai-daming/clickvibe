@@ -67,6 +67,13 @@ var claimDiagnosticPath = regexp.MustCompile(`(?i)(?:[^\s"'<>]*[/\\])?[a-f0-9]{4
 // executionDiagnosticLine applies the shared execution-diagnostic
 // sanitization: claim paths, credential patterns and explicit secrets are
 // redacted, then whitespace is collapsed so the text stays single-line.
+//
+// The claim-shaped path pattern keeps its generic claim/path masking. An
+// exact configured credential that can itself contain a 48-hex run (a
+// valid 64-hex shared token) must be redacted by the caller before this
+// helper sees any text (#1110): the node send boundary redacts the token
+// first, in the same order as cleanFailure, so no 16-character suffix of
+// a hex token can survive the claim run's rewrite.
 func executionDiagnosticLine(text string, secrets ...string) string {
 	text = claimDiagnosticPath.ReplaceAllString(text, "[claim]")
 	text = credentials.ReplaceAllString(text, "[redacted]")
