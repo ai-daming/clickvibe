@@ -168,6 +168,14 @@ type Server struct {
 	runnersMu      sync.Mutex
 	runners        map[string]runnerRecord // observation only, never consulted by scheduling
 
+	// #1082 per-Runner custom-path configuration and retest reports, one
+	// durable file plus memory-only observations behind one lock.
+	runnerPaths pathLibrary
+	// #1082 injectable retest-wait timing; a test shrinks both instead of
+	// driving the wait loop's clock.
+	pathProbeWait time.Duration
+	pathProbePoll time.Duration
+
 	// Cross-platform verification records (#828): durable, restored at
 	// startup, and guarded by their own mutex. They never touch the lease
 	// table or any issue authority.
@@ -252,7 +260,7 @@ type Server struct {
 func (s *Server) EnableConsoleLogin() { s.consoleLogin = true }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]waitNote{}, envRunners: map[string]envRunnerFact{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}}
+	s := &Server{waits: map[string]waitNote{}, envRunners: map[string]envRunnerFact{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}, pathProbeWait: 20 * time.Second, pathProbePoll: 100 * time.Millisecond}
 	// #644: register for the on-demand segment retrieval hook so readers
 	// can fetch an offloaded copy by original identity.
 	tierServers.Store(filepath.Clean(root), s)
