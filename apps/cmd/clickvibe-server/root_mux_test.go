@@ -116,3 +116,23 @@ func TestRootMuxWithoutIntake(t *testing.T) {
 		t.Fatalf("intake prefix misrouted without a registry: %d %q", rec.Code, rec.Body.String())
 	}
 }
+
+// TestRootMuxWithNilTypedRegistry pins the production shape of the wiring:
+// main passes channels.Registry as an http.Handler interface even when the
+// *intakeapi.Registry inside it is nil (Intake not configured), so the typed
+// nil must not register the Intake prefix over the console handler.
+func TestRootMuxWithNilTypedRegistry(t *testing.T) {
+	var reg *intakeapi.Registry // nil, production type
+	var intake http.Handler = reg
+	if intake == nil {
+		t.Fatal("precondition: nil registry must arrive as a non-nil interface")
+	}
+	h := rootMux(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "inner:"+r.URL.Path)
+	}), intake)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, intakeapi.Prefix+"records", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "inner:"+intakeapi.Prefix+"records" {
+		t.Fatalf("nil typed registry misrouted the intake prefix: %d %q", rec.Code, rec.Body.String())
+	}
+}
