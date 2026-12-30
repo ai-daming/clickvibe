@@ -302,8 +302,9 @@ func (f *remoteFixture) merged(c remoteCandidate, issue p.Issue) {
 	if err != nil || !i.Closed || c.job.Issue.ID != issue.ID {
 		f.t.Fatalf("issue %s was not delivered by its claimant: closed=%v err=%v", issue.ID, i.Closed, err)
 	}
-	if got := git(f.t, f.project.Path, "rev-parse", "refs/heads/"+c.job.Branch); got != c.result.Head {
-		f.t.Fatalf("delivered head %s, want %s", got, c.result.Head)
+	assertBranchRemoved(f.t, f.project.Path, c.job.Branch)
+	if got := git(f.t, f.project.Path, "rev-parse", "refs/heads/"+f.project.Base); got != c.result.Head {
+		f.t.Fatalf("merged target %s = %s, want delivered head %s", f.project.Base, got, c.result.Head)
 	}
 }
 
