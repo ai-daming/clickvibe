@@ -567,7 +567,7 @@ func (s *Server) prefetchAvailability(ctx context.Context, now time.Time) map[st
 			}
 			at := s.pl(name).enrolledAt()
 			var issues []p.Issue
-			for page, perr := range claimPages(ctx, s.hosts[name], at, records, now) {
+			for page, perr := range claimPages(ctx, s.hosts[name], at, records, now, s.projects[name].TrialIssueID) {
 				if perr != nil {
 					results[i] = prefetchAvailable{err: perr}
 					return

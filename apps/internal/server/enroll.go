@@ -56,15 +56,16 @@ func historical(i p.Issue, at time.Time) bool {
 	return !at.IsZero() && !i.CreatedAt.After(at)
 }
 
-// Enroll establishes the automatic handover boundary before accepting work.
-// Tagged projects already have an explicit boundary.
+// Enroll establishes the automatic handover boundary before accepting
+// work. Tagged projects without an existing marker keep today's behavior:
+// no boundary is created, so every matching-label issue stays admissible.
+// A marker a fresh import already wrote (confirmed history exclusion,
+// Issue #1028) is loaded for every project, tagged or not.
 func (s *Server) Enroll(ctx context.Context) error {
 	for _, name := range s.Projects() {
 		pr := s.projects[name]
-		if pr.RequiredLabel == "" {
-			if err := s.enrollProject(ctx, pr); err != nil {
-				return err
-			}
+		if err := s.enrollProject(ctx, pr); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -115,6 +116,12 @@ func (s *Server) enrollProject(ctx context.Context, pr p.Project) error {
 	}
 	if !os.IsNotExist(err) {
 		return err
+	}
+	// A tagged project without a marker keeps the legacy semantics: no
+	// created boundary, so historical matching-label issues stay admissible.
+	// Only untagged projects get a boundary recorded here.
+	if pr.RequiredLabel != "" {
+		return nil
 	}
 	records, err := scanDecisions(ctx, pr, "project enrollment")
 	if err != nil {

@@ -847,7 +847,12 @@ func commitTree(t *testing.T, repo, parent, msg string) string {
 }
 
 func TestLongAgentDiscussion(t *testing.T) {
-	t.Parallel()
+	// Same fixture shape as parallelFixture but without t.Parallel: with
+	// ~66 sequential member rounds this run is long enough that scheduling
+	// contention from simultaneous fixture launches on a loaded or hosted
+	// suite machine exhausts its 45s outer guard (the lead phase then dies
+	// with "read comments: context deadline exceeded"), so it runs serially
+	// against the unchanged guard and assertions.
 	bin, dir := newFixtureDir(t)
 	repo := initRepoIn(t, t.TempDir())
 	// Keep discussing past the old per-role and per-member caps.
