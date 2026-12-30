@@ -2,7 +2,8 @@
 
 package node
 
-// The Unix claim-tree remover must recover from read-only content this user
+// The Unix removeTree grant-and-retry wrapper around the plain claim-tree
+// remover must recover from read-only content this user
 // owns — Go module caches write 0555 directories with 0444 files — without
 // ever following a symlink out of the tree, and without touching anything
 // it cannot legitimately remove.
@@ -41,8 +42,8 @@ func TestRemoveClaimTreeRecoversReadOnlyModuleCache(t *testing.T) {
 	} else if !errors.Is(err, syscall.EACCES) && !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("fixture: unexpected plain-removal cause: %v", err)
 	}
-	if err := removeClaimTree(tree); err != nil {
-		t.Fatalf("removeClaimTree must recover read-only directories of this user: %v", err)
+	if err := removeTree(tree, os.RemoveAll); err != nil {
+		t.Fatalf("removeTree must recover read-only directories of this user: %v", err)
 	}
 	if _, err := os.Lstat(tree); !os.IsNotExist(err) {
 		t.Fatalf("tree must be gone: %v", err)
@@ -66,8 +67,8 @@ func TestRemoveClaimTreeRestoresOwnerExecuteOnReadOnlyDirectory(t *testing.T) {
 	if err := os.RemoveAll(tree); err == nil {
 		t.Fatal("fixture: plain RemoveAll must fail on a directory without owner execute")
 	}
-	if err := removeClaimTree(tree); err != nil {
-		t.Fatalf("removeClaimTree must restore write and execute on an owned directory: %v", err)
+	if err := removeTree(tree, os.RemoveAll); err != nil {
+		t.Fatalf("removeTree must restore write and execute on an owned directory: %v", err)
 	}
 	if _, err := os.Lstat(tree); !os.IsNotExist(err) {
 		t.Fatalf("tree must be gone: %v", err)
@@ -90,8 +91,8 @@ func TestRemoveClaimTreeNeverFollowsSymlinkOutside(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(tree, "tmp", "link")); err != nil {
 		t.Fatal(err)
 	}
-	if err := removeClaimTree(tree); err != nil {
-		t.Fatalf("removeClaimTree must succeed around a symlink: %v", err)
+	if err := removeTree(tree, os.RemoveAll); err != nil {
+		t.Fatalf("removeTree must succeed around a symlink: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(outside, "keep")); err != nil {
 		t.Fatalf("the symlinked outside directory must be untouched: %v", err)
@@ -143,7 +144,7 @@ func TestRemoveClaimTreeBestEffortKeepsForeignResidue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Chmod(readonly, 0o700)
-	err := removeClaimTree(tree)
+	err := removeTree(tree, os.RemoveAll)
 	if err == nil {
 		t.Fatal("an undeletable foreign path must be reported, never silently passed")
 	}
