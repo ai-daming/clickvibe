@@ -52,6 +52,46 @@ func TestEnvironmentRecheck(t *testing.T) {
 	}
 }
 
+// nativeWait rejects both a target confirmed missing after a live refresh
+// and an unconfirmed (failed or never-run) inventory query, each with its own
+// guidance, and never returns a platform wait for either (#1128).
+func TestNativeWaitRejectsMissingAndUnknownInventory(t *testing.T) {
+	tm, _, _ := pvFixture(t)
+	target := "linux/amd64"
+	if runtime.GOOS == "linux" {
+		target = "darwin/arm64"
+	}
+	tm.base = tm.pvHead
+	op := operation{Platform: target, Summary: "test login " + tm.job.Claim}
+	// Confirmed missing: a successful live refresh that excludes the target.
+	known := []string{runtime.GOOS + "/" + runtime.GOARCH}
+	got, note := tm.nativeWait(t.Context(), op, known, true)
+	if got.Status != "" || got.Wait != nil {
+		t.Fatalf("missing target must be rejected, got %+v", got)
+	}
+	for _, want := range []string{
+		"does not include " + target,
+		"Do not call cv_wait for " + target + " again",
+		"cv_needs_input once",
+		"untested items, post-deployment checks and residual risks",
+	} {
+		if !strings.Contains(note, want) {
+			t.Errorf("missing-target note lacks %q: %s", want, note)
+		}
+	}
+	if strings.Contains(note, "is unknown") {
+		t.Errorf("missing-target note must not claim unknown availability: %s", note)
+	}
+	// Unknown inventory: the live query never ran or failed.
+	got, note = tm.nativeWait(t.Context(), op, nil, false)
+	if got.Status != "" || got.Wait != nil {
+		t.Fatalf("unknown inventory must be rejected, got %+v", got)
+	}
+	if !strings.Contains(note, "is unknown") || strings.Contains(note, "does not include "+target) {
+		t.Errorf("unknown-inventory note conflates absence with unknown availability: %s", note)
+	}
+}
+
 func TestNativeHandoffPreservesWork(t *testing.T) {
 	tm, _, fake := pvFixture(t)
 	target := "linux/amd64"
@@ -96,7 +136,10 @@ func (s *inventorySink) RunnerPlatforms(context.Context) ([]string, error) {
 	return []string{s.target}, nil
 }
 
-// Explicit platform waits retain their protocol behavior for older prompts.
+// A platform absent from the refreshed live inventory must be rejected with
+// explicit guidance instead of a platform wait result (#1128): the run must
+// not fall back to idling on the original platform waiting for a handoff no
+// online Runner can take.
 func TestEnvironmentRecheckNoMatchingRunner(t *testing.T) {
 	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
@@ -109,14 +152,18 @@ func TestEnvironmentRecheckNoMatchingRunner(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		target = "darwin/arm64"
 	}
-	lead := fakeModelIn(t, bin, "lead", "", []string{
-		`{"name":"cv_needs_input","arguments":{"summary":"may we look for another host?"}}`,
-		`{"name":"cv_wait","arguments":{"platform":"` + target + `","summary":"requires authorized desktop"}}`})
+	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 2 ]; then grep -q 'does not include `+target+`' "$d.in-2.md" || exit 75; fi`, []string{
+		`{"name":"cv_wait","arguments":{"platform":"` + target + `","summary":"requires authorized desktop"}}`,
+		`{"name":"cv_needs_input","arguments":{"summary":"the required ` + target + ` host is missing; how should the untested items be handled?"}}`})
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	got, err := Run(ctx, j, p.Models{Lead: lead, TimeoutSeconds: 15}, dir, sink)
-	if err != nil || got.Status != "wait" || got.Wait == nil || got.Wait.Platform != target || sink.reads != 1 || sink.hasEvent("asked", "") {
-		t.Fatalf("%+v %v", got, err)
+	assertAsked(t, sink.memSink, got, err, "the required "+target+" host is missing; how should the untested items be handled?")
+	if sink.reads != 1 {
+		t.Fatalf("live inventory reads: %d", sink.reads)
+	}
+	if got.Status != "" || got.Wait != nil {
+		t.Fatalf("rejected handoff must not deliver a wait: %+v", got)
 	}
 }
 
