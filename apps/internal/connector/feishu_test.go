@@ -69,6 +69,8 @@ type fakeFeishu struct {
 	failToken      bool
 	failRoot       bool // definite failure: HTTP 500 on a top-level send
 	dropRoot       bool // unknown outcome: connection closed without a response
+	lostRoot       bool // unknown outcome: the request is lost in transit and never reaches the provider
+	bareRoot       bool // code 0 success whose data omits the message_id entirely
 	failReact      bool // HTTP 500 on a reaction POST
 	rootID         string
 	rootIDSet      bool
@@ -205,9 +207,19 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 		}
 		_ = json.Unmarshal([]byte(req.Content), &obj)
 		f.mu.Lock()
-		fail, drop := f.failRoot, f.dropRoot
+		fail, drop, lost, bare := f.failRoot, f.dropRoot, f.lostRoot, f.bareRoot
 		id, idSet := f.rootID, f.rootIDSet
 		f.mu.Unlock()
+		if lost {
+			// The request never reached the provider: nothing is recorded in
+			// history and the connection closes without a response.
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, _ := hj.Hijack(); conn != nil {
+					conn.Close()
+				}
+			}
+			return
+		}
 		if !idSet {
 			id = "om_root"
 		}
@@ -238,6 +250,12 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 		if !idSet {
 			id = "om_root"
 			idSet = true
+		}
+		if bare {
+			// A code-0 success whose data carries no message id at all.
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"code":0,"data":{}}`)
+			return
 		}
 		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
 	})
@@ -558,6 +576,22 @@ func (f *fakeFeishu) waitReact(t *testing.T) string {
 func (f *fakeFeishu) setFailRoot(fail, drop bool) {
 	f.mu.Lock()
 	f.failRoot, f.dropRoot = fail, drop
+	f.mu.Unlock()
+}
+
+// setLostRoot makes the top-level send disappear in transit: the client
+// sees an unknown outcome and the provider's history records nothing.
+func (f *fakeFeishu) setLostRoot(v bool) {
+	f.mu.Lock()
+	f.lostRoot = v
+	f.mu.Unlock()
+}
+
+// setBareRoot makes the top-level send succeed with code 0 but no echoed
+// message id, while the provider's history records the message normally.
+func (f *fakeFeishu) setBareRoot(v bool) {
+	f.mu.Lock()
+	f.bareRoot = v
 	f.mu.Unlock()
 }
 

@@ -53,6 +53,29 @@ func projectApproval(pr p.Project) approvalView {
 	return view
 }
 
+// runtimeCapabilityStatus reads one project's #1085 runtime capability fact
+// for /api/status. It returns nil for a project that imposes no resolved
+// model requirement — those projects keep the exact old envelope. A failed
+// fact read (corrupt or unreadable identity catalog) yields a view with a
+// bounded, redacted diagnostic instead of inventing a capability verdict;
+// the status read itself never fails because of it.
+func (s *Server) runtimeCapabilityStatus(project string) *runtimeCapabilityStatusView {
+	fact, err := s.RuntimeCapability(project)
+	if err == nil && !fact.Required() {
+		return nil
+	}
+	view := runtimeCapabilityStatusView{RuntimeCapabilityFact: fact}
+	if err != nil {
+		reason := p.Diagnostic("能力状态不可读：" + Safe(err))
+		view.Error = &reason
+		view.Runners = []RuntimeCapabilityRunnerFact{}
+		view.Requirements = nil
+		view.Blocked = false
+		view.Signature = ""
+	}
+	return &view
+}
+
 func patternList(patterns []string) []string {
 	out := make([]string, len(patterns))
 	copy(out, patterns)

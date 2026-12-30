@@ -7,6 +7,7 @@ package server
 // background edits only affect later claims.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -156,7 +157,7 @@ func TestFreezeSnapshotImmuneToBackgroundEdits1086(t *testing.T) {
 	}
 	// A later claim resolves the edited state instead: new digest, new
 	// prompt, custom identity gone.
-	after, err := s.freezeIdentitySnapshot("demo")
+	after, err := s.freezeIdentitySnapshot(context.Background(), "demo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +177,7 @@ func TestFreezeSnapshotImmuneToBackgroundEdits1086(t *testing.T) {
 func TestFreezeSnapshotProjectOverrideAndLocal1086(t *testing.T) {
 	s, _, _, _ := setup(t, false)
 	// Baseline: the default worker text is the inherited global prompt.
-	base, err := s.freezeIdentitySnapshot("demo")
+	base, err := s.freezeIdentitySnapshot(context.Background(), "demo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +202,7 @@ func TestFreezeSnapshotProjectOverrideAndLocal1086(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := s.freezeIdentitySnapshot("demo")
+	snap, err := s.freezeIdentitySnapshot(context.Background(), "demo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +236,6 @@ func TestFreezeSnapshotProjectOverrideAndLocal1086(t *testing.T) {
 // and a fresh freeze at the new dispatch time).
 func TestFreezeSnapshotLeaseReplayAndTakeover1086(t *testing.T) {
 	s := freezeFixture(t)
-	ctx := t.Context()
 	j, _ := ready(t, s)
 	frozen := *j.IdentitySnapshot
 
@@ -268,7 +268,7 @@ func TestFreezeSnapshotLeaseReplayAndTakeover1086(t *testing.T) {
 	s.leases.Lock()
 	s.active[j.Claim].Until = s.now().Add(-time.Minute)
 	s.leases.Unlock()
-	next, err := s.Claim(ctx)
+	next, err := s.Claim(claimCtx())
 	if err != nil || next.Claim == "" {
 		t.Fatalf("takeover claim: %v %+v", err, next)
 	}
@@ -331,7 +331,7 @@ func TestFreezeRejectsPartialModelPreference1086(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("catalog must accept a partial preference: %v", err)
 			}
-			_, err := s.freezeIdentitySnapshot("demo")
+			_, err := s.freezeIdentitySnapshot(context.Background(), "demo")
 			if err == nil || !strings.Contains(err.Error(), "frozen model must be concrete") {
 				t.Fatalf("freeze error %v, want the bounded concrete-model cause", err)
 			}
@@ -359,7 +359,7 @@ func TestFreezeRejectsDisabledBaseIdentity1086(t *testing.T) {
 	}
 	s.identities.catalog = next
 	s.identitiesUnlock()
-	_, err = s.freezeIdentitySnapshot("demo")
+	_, err = s.freezeIdentitySnapshot(context.Background(), "demo")
 	if err == nil || !strings.Contains(err.Error(), "worker") {
 		t.Fatalf("freeze error %v, want a diagnosable disabled-worker cause", err)
 	}
@@ -385,7 +385,7 @@ func TestFreezeOverlayEffortOnlyInheritsConcreteModel1086(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := s.freezeIdentitySnapshot("demo")
+	snap, err := s.freezeIdentitySnapshot(context.Background(), "demo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +438,7 @@ func TestFreezeOverlayToolNarrowing1086(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	snap, err := s.freezeIdentitySnapshot("demo")
+	snap, err := s.freezeIdentitySnapshot(context.Background(), "demo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +479,7 @@ func TestQueueVerifyDispatchIgnoresMalformedIdentityCatalog1086(t *testing.T) {
 	}
 	s.identities.catalog = next
 	s.identitiesUnlock()
-	if _, err := s.freezeIdentitySnapshot(pr.Name); err == nil {
+	if _, err := s.freezeIdentitySnapshot(context.Background(), pr.Name); err == nil {
 		t.Fatal("catalog with a disabled base identity must fail the ordinary freeze")
 	}
 	j, err := s.queueTurn(t.Context(), pr, false, false)
