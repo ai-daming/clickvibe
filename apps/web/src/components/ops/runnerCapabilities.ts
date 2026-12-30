@@ -44,6 +44,7 @@ export const OBSERVATION_REASON_NAMES: Record<ObservationReason, string> = {
   timeout: '探测超时',
   'config-invalid': '配置无效',
   'path-invalid': '路径无效或不存在',
+  'runtime-missing': '缺少运行依赖',
   'probe-failed': '探测失败',
   'probe-unsupported': '该 Runner 无法观测',
 }
@@ -53,6 +54,7 @@ const UNAVAILABLE_REASONS: readonly ObservationReason[] = [
   'timeout',
   'config-invalid',
   'path-invalid',
+  'runtime-missing',
 ]
 
 export type CapabilityObservation =
@@ -132,10 +134,16 @@ function parseAdditionalObservation(
     return { state }
   }
   if (state === 'unavailable') {
-    if (!validObservationReason(raw.reason) || !UNAVAILABLE_REASONS.includes(raw.reason as ObservationReason)) {
-      return null
+    if (validObservationReason(raw.reason) && UNAVAILABLE_REASONS.includes(raw.reason as ObservationReason)) {
+      return { state, reason: raw.reason as ObservationReason }
     }
-    return { state, reason: raw.reason as ObservationReason }
+    // #1132: an `unavailable` observation whose reason is present but
+    // outside the allowlist (a newer Runner's reason, or untrusted input)
+    // degrades safely: the unavailable state is kept so the probe never
+    // reads as available or vanishes, the raw value is dropped (never
+    // echoed back), and the display falls back to a fixed Chinese text.
+    if (hasReasonValue(raw.reason)) return { state }
+    return null
   }
   if (!validReason(raw.reason)) return null
   return { state, reason: raw.reason }

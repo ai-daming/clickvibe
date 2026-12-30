@@ -99,7 +99,9 @@ function validPathString(value: unknown): value is string {
 
 export function reasonName(reason: string | undefined): string {
   if (!reason) return '原因未记录'
-  return OBSERVATION_REASON_NAMES[reason as keyof typeof OBSERVATION_REASON_NAMES] ?? reason
+  // #1132: an untrusted reason value is never echoed back; it degrades to
+  // the same fixed Chinese text as an absent reason.
+  return OBSERVATION_REASON_NAMES[reason as keyof typeof OBSERVATION_REASON_NAMES] ?? '原因未记录'
 }
 
 export function observationText(
@@ -123,6 +125,16 @@ export function sandboxText(
 ): string {
   if (!sandbox) return '未知（未上报沙箱自检）'
   return observationText(sandbox)
+}
+
+// #1132: the fixed operation hint for a runtime-missing observation. Shown
+// once per CLI (the tool and its sandbox sub-observation share it) and once
+// per path row; it never carries a negotiation marker.
+export const RUNTIME_MISSING_HINT =
+  '检查此 CLI 所需的运行时（例如 Node.js）是否已安装，并将运行时所在目录加入『开发工具 PATH』；『AI CLI 路径』用于配置 CLI 本身'
+
+export function isRuntimeMissing(reason: string | undefined): boolean {
+  return reason === 'runtime-missing'
 }
 
 export function pathObservationText(observation: PathObservationView | undefined): {

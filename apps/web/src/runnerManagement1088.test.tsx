@@ -1195,3 +1195,141 @@ describe('RunnerManagement #1088', () => {
     expect(screen.queryByTestId('global-saved')).toBeNull()
   })
 })
+
+describe('RunnerManagement #1132 runtime-missing', () => {
+  it('shows 不可用（缺少运行依赖） with one shared hint per CLI, keeps legacy sandbox-refused wording and degrades unknown reasons without echoing them', async () => {
+    installFetch({
+      status: () =>
+        statusWith([
+          runner('runner-rt', {
+            capabilities: {
+              platform: { goos: 'linux', goarch: 'amd64' },
+              cli_tools: [
+                {
+                  name: 'codex',
+                  state: 'unavailable',
+                  reason: 'runtime-missing',
+                  version: 'codex-1.0.0',
+                  auth: { state: 'configured' },
+                  sandbox: { state: 'unavailable', reason: 'runtime-missing' },
+                },
+              ],
+              model_catalog: [{ cli: 'codex', models: ['gpt-x'] }],
+            },
+          }),
+          runner('runner-sb', {
+            capabilities: {
+              platform: { goos: 'linux', goarch: 'amd64' },
+              cli_tools: [
+                {
+                  name: 'codex',
+                  state: 'unavailable',
+                  reason: 'sandbox-refused',
+                  auth: { state: 'configured' },
+                  sandbox: { state: 'unavailable', reason: 'sandbox-refused' },
+                },
+              ],
+              model_catalog: [{ cli: 'codex', models: ['gpt-x'] }],
+            },
+          }),
+          runner('runner-unknown', {
+            capabilities: {
+              platform: { goos: 'linux', goarch: 'amd64' },
+              cli_tools: [
+                {
+                  name: 'claude',
+                  state: 'unavailable',
+                  reason: 'future-reason',
+                  auth: { state: 'configured' },
+                  sandbox: { state: 'unavailable', reason: 'future-reason' },
+                },
+                {
+                  name: 'pi',
+                  state: 'available',
+                  version: 'pi-1.0.0',
+                  auth: { state: 'configured' },
+                  sandbox: { state: 'available' },
+                },
+              ],
+              model_catalog: [{ cli: 'claude', models: [] }],
+            },
+          }),
+        ]),
+      models: () => modelConfig(),
+      paths: (id) => emptyPaths(id),
+    })
+
+    render(<RunnerManagement />)
+    await screen.findAllByTestId('management-runner')
+
+    // runtime-missing: fixed reason name, one deduplicated hint per CLI even
+    // when the tool and its sandbox both carry the reason, no negotiation
+    // marker anywhere.
+    const rt = cardFor('runner-rt')
+    expect(within(rt).getByTestId('cli-probe-codex')).toHaveTextContent('不可用（缺少运行依赖）')
+    expect(within(rt).getAllByTestId('cli-runtime-hint-codex')).toHaveLength(1)
+    expect(within(rt).getByTestId('cli-runtime-hint-codex')).toHaveTextContent(
+      '检查此 CLI 所需的运行时（例如 Node.js）是否已安装',
+    )
+    expect(rt).not.toHaveTextContent('runtime-missing')
+
+    // Legacy sandbox-refused wording is unchanged and carries no hint.
+    const sb = cardFor('runner-sb')
+    expect(within(sb).getByTestId('cli-probe-codex')).toHaveTextContent('不可用（沙箱拒绝启动）')
+    expect(within(sb).queryByTestId('cli-runtime-hint-codex')).toBeNull()
+
+    // Unknown unavailable reason: safe fixed Chinese degrade, unavailable
+    // state kept, valid sibling data kept, raw input never echoed.
+    const unknown = cardFor('runner-unknown')
+    expect(within(unknown).getByTestId('cli-probe-claude')).toHaveTextContent('不可用（原因未记录）')
+    expect(within(unknown).queryByTestId('cli-runtime-hint-claude')).toBeNull()
+    expect(unknown).not.toHaveTextContent('future-reason')
+    expect(within(unknown).getByTestId('cli-probe-pi')).toHaveTextContent('可用')
+  })
+
+  it('guides the path workflow with one runtime-missing hint per path row and keeps other reasons untouched', async () => {
+    installFetch({
+      status: () => statusWith([runner('runner-a')]),
+      models: () => modelConfig(),
+      paths: (id) =>
+        id === 'runner-a'
+          ? {
+              runner_id: 'runner-a',
+              online: true,
+              paths_support: true,
+              revision: 3,
+              paths: [
+                { kind: 'toolchain', index: 0, path: '/opt/tools/bin' },
+                { kind: 'cli', index: 0, path: '~/.local/bin' },
+              ],
+              last_report: {
+                revision: 3,
+                current: true,
+                at: '2026-12-20T00:06:00Z',
+                results: [
+                  { kind: 'toolchain', index: 0, state: 'unavailable', reason: 'runtime-missing' },
+                  { kind: 'cli', index: 0, state: 'unavailable', reason: 'path-invalid' },
+                ],
+              },
+            }
+          : emptyPaths(id),
+    })
+
+    render(<RunnerManagement />)
+    await screen.findAllByTestId('management-runner')
+    await waitFor(() =>
+      expect(within(cardFor('runner-a')).getAllByTestId('path-result')[0]).toHaveTextContent(
+        '不可用：缺少运行依赖',
+      ),
+    )
+
+    const rows = within(cardFor('runner-a')).getAllByTestId('path-row')
+    expect(within(rows[0]).getByTestId('path-result')).toHaveTextContent('不可用：缺少运行依赖')
+    expect(within(rows[0]).getAllByTestId('path-runtime-hint')).toHaveLength(1)
+    expect(within(rows[0]).getByTestId('path-runtime-hint')).toHaveTextContent(
+      '『AI CLI 路径』用于配置 CLI 本身',
+    )
+    expect(within(rows[1]).getByTestId('path-result')).toHaveTextContent('不可用：路径无效或不存在')
+    expect(within(rows[1]).queryByTestId('path-runtime-hint')).toBeNull()
+  })
+})

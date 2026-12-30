@@ -822,7 +822,9 @@ export interface EntryCapabilityView {
 // Issue #1079: observations for AI CLI probes, discovered models and the
 // two custom-path classes. These use the literal available/unavailable/
 // unknown vocabulary (distinct from #1064's ready state). Unknown carries
-// probe-failed/probe-unsupported; unavailable carries one fixed cause.
+// probe-failed/probe-unsupported; unavailable carries one reason from the
+// fixed allowlist, which #1132 extends with runtime-missing (a missing
+// runtime dependency such as Node.js).
 export type ObservationState = 'available' | 'unavailable' | 'unknown'
 export type ObservationReason =
   | 'not-found'
@@ -830,6 +832,7 @@ export type ObservationReason =
   | 'timeout'
   | 'config-invalid'
   | 'path-invalid'
+  | 'runtime-missing'
   | 'probe-failed'
   | 'probe-unsupported'
 
