@@ -819,16 +819,68 @@ export interface EntryCapabilityView {
   reason?: CapabilityReason
 }
 
+// Issue #1079 observation states for the AI CLI / custom path probes,
+// distinct from the #1064 CapabilityState ('ready') that the model-login,
+// intake and entry fields keep carrying. 'unavailable' always carries one
+// fixed reason; 'available' never carries one.
+export type ObservationState = 'available' | 'unavailable' | 'unknown'
+export type CLIUnavailableReason =
+  | 'not-found'
+  | 'sandbox-refused'
+  | 'timeout'
+  | 'config-invalid'
+  | 'path-invalid'
+
+// One AI CLI's auth/config sub-observation: answers "is this CLI
+// configured/logged in", never "can it run". Reason is set only with
+// 'unknown'.
+export interface CLIToolAuthView {
+  state: 'configured' | 'missing' | 'unknown'
+  reason?: CapabilityReason
+}
+
+// One AI CLI's sandbox launchability sub-observation (#1024).
+export interface SandboxObservationView {
+  state: ObservationState
+  reason?: CapabilityReason | CLIUnavailableReason
+}
+
+// One AI CLI's probed availability on this Runner (mirrors
+// protocol.CLIToolObservation). Name is a trusted CLI identifier
+// (claude / codex / pi); version is the logical version the CLI itself
+// reports; auth and sandbox are distinct sub-observations, each absent
+// reading as unknown.
+export interface CLIToolObservationView {
+  name: string
+  state: ObservationState
+  reason?: CapabilityReason | CLIUnavailableReason
+  version?: string
+  auth?: CLIToolAuthView
+  sandbox?: SandboxObservationView
+}
+
+// One CLI's observed available model list (mirrors protocol.CLIModels).
+// An empty models list reads as "no models observed", distinct from an
+// absent catalog (unknown).
+export interface CLIModelsView {
+  cli: string
+  models?: string[]
+}
+
 // The optional, non-sensitive capability block one online Runner reports
 // with its heartbeat (mirrors protocol.RunnerCapabilities). A missing
 // model_logins list means no login state was reported; an explicit empty
 // list means a successful observation with zero logins. Neither the
-// platform nor Intake is inferred from a missing field.
+// platform nor Intake is inferred from a missing field. The #1079
+// cli_tools / model_catalog lists follow the same rule: absent reads as
+// not reported, never as unavailable.
 export interface RunnerCapabilitiesView {
   platform?: { goos: string; goarch: string }
   model_logins?: ModelLoginCapabilityView[]
   intake?: IntakeCapabilityView
   entries?: EntryCapabilityView[]
+  cli_tools?: CLIToolObservationView[]
+  model_catalog?: CLIModelsView[]
 }
 
 export interface RunnerStatusView {

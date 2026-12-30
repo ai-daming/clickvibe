@@ -7,9 +7,12 @@ import { jsonResponse } from '../../test/helpers'
 
 // Issue #1087 model-override fields. The component edits cli/model/effort
 // with shape hints only, reports onChange(null) when everything is cleared
-// (inherit), surfaces provider-level login observations read-only with an
-// explicit "no pre-save capability validation exists" notice, and keeps the
-// draft editable when /api/status fails.
+// (inherit), surfaces the real #1079 CLI / model-catalog observations from
+// online Runners as a linked CLI→model picker (CLI first, then models, with
+// the online Runner count; absent reports read as unknown, known
+// unavailable is labelled separately, unreported stored values stay
+// editable) with an explicit "this is not pre-save validation" notice, and
+// keeps the draft editable when /api/status fails.
 
 afterEach(() => {
   cleanup()
@@ -99,7 +102,7 @@ describe('IdentityModelFields', () => {
     expect(onChange).toHaveBeenCalled()
   })
 
-  it('surfaces provider login observations read-only with the no-validation notice', async () => {
+  it('surfaces online CLI and model observations as a linked picker', async () => {
     const onChange = vi.fn()
     vi.stubGlobal(
       'fetch',
@@ -111,14 +114,26 @@ describe('IdentityModelFields', () => {
               id: 'r1',
               online: true,
               capabilities: {
-                model_logins: [{ id: 'openai', state: 'ready' }],
+                cli_tools: [
+                  { name: 'codex', state: 'available', version: '0.2.1' },
+                  { name: 'claude', state: 'unavailable', reason: 'not-found' },
+                ],
+                model_catalog: [{ cli: 'codex', models: ['gpt-5.4', 'gpt-5.3'] }],
               },
             },
             {
               id: 'r2',
+              online: true,
+              capabilities: {
+                cli_tools: [{ name: 'codex', state: 'available' }],
+                model_catalog: [{ cli: 'codex', models: ['gpt-5.4'] }],
+              },
+            },
+            {
+              id: 'r3',
               online: false,
               capabilities: {
-                model_logins: [{ id: 'openai', state: 'ready' }],
+                cli_tools: [{ name: 'pi', state: 'available' }],
               },
             },
           ]),
@@ -126,17 +141,103 @@ describe('IdentityModelFields', () => {
       }),
     )
     render(<IdentityModelFields value={null} onChange={onChange} />)
-    await waitFor(() => {
-      expect(screen.getByTestId('model-availability').textContent).toContain('openai 1 在线')
-    })
-    const note = screen.getByTestId('model-availability').textContent!
-    expect(note).toContain('provider 级')
-    expect(note).toContain('没有保存前的 CLI/模型能力校验接口')
-    // Offline runners are never counted.
-    expect(note).not.toContain('2 在线')
+    const note = await screen.findByTestId('model-availability')
+    expect(note.textContent).toContain('在线 Runner 2 台')
+    expect(note.textContent).toContain('codex 2 在线可用 / 0 不可用 / 0 未知')
+    // claude is known unavailable; pi only came from an offline Runner and
+    // stays unknown, never available.
+    expect(note.textContent).toContain('claude 0 在线可用 / 1 不可用 / 1 未知')
+    expect(note.textContent).toContain('pi 0 在线可用 / 0 不可用 / 2 未知')
+    expect(note.textContent).toContain('codex 2 个模型')
+    expect(note.textContent).toContain('不构成保存前能力校验')
+
+    // CLI select first: observed options with their state, known
+    // unavailable disabled.
+    const cliSelect = screen.getByTestId('model-cli-select') as HTMLSelectElement
+    const codexOption = screen.getByRole('option', { name: 'codex（2 在线可用）' }) as HTMLOptionElement
+    expect(codexOption.disabled).toBe(false)
+    expect((screen.getByRole('option', { name: 'claude（已知不可用）' }) as HTMLOptionElement).disabled).toBe(true)
+    expect((screen.getByRole('option', { name: 'pi（未知）' }) as HTMLOptionElement).disabled).toBe(false)
+
+    // Picking a CLI links the model select to that CLI's observed catalog.
+    const user = userEvent.setup()
+    await user.selectOptions(cliSelect, 'codex')
+    expect(onChange).toHaveBeenLastCalledWith({ cli: 'codex' })
+    const modelSelect = screen.getByTestId('model-model-select') as HTMLSelectElement
+    expect(modelSelect.value).toBe('')
+    const modelOptions = [...modelSelect.options].map((o) => o.value)
+    expect(modelOptions).toContain('gpt-5.4')
+    expect(modelOptions).toContain('gpt-5.3')
+    await user.selectOptions(modelSelect, 'gpt-5.4')
+    expect(onChange).toHaveBeenLastCalledWith({ cli: 'codex', model: 'gpt-5.4' })
   })
 
-  it('says login observations are unknown when no online runner reported any', async () => {
+  it('keeps an unreported stored config selectable and keeps hand-filled models', async () => {
+    const onChange = vi.fn()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(
+          statusWith([
+            {
+              id: 'r1',
+              online: true,
+              capabilities: {
+                cli_tools: [{ name: 'codex', state: 'available' }],
+                model_catalog: [{ cli: 'codex', models: ['gpt-5.4'] }],
+              },
+            },
+          ]),
+        ),
+      ),
+    )
+    // Stored CLI 'pi' is reported by no online Runner: the option exists
+    // (trusted CLI list) and stays enabled, labelled 未知 — never dropped,
+    // never presented as available.
+    render(<IdentityModelFields value={{ cli: 'pi', model: 'hand-written' }} onChange={onChange} />)
+    await screen.findByTestId('model-cli-select')
+    const cliSelect = screen.getByTestId('model-cli-select') as HTMLSelectElement
+    expect(cliSelect.value).toBe('pi')
+    expect(
+      (screen.getByRole('option', { name: 'pi（未知）' }) as HTMLOptionElement).disabled,
+    ).toBe(false)
+    // No catalog entry for 'pi': the model stays a hand-filled input with a
+    // missing-catalog notice.
+    const modelInput = screen.getByDisplayValue('hand-written') as HTMLInputElement
+    expect(modelInput.tagName).toBe('INPUT')
+    expect(screen.getByTestId('model-catalog-missing').textContent).toContain('pi')
+    const user = userEvent.setup()
+    await user.type(modelInput, '-x')
+    expect(onChange).toHaveBeenLastCalledWith({ cli: 'pi', model: 'hand-written-x' })
+  })
+
+  it('labels a non-trusted stored CLI as unreported in the CLI select', async () => {
+    const onChange = vi.fn()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(
+          statusWith([
+            {
+              id: 'r1',
+              online: true,
+              capabilities: { cli_tools: [{ name: 'codex', state: 'available' }] },
+            },
+          ]),
+        ),
+      ),
+    )
+    render(<IdentityModelFields value={{ cli: 'mycli' }} onChange={onChange} />)
+    await screen.findByTestId('model-cli-select')
+    const cliSelect = screen.getByTestId('model-cli-select') as HTMLSelectElement
+    expect(cliSelect.value).toBe('mycli')
+    expect(
+      (screen.getByRole('option', { name: 'mycli（未在观测中上报）' }) as HTMLOptionElement)
+        .disabled,
+    ).toBe(false)
+  })
+
+  it('says CLI and model observations are unknown when nothing was reported', async () => {
     const onChange = vi.fn()
     vi.stubGlobal(
       'fetch',
@@ -144,8 +245,11 @@ describe('IdentityModelFields', () => {
     )
     render(<IdentityModelFields value={null} onChange={onChange} />)
     await waitFor(() => {
-      expect(screen.getByTestId('model-availability').textContent).toContain('未上报模型登录观测')
+      expect(screen.getByTestId('model-availability').textContent).toContain(
+        '未上报 CLI 与模型观测',
+      )
     })
+    expect(screen.getByTestId('model-availability').textContent).toContain('可用性未知')
   })
 
   it('keeps the draft editable on status failure and retries on demand', async () => {

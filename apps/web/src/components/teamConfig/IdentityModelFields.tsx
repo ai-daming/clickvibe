@@ -7,13 +7,18 @@
 // Truthfulness invariants (issue #1087 / shared scope):
 //  - The Server validates tokens only at save; there is NO pre-save
 //    capability validation endpoint and NO verified CLI/model pair data.
-//    This component therefore offers free-form fields with shape hints
-//    (mirroring protocol.ValidIdentityCLI/Model/Effort) and states plainly
-//    that capability validation cannot run — it never fakes a validation
-//    pass or a pair-verified picker. Linked CLI→model selects and Runner
-//    counts are left out for the same reason: /api/status model_logins is
-//    provider-level login state, not pair availability, and is surfaced
-//    read-only and labelled as such.
+//    This component therefore keeps shape hints (mirroring
+//    protocol.ValidIdentityCLI/Model/Effort) and states plainly that the
+//    observation data is not a validation pass — it never fakes a
+//    validation result. The CLI and model controls are backed by the real
+//    #1079 observations (cli_tools, model_catalog) aggregated across online
+//    Runners (identityCLIObservation.ts): CLI first, then that CLI's
+//    observed models, with the count of online Runners shown. Values that
+//    are not currently reported (including an unreported stored config)
+//    stay visible, editable and clearable; they are labelled as unreported,
+//    never dropped. Absence of a report reads as unknown, known
+//    unavailable is labelled separately, and only a CLI with at least one
+//    online-runner 'available' observation is presented as available.
 //  - The 本项目兜底模型 setting has no API yet (see api/team.ts header);
 //    it is the parent's concern and is not rendered here.
 //
@@ -25,12 +30,14 @@ import { getStatus } from '../../api/team'
 import type { IdentityModel } from '../../api/team'
 import type { StatusResponse } from '../../api/types'
 import {
-  aggregateProviderLogins,
   validIdentityCLI,
   validIdentityEffort,
   validIdentityModel,
-  type ProviderLoginAggregate,
 } from './identityModelFields'
+import {
+  aggregateCLIObservations,
+  type CLIObservationAggregate,
+} from './identityCLIObservation'
 
 export interface IdentityModelFieldsProps {
   value: IdentityModel | null | undefined
@@ -95,7 +102,7 @@ export default function IdentityModelFields({
       .catch(() => {
         if (!cancelled) {
           setStatus(null)
-          setStatusError('无法读取 Runner 能力状态（加载失败），登录观测不可用。')
+          setStatusError('无法读取 Runner 能力状态（加载失败），CLI/模型观测不可用。')
         }
       })
     return () => {
@@ -115,38 +122,112 @@ export default function IdentityModelFields({
   }
 
   const issues = shapeIssues(draft)
-  const aggregate: ProviderLoginAggregate | null = status
-    ? aggregateProviderLogins(status.runners)
+  const observed: CLIObservationAggregate | null = status
+    ? aggregateCLIObservations(status.runners)
     : null
+  const observedCLINames = new Set(observed?.clis.map((c) => c.id) ?? [])
+  const draftCatalogEntry =
+    observed && draft.cli.trim() !== ''
+      ? observed.catalog.find((c) => c.cli === draft.cli.trim())
+      : undefined
+  const catalogHasModels =
+    draftCatalogEntry !== undefined && draftCatalogEntry.models.length > 0
 
   const inputClass =
     'w-full rounded border border-line bg-surface px-2 py-1 text-sm text-ink disabled:opacity-50'
+
+  const cliField =
+    observed !== null && observed.cliObserved ? (
+      <label className="block">
+        <span className="mb-0.5 block text-xs text-inkMuted">CLI（在线 Runner 观测）</span>
+        <select
+          data-testid="model-cli-select"
+          className={inputClass}
+          value={draft.cli}
+          disabled={disabled}
+          onChange={(e) => emit({ ...draft, cli: e.target.value })}
+        >
+          <option value="">留空继承</option>
+          {draft.cli.trim() !== '' && !observedCLINames.has(draft.cli.trim()) && (
+            <option value={draft.cli}>{draft.cli}（未在观测中上报）</option>
+          )}
+          {observed.clis.map((c) => {
+            const knownUnavailable = c.available === 0 && c.unavailable > 0
+            const label =
+              c.available > 0
+                ? `${c.id}（${c.available} 在线可用）`
+                : knownUnavailable
+                  ? `${c.id}（已知不可用）`
+                  : `${c.id}（未知）`
+            return (
+              <option key={c.id} value={c.id} disabled={knownUnavailable && c.id !== draft.cli}>
+                {label}
+              </option>
+            )
+          })}
+        </select>
+      </label>
+    ) : (
+      <label className="block">
+        <span className="mb-0.5 block text-xs text-inkMuted">CLI</span>
+        <input
+          className={inputClass}
+          value={draft.cli}
+          disabled={disabled}
+          placeholder="如 codex / claude / pi"
+          onChange={(e) => emit({ ...draft, cli: e.target.value })}
+        />
+      </label>
+    )
+
+  const modelField =
+    observed !== null && observed.catalogObserved && catalogHasModels ? (
+      <label className="block">
+        <span className="mb-0.5 block text-xs text-inkMuted">模型（{draft.cli.trim()} 观测目录）</span>
+        <select
+          data-testid="model-model-select"
+          className={inputClass}
+          value={draft.model}
+          disabled={disabled}
+          onChange={(e) => emit({ ...draft, model: e.target.value })}
+        >
+          <option value="">留空继承</option>
+          {draft.model.trim() !== '' && !draftCatalogEntry!.models.includes(draft.model.trim()) && (
+            <option value={draft.model}>{draft.model}（未在观测目录中）</option>
+          )}
+          {draftCatalogEntry!.models.map((m) => (
+            <option key={m} value={m}>
+              {m}
+            </option>
+          ))}
+        </select>
+      </label>
+    ) : (
+      <label className="block">
+        <span className="mb-0.5 block text-xs text-inkMuted">模型</span>
+        <input
+          className={inputClass}
+          value={draft.model}
+          disabled={disabled}
+          placeholder="如 glm-5.3 或 provider/model"
+          onChange={(e) => emit({ ...draft, model: e.target.value })}
+        />
+      </label>
+    )
 
   return (
     <div data-testid="identity-model-fields" className="rounded-md bg-surface p-2">
       <div className="mb-1 text-xs font-medium text-inkMuted">模型覆盖（留空则继承）</div>
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <label className="block">
-          <span className="mb-0.5 block text-xs text-inkMuted">CLI</span>
-          <input
-            className={inputClass}
-            value={draft.cli}
-            disabled={disabled}
-            placeholder="如 codex / claude / pi"
-            onChange={(e) => emit({ ...draft, cli: e.target.value })}
-          />
-        </label>
-        <label className="block">
-          <span className="mb-0.5 block text-xs text-inkMuted">模型</span>
-          <input
-            className={inputClass}
-            value={draft.model}
-            disabled={disabled}
-            placeholder="如 glm-5.3 或 provider/model"
-            onChange={(e) => emit({ ...draft, model: e.target.value })}
-          />
-        </label>
+        {cliField}
+        {modelField}
       </div>
+
+      {observed !== null && observed.catalogObserved && draft.cli.trim() !== '' && !catalogHasModels && (
+        <p data-testid="model-catalog-missing" className="mt-1 text-xs text-inkMuted">
+          {draft.cli.trim()} 未上报模型目录或目录为空：可用性未知，可保留手填值。
+        </p>
+      )}
 
       <details className="mt-2">
         <summary className="cursor-pointer text-xs text-inkMuted">高级选项</summary>
@@ -183,20 +264,24 @@ export default function IdentityModelFields({
               重试
             </button>
           </span>
-        ) : aggregate === null ? null : !aggregate.observed ? (
-          <span>
-            在线 Runner 未上报模型登录观测（旧版 Runner 或 Server），登录可用性未知。
-          </span>
+        ) : observed === null ? null : !observed.cliObserved && !observed.catalogObserved ? (
+          <span>在线 Runner 未上报 CLI 与模型观测（旧版 Runner 或 Server），可用性未知。</span>
         ) : (
           <span>
-            在线 Runner 模型登录观测（provider 级，仅登录状态，不代表具体 CLI/模型组合可用）：
-            {aggregate.providers
-              .map(
-                (p) =>
-                  `${p.id} ${p.ready} 在线 / ${p.unavailable} 不可用 / ${p.unknown} 未知`,
-              )
-              .join('；')}
-            。当前没有保存前的 CLI/模型能力校验接口，无法验证此覆盖组合的真实可用性。
+            在线 Runner {observed.onlineRunners} 台。CLI 观测：
+            {observed.cliObserved
+              ? observed.clis
+                  .map(
+                    (c) =>
+                      `${c.id} ${c.available} 在线可用 / ${c.unavailable} 不可用 / ${c.unknown} 未知`,
+                  )
+                  .join('；')
+              : '未上报'}
+            。模型目录：
+            {observed.catalogObserved && observed.catalog.length > 0
+              ? observed.catalog.map((c) => `${c.cli} ${c.models.length} 个模型`).join('；')
+              : '未上报'}
+            。以上为在线观测，不构成保存前能力校验。
           </span>
         )}
       </div>
