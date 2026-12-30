@@ -319,7 +319,10 @@ func TestRuntimeCapabilityAlertUnknownStops1085(t *testing.T) {
 // releases exactly when the per-send budget expires, with no goroutine the
 // Server abandons, and the expired attempt counts against the episode.
 func TestRuntimeCapabilityAlertBoundedSend1085(t *testing.T) {
-	t.Parallel()
+	// Not parallel: this test rewrites the package-level
+	// runtimeAlertSendTimeout, which parallel sibling tests read through
+	// runtimeAlertRound; sequential top-level tests run before any parallel
+	// test resumes, so the write cannot race with a concurrent reader.
 	s, _, _, _, _ := modelEnv(t)
 	const goodID = "1111111111111111"
 	const badID = "2222222222222222"
