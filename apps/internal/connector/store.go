@@ -686,6 +686,14 @@ type eventRecord struct {
 	// part. An empty status means the attempt either confirmed or was made
 	// by the terminal-completion path, whose claim semantics are unchanged.
 	Status string `json:"status,omitempty"`
+	// Terminal (#1106) marks that the closed-and-merged Server approval
+	// receipt was already attempted against the card this event routed to.
+	// The marker lives on the origin mid:<id> record — the same record that
+	// gates every replay — so the terminal dedup shares the origin's exact
+	// lifetime: while the origin remains routable the marker suppresses all
+	// replays, and once the origin evicts under table pressure no replay
+	// routes here at all, so no provider I/O can recur.
+	Terminal bool `json:"terminal,omitempty"`
 }
 
 // materialRecord is the ownership and reclamation ledger entry for one
