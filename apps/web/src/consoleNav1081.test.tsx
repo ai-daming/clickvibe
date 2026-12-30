@@ -73,7 +73,9 @@ describe('five-entry top bar (#1081)', () => {
     await user.click(topNav().getByRole('tab', { name: 'Runner 与 Team' }))
     // The view states its read-only scope and exposes no editing controls;
     // the shortcut is pure navigation.
-    expect(screen.getByText('纯只读实时状态：每台 Runner 正在跑哪张单、成员实时活动与探针健康；修改路径与模型请进「系统与管理」。')).toBeInTheDocument()
+    expect(screen.getByText('纯只读实时状态：每台 Runner 正在跑哪张单、成员实时活动与探针健康。')).toBeInTheDocument()
+    // Truthful label: pure navigation to the existing 系统与管理 entry.
+    expect(screen.getByTestId('runner-config-shortcut')).toHaveTextContent('前往系统与管理 →')
     await user.click(screen.getByTestId('runner-config-shortcut'))
     expect(topNav().getByRole('tab', { name: '系统与管理', selected: true })).toBeTruthy()
     expect(screen.getByRole('tab', { name: '工单总览', selected: true })).toBeTruthy()

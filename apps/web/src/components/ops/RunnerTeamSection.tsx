@@ -4,6 +4,11 @@ import { Badge, Kv } from './RuntimePresentation'
 import RuntimeSnapshot from './RuntimeSnapshot'
 import RunnerCapabilitiesPanel from './RunnerCapabilitiesPanel'
 import { formatTime, type RuntimeRunner, type RuntimeTeam } from './runtimeModel'
+import {
+  CAPABILITY_REASON_NAMES,
+  listProbeHealth,
+} from './runnerCapabilities'
+import type { RunnerCapabilitiesView } from '../../api/types'
 
 function groupTeamsByRunner(teams: RuntimeTeam[]): Map<string, RuntimeTeam[]> {
   const byRunner = new Map<string, RuntimeTeam[]>()
@@ -40,10 +45,10 @@ export default function RunnerTeamSection({ status, onOpenIssue, onEntryRequest 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <h3 className="text-sm font-semibold">Runner 与活跃 Team</h3>
-            {/* Issue #1084: the entry is a pure read-only live view; editing
-                lives in the 系统与管理 entry, reached through the shortcut. */}
+            {/* Issue #1084: the entry is a pure read-only live view; the
+                shortcut below only navigates to the 系统与管理 entry. */}
             <p className="text-xs text-inkMuted">
-              纯只读实时状态：每台 Runner 正在跑哪张单、成员实时活动与探针健康；修改路径与模型请进「系统与管理」。
+              纯只读实时状态：每台 Runner 正在跑哪张单、成员实时活动与探针健康。
             </p>
           </div>
           {onEntryRequest && (
@@ -53,7 +58,7 @@ export default function RunnerTeamSection({ status, onOpenIssue, onEntryRequest 
               onClick={() => onEntryRequest('system')}
               className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-surface"
             >
-              管理 Runner 配置 →
+              前往系统与管理 →
             </button>
           )}
         </div>
@@ -78,6 +83,49 @@ export default function RunnerTeamSection({ status, onOpenIssue, onEntryRequest 
   )
 }
 
+function ProbeHealthRow({ capabilities, online }: {
+  capabilities?: RunnerCapabilitiesView; online?: boolean
+}) {
+  // Issue #1084 follow-up: compact per-probe health chips from the #1064
+  // capability observations. An online report is live; an offline or
+  // contact-unknown carrier shows the same chips flagged as last-reported
+  // history, and a missing report stays explicitly unknown.
+  const historical = online !== true
+  const chips = listProbeHealth(capabilities)
+  return (
+    <div data-testid="runtime-runner-probes" className="flex flex-wrap items-center gap-1.5 text-xs">
+      <span className="font-medium text-inkMuted">探针健康</span>
+      {historical && capabilities && (
+        <Badge tone="warn">最近上报 · 历史，不代表当前可用</Badge>
+      )}
+      {chips.length === 0 ? (
+        <Badge>
+          {online === false
+            ? '离线 · 探针状态未知'
+            : historical
+              ? '探针状态未知'
+              : capabilities
+                ? '本次上报未包含探针状态'
+                : '探针状态未上报'}
+        </Badge>
+      ) : (
+        chips.map((chip, i) => (
+          <Badge
+            key={`${chip.label}-${i}`}
+            tone={chip.state === 'ready' ? 'ok' : chip.state === 'unavailable' ? 'off' : undefined}
+          >
+            {chip.state === 'ready'
+              ? `${chip.label} 可用`
+              : chip.state === 'unavailable'
+                ? `${chip.label} 不可用`
+                : `${chip.label} 未知（${chip.reason ? CAPABILITY_REASON_NAMES[chip.reason] : '原因未记录'}）`}
+          </Badge>
+        ))
+      )}
+    </div>
+  )
+}
+
 function RunnerCard({ runner: r, teams, teamsIncomplete, onOpenIssue }: {
   runner: RuntimeRunner; teams: RuntimeTeam[]; teamsIncomplete: boolean; onOpenIssue: OpenIssue
 }) {
@@ -98,6 +146,7 @@ function RunnerCard({ runner: r, teams, teamsIncomplete, onOpenIssue }: {
         <Badge tone={r.online === undefined ? undefined : r.online ? 'ok' : 'off'}>{contact}</Badge>
       </div>
       {r.name && <div className="text-xs text-inkMuted break-all">{r.id}</div>}
+      <ProbeHealthRow capabilities={r.capabilities} online={r.online} />
       <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] gap-x-3 gap-y-1 rounded-md bg-surface p-2">
         <div className="col-span-full text-xs font-medium text-inkMuted">
           整机共享槽位{r.online === false && ' · 最近一次上报'}

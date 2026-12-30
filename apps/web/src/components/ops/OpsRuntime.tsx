@@ -245,7 +245,23 @@ export default function OpsRuntime({
         </div>
       )}
       {!status && !error && <p className="text-sm text-inkMuted">正在加载运行态…</p>}
-      {!status && error && <p className="text-sm text-inkMuted">未显示运行态数据，可点击重试。</p>}
+      {!status && error && (
+        <p className="text-sm text-inkMuted">
+          未显示运行态数据，可点击重试。
+          {/* Issue #1084 follow-up: the 前往系统与管理 shortcut stays reachable
+              even when no snapshot has ever loaded on this page. */}
+          {!lockedProject && page.id === 'runner-team' && onEntryRequest && (
+            <button
+              type="button"
+              data-testid="runner-config-shortcut"
+              onClick={() => onEntryRequest('system')}
+              className="ml-1 cursor-pointer rounded-lg border border-line px-2 py-0.5 text-xs hover:bg-surface"
+            >
+              前往系统与管理 →
+            </button>
+          )}
+        </p>
+      )}
       {status && (lockedProject ? (
         <>
           <ProjectQueue project={selected} projectName={project}>

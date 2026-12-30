@@ -807,6 +807,28 @@ describe('OpsRuntime failure paths', () => {
     expect(screen.getByTestId('runtime-meta')).toHaveTextContent('刷新失败，显示最近有效数据')
   })
 
+  it('keeps the 前往系统与管理 shortcut reachable on a first-load failure of Runner 与 Team', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn(async () => jsonResponse('not-a-status-document'))
+    vi.stubGlobal('fetch', fetchMock)
+    const onEntryRequest = vi.fn()
+    render(
+      <OpsRuntime
+        {...props}
+        page={{ id: 'runner-team', label: 'Runner 与 Team' }}
+        onEntryRequest={onEntryRequest}
+      />,
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('未获得有效运行态数据')
+    const shortcut = screen.getByTestId('runner-config-shortcut')
+    expect(shortcut).toHaveTextContent('前往系统与管理 →')
+    fireEvent.click(shortcut)
+    expect(onEntryRequest).toHaveBeenCalledWith('system')
+  })
+
   it('shows a redacted network error when the request rejects', async () => {
     vi.stubGlobal(
       'fetch',
