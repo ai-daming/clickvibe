@@ -218,10 +218,11 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 		// The snapshot only chose the lock; the reloaded record decides.
 		// A receipt that has already advanced, moved to another issue, or
 		// whose record became paused or cancelled no longer applies — and
-		// dereferencing its delivery would be wrong. A terminal record
-		// still carrying the #1106 TerminalReceipt marker stays in: it owes
-		// its crash-window receipt exactly once.
-		if x := d.Delivery; x == nil || x.Issue != r.id || (x.Pending == "" && d.FinishNotice == "" && d.ApprovalNotice == "" && !x.TerminalReceipt) || d.Hold == "paused" || d.Hold == "cancelled" {
+		// dereferencing its delivery would be wrong. A terminal record still
+		// carrying the #1106 TerminalReceipt marker, or only the pre-#1106
+		// approval-message residue, stays in: it owes its crash-window
+		// receipt exactly once, or converges silently.
+		if x := d.Delivery; x == nil || x.Issue != r.id || deliverySettled(&d) || d.Hold == "paused" || d.Hold == "cancelled" {
 			unlock()
 			continue
 		}

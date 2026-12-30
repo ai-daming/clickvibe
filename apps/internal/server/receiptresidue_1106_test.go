@@ -258,6 +258,146 @@ func TestApproveMergeClose1106SettlesUnsettledApprovalNotice(t *testing.T) {
 	assertTerminalSilence(t, ctx, s, pr, j.Issue.ID, ch, nil)
 }
 
+// A record that rests in approval still owing its approval receipt — the
+// crash window between the approve save and the land that drives afterMerge
+// — while the candidate has meanwhile been merged and the issue closed
+// externally recovers through the recovery chain into afterMerge. The
+// transition itself hands the receipt off and emits it exactly once under
+// its stable identifier; the recovery's own completion must never announce
+// it a second time. The closed convergence, the marker and the direct
+// approve flow keep their own tests above and in the delivery tests.
+func TestRecoveryCloseReceipt1106EmitsExactlyOnce(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	h := &silentHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	// The external truth: the candidate was merged and the issue closed
+	// after the approve save but before the transition could run.
+	f.mu.Lock()
+	f.pr = p.PR{ID: "pr1", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque", Merged: true}
+	f.issues = []p.Issue{{ID: "opaque", Title: "work", Body: "goal", Closed: true}}
+	f.mu.Unlock()
+	d := decision{Hold: "approval", Detail: "已批准，等待合入",
+		Delivery: &delivery{Issue: "opaque", Authorized: true, Summary: "已完成。已合并到 " + pr.Base,
+			PR: p.PR{ID: "pr1", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"}}}
+	d.Delivery.ApprovalMessage = "req-crash-approval"
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	ch := collectServerComments(s, pr, "opaque")
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := drainCommentChannel(ch)
+	var receipts, finishes int
+	finishID := hash(pr.Name + "/" + "opaque", "finish")
+	for _, c := range got {
+		id := c.ID
+		if id == "" {
+			id = c.RequestID
+		}
+		switch id {
+		case "req-crash-approval":
+			receipts++
+		case finishID:
+			finishes++
+		default:
+			t.Fatalf("an unexpected server comment: %+v", c)
+		}
+	}
+	if receipts != 1 || finishes != 1 {
+		t.Fatalf("the recovering transition emits the receipt exactly once beside one completion notice: %+v", got)
+	}
+	if !strings.Contains(got[0].Text, "已完成") {
+		t.Fatalf("the receipt names the merged terminal fact: %q", got[0].Text)
+	}
+	d = waitForTerminalResidueSettled(t, ctx, pr, "opaque")
+	if d.Hold != "closed" || d.Delivery.TerminalReceipt {
+		t.Fatalf("the record settles terminal and converged: %+v", d)
+	}
+	// The recovery reads above were the transition's own; only the passes
+	// after convergence must stay silent.
+	h.gets, h.lookups = 0, 0
+	assertTerminalSilence(t, ctx, s, pr, "opaque", ch, h)
+}
+
+// A closed legacy record whose only residue is the approval message — its
+// approval notice and completion notice already settled, nothing pending,
+// no TerminalReceipt marker — converges silently on the first scan: zero
+// emits, zero remote reads, the residue settles onto the record, and every
+// later pass and restart stays fully silent.
+func TestClosedApprovalMessageOnlyResidue1106Converges(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	h := &silentHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	d := decision{Hold: "closed", Detail: "已完成。已合并到 " + pr.Base,
+		Delivery: &delivery{Issue: "opaque", Summary: "已完成。已合并到 " + pr.Base,
+			PR: p.PR{ID: "pr1", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque", Merged: true}}}
+	d.Delivery.ApprovalMessage = "req-legacy"
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	ch := collectServerComments(s, pr, "opaque")
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainCommentChannel(ch); len(got) != 0 {
+		t.Fatalf("the message-only residue emits nothing: %+v", got)
+	}
+	if h.gets != 0 || h.lookups != 0 {
+		t.Fatalf("the message-only residue never reads the remote: gets=%d lookups=%d", h.gets, h.lookups)
+	}
+	d = waitForTerminalResidueSettled(t, ctx, pr, "opaque")
+	if d.Hold != "closed" {
+		t.Fatalf("the record stays terminal: %+v", d)
+	}
+	assertTerminalSilence(t, ctx, s, pr, "opaque", ch, h)
+}
+
+// A terminal record that carries the #1106 TerminalReceipt marker with an
+// empty message — the marker armed but the identifier never persisted —
+// converges on the first scan instead of staying armed forever: zero
+// emits, zero remote reads, the marker clears, and the record is settled
+// for good.
+func TestTerminalMarkerAlone1106Converges(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	h := &silentHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	d := decision{Hold: "closed", Detail: "已完成。已合并到 " + pr.Base,
+		Delivery: &delivery{Issue: "opaque", Summary: "已完成。已合并到 " + pr.Base,
+			PR: p.PR{ID: "pr1", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque", Merged: true}}}
+	d.Delivery.TerminalReceipt = true
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	ch := collectServerComments(s, pr, "opaque")
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainCommentChannel(ch); len(got) != 0 {
+		t.Fatalf("the marker alone emits nothing: %+v", got)
+	}
+	if h.gets != 0 || h.lookups != 0 {
+		t.Fatalf("the marker alone never reads the remote: gets=%d lookups=%d", h.gets, h.lookups)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		d = readDecisionOr(t, ctx, pr, "opaque")
+		if !d.Delivery.TerminalReceipt {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the unarmed marker never converged: %+v", d.Delivery)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	assertTerminalSilence(t, ctx, s, pr, "opaque", ch, h)
+}
 // The #624 completion replay keeps its own semantics, independent of the
 // #1106 residue: a terminal record that still owes its finish notice — and
 // carries no approval residue — replays the notice on the first scan under

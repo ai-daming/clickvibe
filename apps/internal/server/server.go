@@ -1166,7 +1166,7 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 			it := s.item(pr.Name, i, *d)
 			s.emit(it, p.Comment{Role: "server", ID: msg, Text: it.Reply(), At: s.now().UTC()})
 		}
-		if d.Delivery.ApprovalMessage != "" || d.ApprovalNotice != "" {
+		if d.Delivery.ApprovalMessage != "" || d.Delivery.TerminalReceipt || d.ApprovalNotice != "" {
 			d.Delivery.ApprovalMessage = ""
 			d.Delivery.TerminalReceipt = false
 			d.ApprovalNotice = ""
@@ -1190,12 +1190,23 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 	// keeps a stale identifier from an earlier candidate head from ever
 	// being reminded: a candidate the recovery found changed or externally
 	// merged is judged on its facts, not held by an old notice.
+	// The receipt is captured before the recovery on purpose: the recovery
+	// may legitimately move a resting candidate off approval and clear the
+	// approval fields while the already-approved receipt is still owed —
+	// the captured identifier is then the only authority for the emit below.
+	// The one case that must not emit again is the recovery that reached the
+	// actual terminal transition: afterMerge is the sole authority for the
+	// real merge closure and it hands the receipt off itself (#1106), so a
+	// recovery returning with the closed terminal shape means the receipt
+	// already went out under its stable identifier and the captured value
+	// is stale. A no-change closure clears the delivery entirely and never
+	// carries an armed receipt, so the nil-tolerant shape keeps its old
+	// behavior there.
 	defer s.progressOnSave(pr.Name, i, d, d.revision)
 	receipt := d.Delivery.ApprovalMessage
 	if err := s.recover(ctx, pr, i, d); err != nil {
 		*failures = errors.Join(*failures, err)
-	} else if receipt != "" && (d.Delivery == nil || d.Delivery.Pending == "") && d.Hold != "approval" {
-		// Reuse the normal delivery check. No separate card polling loop.
+	} else if receipt != "" && (d.Delivery == nil || d.Delivery.Pending == "") && d.Hold != "approval" && !(d.Hold == "closed" && d.Delivery != nil) {
 		i.Closed = d.Hold == "closed"
 		it := s.item(pr.Name, i, *d)
 		s.emit(it, p.Comment{Role: "server", ID: receipt, Text: it.Reply(), At: s.now().UTC()})
