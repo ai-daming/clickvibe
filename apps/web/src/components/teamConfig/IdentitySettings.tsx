@@ -125,7 +125,12 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   // ---- save state ----
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
-  const lastSaveRef = useRef<(() => void) | null>(null)
+  // A failed save keeps a retry plan bound to the draft key it was started
+  // for. The plan re-derives the request body from the *current* draft at
+  // retry time, so edits made after the failure are what gets submitted;
+  // switching scope/identity clears the plan so retry can never target a
+  // different key.
+  const saveRetryRef = useRef<{ key: string; run: (d: IdentityDraft) => void } | null>(null)
 
   const loadProjects = useCallback(() => {
     setProjectsError(null)
@@ -260,6 +265,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   useEffect(() => {
     setStoredPreview(null)
     setSaveError(null)
+    saveRetryRef.current = null
     if (editing) refreshStoredPreview()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, scope, selectedId, pendingNew?.id, pendingNew?.role, previewNonce])
@@ -288,7 +294,6 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   const runSave = (fn: () => Promise<unknown>, after: () => void) => {
     setSaving(true)
     setSaveError(null)
-    lastSaveRef.current = () => runSave(fn, after)
     fn()
       .then(after)
       .catch((e: Error) => setSaveError(e.message))
@@ -327,6 +332,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
         }
 
   const afterSave = (refresh: () => void, clearKey?: string) => () => {
+    saveRetryRef.current = null
     if (clearKey) setDrafts((prev) => { const { [clearKey]: _drop, ...rest } = prev; return rest })
     setPendingNew(null)
     setPreviewNonce((n) => n + 1) // stored data changed: refetch the authoritative preview
@@ -335,75 +341,92 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
 
   const handleSave = () => {
     if (!editing || !draft) return
-    if (editing.pending) {
-      const body = identityBody(draft, editing.pending.id, editing.pending.role)
+    // `run` receives the draft as an argument so a retry re-reads the
+    // latest edits instead of the snapshot captured at the failed save.
+    const run = (d: IdentityDraft) => {
+      if (editing.pending) {
+        const body = identityBody(d, editing.pending.id, editing.pending.role)
+        if (scope === 'global') {
+          runSave(
+            () => createGlobalIdentity(body),
+            afterSave(loadGlobal, key),
+          )
+        } else {
+          runSave(
+            () => createProjectIdentity(scope, body),
+            afterSave(() => { loadProjectView(scope); loadGlobal() }, key),
+          )
+        }
+        return
+      }
       if (scope === 'global') {
+        const id = editing.identity!.id
         runSave(
-          () => createGlobalIdentity(body),
+          () => updateGlobalIdentity(id, identityBody(d, id, editing.identity!.role)),
           afterSave(loadGlobal, key),
         )
-      } else {
+      } else if (editing.isProjectLocal) {
+        const id = editing.identity!.id
         runSave(
-          () => createProjectIdentity(scope, body),
+          () => updateProjectIdentity(scope, id, identityBody(d, id, editing.identity!.role)),
           afterSave(() => { loadProjectView(scope); loadGlobal() }, key),
         )
+      } else {
+        const id = editing.identity!.id
+        runSave(
+          () => setProjectOverlay(scope, id, overlayBody(d)),
+          afterSave(() => loadProjectView(scope), key),
+        )
       }
-      return
     }
-    if (scope === 'global') {
-      const id = editing.identity!.id
-      runSave(
-        () => updateGlobalIdentity(id, identityBody(draft, id, editing.identity!.role)),
-        afterSave(loadGlobal, key),
-      )
-    } else if (editing.isProjectLocal) {
-      const id = editing.identity!.id
-      runSave(
-        () => updateProjectIdentity(scope, id, identityBody(draft, id, editing.identity!.role)),
-        afterSave(() => { loadProjectView(scope); loadGlobal() }, key),
-      )
-    } else {
-      const id = editing.identity!.id
-      runSave(
-        () => setProjectOverlay(scope, id, overlayBody(draft)),
-        afterSave(() => loadProjectView(scope), key),
-      )
-    }
+    saveRetryRef.current = { key, run }
+    run(draft)
   }
 
   const handleResetOverlay = () => {
     if (!editing || editing.pending || editing.isProjectLocal || scope === 'global') return
     const id = editing.identity!.id
-    runSave(
-      () => deleteProjectOverlay(scope, id),
-      afterSave(() => loadProjectView(scope), key),
-    )
+    const run = () =>
+      runSave(
+        () => deleteProjectOverlay(scope, id),
+        afterSave(() => loadProjectView(scope), key),
+      )
+    saveRetryRef.current = { key, run: () => run() }
+    run()
   }
 
   const handleDelete = () => {
     if (!editing || editing.pending || !isDeletable(editing.identity!)) return
     const id = editing.identity!.id
-    if (scope === 'global') {
-      runSave(
-        () => deleteGlobalIdentity(id),
-        afterSave(() => {
-          loadGlobal()
-          setSelectedId(null)
-        }, key),
-      )
-    } else {
-      runSave(
-        () => deleteProjectIdentity(scope, id),
-        afterSave(() => {
-          loadProjectView(scope)
-          loadGlobal()
-          setSelectedId(null)
-        }, key),
-      )
+    const run = () => {
+      if (scope === 'global') {
+        runSave(
+          () => deleteGlobalIdentity(id),
+          afterSave(() => {
+            loadGlobal()
+            setSelectedId(null)
+          }, key),
+        )
+      } else {
+        runSave(
+          () => deleteProjectIdentity(scope, id),
+          afterSave(() => {
+            loadProjectView(scope)
+            loadGlobal()
+            setSelectedId(null)
+          }, key),
+        )
+      }
     }
+    saveRetryRef.current = { key, run: () => run() }
+    run()
   }
 
-  const retrySave = () => lastSaveRef.current?.()
+  const retrySave = () => {
+    const plan = saveRetryRef.current
+    if (!plan || plan.key !== key || !editing || !draft) return
+    plan.run(draft)
+  }
 
   // ---- create modal ----
   // A pending new identity holds an unsaved draft (also after a failed

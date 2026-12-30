@@ -186,6 +186,65 @@ describe('IdentitySettings', () => {
     expect(body.prompt).toBe('写手提示词（未保存补充）')
   })
 
+  it('retry after a failed save submits the CURRENT draft, not the failed snapshot', async () => {
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: /写手/ }))
+    const promptBox = await screen.findByDisplayValue('写手提示词')
+    await user.type(promptBox, '旧值')
+    api.updateGlobalIdentity.mockRejectedValue(new ApiError(400, 'invalid tool name "nope"'))
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    expect(await screen.findByRole('alert')).toBeTruthy()
+
+    // The user fixes the input after the failure, then hits 重试.
+    const editedBox = screen.getByDisplayValue('写手提示词旧值')
+    await user.type(editedBox, '，修正后的新值')
+    api.updateGlobalIdentity.mockClear()
+    api.updateGlobalIdentity.mockResolvedValue(globalIdentity({ id: 'custom-writer', prompt: 'x' }))
+    await user.click(screen.getByRole('button', { name: '重试' }))
+    await waitFor(() => {
+      expect(api.updateGlobalIdentity).toHaveBeenCalledTimes(1)
+    })
+    const body = api.updateGlobalIdentity.mock.calls[0][1] as TeamIdentity
+    expect(body.prompt).toBe('写手提示词旧值，修正后的新值')
+    // Success settles: the failed-save alert is gone (the editor reseeds
+    // from the stored record after a successful write).
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('retry is scoped to the selection that failed: switching identity cannot retry into another one', async () => {
+    api.listProjectIdentities.mockResolvedValue(projectView)
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: /写手/ }))
+    await screen.findByDisplayValue('写手提示词')
+    api.updateGlobalIdentity.mockRejectedValue(new ApiError(400, 'boom'))
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    expect(await screen.findByRole('alert')).toBeTruthy()
+
+    // Switching identity clears the failed-save retry for the old selection.
+    await user.click(screen.getByRole('button', { name: /Lead/ }))
+    expect(await screen.findByLabelText('身份编辑')).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: /写手/ }))
+    expect(await screen.findByDisplayValue('写手提示词')).toBeTruthy()
+    // The draft survived, but the stale alert/retry entry is gone.
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
+
+    // A fresh failure on the same selection retries with the current draft.
+    const promptBox = screen.getByDisplayValue('写手提示词')
+    await user.type(promptBox, '续')
+    api.updateGlobalIdentity.mockClear()
+    api.updateGlobalIdentity.mockRejectedValueOnce(new ApiError(400, 'boom'))
+    api.updateGlobalIdentity.mockResolvedValue(globalIdentity({ id: 'custom-writer' }))
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: '重试' }))
+    await waitFor(() => {
+      expect(api.updateGlobalIdentity).toHaveBeenCalledTimes(2)
+    })
+    const body = api.updateGlobalIdentity.mock.calls[1][1] as TeamIdentity
+    expect(body.prompt).toBe('写手提示词续')
+  })
+
   it('switches to a project scope: overlay editing, no-inheritance note for project-local identities', async () => {
     api.listProjectIdentities.mockResolvedValue(projectView)
     const user = await renderReady()
