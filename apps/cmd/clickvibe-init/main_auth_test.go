@@ -10,7 +10,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/bootstrap"
 )
 
-func runAuthIn(t *testing.T, dir, input string, hooks bootstrap.Hooks, auth bootstrap.Authorization) (int, string, string) {
+func runAuthIn(t *testing.T, dir, input string, hooks bootstrap.Hooks, auth bootstrap.Authorization, postReady bootstrap.PostReadyEntries) (int, string, string) {
 	t.Helper()
 	wd, err := os.Getwd()
 	if err != nil {
@@ -21,7 +21,7 @@ func runAuthIn(t *testing.T, dir, input string, hooks bootstrap.Hooks, auth boot
 	}
 	defer func() { _ = os.Chdir(wd) }()
 	var out, errOut strings.Builder
-	code := runWithAuth(context.Background(), nil, strings.NewReader(input), &out, &errOut, hooks, auth)
+	code := runWithAuth(context.Background(), nil, strings.NewReader(input), &out, &errOut, hooks, auth, postReady)
 	return code, out.String(), errOut.String()
 }
 
@@ -81,7 +81,7 @@ func TestAuthorizationOutcomeMapsToExitCodes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			code, out, errOut := runAuthIn(t, root, "\n\n\n", hooks, tc.auth)
+			code, out, errOut := runAuthIn(t, root, "\n\n\n", hooks, tc.auth, bootstrap.PostReadyEntries{})
 			if code != tc.want {
 				t.Fatalf("code = %d, want %d\nout:\n%s\nerr:\n%s", code, tc.want, out, errOut)
 			}
@@ -116,7 +116,7 @@ func TestDefaultEntryAuthorizationInitialReadyPath(t *testing.T) {
 			return r
 		}}
 	}
-	code, out, errOut := runAuthIn(t, root, "\n\n"+repo+"\n\n", hooks, bootstrap.EntryAuthorization())
+	code, out, errOut := runAuthIn(t, root, "\n\n"+repo+"\n\n", hooks, bootstrap.EntryAuthorization(), bootstrap.PostReadyEntries{})
 	if code != ExitReady {
 		t.Fatalf("code = %d, want %d\nout:\n%s\nerr:\n%s", code, ExitReady, out, errOut)
 	}
@@ -178,7 +178,7 @@ func TestDefaultEntryAuthorizationPreparedPath(t *testing.T) {
 			return ready(req)
 		},
 	}
-	code, out, errOut := runAuthIn(t, root, "\n\ny\n"+repo+"\n\n", hooks, bootstrap.EntryAuthorization())
+	code, out, errOut := runAuthIn(t, root, "\n\ny\n"+repo+"\n\n", hooks, bootstrap.EntryAuthorization(), bootstrap.PostReadyEntries{})
 	if code != ExitReady {
 		t.Fatalf("code = %d, want %d\nout:\n%s\nerr:\n%s", code, ExitReady, out, errOut)
 	}
@@ -219,12 +219,110 @@ func TestIncompleteComponentsDoNotRunAuthorizationOrLeakSecrets(t *testing.T) {
 			return bootstrap.AuthResult{}
 		},
 	}
-	code, out, errOut := runAuthIn(t, root, "\n\nn\n", hooks, auth)
+	code, out, errOut := runAuthIn(t, root, "\n\nn\n", hooks, auth, bootstrap.PostReadyEntries{})
 	if code != ExitNeedsAction {
 		t.Fatalf("code = %d, want %d\nout:\n%s\nerr:\n%s", code, ExitNeedsAction, out, errOut)
 	}
 	if strings.Contains(out, "Authorization:") || strings.Contains(out, "main-auth-secret-sentinel") ||
 		strings.Contains(errOut, "main-auth-secret-sentinel") {
 		t.Fatalf("incomplete run leaked authorization output or secret:\nout:\n%s\nerr:\n%s", out, errOut)
+	}
+}
+
+// The post-ready outcomes map to the documented exit codes at the command
+// boundary: ready -> 0, needs action -> 4, interrupted/EOF -> 3,
+// unimplemented -> 5, and no manual startup command is printed after an
+// entry ran.
+func TestPostReadyOutcomeMapsToExitCodes(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := bootstrap.SaveChoices(root, bootstrap.Choices{
+		Mode: bootstrap.ModeNew, Services: bootstrap.ServiceSet{Server: true}, Hosting: bootstrap.HostingLocal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	serverDoc := `{"listen":"127.0.0.1:8787","data_dir":"` + filepath.Join(root, "data") +
+		`","projects":[{"name":"repo","kind":"local","path":"` + repo + `","base":"main"}]}`
+	if err := os.WriteFile(filepath.Join(root, "server.json"), []byte(serverDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hooks := bootstrap.Hooks{}
+	for _, comp := range bootstrap.OrderedComponents {
+		comp := comp
+		hooks[comp] = bootstrap.Hook{Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: string(comp)}
+		}}
+	}
+	ready := func(context.Context, bootstrap.AuthRequest) bootstrap.AuthResult {
+		return bootstrap.AuthResult{Status: bootstrap.AuthReady, Detail: "verified"}
+	}
+	auth := bootstrap.Authorization{PrepareConfig: ready, VerifyAccess: ready}
+	readyImport := func(context.Context, *bootstrap.PostReadyContext, *bootstrap.Terminal, string) bootstrap.StepResult {
+		return bootstrap.StepResult{Status: bootstrap.StatusReady, Project: "repo"}
+	}
+	readyLaunch := func(context.Context, *bootstrap.PostReadyContext, *bootstrap.Terminal, string) bootstrap.StepResult {
+		return bootstrap.StepResult{Status: bootstrap.StatusReady, ConsoleURL: "http://127.0.0.1:8787/?project=repo"}
+	}
+	cases := []struct {
+		name string
+		in   string
+		post bootstrap.PostReadyEntries
+		want int
+	}{
+		{
+			name: "ready",
+			in:   "\n\n\n",
+			post: bootstrap.PostReadyEntries{ImportEntry: readyImport, LaunchEntry: readyLaunch},
+			want: ExitReady,
+		},
+		{
+			name: "needs action",
+			in:   "\n\n\n",
+			post: bootstrap.PostReadyEntries{ImportEntry: func(context.Context, *bootstrap.PostReadyContext, *bootstrap.Terminal, string) bootstrap.StepResult {
+				return bootstrap.StepResult{Status: bootstrap.StatusMissing, Detail: "not confirmed", RecoveryHint: "confirm"}
+			}},
+			want: ExitNeedsAction,
+		},
+		{
+			name: "unimplemented",
+			in:   "\n\n\n",
+			post: bootstrap.PostReadyEntries{LaunchEntry: readyLaunch},
+			want: ExitUnknown,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, errOut := runAuthIn(t, root, tc.in, hooks, auth, tc.post)
+			if code != tc.want {
+				t.Fatalf("code = %d, want %d\nout:\n%s\nerr:\n%s", code, tc.want, out, errOut)
+			}
+			if strings.Contains(out, "Start the selected services") {
+				t.Fatalf("manual startup commands printed after post-ready ran:\n%s", out)
+			}
+		})
+	}
+
+	// Cancellation during the post-ready phase maps to the interrupted exit,
+	// not a needs-action failure.
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(wd) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	post := bootstrap.PostReadyEntries{ImportEntry: func(context.Context, *bootstrap.PostReadyContext, *bootstrap.Terminal, string) bootstrap.StepResult {
+		cancel()
+		return bootstrap.StepResult{Status: bootstrap.StatusFailed, Detail: "interrupted before an answer"}
+	}}
+	var out, errOut strings.Builder
+	code := runWithAuth(ctx, nil, strings.NewReader("\n\n\n"), &out, &errOut, hooks, auth, post)
+	if code != ExitInterrupted {
+		t.Fatalf("cancelled post-ready code = %d, want %d\nout:\n%s\nerr:\n%s", code, ExitInterrupted, out.String(), errOut.String())
 	}
 }

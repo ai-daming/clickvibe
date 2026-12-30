@@ -24,6 +24,12 @@ import (
 func freezeFixture(t *testing.T) *Server {
 	t.Helper()
 	s, _, _, _ := setup(t, false)
+	// #1082: the model-carrying fixture writes below run the config-time
+	// capability gate, so a fully capable Runner must be online.
+	addCapableRunner(t, s, "aaaaaaaaaaaaaaaa", map[string][]string{
+		p.IdentityCLICodex: {"gpt-5.2"},
+		p.IdentityCLIPi:    {"other/model", "glm-5.3"},
+	})
 	if _, err := s.CreateSnippet("style-go", p.SnippetInput{Name: "Go style", Body: "Always run gofmt before committing."}); err != nil {
 		t.Fatal(err)
 	}
@@ -313,6 +319,12 @@ func TestFreezeRejectsPartialModelPreference1086(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, _, _ := setup(t, false)
+			// The catalog accepts the partial preference at write time, which
+			// runs the #1082 gate: a Runner with a concluded pi probe and model
+			// catalog must be online.
+			addCapableRunner(t, s, "aaaaaaaaaaaaaaaa", map[string][]string{
+				p.IdentityCLIPi: {"glm-5.3"},
+			})
 			// The catalog accepts the partial preference at write time.
 			if _, err := s.UpdateGlobalIdentity("worker", p.TeamIdentity{
 				ID: "worker", Name: "Worker", Role: p.IdentityRoleWorker, Model: &tc.m,

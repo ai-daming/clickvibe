@@ -136,6 +136,17 @@ func (s *Server) heartbeatReport(snap p.RunnerSnapshot, execToken, adminPassword
 			return errors.New("runner capabilities must not carry credentials")
 		}
 	}
+	// Issue #1082: the legacy heartbeat routes keep their contract of never
+	// receiving a remote-path report — the dedicated "heartbeat-paths"
+	// operation is the only uplink that carries one. The support marker is a
+	// capability declaration, not a result, so a valid one is kept (anything
+	// else is dropped); the report itself is always dropped, so the status
+	// view never gains it and a report can never count as one through these
+	// routes.
+	if snap.PathsSupport != p.PathPushSupportV1 {
+		snap.PathsSupport = ""
+	}
+	snap.RemotePaths = nil
 	snap.StartedAt = snap.StartedAt.UTC()
 	if _, err := snap.StartedAt.MarshalJSON(); err != nil {
 		return errors.New("runner started_at is not representable in UTC")
@@ -556,7 +567,7 @@ func (s *Server) prefetchAvailability(ctx context.Context, now time.Time) map[st
 			}
 			at := s.pl(name).enrolledAt()
 			var issues []p.Issue
-			for page, perr := range claimPages(ctx, s.hosts[name], at, records, now) {
+			for page, perr := range claimPages(ctx, s.hosts[name], at, records, now, s.projects[name].TrialIssueID) {
 				if perr != nil {
 					results[i] = prefetchAvailable{err: perr}
 					return

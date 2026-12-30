@@ -37,6 +37,13 @@ func localGitRepo(t *testing.T) (string, string) {
 }
 
 func runIn(t *testing.T, dir, input string, hooks bootstrap.Hooks, args ...string) (int, string, string) {
+	return runInPostReady(t, dir, input, hooks, bootstrap.PostReadyEntries{}, args...)
+}
+
+// runInPostReady runs the entry with an explicit post-ready composition, so
+// fixtures test their own scope: components and authorization without the
+// post-ready phase (zero composition), or with injected entries.
+func runInPostReady(t *testing.T, dir, input string, hooks bootstrap.Hooks, postReady bootstrap.PostReadyEntries, args ...string) (int, string, string) {
 	t.Helper()
 	wd, err := os.Getwd()
 	if err != nil {
@@ -47,7 +54,7 @@ func runIn(t *testing.T, dir, input string, hooks bootstrap.Hooks, args ...strin
 	}
 	defer func() { _ = os.Chdir(wd) }()
 	var out, errOut strings.Builder
-	code := run(context.Background(), args, strings.NewReader(input), &out, &errOut, hooks)
+	code := runWithAuth(context.Background(), args, strings.NewReader(input), &out, &errOut, hooks, bootstrap.EntryAuthorization(), postReady)
 	return code, out.String(), errOut.String()
 }
 
@@ -238,7 +245,7 @@ func TestSignalDuringChecksIsInterruptedNotNeedsAction(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var out, errOut strings.Builder
-	code := run(ctx, nil, strings.NewReader("\n\n"), &out, &errOut, bootstrap.Hooks{
+	code := runWithAuth(ctx, nil, strings.NewReader("\n\n"), &out, &errOut, bootstrap.Hooks{
 		bootstrap.CompPlatform: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
 			cancel() // the customer pressed Ctrl+C while the checks ran
 			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "checked before the signal"}
@@ -252,7 +259,7 @@ func TestSignalDuringChecksIsInterruptedNotNeedsAction(t *testing.T) {
 		bootstrap.CompGit: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
 			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "git"}
 		}},
-	})
+	}, bootstrap.EntryAuthorization(), bootstrap.PostReadyEntries{})
 	if code != ExitInterrupted {
 		t.Fatalf("code = %d, want %d. errOut=%q\n%s", code, ExitInterrupted, errOut.String(), out.String())
 	}
@@ -329,7 +336,7 @@ func TestRealDefaultsCalledWithResolvedPaths(t *testing.T) {
 	// exercised by TestDefaultEntryAuthorizationPreparedPath and the
 	// integration default-entry tests, so this test isolates the #1023 hook
 	// wiring it was written to verify.
-	code, out, errOut := runAuthIn(t, root, input, hooks, bootstrap.Authorization{})
+	code, out, errOut := runAuthIn(t, root, input, hooks, bootstrap.Authorization{}, bootstrap.PostReadyEntries{})
 	if code != ExitReady {
 		t.Fatalf("code = %d, want %d. err=%q\n%s", code, ExitReady, errOut, out)
 	}
@@ -409,7 +416,7 @@ func TestReadyEntryPrintsStartupCommandsForSelectedServices(t *testing.T) {
 	// This test isolates #1023 component-only startup rendering; the default
 	// authorization phase is covered by the default-entry tests and the
 	// integration suite.
-	code, out, errOut := runAuthIn(t, root, "\n\n", hooks, bootstrap.Authorization{})
+	code, out, errOut := runAuthIn(t, root, "\n\n", hooks, bootstrap.Authorization{}, bootstrap.PostReadyEntries{})
 	if code != ExitReady {
 		t.Fatalf("code = %d, want %d. err=%q\n%s", code, ExitReady, errOut, out)
 	}

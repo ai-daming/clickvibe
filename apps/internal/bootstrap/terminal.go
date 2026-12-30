@@ -21,9 +21,10 @@ var ErrCancelled = errors.New("bootstrap: cancelled")
 
 // Terminal is the minimal line-based interaction the entry uses.
 type Terminal struct {
-	In     *bufio.Scanner
-	Out    io.Writer
-	Prompt string
+	In        *bufio.Scanner
+	Out       io.Writer
+	Prompt    string
+	cancelled bool
 }
 
 // NewTerminal wraps the process's input/output for the line-based flow.
@@ -41,10 +42,18 @@ func (t *Terminal) ask(label string) (string, error) {
 		if err := t.In.Err(); err != nil {
 			return "", err
 		}
+		t.cancelled = true
 		return "", ErrCancelled
 	}
 	return strings.TrimSpace(t.In.Text()), nil
 }
+
+// wasCancelled reports whether an earlier prompt on this terminal ended on a
+// closed console/EOF (ErrCancelled). It stays run-scoped and is reset by
+// Flow.Run; the post-ready wiring uses it to map an entry that turned that
+// cancellation into a StepResult back to an interrupted exit instead of a
+// needs-action failure.
+func (t *Terminal) wasCancelled() bool { return t.cancelled }
 
 // confirm asks a yes/no question; the default answer is returned on a blank
 // line. EOF is cancellation.
@@ -93,6 +102,7 @@ func (t *Terminal) choose(ctx context.Context, title string, options []string, d
 			return -1, err
 		}
 		if quit != "" && strings.EqualFold(ans, quit) {
+			t.cancelled = true
 			return -1, ErrCancelled
 		}
 		if ans == "" {
@@ -111,13 +121,24 @@ func (t *Terminal) choose(ctx context.Context, title string, options []string, d
 type Flow struct {
 	Term      *Terminal
 	Hooks     Hooks
-	Auth      Authorization // post-readiness authorization phase; zero value keeps component-only behavior
-	CWD       string        // working directory the entry was started in (default root)
-	CheckOnly bool          // show live checks and options only, without saving or preparing
+	Auth      Authorization    // post-readiness authorization phase; zero value keeps component-only behavior
+	PostReady PostReadyEntries // first-import and launch entries (Issue #1028); nil entries report unimplemented
+	CWD       string           // working directory the entry was started in (default root)
+	CheckOnly bool             // show live checks and options only, without saving or preparing
 
 	// AuthResults is the last run's authorization results (nil when the
 	// phase did not run). It is run-scoped and never persisted.
 	AuthResults []AuthResult
+	// PostReadyResults is the last run's post-ready outcomes in call order
+	// (empty when the phase did not run). It is run-scoped and never
+	// persisted.
+	PostReadyResults []PostReadyResult
+
+	// resumedChoices records that this run reused a choice record from an
+	// earlier run rather than choosing fresh. It stays run-scoped and lets
+	// the post-ready phase distinguish recovery of an already imported
+	// project from a fresh first import.
+	resumedChoices bool
 }
 
 // Run walks the entry: root -> choices -> live checks -> optional prepare.
@@ -126,15 +147,21 @@ type Flow struct {
 // message: the caller decides the exit code and prints the resume note.
 func (f *Flow) Run(ctx context.Context) ([]CheckResult, error) {
 	f.AuthResults = nil
+	f.PostReadyResults = nil
+	f.resumedChoices = false
+	if f.Term != nil {
+		f.Term.cancelled = false
+	}
 	t := f.Term
 	fmt.Fprintln(t.Out, "ClickVibe initialization (runs before any service starts)")
 	fmt.Fprintf(t.Out, "This machine: %s\n", HostOSArch())
 
-	root, choices, hasChoices, err := f.resolveRoot(ctx)
+	root, choices, resumed, err := f.resolveRoot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !hasChoices {
+	f.resumedChoices = resumed
+	if !resumed {
 		choices, err = f.chooseFlow(ctx)
 		if err != nil {
 			return nil, err
@@ -143,7 +170,6 @@ func (f *Flow) Run(ctx context.Context) ([]CheckResult, error) {
 			if err := SaveChoices(root, choices); err != nil {
 				return nil, err
 			}
-			hasChoices = true
 		}
 	}
 	fctx := NewContext(root, choices)

@@ -106,6 +106,9 @@ func (s *Server) CreateGlobalIdentity(in p.TeamIdentity) (p.TeamIdentity, error)
 	}
 	next := cloneIdentityCatalog(cat)
 	next.Global[norm.ID] = cloneIdentity(norm)
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
+		return p.TeamIdentity{}, err
+	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
 		return p.TeamIdentity{}, err
 	}
@@ -178,6 +181,9 @@ func (s *Server) UpdateGlobalIdentity(id string, in p.TeamIdentity) (p.TeamIdent
 	}
 	next := cloneIdentityCatalog(cat)
 	next.Global[id] = cloneIdentity(norm)
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
+		return p.TeamIdentity{}, err
+	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
 		return p.TeamIdentity{}, err
 	}
@@ -217,6 +223,12 @@ func (s *Server) DeleteGlobalIdentity(id string) error {
 			next.Projects[name] = pj
 		}
 	}
+	// The identity (and its dropped overlays) leave every project's model
+	// requirements; the gate runs only over the projects that actually
+	// change, and a pure requirement-removal change passes by construction.
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
+		return err
+	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
 		return err
 	}
@@ -235,6 +247,9 @@ type ProjectIdentitiesView struct {
 	Identities []p.TeamIdentity             `json:"identities"`
 	Local      []p.TeamIdentity             `json:"local"`
 	Overlays   map[string]p.IdentityOverlay `json:"overlays,omitempty"`
+	// Default is the project's fallback model tier (#1082 §4.2), echoed so a
+	// console can edit it alongside the identity layers.
+	Default *p.IdentityModel `json:"default,omitempty"`
 }
 
 // LoadProjectIdentities returns the project's view without taking the
@@ -254,7 +269,7 @@ func (s *Server) ProjectIdentities(name string) (ProjectIdentitiesView, error) {
 
 func projectIdentitiesView(cat identityCatalog, name string) ProjectIdentitiesView {
 	pj := cat.Projects[name]
-	view := ProjectIdentitiesView{Overlays: cloneOverlays(pj.Overlays)}
+	view := ProjectIdentitiesView{Overlays: cloneOverlays(pj.Overlays), Default: pj.Default.Clone()}
 	global := sortedIdentities(cat.Global)
 	view.Identities = make([]p.TeamIdentity, 0, len(global))
 	for _, g := range global {
@@ -331,34 +346,9 @@ func resolvedGlobalIdentity(g p.TeamIdentity, o p.IdentityOverlay) p.TeamIdentit
 // the old CLI). effort-only or model-only overlays keep the global CLI and
 // the other fields.
 func resolveEffectiveModel(base, over *p.IdentityModel) *p.IdentityModel {
-	if over == nil {
-		if base == nil {
-			return nil
-		}
-		cp := *base
-		return &cp
-	}
-	out := p.IdentityModel{}
-	if over.CLI != "" && (base == nil || over.CLI != base.CLI) {
-		// Explicit CLI switch: no model/effort inheritance from the old CLI.
-		out.CLI = over.CLI
-		out.Model = over.Model
-		out.Effort = over.Effort
-		return &out
-	}
-	if base != nil {
-		out = *base
-	}
-	if over.CLI != "" {
-		out.CLI = over.CLI
-	}
-	if over.Model != "" {
-		out.Model = over.Model
-	}
-	if over.Effort != "" {
-		out.Effort = over.Effort
-	}
-	return &out
+	// The generic protocol fold (#1082 wave 1) implements exactly this
+	// rule set, so every tiered consumer shares one fact source.
+	return p.ResolveModelOver(base, over)
 }
 
 func firstNonEmpty(a, b string) string {
@@ -441,6 +431,9 @@ func (s *Server) CreateProjectLocalIdentity(project string, in p.TeamIdentity) (
 	pj := next.Projects[project]
 	pj.Local = append(pj.Local, cloneIdentity(norm))
 	next.Projects[project] = pj
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
+		return p.TeamIdentity{}, err
+	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
 		return p.TeamIdentity{}, err
 	}
@@ -491,6 +484,9 @@ func (s *Server) UpdateProjectLocalIdentity(project, id string, in p.TeamIdentit
 	npj := next.Projects[project]
 	npj.Local[idx] = cloneIdentity(norm)
 	next.Projects[project] = npj
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
+		return p.TeamIdentity{}, err
+	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
 		return p.TeamIdentity{}, err
 	}
@@ -523,6 +519,9 @@ func (s *Server) DeleteProjectLocalIdentity(project, id string) error {
 	npj := next.Projects[project]
 	npj.Local = append(npj.Local[:idx], npj.Local[idx+1:]...)
 	next.Projects[project] = npj
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
+		return err
+	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
 		return err
 	}
@@ -586,6 +585,9 @@ func (s *Server) SetProjectOverlay(project, id string, o p.IdentityOverlay) (p.I
 	}
 	npj.Overlays[id] = cloneOverlay(norm)
 	next.Projects[project] = npj
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
+		return p.IdentityOverlay{}, err
+	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
 		return p.IdentityOverlay{}, err
 	}
@@ -616,6 +618,9 @@ func (s *Server) DeleteProjectOverlay(project, id string) error {
 	npj := next.Projects[project]
 	delete(npj.Overlays, id)
 	next.Projects[project] = npj
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
+		return err
+	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
 		return err
 	}

@@ -235,6 +235,24 @@ func runDuplexCmd(dctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd
 	return tail(), nil
 }
 
+// commandCause keeps a classified command failure's rendered message while
+// keeping the raw process cause reachable underneath, so decision points
+// classify from the process's real exit status instead of re-reading the
+// rendered text.
+type commandCause struct{ msg, cause error }
+
+func (e *commandCause) Error() string   { return e.msg.Error() }
+func (e *commandCause) Unwrap() []error { return []error{e.msg, e.cause} }
+
+// keepCommandCause attaches the command's raw failure cause underneath a
+// classified error without changing its message. A nil cause is kept as-is.
+func keepCommandCause(e, cause error) error {
+	if cause == nil {
+		return e
+	}
+	return &commandCause{msg: e, cause: cause}
+}
+
 // classifyCommandFailure keeps the single judgment the one-shot path
 // always made: the command's real cause decides, the kept message carries
 // the stderr tail, and transient wording maps to a retryable failure.
@@ -368,9 +386,9 @@ func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stder
 		return e
 	}
 	if protocol.TransientWording(causeSource) {
-		return &transientCommand{err: e}
+		return &transientCommand{err: keepCommandCause(e, err)}
 	}
-	return e
+	return keepCommandCause(e, err)
 }
 
 // stdinRecorder serializes concurrent writes into the child's stdin pipe
@@ -1038,7 +1056,7 @@ func integrate(ctx context.Context, repo, dir, base string, commits []string) (s
 // syncLead keeps experiments available for diagnosis, without carrying
 // tracked or untracked edits into a different integration snapshot.
 func (t *team) syncLead(ctx context.Context, lead *member, cand string) error {
-	if err := t.verifyCandidate(lead.wt, t.base); err == nil {
+	if err := t.verifyCandidate(ctx, lead.wt, t.base); err == nil {
 		if cand == t.base {
 			return nil
 		}
@@ -1177,28 +1195,6 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 	t.checksDesc = strings.Join(passed, "\n")
 	t.checkTestScopes = scopes
 	t.mu.Unlock()
-	return nil
-}
-
-// verifyCandidate asserts the reviewed worktree is still clean and pinned to
-// the candidate SHA.
-func (t *team) verifyCandidate(wt, cand string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	st, err := privateGit(ctx, wt, "", "status", "--porcelain")
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(st) != "" {
-		return fmt.Errorf("worktree dirty: %s", oneLine(st))
-	}
-	head, err := privateGit(ctx, wt, "", "rev-parse", "HEAD")
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(head) != cand {
-		return fmt.Errorf("head moved from %s to %s", short(cand), short(strings.TrimSpace(head)))
-	}
 	return nil
 }
 

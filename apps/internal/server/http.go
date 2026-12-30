@@ -242,6 +242,18 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 				v.Name = p.RunnerName(v.Name, log.secrets...)
 				e = s.heartbeatCapabilities(v, secret, password)
 			}
+		case "heartbeat-paths":
+			// Issue #1082: the custom-path contract rides its own operation,
+			// because the heartbeat-capabilities request decodes strictly and
+			// the path contract needs a response body. The Runner posts its
+			// snapshot (with the optional remote-path report) and the answer
+			// carries the expected pushed configuration when there is an
+			// update; an omitted field means "no update".
+			var v p.RunnerSnapshot
+			if e = decode(&v); e == nil {
+				v.Name = p.RunnerName(v.Name, log.secrets...)
+				response, e = s.heartbeatPaths(v, requestRunner(r, log.secrets).id, secret, password)
+			}
 		case "runner-capabilities":
 			if _, e = s.current(key, false); e == nil {
 				response = s.onlineCapabilityFacts()
@@ -389,6 +401,26 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.serveRunnerDiagnostics(w, r)
 			return
 		}
+		if r.URL.Path == "/api/runners/paths" || strings.HasPrefix(r.URL.Path, "/api/runners/paths/") {
+			// Issue #1082: the per-Runner custom-path management API, next to
+			// the other runner-facing console entries. Reads and writes both
+			// require the verified admin stamp the gate set above; a session
+			// write additionally obeys the console mutation contract.
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if !consoleBasicOK(r, user, password) {
+					if !sameOriginLogin(r) {
+						http.Error(w, "拒绝跨站请求", http.StatusForbidden)
+						return
+					}
+					if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+						http.Error(w, "请求体必须为 application/json", http.StatusUnsupportedMediaType)
+						return
+					}
+				}
+			}
+			s.serveRunnerPaths(w, r, secret, password)
+			return
+		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/logs/artifact" {
 			s.downloadArtifact(w, r)
 			return
@@ -438,6 +470,26 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 				}
 			}
 			s.serveTier(w, r)
+			return
+		}
+		if r.URL.Path == modelsConfigPath || strings.HasPrefix(r.URL.Path, modelsConfigPath+"/") {
+			// #1082: the four-tier model configuration management API. Reads
+			// ride the console gate like /api/status; writes require the
+			// verified admin stamp the gate set above and, for a session
+			// caller, the same-origin JSON mutation contract.
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if !consoleBasicOK(r, user, password) {
+					if !sameOriginLogin(r) {
+						http.Error(w, "拒绝跨站请求", http.StatusForbidden)
+						return
+					}
+					if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+						http.Error(w, "请求体必须为 application/json", http.StatusUnsupportedMediaType)
+						return
+					}
+				}
+			}
+			s.serveModelsConfig(w, r)
 			return
 		}
 		if r.URL.Path == "/api/snippets" || strings.HasPrefix(r.URL.Path, "/api/snippets/") {

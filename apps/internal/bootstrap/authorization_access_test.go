@@ -174,6 +174,14 @@ func localRepo(t *testing.T) string {
 		t.Skip("git unusable in this environment")
 	}
 	if _, e := accessCommand(context.Background(), gitResults(t)[0].Resolved, "git",
+		"-C", dir, "config", "user.name", "t"); e != nil {
+		t.Skip("git config unusable in this environment")
+	}
+	if _, e := accessCommand(context.Background(), gitResults(t)[0].Resolved, "git",
+		"-C", dir, "config", "user.email", "t@e.invalid"); e != nil {
+		t.Skip("git config unusable in this environment")
+	}
+	if _, e := accessCommand(context.Background(), gitResults(t)[0].Resolved, "git",
 		"-C", dir, "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "--allow-empty", "-m", "seed"); e != nil {
 		t.Skip("git commit unusable in this environment")
 	}

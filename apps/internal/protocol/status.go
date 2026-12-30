@@ -20,6 +20,11 @@ type RunnerSnapshot struct {
 	// Additive: older Runners omit it and every missing capability reads as
 	// unknown — never ready, never unavailable. See runner_capabilities.go.
 	Capabilities *RunnerCapabilities `json:"capabilities,omitempty"`
+	// PathsSupport and RemotePaths are the optional custom-path push/retest
+	// fields (#1082), additive and omitempty: an old Runner omits them and
+	// an old Server ignores them. See runner_path_push.go.
+	PathsSupport string            `json:"paths_support,omitempty"`
+	RemotePaths  *RemotePathReport `json:"remote_paths,omitempty"`
 }
 
 // ChannelStatus contains only observed outcomes, never the requests or errors.

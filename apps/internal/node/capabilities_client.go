@@ -22,31 +22,47 @@ import (
 // again. Short against a Runner's lifetime, long against upgrade churn.
 const capsRouteRetryBackoff = 2 * time.Minute
 
-// sendHeartbeat beats once: capabilities route first, legacy heartbeat
-// only while an older Server's definitive "no such route" answer (HTTP
-// 404 — nothing was stored) is fresh. The fallback is not permanent: after
-// capsRouteRetryBackoff the capabilities route is retried, so a Server
-// upgraded mid-lifecycle starts receiving the capabilities block again
-// without a Runner restart. A failure whose outcome is unknown — transport
+// sendHeartbeat beats once: the #1082 heartbeat-paths route first, the
+// #1064 capabilities route second, the legacy heartbeat only while an
+// older Server's definitive "no such route" answer (HTTP 404 — nothing
+// was stored) is fresh. Each fallback is not permanent: after
+// capsRouteRetryBackoff the refused route is retried, so a Server
+// upgraded mid-lifecycle starts receiving the newer fields again without
+// a Runner restart. A failure whose outcome is unknown — transport
 // errors, 5xx, timeouts — is never rewritten and never touches the route
-// state: the next beat simply tries again.
+// state: the next beat simply tries again. The fallback routes carry the
+// new path-push fields stripped (an old Server decodes strictly); the
+// paths route decodes the optional expected_paths downlink and applies it
+// before any failure is returned, so a configuration received on a beat
+// is never lost to that beat's own transport noise.
 func (c *Client) sendHeartbeat(ctx context.Context, snap p.RunnerSnapshot) error {
+	if c.pathsRouteUnsupported.Load() && time.Now().UnixNano() >= c.pathsRouteRetryAt.Load() {
+		// Backoff elapsed: optimistically return to the paths route. A
+		// still-old Server answers with the same definitive 404 and the
+		// fallback re-arms below with a fresh backoff.
+		c.pathsRouteUnsupported.Store(false)
+	}
+	if !c.pathsRouteUnsupported.Load() {
+		var down p.HeartbeatPathsResponse
+		err := c.send(ctx, "heartbeat-paths", c.pathsSnapshot(snap), &down, false)
+		c.applyExpectedConfig(down.ExpectedPaths)
+		if failure, ok := err.(*serverFailure); ok && failure.status == http.StatusNotFound {
+			// The Server answered and explicitly refused the route before
+			// storing anything, so repeating the beat on the capabilities
+			// route is a bounded, definite rewrite — the only kind there is.
+			c.pathsRouteRetryArms()
+		} else {
+			return err
+		}
+	}
 	if c.capsRouteUnsupported.Load() && time.Now().UnixNano() >= c.capsRouteRetryAt.Load() {
-		// Backoff elapsed: optimistically return to the capabilities
-		// route. A still-old Server answers with the same definitive 404
-		// and the fallback re-arms below with a fresh backoff.
 		c.capsRouteUnsupported.Store(false)
 	}
 	if c.capsRouteUnsupported.Load() {
 		return c.send(ctx, "heartbeat", legacySnapshot(snap), nil, false)
 	}
-	err := c.send(ctx, "heartbeat-capabilities", snap, nil, false)
+	err := c.send(ctx, "heartbeat-capabilities", capsSnapshot(snap), nil, false)
 	if failure, ok := err.(*serverFailure); ok && failure.status == http.StatusNotFound {
-		// The Server answered and explicitly refused the route before
-		// storing anything, so repeating the beat on the legacy route is
-		// a bounded, definite rewrite — the only kind there is. The
-		// refusal re-arms the short backoff instead of closing the new
-		// route for the Runner's lifetime.
 		c.capsRouteUnsupported.Store(true)
 		c.capsRouteRetryAt.Store(time.Now().Add(capsRouteRetryBackoff).UnixNano())
 		return c.send(ctx, "heartbeat", legacySnapshot(snap), nil, false)
@@ -54,9 +70,23 @@ func (c *Client) sendHeartbeat(ctx context.Context, snap p.RunnerSnapshot) error
 	return err
 }
 
-// legacySnapshot strips the capability block for the legacy heartbeat route.
+// legacySnapshot strips the capability block and the #1082 path-push
+// legacySnapshot strips the capability block and the #1082 path-push
+// fields for the legacy heartbeat route, whose strict decoder never knew
+// either.
 func legacySnapshot(snap p.RunnerSnapshot) p.RunnerSnapshot {
 	snap.Capabilities = nil
+	snap.PathsSupport = ""
+	snap.RemotePaths = nil
+	return snap
+}
+
+// capsSnapshot strips only the #1082 path-push fields — the new top-level
+// snapshot fields — for the #1064 capabilities route, whose strict decoder
+// predates them; the capability block itself is kept.
+func capsSnapshot(snap p.RunnerSnapshot) p.RunnerSnapshot {
+	snap.PathsSupport = ""
+	snap.RemotePaths = nil
 	return snap
 }
 

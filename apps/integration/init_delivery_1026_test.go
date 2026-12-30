@@ -160,7 +160,10 @@ func requireUnchangedTree(t *testing.T, label, root string, before map[string]st
 // verifies repository read/pull with the actual service Git, keeps write
 // permission unknown, leaves optional Intake unselected/absent, does not
 // start the Server, and withholds the Server start command until the first
-// repository is imported.
+// repository is imported. The post-ready import conversation (#1028) previews
+// the adoption scope and asks about an optional trial issue and explicit
+// adoption; this run explicitly declines every prompt, so nothing is adopted
+// or written and the entry reports needs-action instead of starting anything.
 func TestDefaultInitEntryNewServerConfigAwaitsFirstImport(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skipf("git unavailable: %v", err)
@@ -172,12 +175,14 @@ func TestDefaultInitEntryNewServerConfigAwaitsFirstImport(t *testing.T) {
 	bin := buildDefaultInitEntry(t, root)
 
 	// install root, new mode, Server yes, Runner no, Intake no, local hosting,
-	// first repository path, decline repo-local commit identity.
-	input := "\n\n\nn\n\n\n" + project.Path + "\n\n"
+	// first repository path, decline repo-local commit identity; then in the
+	// post-ready import conversation decline the trial issue and decline the
+	// adoption confirmation so no project is registered and nothing starts.
+	input := "\n\n\nn\n\n\n" + project.Path + "\nn\nn\nn\n"
 	env, home := initEntryEnv(t, "")
 	code, out, errOut := runDefaultInitEntry(t, bin, root, env, input)
-	if code != 0 {
-		t.Fatalf("new-install entry exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out, errOut)
+	if code != 4 {
+		t.Fatalf("new-install entry exit = %d, want 4 (needs-action after declining adoption)\nstdout:\n%s\nstderr:\n%s", code, out, errOut)
 	}
 	for _, want := range []string{
 		"Service authorization is ready.",
@@ -185,7 +190,10 @@ func TestDefaultInitEntryNewServerConfigAwaitsFirstImport(t *testing.T) {
 		"write permission is intentionally not probed and stays unknown",
 		"scaffold prepared",
 		"import the first repository before the Server can start",
-		"Server startup command is withheld",
+		"First repository import preview",
+		"Take over through a single trial issue first?",
+		"Adopt this project with exactly the scope above?",
+		"the previewed adoption scope was not confirmed; nothing was changed",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("new-install output missing %q:\n%s", want, out)
@@ -201,7 +209,7 @@ func TestDefaultInitEntryNewServerConfigAwaitsFirstImport(t *testing.T) {
 		t.Fatalf("server.json not prepared: %v", err)
 	}
 	if !strings.Contains(string(serverDoc), `"projects": []`) {
-		t.Fatalf("server.json should stay a zero-project scaffold (no import in this Issue):\n%s", serverDoc)
+		t.Fatalf("server.json should stay a zero-project scaffold (adoption declined; no import in this Issue):\n%s", serverDoc)
 	}
 	for _, name := range []string{"runner.json", "intake.json"} {
 		if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
