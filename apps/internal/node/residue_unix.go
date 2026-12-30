@@ -22,3 +22,11 @@ func canGrantDirWrite(_ *os.File, info os.FileInfo) bool {
 	s, ok := info.Sys().(*syscall.Stat_t)
 	return ok && s.Uid == uint32(os.Getuid())
 }
+
+// dirNeedsOwnerAccess reports whether a directory lacks the owner write or
+// execute bit needed to unlink its entries and traverse it.
+func dirNeedsOwnerAccess(mode os.FileMode) bool { return mode.Perm()&0o300 != 0o300 }
+
+// dirWithOwnerAccess restores the owner write and execute bits without
+// widening any other permission bit.
+func dirWithOwnerAccess(mode os.FileMode) os.FileMode { return mode | 0o300 }

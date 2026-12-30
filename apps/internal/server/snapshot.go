@@ -20,7 +20,7 @@ var snapshotWord = regexp.MustCompile(`^[0-9A-Za-z._-]{1,64}$`)
 var snapshotLabel = regexp.MustCompile(`^[0-9A-Za-z._:/-]{1,128}$`)
 
 func snapshotText(text, token, password string) string {
-	if !snapshotWord.MatchString(text) || claimKeyPattern.MatchString(text) ||
+	if !snapshotWord.MatchString(text) || containsClaimKey(text) ||
 		p.Diagnostic(text) != text || carriesCredential(text, token, password) {
 		return "[redacted]"
 	}
@@ -41,7 +41,7 @@ func cleanSnapshotWord(text, token, password string) string {
 // it is already a bounded, credential-free label. Redaction is omission: a
 // partially redacted model name would itself become a fabricated identity.
 func cleanSnapshotLabel(text, token, password string) string {
-	if text == "" || !snapshotLabel.MatchString(text) || claimKeyPattern.MatchString(text) ||
+	if text == "" || !snapshotLabel.MatchString(text) || containsClaimKey(text) ||
 		p.Diagnostic(text) != text || carriesCredential(text, token, password) {
 		return ""
 	}

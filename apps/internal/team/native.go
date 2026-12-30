@@ -280,15 +280,41 @@ func planNativeCapture(argv []string, stateDir string) nativeCapturePlan {
 // discoverNativeFiles walks only the allowlisted native-session roots of
 // the private CLI state directory. Symlinks and non-regular entries are
 // never followed; disallowed regular files are ignored, not copied.
+//
+// discoverNativeFilesOutcome is the full discovery result: the allowlisted
+// files, the explicit gaps and how many of those gaps are I/O failures
+// (read errors, not the typed unsafe-entry observations). That count is the
+// capture's shared outcome with the copy step: a discovery I/O failure
+// means the source may still hold uncaptured bytes even when nothing else
+// was found or spooled.
+type nativeDiscovery struct {
+	files      []nativeFile
+	gaps       []nativeGap
+	ioFailures int
+}
+
 func discoverNativeFiles(cli, stateDir string, roots []string) ([]nativeFile, []nativeGap) {
+	d := discoverNativeFilesOutcome(cli, stateDir, roots)
+	return d.files, d.gaps
+}
+
+func discoverNativeFilesOutcome(cli, stateDir string, roots []string) nativeDiscovery {
+	var d nativeDiscovery
 	if cli == "" || stateDir == "" {
-		return nil, nil
+		return d
 	}
 	if len(roots) == 0 {
 		roots = nativeJournalRoots(cli)
 	}
 	var files []nativeFile
 	var gaps []nativeGap
+	ioFailures := 0
+	// readGap records an I/O failure gap: the source may still hold
+	// uncaptured bytes, so the capture outcome counts it as a read failure.
+	readGap := func(g nativeGap) {
+		gaps = append(gaps, g)
+		ioFailures++
+	}
 	seen := map[string]bool{}
 	addFile := func(full, rel string, info fs.FileInfo) {
 		kind, format, encoding, ok := nativeFileAllowlist(cli, rel)
@@ -307,7 +333,7 @@ func discoverNativeFiles(cli, stateDir string, roots []string) ([]nativeFile, []
 	if cli == nativeCLIPi {
 		entries, err := os.ReadDir(stateDir)
 		if err != nil && !os.IsNotExist(err) {
-			gaps = append(gaps, nativeGap{Reason: nativeGapReadError, Detail: scrubNativeErr(err, stateDir)})
+			readGap(nativeGap{Reason: nativeGapReadError, Detail: scrubNativeErr(err, stateDir)})
 		}
 		for _, entry := range entries {
 			if !entry.Type().IsRegular() || !memberPiJournalFile(entry.Name()) {
@@ -316,7 +342,7 @@ func discoverNativeFiles(cli, stateDir string, roots []string) ([]nativeFile, []
 			if info, err := entry.Info(); err == nil {
 				addFile(filepath.Join(stateDir, entry.Name()), entry.Name(), info)
 			} else {
-				gaps = append(gaps, nativeGap{Reason: nativeGapReadError, File: entry.Name(), Detail: scrubNativeErr(err, stateDir)})
+				readGap(nativeGap{Reason: nativeGapReadError, File: entry.Name(), Detail: scrubNativeErr(err, stateDir)})
 			}
 		}
 	}
@@ -336,7 +362,7 @@ func discoverNativeFiles(cli, stateDir string, roots []string) ([]nativeFile, []
 			continue
 		}
 		if err != nil {
-			gaps = append(gaps, nativeGap{Reason: nativeGapReadError, File: rootRel, Detail: scrubNativeErr(err, stateDir)})
+			readGap(nativeGap{Reason: nativeGapReadError, File: rootRel, Detail: scrubNativeErr(err, stateDir)})
 			continue
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -354,7 +380,7 @@ func discoverNativeFiles(cli, stateDir string, roots []string) ([]nativeFile, []
 		werr := filepath.WalkDir(src, func(full string, d fs.DirEntry, err error) error {
 			if err != nil {
 				rel, _ := filepath.Rel(stateDir, full)
-				gaps = append(gaps, nativeGap{Reason: nativeGapReadError, File: filepath.ToSlash(rel), Detail: scrubNativeErr(err, stateDir)})
+				readGap(nativeGap{Reason: nativeGapReadError, File: filepath.ToSlash(rel), Detail: scrubNativeErr(err, stateDir)})
 				if d != nil && d.IsDir() {
 					return fs.SkipDir
 				}
@@ -365,7 +391,7 @@ func discoverNativeFiles(cli, stateDir string, roots []string) ([]nativeFile, []
 			}
 			rel, rerr := filepath.Rel(stateDir, full)
 			if rerr != nil {
-				gaps = append(gaps, nativeGap{Reason: nativeGapReadError, File: rootRel, Detail: "relative path unavailable"})
+				readGap(nativeGap{Reason: nativeGapReadError, File: rootRel, Detail: "relative path unavailable"})
 				return nil
 			}
 			rel = filepath.ToSlash(rel)
@@ -385,18 +411,18 @@ func discoverNativeFiles(cli, stateDir string, roots []string) ([]nativeFile, []
 			}
 			fi, ierr := d.Info()
 			if ierr != nil {
-				gaps = append(gaps, nativeGap{Reason: nativeGapReadError, File: rel, Detail: scrubNativeErr(ierr, stateDir)})
+				readGap(nativeGap{Reason: nativeGapReadError, File: rel, Detail: scrubNativeErr(ierr, stateDir)})
 				return nil
 			}
 			addFile(full, rel, fi)
 			return nil
 		})
 		if werr != nil {
-			gaps = append(gaps, nativeGap{Reason: nativeGapReadError, File: rootRel, Detail: scrubNativeErr(werr, stateDir)})
+			readGap(nativeGap{Reason: nativeGapReadError, File: rootRel, Detail: scrubNativeErr(werr, stateDir)})
 		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
-	return files, gaps
+	return nativeDiscovery{files: files, gaps: gaps, ioFailures: ioFailures}
 }
 
 // nativeFileAllowlist decides exactly which files under the private CLI

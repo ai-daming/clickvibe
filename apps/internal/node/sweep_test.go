@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -294,7 +297,7 @@ func TestSweepKeepsUnarchivedPendingEvents(t *testing.T) {
 	notes = nil
 	sweepRuntime(c, time.Now(), func(msg string) { notes = append(notes, msg) })
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Fatalf("once archived, the claim is reclaimed: %v", err)
+		t.Fatalf("once archived, the claim is reclaimed: %v (notes %v) (journal exists %v)", err, notes, func() bool { _, e := os.Stat(filepath.Join(dir, p.JournalRoot)); return e == nil }())
 	}
 	if !strings.Contains(strings.Join(notes, "\n"), "reclaimed") {
 		t.Fatalf("the reclamation must be queryable: %v", notes)
@@ -624,4 +627,854 @@ func TestSweepKeepsDirOnUnverifiableWorktree(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSweepReleasesHeavyExecutionDirsWhilePendingKeepsClaim: a dead claim
+// with a retryable pending event must release its heavy execution-only
+// scratch (tmp/, wt/, home/, cli-*) immediately — after the orphan reap and
+// the scene preservation — while the pending evidence itself stays for the
+// drain, and the final reclamation follows once the event is archived.
+func TestSweepReleasesHeavyExecutionDirsWhilePendingKeepsClaim(t *testing.T) {
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("61", 24), 2*time.Hour)
+	pending := filepath.Join(dir, "pending-00000000000000000009.json")
+	if err := os.WriteFile(pending, []byte(`{"id":"n9","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	heavy := []string{"tmp/lead/cache", "wt/repo/.git", "home/lead/.claude", "cli-abc123/state"}
+	for _, sub := range heavy {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Evidence that must never be released with the scratch: a salvage
+	// artifact under the journal root and the session record file.
+	journal := filepath.Join(dir, p.JournalRoot, "launch-1")
+	if err := os.MkdirAll(journal, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	salvage := filepath.Join(journal, "scene.diff")
+	if err := os.WriteFile(salvage, []byte("unarchived scene"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	sweepRuntime(c, time.Now(), func(msg string) { notes = append(notes, msg) })
+
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("unarchived pending evidence must keep the claim directory: %v", err)
+	}
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("the pending event must stay for the drain: %v", err)
+	}
+	if _, err := os.Stat(salvage); err != nil {
+		t.Fatalf("journal evidence must stay for the handoff: %v", err)
+	}
+	for _, sub := range heavy {
+		if _, err := os.Stat(filepath.Join(dir, sub)); !os.IsNotExist(err) {
+			t.Fatalf("heavy execution dir %s must be released with pending present: %v", sub, err)
+		}
+	}
+	for _, n := range notes {
+		if strings.Contains(n, "release ") {
+			t.Fatalf("releasing the scratch is not a failure: %v", notes)
+		}
+	}
+
+	// The drain archives the events — the original one and the recovery
+	// events the handoff spooled for the preserved scene — and the
+	// confirmed journal handoff removes its spool; the next sweep reclaims
+	// the rest.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, de := range entries {
+		if pendingEntry(de.Name()) {
+			if err := os.RemoveAll(filepath.Join(dir, de.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(dir, p.JournalRoot)); err != nil {
+		t.Fatal(err)
+	}
+	ageDir(t, dir, 2*time.Hour)
+	notes = nil
+	sweepRuntime(c, time.Now(), func(msg string) { notes = append(notes, msg) })
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("once archived, the claim is reclaimed: %v (notes %v) (journal exists %v)", err, notes, func() bool { _, e := os.Stat(filepath.Join(dir, p.JournalRoot)); return e == nil }())
+	}
+}
+
+// TestSweepBestEffortPartialChildRemoval: one undeletable child must not
+// block the removal of the other children or of another dead claim — the
+// failing claim keeps its spool lock for the next sweep, and the failure is
+// reported as one bounded redacted line.
+func TestSweepBestEffortPartialChildRemoval(t *testing.T) {
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("62", 24), 2*time.Hour)
+	removable := filepath.Join(dir, "wt")
+	if err := os.MkdirAll(removable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(removable, "f"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "unremovable"), []byte("keep failing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	healthy := oldClaim(t, runtime, strings.Repeat("63", 24), 2*time.Hour)
+	live := oldClaim(t, runtime, strings.Repeat("64", 24), 2*time.Hour)
+	held, err := Lock(filepath.Join(live, "spool.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	var calls atomic.Int32
+	sweepRuntimeWith(c, time.Now(), func(msg string) { notes = append(notes, msg) }, func(path string) error {
+		if strings.HasSuffix(path, "unremovable") {
+			calls.Add(1)
+			return os.ErrPermission
+		}
+		return os.RemoveAll(path)
+	})
+	if calls.Load() == 0 {
+		t.Fatal("the injected removal failure was never exercised")
+	}
+	if _, err := os.Stat(removable); !os.IsNotExist(err) {
+		t.Fatalf("the removable child must be released despite the failing one: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "spool.lock")); err != nil {
+		t.Fatalf("a failed child removal must keep the spool lock for the next sweep: %v", err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("a failed child removal must keep the directory: %v", err)
+	}
+	if _, err := os.Stat(healthy); !os.IsNotExist(err) {
+		t.Fatalf("one failing claim must not block another dead claim's reclamation: %v", err)
+	}
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("a live claim holding its spool lock must stay untouched: %v", err)
+	}
+	got := failNotes(notes)
+	if len(got) != 1 {
+		t.Fatalf("want exactly one bounded failure note, got %v", got)
+	}
+	claim := strings.Repeat("62", 24)
+	if strings.Contains(got[0], dir) || strings.Contains(got[0], claim) || !strings.Contains(got[0], "claim#") {
+		t.Fatalf("failure note must be redacted to the claim label: %s", got[0])
+	}
+	if strings.ContainsAny(got[0], "\r\n") || len([]rune(got[0])) > 400 || !strings.Contains(got[0], "permission denied") {
+		t.Fatalf("failure note must stay one bounded line with its cause: %q", got[0])
+	}
+}
+
+// TestSweepPendingScratchReleaseIsBestEffort: while pending evidence keeps
+// the claim, one scratch entry that cannot be removed is reported bounded and
+// redacted, and the other scratch entries are still released.
+func TestSweepPendingScratchReleaseIsBestEffort(t *testing.T) {
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("65", 24), 2*time.Hour)
+	pending := filepath.Join(dir, "pending-00000000000000000001.json")
+	if err := os.WriteFile(pending, []byte(`{"id":"n1","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"tmp/lead/cache", "home/lead/.claude"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	sweepRuntimeWith(c, time.Now(), func(msg string) { notes = append(notes, msg) }, func(path string) error {
+		if filepath.Base(path) == "tmp" {
+			return &os.PathError{Op: "remove", Path: path, Err: os.ErrPermission}
+		}
+		return os.RemoveAll(path)
+	})
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("pending evidence must keep the claim: %v", err)
+	}
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("pending evidence must stay: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "home")); !os.IsNotExist(err) {
+		t.Fatalf("the other scratch entry must still be released: %v", err)
+	}
+	got := failNotes(notes)
+	if len(got) != 1 {
+		t.Fatalf("want exactly one bounded failure note, got %v", got)
+	}
+	claim := strings.Repeat("65", 24)
+	if strings.Contains(got[0], dir) || strings.Contains(got[0], claim) || !strings.Contains(got[0], "claim#") || !strings.Contains(got[0], "release tmp") {
+		t.Fatalf("failure note must be redacted and name the scratch entry: %s", got[0])
+	}
+	if strings.ContainsAny(got[0], "\r\n") || len([]rune(got[0])) > 400 {
+		t.Fatalf("failure note must stay one bounded line: %q", got[0])
+	}
+}
+
+// TestSweepJournalHandoffBesidePendingKeepsNativeSource: a dead claim can
+// hold retryable pending events and a stale open journal spool at the same
+// time. The sweep must drive the handoff even with pending present — the
+// salvage harvests the native session source the spool records before the
+// scratch release could take it — and a cli-* generation an unarchived
+// spool still names stays until its meta no longer does.
+func TestSweepJournalHandoffBesidePendingKeepsNativeSource(t *testing.T) {
+	runtime := t.TempDir()
+	dir := oldClaim(t, runtime, strings.Repeat("71", 24), 2*time.Hour)
+	pending := filepath.Join(dir, "pending-00000000000000000011.json")
+	if err := os.WriteFile(pending, []byte(`{"id":"n11","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The private CLI state generation and the native session file inside
+	// it: the only copy of the evidence until the harvest spools it.
+	cliDir := filepath.Join(dir, "cli-deadbeef", "state")
+	nativeRel := filepath.Join("sessions", "2026", "rollout-pending.jsonl")
+	nativeSrc := filepath.Join(cliDir, nativeRel)
+	if err := os.MkdirAll(filepath.Dir(nativeSrc), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	source := []byte("native session facts of the killed launch")
+	if err := os.WriteFile(nativeSrc, source, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The stale open spool: killed before its record completed, its meta
+	// still naming the private CLI state directory.
+	spool := filepath.Join(dir, p.JournalRoot, "launch-x")
+	if err := os.MkdirAll(filepath.Join(spool, "bodies"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalOpenName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	meta := map[string]string{
+		"member":        "lead",
+		"role":          "worker",
+		"cli":           "codex",
+		"native_source": cliDir,
+		"instance":      "inst-1",
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalMetaName), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, "bodies", "input.txt"), []byte("prompt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	heavy := []string{"tmp/lead/cache", "wt/repo/.git", "home/lead/.claude"}
+	for _, sub := range heavy {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ageDir(t, dir, 2*time.Hour)
+	before := pendings(t, dir)
+
+	// The archive refuses every upload: the handoff fails after the
+	// harvest, exactly the failed-handoff boundary. The native bytes must
+	// already be captured inside the spool, the spool must stay, and —
+	// its meta rewritten into the archive form without native_source —
+	// the cli-* generation is safe to release while tmp/, wt/ and home/
+	// release regardless. The pending evidence stays for the drain.
+	var notes []string
+	sweepRuntime(Config{Runtime: runtime, SweepAfterSeconds: 3600,
+		journalPublisher: func(context.Context, p.Event, io.Reader, string) (string, error) {
+			return "", syscall.EIO
+		}}, time.Now(), func(n string) { notes = append(notes, n) })
+
+	if _, err := os.Stat(filepath.Join(spool, p.JournalArchivedName)); !os.IsNotExist(err) {
+		t.Fatalf("a refused handoff must not write the archived marker: %v", err)
+	}
+	if !spoolHoldsBytes(t, spool, source) {
+		t.Fatal("the failed handoff must still have captured the native session source into the spool")
+	}
+	var scrubbed map[string]any
+	if err := json.Unmarshal(mustRead(t, filepath.Join(spool, p.JournalMetaName)), &scrubbed); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := scrubbed["native_source"]; ok {
+		t.Fatalf("the harvested spool's meta must drop the private source path: %v", scrubbed)
+	}
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("the original pending event must stay for the drain: %v", err)
+	}
+	if after := pendings(t, dir); after <= before {
+		t.Fatalf("the handoff's recovery events must be spooled into the pending store: %d -> %d", before, after)
+	}
+	for _, sub := range append(heavy, filepath.Join("cli-deadbeef", "state")) {
+		if _, err := os.Stat(filepath.Join(dir, sub)); !os.IsNotExist(err) {
+			t.Fatalf("captured evidence releases the scratch %s: %v", sub, err)
+		}
+	}
+
+	// A spool the salvage cannot attribute — no recorded identity — stays
+	// with its meta intact, so the cli-* generation it names is evidence
+	// and stays for a later handoff attempt.
+	spool2 := filepath.Join(dir, p.JournalRoot, "launch-y")
+	if err := os.MkdirAll(spool2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool2, p.JournalOpenName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool2, p.JournalMetaName), []byte(`{"cli":"codex","native_source":"`+cliDir+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the scratch the first round released, so the keep is
+	// observable against the second spool.
+	if err := os.MkdirAll(filepath.Dir(nativeSrc), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nativeSrc, source, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageDir(t, dir, 2*time.Hour)
+	notes = nil
+	sweepRuntime(Config{Runtime: runtime, SweepAfterSeconds: 3600,
+		journalPublisher: func(context.Context, p.Event, io.Reader, string) (string, error) {
+			return "", syscall.EIO
+		}}, time.Now(), func(n string) { notes = append(notes, n) })
+	if _, err := os.Stat(nativeSrc); err != nil {
+		t.Fatalf("an unattributed spool keeps the cli generation it names for the retry: %v", err)
+	}
+	if _, err := os.Stat(spool2); err != nil {
+		t.Fatalf("the unattributed spool must stay: %v", err)
+	}
+	kept := false
+	for _, n := range notes {
+		if strings.Contains(n, "kept cli scratch") {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatalf("the kept native scratch must be queryable: %v", notes)
+	}
+}
+
+// TestSweepUnreadableJournalKeepsNativeScratch: when the journal listing
+// cannot be read the sweep cannot prove any spool's native source is no
+// longer needed, so with pending events present the claim stays for the
+// drain, the cli scratch stays, and the round reports the failure.
+func TestSweepUnreadableJournalKeepsNativeScratch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads through permission bits")
+	}
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("72", 24), 2*time.Hour)
+	if err := os.WriteFile(filepath.Join(dir, "pending-00000000000000000012.json"), []byte(`{"id":"n12","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(dir, p.JournalRoot)
+	if err := os.MkdirAll(journal, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cliDir := filepath.Join(dir, "cli-unreadable", "state")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(journal, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(journal, 0o700)
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	sweepRuntime(c, time.Now(), func(n string) { notes = append(notes, n) })
+
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("pending evidence must keep the claim: %v", err)
+	}
+	if _, err := os.Stat(cliDir); err != nil {
+		t.Fatalf("an unverifiable journal keeps the cli scratch: %v", err)
+	}
+	got := failNotes(notes)
+	if len(got) == 0 || !strings.Contains(strings.Join(got, "\n"), "journal") {
+		t.Fatalf("the unreadable journal must be reported: %v", notes)
+	}
+}
+
+// TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases: a dead claim's
+// stale spool names a private CLI state generation whose native session
+// files are one readable and one unreadable — a partial real I/O failure,
+// not a genuine gap. The salvage must keep the spool with its recorded
+// native_source, so the sweep keeps only the cli-* generation the meta
+// names while releasing unrelated cli-* scratch and tmp/, wt/ and home/.
+// After the read failure clears, the next sweep's recovery captures both
+// original files byte-exact, ends the spool, releases the cli generation,
+// and — with the pending evidence drained — fully reclaims the claim.
+func TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads through permission bits")
+	}
+	runtime := t.TempDir()
+	dir := oldClaim(t, runtime, strings.Repeat("74", 24), 2*time.Hour)
+	pending := filepath.Join(dir, "pending-00000000000000000013.json")
+	if err := os.WriteFile(pending, []byte(`{"id":"n13","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cliDir := filepath.Join(dir, "cli-fail", "state")
+	otherCli := filepath.Join(dir, "cli-other", "state")
+	for _, sub := range []string{otherCli, filepath.Join(dir, "tmp/lead/cache"), filepath.Join(dir, "wt/repo/.git"), filepath.Join(dir, "home/lead/.claude")} {
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "scratch"), []byte("scratch"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readableRel := filepath.Join("sessions", "2026", "rollout-ok.jsonl")
+	blockedRel := filepath.Join("sessions", "2026", "rollout-fail.jsonl")
+	readableSrc := filepath.Join(cliDir, readableRel)
+	nativeSrc := filepath.Join(cliDir, blockedRel)
+	readableBody := []byte("{\"type\":\"ok\",\"seq\":1}\n")
+	source := []byte("{\"type\":\"blocked\",\"seq\":2}\n")
+	for _, f := range []struct {
+		path string
+		body []byte
+	}{{readableSrc, readableBody}, {nativeSrc, source}} {
+		if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.path, f.body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spool := filepath.Join(dir, p.JournalRoot, "launch-fail")
+	if err := os.MkdirAll(filepath.Join(spool, "bodies"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalOpenName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	meta := map[string]string{
+		"member":        "lead",
+		"role":          "worker",
+		"cli":           "codex",
+		"native_source": cliDir,
+		"instance":      "inst-fail",
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalMetaName), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, "bodies", "input.txt"), []byte("prompt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The real partial I/O failure: one allowlisted native file is readable
+	// and the other is unreadable.
+	if err := os.Chmod(nativeSrc, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	ageDir(t, dir, 2*time.Hour)
+	okPublisher := func(context.Context, p.Event, io.Reader, string) (string, error) { return "", nil }
+	var notes []string
+	sweepRuntime(Config{Runtime: runtime, SweepAfterSeconds: 3600, journalPublisher: okPublisher}, time.Now(), func(n string) { notes = append(notes, n) })
+
+	// The partial failure keeps the evidence source: the spool stays open
+	// with its recorded native_source, the named cli generation stays, and
+	// every unrelated cli-* generation plus heavy execution scratch releases.
+	if _, err := os.Stat(filepath.Join(spool, p.JournalArchivedName)); !os.IsNotExist(err) {
+		t.Fatalf("a partial capture failure must not end the spool: %v", err)
+	}
+	var kept map[string]any
+	if err := json.Unmarshal(mustRead(t, filepath.Join(spool, p.JournalMetaName)), &kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept["native_source"] != cliDir {
+		t.Fatalf("a failed capture keeps the recorded source for the retry: %v", kept["native_source"])
+	}
+	if _, err := os.Stat(nativeSrc); err != nil {
+		t.Fatalf("the original native source must survive a failed capture: %v", err)
+	}
+	if got := mustRead(t, readableSrc); string(got) != string(readableBody) {
+		t.Fatalf("the readable original must survive untouched: %q", got)
+	}
+	if _, err := os.Stat(cliDir); err != nil {
+		t.Fatalf("a failed capture keeps the cli generation it may yet harvest: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "cli-other")); !os.IsNotExist(err) {
+		t.Fatalf("the metadata names exactly one generation; the unrelated cli-* releases: %v", err)
+	}
+	for _, sub := range []string{"tmp", "wt", "home"} {
+		if _, err := os.Stat(filepath.Join(dir, sub)); !os.IsNotExist(err) {
+			t.Fatalf("proven scratch releases even on a failed capture: %s: %v", sub, err)
+		}
+	}
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("the pending evidence stays for the drain: %v", err)
+	}
+
+	// Both original files — the one that was readable all along and the one
+	// whose read failure cleared — travel byte-exact into the pending
+	// upload queue through the real spoolArtifact publisher: the recovery
+	// hands the same bytes to the store the drain will upload.
+	if err := os.Remove(pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nativeSrc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageDir(t, dir, 2*time.Hour)
+	notes = nil
+	sweepRuntime(Config{Runtime: runtime, SweepAfterSeconds: 3600}, time.Now(), func(n string) { notes = append(notes, n) })
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("the recovery's own events keep the claim for the drain: %v", err)
+	}
+	if _, err := os.Stat(cliDir); !os.IsNotExist(err) {
+		t.Fatalf("a recovered capture releases the cli generation: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, p.JournalRoot, "launch-fail")); !os.IsNotExist(err) {
+		t.Fatalf("the ended spool is removed with its capture complete: %v", err)
+	}
+	if after := pendings(t, dir); after < 2 {
+		t.Fatalf("the recovery's summary and original events are spooled for the drain: %d", after)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recovered [][]byte
+	for _, e := range entries {
+		if !pendingEntry(e.Name()) || !strings.HasSuffix(e.Name(), pendingArtifactSuffix) {
+			continue
+		}
+		var ev p.Event
+		if err := load(filepath.Join(dir, e.Name(), "event.json"), &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind != p.OriginalKind {
+			continue
+		}
+		recovered = append(recovered, mustRead(t, filepath.Join(dir, e.Name(), "content")))
+	}
+	seen := map[string]bool{}
+	for _, body := range recovered {
+		seen[string(body)] = true
+	}
+	if !seen[string(readableBody)] || !seen[string(source)] {
+		t.Fatalf("both original byte contents must be recovered byte-exact: got %q", recovered)
+	}
+	if _, err := os.Stat(readableSrc); !os.IsNotExist(err) {
+		t.Fatalf("the recovered cli generation is released after capture: %v", err)
+	}
+	// The drain succeeded: its pending entries are gone, and the next sweep
+	// fully reclaims the claim directory.
+	for _, e := range entries {
+		if pendingEntry(e.Name()) {
+			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ageDir(t, dir, 2*time.Hour)
+	notes = nil
+	sweepRuntime(Config{Runtime: runtime, SweepAfterSeconds: 3600, journalPublisher: okPublisher}, time.Now(), func(n string) { notes = append(notes, n) })
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		entries, _ := os.ReadDir(dir)
+		names := []string{}
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("a drained recovered capture must release the claim directory: %v; left: %v; notes: %v", err, names, notes)
+	}
+}
+
+// TestJournalNativeSourcesKeptUnknownMetadataSafety: only proven absence
+// releases the cli scratch, and only the positively identified generation.
+// A corrupt (unparseable) or unreadable spool meta, or a source whose
+// existence cannot be proven, is unknown — never treated as absent, and it
+// keeps every cli-* as plausible scratch. A meta that positively names one
+// existing generation keeps exactly that entry and releases the unrelated
+// ones.
+func TestJournalNativeSourcesKeptUnknownMetadataSafety(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads through permission bits")
+	}
+	build := func(t *testing.T) (dir, cliDir string) {
+		t.Helper()
+		dir = t.TempDir()
+		cliDir = filepath.Join(dir, "cli-gen")
+		if err := os.MkdirAll(filepath.Join(dir, p.JournalRoot, "launch-u"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cliDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return dir, cliDir
+	}
+	writeMeta := func(t *testing.T, dir, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, p.JournalRoot, "launch-u", p.JournalMetaName), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("present source is kept", func(t *testing.T) {
+		dir, cliDir := build(t)
+		writeMeta(t, dir, `{"cli":"codex","native_source":"`+cliDir+`"}`)
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || !kept["cli-gen"] {
+			t.Fatalf("a present source is evidence and stays: kept=%v keepAll=%v", kept, keepAll)
+		}
+	})
+	t.Run("proven absent source releases", func(t *testing.T) {
+		dir, _ := build(t)
+		writeMeta(t, dir, `{"cli":"codex","native_source":"`+filepath.Join(t.TempDir(), "gone")+`"}`)
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || len(kept) != 0 {
+			t.Fatalf("a proven absent source is a genuine gap and releases: kept=%v keepAll=%v", kept, keepAll)
+		}
+	})
+	t.Run("missing meta releases", func(t *testing.T) {
+		dir, _ := build(t)
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || len(kept) != 0 {
+			t.Fatalf("no recorded identity names no source: kept=%v keepAll=%v", kept, keepAll)
+		}
+	})
+	t.Run("no journal root releases", func(t *testing.T) {
+		kept, keepAll := journalNativeSourcesKept(t.TempDir())
+		if keepAll || len(kept) != 0 {
+			t.Fatalf("no journal at all releases: kept=%v keepAll=%v", kept, keepAll)
+		}
+	})
+	t.Run("corrupt meta keeps every generation", func(t *testing.T) {
+		dir, _ := build(t)
+		writeMeta(t, dir, `{"cli":`) // unknown metadata: it may name any generation
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if !keepAll {
+			t.Fatalf("unknown metadata keeps the scratch it may name: kept=%v keepAll=%v", kept, keepAll)
+		}
+	})
+	t.Run("unreadable meta keeps every generation", func(t *testing.T) {
+		dir, cliDir := build(t)
+		writeMeta(t, dir, `{"cli":"codex","native_source":"`+cliDir+`"}`)
+		if err := os.Chmod(filepath.Join(dir, p.JournalRoot, "launch-u"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(filepath.Join(dir, p.JournalRoot, "launch-u"), 0o700)
+		if _, keepAll := journalNativeSourcesKept(dir); !keepAll {
+			t.Fatal("an unreadable meta is unknown, not absent")
+		}
+	})
+	t.Run("unreadable source keeps its identified generation", func(t *testing.T) {
+		dir, cliDir := build(t)
+		writeMeta(t, dir, `{"cli":"codex","native_source":"`+cliDir+`"}`)
+		if err := os.Chmod(cliDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(cliDir, 0o700)
+		// The source's identity is positively known even while its bytes
+		// are unreadable: that generation stays, nothing else is pinned.
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || !kept["cli-gen"] {
+			t.Fatalf("an identified but unreadable source stays by name: kept=%v keepAll=%v", kept, keepAll)
+		}
+	})
+	t.Run("outside source does not pin a same-named generation", func(t *testing.T) {
+		// A source outside the claim that merely shares a top-level entry's
+		// basename cannot be that entry: it names no claim scratch at all.
+		dir, _ := build(t)
+		outside := filepath.Join(t.TempDir(), "cli-gen", "state")
+		if err := os.MkdirAll(outside, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeMeta(t, dir, `{"cli":"codex","native_source":"`+outside+`"}`)
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || len(kept) != 0 {
+			t.Fatalf("an outside source pins no claim entry: kept=%v keepAll=%v", kept, keepAll)
+		}
+	})
+	t.Run("mixed generations release the unnamed one", func(t *testing.T) {
+		// Two cli-* scratch generations; the only unarchived spool's meta
+		// positively identifies exactly one. That generation stays, the
+		// unrelated one releases.
+		dir, cliDir := build(t)
+		other := filepath.Join(dir, "cli-scratch")
+		if err := os.MkdirAll(other, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeMeta(t, dir, `{"cli":"codex","native_source":"`+cliDir+`"}`)
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || !kept["cli-gen"] || kept["cli-scratch"] {
+			t.Fatalf("the identified generation stays and the unrelated one releases: kept=%v keepAll=%v", kept, keepAll)
+		}
+	})
+}
+
+// TestSweepUnknownMetaKeepsCliReleasesScratch exercises the unknown-
+// metadata blanket keep through an actual sweep: a corrupt spool meta may
+// name any generation, so every cli-* stays — but tmp/, wt/ and home/
+// serve the archive in no case and must release even then.
+func TestSweepUnknownMetaKeepsCliReleasesScratch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads through permission bits")
+	}
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("73", 24), 2*time.Hour)
+	pending := filepath.Join(dir, "pending-00000000000000000013.json")
+	if err := os.WriteFile(pending, []byte(`{"id":"n13","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spool := filepath.Join(dir, p.JournalRoot, "launch-z")
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalOpenName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalMetaName), []byte(`{"cli":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cliDir := filepath.Join(dir, "cli-named")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	heavy := []string{"tmp/cache", "wt/repo/.git", "home/lead/.claude"}
+	for _, sub := range heavy {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	sweepRuntime(c, time.Now(), func(n string) { notes = append(notes, n) })
+
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("pending evidence must keep the claim: %v", err)
+	}
+	if _, err := os.Stat(cliDir); err != nil {
+		t.Fatalf("unknown metadata keeps every cli generation: %v", err)
+	}
+	for _, sub := range heavy {
+		if _, err := os.Stat(filepath.Join(dir, sub)); !os.IsNotExist(err) {
+			t.Fatalf("unknown metadata never pins %s: %v", sub, err)
+		}
+	}
+	kept := false
+	for _, n := range notes {
+		if strings.Contains(n, "kept cli scratch") {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatalf("the kept cli scratch must be queryable: %v", notes)
+	}
+	for _, n := range notes {
+		if strings.Contains(n, "cli-named") {
+			t.Fatalf("the keep note must not carry the raw cli basename: %v", notes)
+		}
+	}
+}
+
+// TestSweepOutsideSourceReleasesSameNamedCli exercises the outside-source
+// fallback through an actual sweep: a spool meta naming an existing path
+// outside the claim that merely shares a claim entry's basename must not
+// pin that entry — it releases with the rest of the scratch, and the
+// outside source itself is never touched.
+func TestSweepOutsideSourceReleasesSameNamedCli(t *testing.T) {
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("74", 24), 2*time.Hour)
+	pending := filepath.Join(dir, "pending-00000000000000000014.json")
+	if err := os.WriteFile(pending, []byte(`{"id":"n14","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "cli-twin", "state")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "rollout.jsonl"), []byte("outside facts"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spool := filepath.Join(dir, p.JournalRoot, "launch-out")
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalOpenName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalMetaName), []byte(`{"cli":"codex","native_source":"`+outside+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	twin := filepath.Join(dir, "cli-twin")
+	if err := os.MkdirAll(twin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	sweepRuntime(c, time.Now(), func(n string) { notes = append(notes, n) })
+
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("pending evidence must keep the claim: %v", err)
+	}
+	if _, err := os.Stat(twin); !os.IsNotExist(err) {
+		t.Fatalf("an outside source must not pin the same-named claim entry: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "rollout.jsonl")); err != nil {
+		t.Fatalf("the sweep must never touch a source outside the claim: %v", err)
+	}
+}
+
+// pendings counts the pending event files a claim directory holds.
+func pendings(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range entries {
+		if pendingEntry(e.Name()) {
+			n++
+		}
+	}
+	return n
+}
+
+// spoolHoldsBytes reports whether some regular file under the spool holds
+// exactly the given bytes — the harvest's captured copy.
+func spoolHoldsBytes(t *testing.T, spool string, want []byte) bool {
+	t.Helper()
+	found := false
+	err := filepath.WalkDir(spool, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		b, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		if bytes.Equal(b, want) {
+			found = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("spool walk: %v", err)
+	}
+	return found
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

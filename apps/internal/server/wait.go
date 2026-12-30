@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -452,7 +453,7 @@ func computedWait(d *decision, kind string, failure p.WaitFailure, proof writePr
 	if isLegacyRunnerWait(w) {
 		reason = fitLegacyWaitDiagnostic(reason, waitBudget)
 	} else {
-		reason = p.DiagnosticTail(claimKeyPattern.ReplaceAllString(reason, "[redacted]"))
+		reason = p.DiagnosticTail(redactClaimKeys(reason))
 	}
 	w.Reason = reason
 	w.HandoffLimited = false
@@ -560,7 +561,7 @@ func isLegacyRunnerWait(w *extWait) bool {
 // progress after it. Reserve space for the available stage before taking
 // the redacted tail, both when saving and when fitting a display line.
 func fitLegacyWaitDiagnostic(reason string, budget int) string {
-	reason = claimKeyPattern.ReplaceAllString(legacyWaitDiagnostic(reason), "[redacted]")
+	reason = redactClaimKeys(legacyWaitDiagnostic(reason))
 	for _, stage := range []string{"模型服务暂时不可用", "项目外部状态读取暂时失败"} {
 		if body, ok := strings.CutPrefix(reason, stage); ok {
 			prefix := stage + "："
@@ -604,7 +605,14 @@ func (s *Server) manualWaitPauseLine(w *extWait, note string) string {
 
 // pauseWait releases an exhausted wait's lane position and keeps the
 // delivery receipts for verification on resume.
-func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, w *extWait) error {
+// platformPauseOutcome carries what the dispatch pass itself observed when
+// it decided to pause an unconfirmed platform handoff (#1128): the pause
+// line's cause must come from the same observation as the trigger, not
+// from a second registry read that a heartbeat may have changed in
+// between. It lives only in the pause call — nothing new is persisted.
+type platformPauseOutcome struct{ offline bool }
+
+func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, w *extWait, handoff ...platformPauseOutcome) error {
 	if x := d.Delivery; x != nil && x.Pending != "merge" && x.Pending != "close" && x.Pending != "review" && x.Pending != "publish" && x.Pending != "gate" {
 		// No write is in flight: the marker returns to its pre-write value
 		// so nothing auto-redrives while the human decides. A write whose
@@ -625,6 +633,33 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	cause := w.Reason
 	if w.Capability != nil {
 		cause = s.capabilityWaitSummary(w)
+	} else if w.Stage == p.WaitStagePlatform && w.Platform != "" {
+		// A paused platform handoff (#1128) names the missing target and its
+		// real cause — the trigger and the rendered line stay on one
+		// observation: the dispatch pass carries its own outcome here instead
+		// of leaving the line to re-read a registry a heartbeat may have
+		// changed. The two genuine causes render distinctly: a confirmed
+		// offline target, or an online target that let the preference window
+		// pass without taking the issue. It never renders as the
+		// external-fault "waited N times, verify the remote" template, and no
+		// remote write is what is blocked — a matching Runner is.
+		offline := !slices.Contains(s.onlinePlatforms(), w.Platform)
+		if len(handoff) == 1 {
+			offline = handoff[0].offline
+		}
+		head = "平台交接未完成，已暂停等待人工处理：目标平台 " + w.Platform
+		if offline {
+			head += " 离线，原因："
+		} else {
+			head += " 在线但未在优先窗口内接手，原因："
+		}
+		// Hold=paused skips every claim until the explicit resume, so the
+		// line names only that entry — never an automatic takeover.
+		tail = "。请通过人工恢复入口继续，或取消任务。"
+		// A legacy Runner's summary may carry an obsolete automatic-recovery
+		// promise in its reason; the known historical suffixes are stripped,
+		// the bounded and redacted actual cause is kept.
+		cause = legacyWaitDiagnostic(cause)
 	}
 	d.Detail = composeWaitLine(w, head, cause, tail)
 	if hint := publishManualOpenHint(pr, s.hosts[pr.Name], d, w, i.ID); hint != "" {
