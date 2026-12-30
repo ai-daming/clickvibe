@@ -46,16 +46,23 @@ type ExecutionDiagnostic struct {
 var claimDiagnosticPath = regexp.MustCompile(`(?i)(?:[^\s"'<>]*[/\\])?[a-f0-9]{48}(?:[/\\][^\s"'<>]*)?`)
 
 // executionDiagnosticLine applies the shared execution-diagnostic
-// sanitization: claim paths, credential patterns and explicit secrets are
-// redacted, then whitespace is collapsed so the text stays single-line.
+// sanitization, then whitespace is collapsed so the text stays single-line.
+//
+// The claim-shaped pattern runs last: a configured credential is an exact
+// value the caller vouches for, and a valid 64-hex shared token contains a
+// 48-hex run that the claim pattern would otherwise consume — turning its
+// first 48 characters into [claim] and leaving the final 16 characters
+// behind as a leak (#1110). The labeled credential patterns run first, the
+// explicit secrets next, and the claim path last still catches every
+// claim-shaped path or key that no credential already covered.
 func executionDiagnosticLine(text string, secrets ...string) string {
-	text = claimDiagnosticPath.ReplaceAllString(text, "[claim]")
 	text = credentials.ReplaceAllString(text, "[redacted]")
 	for _, secret := range secrets {
 		if secret != "" {
 			text = strings.ReplaceAll(text, secret, "[redacted]")
 		}
 	}
+	text = claimDiagnosticPath.ReplaceAllString(text, "[claim]")
 	return strings.Join(strings.Fields(text), " ")
 }
 

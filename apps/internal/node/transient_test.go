@@ -477,12 +477,15 @@ func TestAttemptDeadlineIsExclusiveOfLegacyTransportRetry(t *testing.T) {
 }
 
 // An oversize single-line send failure carrying the real token and claim
-// keeps exactly one bounded line: both credentials are redacted before
-// the shared clipping — so no claim prefix survives the cutoff — and the
-// real cause stays at the tail.
+// keeps exactly one bounded line: both configured secrets are redacted
+// before the shared clipping — so no claim prefix survives the cutoff —
+// an unrecognized claim-shaped path still becomes [claim], and the real
+// cause stays at the tail.
 func TestOversizeFailureRedactsRealSecretsBeforeClippingAndKeepsTheTail(t *testing.T) {
 	c := readSeam(NewClient("http://127.0.0.1:1/x", transientToken, transientClaim, t.TempDir()), heartbeatGrace)
-	cause := "upstream refused claim " + transientClaim + " with token " + transientToken + ": " +
+	otherClaim := strings.Repeat("cd", 24)
+	cause := "upstream refused claim " + transientClaim + " other " + otherClaim +
+		" with token " + transientToken + ": " +
 		strings.Repeat("padding ", 400) + "root cause: connection refused"
 	c.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return nil, errors.New(cause)
@@ -492,17 +495,107 @@ func TestOversizeFailureRedactsRealSecretsBeforeClippingAndKeepsTheTail(t *testi
 		t.Fatal("the transport failure must surface")
 	}
 	msg := err.Error()
-	if strings.Contains(msg, transientToken) || strings.Contains(msg, transientClaim) ||
-		strings.Contains(msg, transientClaim[:24]) {
-		t.Fatalf("the bounded failure must never leak the token or any claim prefix: %s", msg)
+	for _, forbidden := range []string{transientToken, transientClaim, transientClaim[:24], otherClaim, otherClaim[:24]} {
+		if strings.Contains(msg, forbidden) {
+			t.Fatalf("the bounded failure must never leak the token or any claim prefix %q: %s", forbidden, msg)
+		}
 	}
 	if !strings.Contains(msg, "[redacted]") || !strings.Contains(msg, "[claim]") {
-		t.Fatalf("both credentials must be redacted in place: %s", msg)
+		t.Fatalf("configured secrets must be [redacted] and the unrecognized claim-shaped path [claim]: %s", msg)
 	}
 	if strings.ContainsAny(msg, "\n\r") || len(msg) > 420 {
 		t.Fatalf("the failure must stay one bounded line: %q", msg)
 	}
 	if !strings.HasSuffix(msg, "connection refused") {
 		t.Fatalf("the bounded line must keep the real cause at the tail: %q", msg)
+	}
+}
+
+// hexSharedToken is a synthetic valid shared CV_SERVER_TOKEN: 64 lowercase
+// hex characters. Its first 48 characters match the 48-hex claim run in
+// the shared claim pattern, so this shape is the one that used to leak a
+// 16-character suffix when the claim pattern ran before explicit secrets
+// (#1110 review round 1).
+var hexSharedToken = strings.Repeat("0123456789abcdef", 4)
+
+// verifyNoHexTokenFragment fails when any part of the 64-hex token — the
+// whole value, its 48-hex claim-shaped prefix or the final 16 characters —
+// survives in msg.
+func verifyNoHexTokenFragment(t *testing.T, path string, msg string) {
+	t.Helper()
+	prefix, suffix := hexSharedToken[:48], hexSharedToken[48:]
+	for _, fragment := range []string{hexSharedToken, prefix, suffix} {
+		if strings.Contains(msg, fragment) {
+			t.Fatalf("%s leaked a hex token fragment %q: %s", path, fragment, msg)
+		}
+	}
+}
+
+// The exhausted read timeout's real Client.Comments error path with an
+// unlabeled 64-hex token in the failing cause: the typed transient marker
+// and the cause tail stay, and neither the 48-hex prefix nor the final 16
+// characters survive (the claim pattern used to consume the prefix and
+// leave the suffix behind).
+func TestTimeoutReadHexTokenSuffixNeverLeaksThroughClientComments(t *testing.T) {
+	c := readSeam(NewClient("http://127.0.0.1:1/x", hexSharedToken, transientClaim, t.TempDir()), 300*time.Millisecond)
+	c.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done() // this attempt's own deadline ends it
+		return nil, errors.New("upstream read with " + hexSharedToken + ": " + context.DeadlineExceeded.Error())
+	})}
+	_, err := c.Comments(t.Context())
+	if err == nil || !p.IsTransient(err) {
+		t.Fatalf("an exhausted read attempt deadline must carry the typed transient marker: %v", err)
+	}
+	if p.WriteWasAttempted(err) {
+		t.Fatalf("a read timeout never claims a write: %v", err)
+	}
+	msg := err.Error()
+	verifyNoHexTokenFragment(t, "timeout path", msg)
+	if !strings.Contains(msg, "[redacted]") {
+		t.Fatalf("the unlabeled hex token must be redacted in place: %s", msg)
+	}
+	if !strings.HasSuffix(msg, "context deadline exceeded") {
+		t.Fatalf("the bounded line must keep the real cause at the tail: %q", msg)
+	}
+	if strings.ContainsAny(msg, "\n\r") || len(msg) > 420 {
+		t.Fatalf("the failure must stay one bounded single line: %q", msg)
+	}
+}
+
+// The ordinary HTTP 502 path through the real Client.Comments against an
+// httptest Server whose body carries the unlabeled 64-hex token and a
+// claim-shaped key: the plain 502 classification stays, the status and
+// cause text stay, and no fragment of the token or the claim survives.
+func TestHTTP502HexTokenSuffixNeverLeaksThroughClientComments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+hexSharedToken || r.Header.Get("X-ClickVibe-Claim") != transientClaim {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("bad gateway " + hexSharedToken + " path /runtime/" + transientClaim + "/wt"))
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, hexSharedToken, transientClaim, t.TempDir())
+	_, err := c.Comments(t.Context())
+	if err == nil {
+		t.Fatal("an HTTP 502 must surface as a failure")
+	}
+	if p.IsTransient(err) || p.WriteWasAttempted(err) {
+		t.Fatalf("a plain HTTP 502 keeps the plain failure semantics: %v", err)
+	}
+	msg := err.Error()
+	verifyNoHexTokenFragment(t, "502 path", msg)
+	if strings.Contains(msg, transientClaim) || strings.Contains(msg, transientClaim[:24]) {
+		t.Fatalf("the claim key or its prefix must never survive: %s", msg)
+	}
+	if !strings.HasPrefix(msg, "comments: HTTP 502: ") || !strings.Contains(msg, "bad gateway") {
+		t.Fatalf("the 502 classification and cause must stay: %s", msg)
+	}
+	if !strings.Contains(msg, "[redacted]") {
+		t.Fatalf("the unlabeled hex token must be redacted in place: %s", msg)
+	}
+	if strings.ContainsAny(msg, "\n\r") || len(msg) > 420 {
+		t.Fatalf("the failure must stay one bounded single line: %q", msg)
 	}
 }
