@@ -839,38 +839,3 @@ func (h *feishuHub) questionActions(ctx context.Context, root, key string, it pr
 		h.logf("飞书提问答复卡片未确认送达 %s", errMessage(err, h.secrets))
 	}
 }
-
-// Lifecycle notices stay in the original Web conversation. Lead replies
-// already come from the Issue itself. A notice carries the server's stable
-// request id: it is stored with the persisted message and a replay of the
-// same id — a restarted server re-announcing an owed completion — never
-// appends a duplicate line.
-func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
-	if c.Role != "server" || c.ID != "" {
-		return
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, conv := range e.st.st.Convs {
-		if conv.Kind != "web" || conv.Project != it.Project || !conv.hasIssue(it.Issue.ID) {
-			continue
-		}
-		if c.RequestID != "" {
-			dup := false
-			for _, m := range conv.Messages {
-				if m.Role == "server" && m.RequestID == c.RequestID {
-					dup = true
-					break
-				}
-			}
-			if dup {
-				continue
-			}
-		}
-		e.appendMessageLocked(conv, message{Role: "server", Text: c.Text, At: c.At, RequestID: c.RequestID})
-		trimMessages(conv)
-		if err := e.saveLocked(); err != nil {
-			e.logf("Web 工单通知保存失败 %s", errMessage(err, e.secrets))
-		}
-	}
-}
