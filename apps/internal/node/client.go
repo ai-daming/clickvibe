@@ -275,18 +275,26 @@ func (c *Client) sendWithCapability(ctx context.Context, op string, in, out any,
 			(err != errRestart && !canRetry(op, err) && !timedOutRead(op, err)) || time.Now().After(deadline) {
 			// The final failure is the sanitized, bounded message that keeps
 			// both ends — the op at the head and the real cause at the tail —
-			// inside the shared diagnostic bound. The claim and token are
-			// redacted before the clipping, so no credential prefix ever
-			// crosses the cutoff.
+			// inside the shared diagnostic bound. The token is redacted here,
+			// before the shared helper sees any text, in the same order as
+			// cleanFailure: the claim-shaped path pattern keeps its generic
+			// masking, and a hex shared token contains a 48-hex run it would
+			// otherwise partially consume, so the token can never wait for the
+			// helper's own explicit-secret pass (#1110).
+			//
 			// The claim never survives in a failure either. Only a real
 			// claim-shaped key is passed as an explicit secret, so a short
 			// claim like a test's "id" can never mangle arbitrary words in
 			// the cause.
-			secrets := []string{c.token}
+			cause := err.Error()
+			if c.token != "" {
+				cause = strings.ReplaceAll(cause, c.token, "[redacted]")
+			}
+			var secrets []string
 			if validClaimName(c.key) {
 				secrets = append(secrets, c.key)
 			}
-			msg := fmt.Sprintf("%s: %s", op, p.ExecutionDiagnosticSummary(err.Error(), 400-len([]rune(op))-2, secrets...))
+			msg := fmt.Sprintf("%s: %s", op, p.ExecutionDiagnosticSummary(cause, 400-len([]rune(op))-2, secrets...))
 			if failure, ok := err.(*serverFailure); ok {
 				failure.msg = msg
 				return failure

@@ -599,3 +599,58 @@ func TestHTTP502HexTokenSuffixNeverLeaksThroughClientComments(t *testing.T) {
 		t.Fatalf("the failure must stay one bounded single line: %q", msg)
 	}
 }
+
+// Synthetic mixed-shape tokens the shared helper's own passes would only
+// partly consume: a 48-hex segment next to a non-hex character (the claim
+// run would mask the 48 hex and leave the tail), and a value that carries
+// a generic credential marker inside it (the credential regexp would mask
+// only the marked part and leave the prefix). The node boundary redacts
+// the exact configured token before the shared helper sees any text, so
+// neither shape leaves a fragment on the exhausted read timeout path and
+// the claim path stays generically masked.
+func TestMixedShapeTokenNeverLeaksThroughClientComments(t *testing.T) {
+	hex48 := strings.Repeat("0123456789abcdef", 3)
+	for _, tc := range []struct {
+		name      string
+		token     string
+		fragments []string
+	}{
+		{
+			name:      "hex segment next to non-hex",
+			token:     hex48 + "!x9",
+			fragments: []string{hex48 + "!x9", hex48, "!x9"},
+		},
+		{
+			name:      "generic credential marker inside",
+			token:     "prefix token=" + strings.Repeat("0123456789abcdef", 4),
+			fragments: []string{"prefix token=", "prefix"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := readSeam(NewClient("http://127.0.0.1:1/x", tc.token, transientClaim, t.TempDir()), 300*time.Millisecond)
+			c.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, errors.New("upstream read with " + tc.token + " next to /runtime/" + transientClaim + "/wt: " + context.DeadlineExceeded.Error())
+			})}
+			_, err := c.Comments(t.Context())
+			if err == nil || !p.IsTransient(err) {
+				t.Fatalf("an exhausted read attempt deadline must carry the typed transient marker: %v", err)
+			}
+			msg := err.Error()
+			for _, fragment := range tc.fragments {
+				if strings.Contains(msg, fragment) {
+					t.Fatalf("the mixed-shape token fragment %q leaked: %s", fragment, msg)
+				}
+			}
+			if strings.Contains(msg, transientClaim) {
+				t.Fatalf("the claim key must never survive: %s", msg)
+			}
+			if !strings.Contains(msg, "[claim]") || !strings.Contains(msg, "[redacted]") || !strings.HasSuffix(msg, "context deadline exceeded") {
+				t.Fatalf("the token must be redacted in place, the claim path masked, and the cause tail kept: %q", msg)
+			}
+			if strings.ContainsAny(msg, "\n\r") || len(msg) > 420 {
+				t.Fatalf("the failure must stay one bounded single line: %q", msg)
+			}
+		})
+	}
+}
