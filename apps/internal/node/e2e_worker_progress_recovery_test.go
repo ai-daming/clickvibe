@@ -247,14 +247,6 @@ func (f *recFixture) handleBundle(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, body, status)
 			return
 		}
-		if recMeta, ok := recMetaAt(f.t, f.repo, up.Progress.Version); ok {
-			f.mu.Lock()
-			f.uploads = append(f.uploads, up)
-			f.upMeta = append(f.upMeta, recMeta)
-			f.mu.Unlock()
-		} else {
-			f.t.Logf("progress version %s unreadable after upload", up.Progress.Version)
-		}
 		w.WriteHeader(http.StatusOK)
 		return
 	case "result":
@@ -346,22 +338,33 @@ func (f *recFixture) applyProgress(up p.ProgressUpload, data []byte) (int, strin
 	current, _ := runGitOut(f.repo, "for-each-ref", "--format=%(objectname)", up.Progress.Ref)
 	current = strings.TrimSpace(current)
 	expect := up.Progress.Expect
+	// Publish the ref and record the upload facts while holding the fixture
+	// mutex, so once any reader observes the ref the paired records are
+	// already visible: a subsequent snapshot blocks until both are appended.
+	applyCAS := func(failStatus int, failBody string, args ...string) (int, string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if _, err := runGitOut(f.repo, "update-ref", args...); err != nil {
+			return failStatus, failBody
+		}
+		if recMeta, ok := recMetaAt(f.t, f.repo, up.Progress.Version); ok {
+			f.uploads = append(f.uploads, up)
+			f.upMeta = append(f.upMeta, recMeta)
+		} else {
+			f.t.Logf("progress version %s unreadable after upload", up.Progress.Version)
+		}
+		return http.StatusOK, ""
+	}
 	if expect == "" {
 		if current != "" {
 			return http.StatusPreconditionFailed, "progress ref already exists"
 		}
-		if _, err := runGitOut(f.repo, "update-ref", up.Progress.Ref, up.Progress.Version); err != nil {
-			return http.StatusInternalServerError, "create progress ref"
-		}
-		return http.StatusOK, ""
+		return applyCAS(http.StatusInternalServerError, "create progress ref", up.Progress.Ref, up.Progress.Version)
 	}
 	if current != expect {
 		return http.StatusPreconditionFailed, "progress ref moved"
 	}
-	if _, err := runGitOut(f.repo, "update-ref", up.Progress.Ref, up.Progress.Version, expect); err != nil {
-		return http.StatusPreconditionFailed, "progress compare-and-swap failed"
-	}
-	return http.StatusOK, ""
+	return applyCAS(http.StatusPreconditionFailed, "progress compare-and-swap failed", up.Progress.Ref, up.Progress.Version, expect)
 }
 
 func recMetaAt(t *testing.T, repo, version string) (p.ProgressCommitMeta, bool) {
