@@ -488,6 +488,12 @@ func computedWait(d *decision, kind string, failure p.WaitFailure, proof writePr
 }
 
 func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool) error {
+	if deliveryRequiresHuman(d) {
+		// An uncertain receipt is a human verification stop: a lost read
+		// neither arms an automatic backoff behind it nor overwrites the
+		// safe diagnostic the human is acting on.
+		return nil
+	}
 	now := s.now().UTC()
 	// Arming a wait ends the executing round: fold the live/expired lease's
 	// elapsed time into the same persisted wait transition.

@@ -1237,7 +1237,7 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 	// detail can never lose the human-verification stop and the same
 	// persisted record carries the stable notice identity.
 	if d.Delivery != nil && deliveryRequiresHuman(d) && !d.Delivery.Uncertain {
-		d.Delivery.Uncertain = true
+		d.Delivery.markUncertain()
 		if err := d.save(ctx, pr, i.ID); err != nil {
 			*failures = errors.Join(*failures, err)
 			return
@@ -1861,8 +1861,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Delivery.Authorized = false
 			d.Delivery.ApprovalMessage = ""
 			d.Delivery.Approval = nil
-			d.Delivery.Uncertain = false
-			d.Delivery.UncertainNotice = ""
+			d.Delivery.clearUncertain()
 		}
 		d.Hold = "paused"
 		d.clearResult()

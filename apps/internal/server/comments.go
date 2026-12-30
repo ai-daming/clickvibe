@@ -363,15 +363,6 @@ func (s *Server) onApprovalNotice(notify func(p.Item, p.Comment) p.NoticeReceipt
 			if prev != nil {
 				<-prev
 			}
-			defer func() {
-				if r := recover(); r != nil {
-					slog.Error("approval notification failed", "err", p.Diagnostic(fmt.Sprint(r)))
-					select {
-					case rc <- p.NoticeReceipt{Notice: c.RequestID, Status: p.ReceiptUnknown}:
-					default:
-					}
-				}
-			}()
 			rc <- notify(it, c)
 		}()
 		return done, rc

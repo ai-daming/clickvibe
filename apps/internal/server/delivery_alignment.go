@@ -125,16 +125,36 @@ func (s *Server) changedCandidate(ctx context.Context, pr p.Project, i p.Issue, 
 	return s.returnToLead(ctx, pr, i, d, "候选 PR 在交付确认期间被外部改动（"+cause+"），退回独立核对。")
 }
 
+// markUncertain makes the explicit human verification marker authoritative.
+func (x *delivery) markUncertain() {
+	if x != nil {
+		x.Uncertain, x.UncertainResolved = true, false
+	}
+}
+
+// clearUncertain resolves an explicit marker while remembering that a
+// cleared marker is still authoritative over stale legacy detail text.
+func (x *delivery) clearUncertain() {
+	if x == nil {
+		return
+	}
+	if x.Uncertain {
+		x.UncertainResolved = true
+	}
+	x.Uncertain = false
+	x.UncertainNotice = ""
+}
+
 // deliveryRequiresHuman reports whether a delivery hold is the human
 // verification stop s.uncertain persisted, rather than the automatic
 // first-read reconciliation window. The explicit marker is authoritative.
 // Records saved before the marker existed are recognized from the exact
-// evidence those paths wrote: s.uncertain wrote "<pending>: <cause>" and
-// the pre-approval gate refusal wrote "checks: ..." under the gate pending.
-// A fresh automatic window writes "Checking PR publication"/"Checking
-// merge", so those legacy records stay automatic; the merge receipt
-// normalizer's later detail keeps no human marker of its own and is not
-// mistaken for a stop.
+// evidence s.uncertain wrote: "<pending>: <cause>". A pre-merge breakpoint
+// (#688) writes the same "merge: " prefix but is a resumable human pause
+// with its own recovery path, never an uncertain receipt. A fresh automatic
+// window writes "Checking PR publication"/"Checking merge", and the gate's
+// rest refusal keeps its prior "checks: " detail under its gate pending, so
+// those legacy records stay on their existing paths.
 func deliveryRequiresHuman(d *decision) bool {
 	x := d.Delivery
 	if x == nil {
@@ -143,13 +163,16 @@ func deliveryRequiresHuman(d *decision) bool {
 	if x.Uncertain {
 		return true
 	}
+	if x.UncertainResolved {
+		return false
+	}
+	if preMergeHold(d) {
+		return false
+	}
 	if d.Hold != "needs_input" || d.Wait != nil || x.Pending == "" {
 		return false
 	}
-	if strings.HasPrefix(d.Detail, x.Pending+": ") {
-		return true
-	}
-	return x.Pending == "gate" && strings.HasPrefix(d.Detail, "checks: ")
+	return strings.HasPrefix(d.Detail, x.Pending+": ")
 }
 
 // uncertainNoticeID derives the stable notification identifier of one
@@ -176,7 +199,7 @@ func armUncertain(d *decision, project, issue string) string {
 	if x == nil {
 		return ""
 	}
-	x.Uncertain = true
+	x.Uncertain, x.UncertainResolved = true, false
 	id := uncertainNoticeID(project, issue, d)
 	if id == "" || x.UncertainNotice == id {
 		return ""

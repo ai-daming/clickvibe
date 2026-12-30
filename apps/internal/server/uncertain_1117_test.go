@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -113,7 +114,7 @@ func TestUncertain1117MergeNotConfirmedProjectionNoticeAndDedup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertUncertainItem(t, it, "merge", "merge receipt unconfirmed")
+	assertUncertainItem(t, it, "merge", "merge not confirmed")
 }
 
 type ineffectiveCloseHost struct {
@@ -217,7 +218,7 @@ func TestUncertain1117UnexpectedPublishedCandidateProjectsAsHuman(t *testing.T) 
 func TestUncertain1117UncertainHoldsProjectAsHumanForEveryStage(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
-	for _, stage := range []string{"publish", "review", "merge", "close", "gate", "checks"} {
+	for _, stage := range []string{"publish", "review", "merge", "close"} {
 		t.Run(stage, func(t *testing.T) {
 			d := decision{Hold: "needs_input", Detail: stage + ": receipt unconfirmed: Authorization: Bearer top-secret",
 				Delivery: &delivery{Issue: "opaque", Pending: stage, PR: p.PR{ID: "pr", Head: seed.head, Branch: "clickvibe/opaque", Base: seed.base}}}
@@ -314,6 +315,56 @@ func TestUncertain1117LegacyEvidenceCompatibility(t *testing.T) {
 			t.Fatalf("automatic receipt lost its automatic projection after scan: %+v", it)
 		}
 	})
+	t.Run("legacy gate rest refusal keeps prior path", func(t *testing.T) {
+		s, f, pr, _ := setup(t, false)
+		d := decision{Hold: "needs_input", Detail: "checks: gate read refused",
+			Delivery: &delivery{Issue: "opaque", Pending: "gate", PR: p.PR{ID: "pr", Head: seed.head, Branch: "clickvibe/opaque", Base: seed.base}}}
+		if deliveryRequiresHuman(&d) {
+			t.Fatal("a legacy gate rest refusal must not be classified as an uncertain receipt")
+		}
+		if !reconcilingDelivery(&d, f.issues[0]) {
+			t.Fatal("a legacy gate rest refusal keeps its prior reconciliation projection")
+		}
+		it := s.item(pr.Name, f.issues[0], d)
+		if it.Status != "blocked" || it.WaitKind != "gate" || it.WaitText == "" {
+			t.Fatalf("a legacy gate rest refusal lost its prior automatic projection: %+v", it)
+		}
+	})
+	t.Run("legacy pre-merge breakpoint stays resumable without notice", func(t *testing.T) {
+		s, f, pr, _ := setup(t, true)
+		ctx := t.Context()
+		j := breakpoint(t, s, f, pr)
+		before := readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if !strings.HasPrefix(before.Detail, "merge: ") || !before.Delivery.PreMerge {
+			t.Fatalf("the breakpoint did not carry its legacy merge detail: %+v", before)
+		}
+		if deliveryRequiresHuman(&before) {
+			t.Fatal("a legacy pre-merge breakpoint must not be classified as uncertain")
+		}
+		ch := uncertainNoticeChannel(s, pr, j.Issue.ID)
+		for n := 0; n < 2; n++ {
+			if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+				t.Fatalf("breakpoint scan %d: %+v %v", n, job, err)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+		select {
+		case extra := <-ch:
+			t.Fatalf("a pre-merge breakpoint emitted a stray uncertain notice: %+v", extra)
+		default:
+		}
+		after := readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if after.Hold != "needs_input" || after.Wait != nil || after.Delivery == nil ||
+			!after.Delivery.PreMerge || after.Delivery.Uncertain || after.Delivery.UncertainNotice != "" || after.Detail != before.Detail {
+			t.Fatalf("a breakpoint scan changed its resumable pause: %+v", after)
+		}
+		if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume"}); err != nil {
+			t.Fatal(err)
+		}
+		if f.merges != 1 || f.closes != 1 {
+			t.Fatalf("the breakpoint resume still completes the merge: %+v", f)
+		}
+	})
 	t.Run("legacy uncertain hold becomes actionable and notifies once", func(t *testing.T) {
 		s, f, pr, _ := setup(t, false)
 		f.pr = p.PR{ID: "pr", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"}
@@ -342,7 +393,7 @@ func TestUncertain1117LegacyEvidenceCompatibility(t *testing.T) {
 		if cur.Hold != "needs_input" || cur.Delivery == nil || !cur.Delivery.Uncertain || cur.Delivery.UncertainNotice == "" {
 			t.Fatalf("legacy uncertain hold was not migrated and armed: %+v", cur)
 		}
-		assertUncertainNotice(t, notice, "merge", "merge receipt unconfirmed", "opaque", cur.Delivery.UncertainNotice)
+		assertUncertainNotice(t, notice, "merge", "merge not confirmed", "opaque", cur.Delivery.UncertainNotice)
 		// A repeated scan of the normalized legacy record keeps the marker
 		// and never re-notifies.
 		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
@@ -457,5 +508,142 @@ func TestUncertain1117RecoverableUIResumeActionFromModelItem(t *testing.T) {
 	}
 	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 		t.Fatalf("the closed delivery must not be handed to a new Team: %+v %v", job, err)
+	}
+}
+
+func TestUncertain1117TransientScanReadFailuresPreserveHumanHold(t *testing.T) {
+	t.Parallel()
+	type readFail struct {
+		name       string
+		stage      string
+		merged     bool
+		getFailAt  int
+		failLookup bool
+		reconcile  bool
+		review     bool
+	}
+	cases := []readFail{
+		{name: "claim receipt Get transient", stage: "merge", getFailAt: 1},
+		{name: "recover Lookup transient", stage: "merge", failLookup: true},
+		{name: "recover ReconcileMerge transient", stage: "merge", reconcile: true},
+		{name: "recover ReviewRecorded transient", stage: "review", review: true},
+		{name: "recover close Get transient", stage: "close", merged: true, getFailAt: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, pr, _ := setup(t, false)
+			ctx := t.Context()
+			f.pr = p.PR{ID: "pr", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque", Merged: tc.merged}
+			ch := uncertainNoticeChannel(s, pr, "opaque")
+			d := decision{Hold: "needs_input",
+				Delivery: &delivery{Issue: "opaque", Pending: tc.stage, PR: f.pr,
+					Review: p.Review{Decision: "approve", Digest: digest(f.issues[0]), Head: seed.head, Base: seed.base, Message: "ok"}}}
+			cause := tc.stage + " not confirmed: Authorization: Bearer top-secret-scan\nsecond line"
+			if err := s.uncertain(pr, f.issues[0], &d, errors.New(cause)); err == nil {
+				t.Fatal("uncertain must report its cause")
+			}
+			initial := awaitUncertainNotice(t, ch)
+			seeded := readDecisionOr(t, ctx, pr, "opaque")
+			if seeded.Delivery == nil || !seeded.Delivery.Uncertain || seeded.Delivery.UncertainNotice == "" {
+				t.Fatalf("the seeded uncertain hold is not marked/armed: %+v", seeded)
+			}
+			_ = initial
+			beforeDetail := seeded.Detail
+			h := &uncertain1117ReadFailHost{fixture: f, getFailAt: tc.getFailAt,
+				failLookup: tc.failLookup, reconcile: tc.reconcile, review: tc.review}
+			s.hosts[pr.Name] = h
+			if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+				t.Fatalf("transient scan must keep the hold and hand out no job: %+v %v", job, err)
+			}
+			after := readDecisionOr(t, ctx, pr, "opaque")
+			if after.Hold != "needs_input" || after.Wait != nil || after.Delivery == nil ||
+				!after.Delivery.Uncertain || after.Delivery.UncertainNotice != seeded.Delivery.UncertainNotice {
+				t.Fatalf("transient scan changed the human hold or armed a wait: %+v wait=%+v", after, after.Wait)
+			}
+			if after.Detail != beforeDetail {
+				t.Fatalf("transient scan overwrote the human diagnostic: %q != %q", after.Detail, beforeDetail)
+			}
+			if strings.Contains(after.Detail, "top-secret-scan") || strings.ContainsAny(after.Detail, "\r\n") || len([]rune(after.Detail)) > 401 {
+				t.Fatalf("the preserved diagnostic is unsafe/unbounded: %q", after.Detail)
+			}
+			time.Sleep(100 * time.Millisecond)
+			select {
+			case extra := <-ch:
+				t.Fatalf("transient scan re-notified: %+v", extra)
+			default:
+			}
+			h.getFailAt, h.failLookup, h.reconcile, h.review = 0, false, false, false
+			it, err := s.Item(ctx, pr.Name, "opaque")
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertUncertainItem(t, it, tc.stage, tc.stage+" not confirmed")
+		})
+	}
+}
+
+type uncertain1117ReadFailHost struct {
+	*fixture
+	getFailAt  int
+	gets       int
+	failLookup bool
+	reconcile  bool
+	review     bool
+}
+
+func (h *uncertain1117ReadFailHost) Get(ctx context.Context, id string) (p.Issue, error) {
+	h.gets++
+	if h.getFailAt > 0 && h.gets == h.getFailAt {
+		return p.Issue{}, waitErr("gh: HTTP 503: Service Unavailable")
+	}
+	return h.fixture.Get(ctx, id)
+}
+
+func (h *uncertain1117ReadFailHost) Lookup(ctx context.Context, id, branch string) (p.PR, error) {
+	if h.failLookup {
+		return p.PR{}, waitErr("gh: HTTP 503: Service Unavailable")
+	}
+	return h.fixture.Lookup(ctx, id, branch)
+}
+
+func (h *uncertain1117ReadFailHost) ReconcileMerge(ctx context.Context, id string, pr p.PR) (p.PR, error) {
+	if h.reconcile {
+		return p.PR{}, waitErr("gh: HTTP 429: rate limit exceeded")
+	}
+	return h.fixture.Lookup(ctx, id, pr.Branch)
+}
+
+func (h *uncertain1117ReadFailHost) ReviewRecorded(context.Context, p.PR, p.Review) (bool, error) {
+	if h.review {
+		return false, waitErr("gh: HTTP 503: Service Unavailable")
+	}
+	return false, nil
+}
+
+func TestUncertain1117PersistenceFailureKeepsSafeBoundedError(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	d := decision{Hold: "needs_input",
+		Delivery: &delivery{Issue: "opaque", Pending: "merge",
+			PR:     p.PR{ID: "pr", Head: seed.head, Branch: "clickvibe/opaque", Base: seed.base},
+			Review: p.Review{Decision: "approve", Digest: digest(f.issues[0]), Head: seed.head, Base: seed.base, Message: "ok"}}}
+	cause := errors.New("merge not confirmed: Authorization: Bearer top-secret-save\nsecond line " + strings.Repeat("x", 700))
+	badPr := pr
+	badPr.Path = filepath.Join(t.TempDir(), "missing")
+	err := s.uncertain(badPr, f.issues[0], &d, cause)
+	if err == nil || !strings.Contains(err.Error(), "merge not confirmed") || !strings.Contains(err.Error(), "保存记录失败") {
+		t.Fatalf("persistence failure must surface both facts: %v", err)
+	}
+	if strings.Contains(err.Error(), "top-secret-save") || strings.ContainsAny(err.Error(), "\r\n") || len([]rune(err.Error())) > 401 {
+		t.Fatalf("persistence failure returned an unsafe/unbounded error: %q", err.Error())
+	}
+	// The in-memory record still carries safe bounded evidence even though
+	// persistence failed and no notice may be emitted on that failure.
+	if strings.Contains(d.Detail, "top-secret-save") || strings.ContainsAny(d.Detail, "\r\n") || len([]rune(d.Detail)) > 401 {
+		t.Fatalf("in-memory diagnostic is unsafe/unbounded: %q", d.Detail)
+	}
+	if saved, _ := readDecision(ctx, pr, "opaque"); saved.Delivery != nil || saved.Hold == "needs_input" {
+		t.Fatalf("the failed persistence must not have written a decision: %+v", saved)
 	}
 }

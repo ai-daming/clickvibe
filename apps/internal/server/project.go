@@ -257,6 +257,10 @@ type delivery struct {
 	// persisted before the marker stay readable and are recognized from their
 	// legacy detail evidence.
 	Uncertain bool `json:",omitempty"`
+	// UncertainResolved records that an explicit uncertain marker was
+	// cleared by a confirmed transition, so the legacy detail heuristic
+	// never reclassifies the stale "<stage>: " text after resolution.
+	UncertainResolved bool `json:",omitempty"`
 	// UncertainNotice is the stable notification identifier of the human
 	// verification notice already emitted for this uncertain receipt. It is
 	// persisted before the channel emission and kept while the same uncertain

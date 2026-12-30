@@ -778,7 +778,9 @@ func (s *Server) uncertain(pr p.Project, i p.Issue, d *decision, cause error) er
 	notice := armUncertain(d, pr.Name, i.ID)
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(context.Background(), pr, i.ID); e != nil {
-		return errors.Join(e, cause)
+		detail := p.ExecutionDiagnosticSummary(Safe(cause), 180)
+		saveCause := p.ExecutionDiagnosticSummary(Safe(e), 120)
+		return errors.New(p.Diagnostic("delivery " + d.Delivery.Pending + ": " + detail + "（保存记录失败：" + saveCause + "）"))
 	}
 	if notice != "" {
 		s.emitUncertainNotice(pr, i, d, notice)
@@ -819,8 +821,7 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 	x.PriorPR = nil
 	// A confirmed publication resolves any previous uncertain receipt; a
 	// later review-stage uncertainty is a fresh state with its own notice.
-	x.Uncertain = false
-	x.UncertainNotice = ""
+	x.clearUncertain()
 	// A recovered publish receipt can carry a stale PR base. Only the
 	// target branch can confirm drift from the candidate's verified base.
 	if actual.Base != "" && actual.Base != x.PR.Base {
@@ -893,8 +894,7 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 		return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
 	}
 	x.Pending = ""
-	x.Uncertain = false
-	x.UncertainNotice = ""
+	x.clearUncertain()
 	// The publish-and-review chain completed: its wait, if any, is over.
 	// The next independent failure of a later step arms a fresh chain with
 	// its own retry budget.
@@ -1528,8 +1528,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	// survive the transition into the post-merge chain, and an earlier
 	// uncertain merge receipt is resolved (a close receipt is a new state).
 	x.PreMerge = false
-	x.Uncertain = false
-	x.UncertainNotice = ""
+	x.clearUncertain()
 	s.auditConfirmed(pr, i, d, "merge", "合入已确认：PR "+x.PR.ID+"（head "+x.PR.Head+"）已进入 "+x.PR.Base)
 	// The merge write is confirmed here: a pre-merge chain the wait still
 	// carries — hosted checks, publish, review — is genuinely over, so the
@@ -1622,8 +1621,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	d.clearResult()
 	d.Detail = x.Summary
 	x.Pending = ""
-	x.Uncertain = false
-	x.UncertainNotice = ""
+	x.clearUncertain()
 	d.Wait = nil
 	// The completion time is persisted atomically with the terminal save
 	// itself: the audit event below is recorded before the save, so a save
@@ -1897,7 +1895,7 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		// reconciliation may still read remote facts to converge a landed
 		// write, but it never re-arms an automatic wait or re-drives a write
 		// behind the human. The marker is persisted with the next save.
-		x.Uncertain = true
+		x.markUncertain()
 	}
 	// The reconciliation serves the interrupted step the chain is armed
 	// for: a pending publish read is the publish stage's read, and a
@@ -1929,7 +1927,7 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		d.clearResult()
 		d.Wait = nil
 		if uncertain {
-			x.Uncertain = true
+			x.markUncertain()
 		}
 		if saveErr := d.save(ctx, pr, i.ID); saveErr != nil {
 			return errors.Join(saveErr, e)
@@ -2145,6 +2143,14 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 			s.auditWriteUnconfirmed(pr, i, d, "merge", want)
 			held := d.Lane != nil
 			laneClear(d)
+			if uncertain {
+				// Keep the human verification diagnostic the notice named;
+				// a normal unresolved scan only releases a stale lane slot.
+				if held {
+					return d.save(ctx, pr, i.ID)
+				}
+				return nil
+			}
 			if d.Detail != want || held {
 				d.Detail = want
 				return d.save(ctx, pr, i.ID)
