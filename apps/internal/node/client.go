@@ -89,7 +89,11 @@ type Client struct {
 	// models is this Runner's configured model command selection, the
 	// exact argv source the Team launch uses; the capability probe reads
 	// it to find the real native CLI it may observe (#1064).
-	models                  p.Models
+	models p.Models
+	// cliProbe holds the latest completed #1079 AI CLI / custom path probe
+	// pass, published by its own goroutine; the heartbeat reads it
+	// atomically, so a slow pass never delays a beat.
+	cliProbe                atomic.Pointer[cliProbeResult]
 	server, token, key, dir string
 	http                    *http.Client
 	git                     *claimGit

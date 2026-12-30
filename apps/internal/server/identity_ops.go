@@ -279,6 +279,24 @@ func cloneOverlays(in map[string]p.IdentityOverlay) map[string]p.IdentityOverlay
 	return out
 }
 
+// effectiveOverlay resolves the project-effective model/tools onto a clone
+// of one global identity's overlay, or returns nil when there is no overlay:
+// an effort-only overlay keeps the global CLI/model, an explicit CLI switch
+// drops the old CLI's model, and project tools may only narrow the global
+// whitelist. Both the admin preview and the snapshot freeze assemble through
+// this one preparation, so what a person previews and what a Team is frozen
+// with agree byte-for-byte (the Team's snapshotModels/bindFrozenRoles assume
+// the effective model and narrowed tools are already applied).
+func effectiveOverlay(identity p.TeamIdentity, overlay *p.IdentityOverlay) *p.IdentityOverlay {
+	if overlay == nil {
+		return nil
+	}
+	ov := cloneOverlay(*overlay)
+	ov.Model = resolveEffectiveModel(identity.Model, overlay.Model)
+	ov.Tools = narrowIdentityTools(identity.Tools, overlay.Tools)
+	return &ov
+}
+
 // resolvedGlobalIdentity returns the project-effective form of one global
 // identity with its overlay applied: append keeps global prompt/snippets
 // (the preview assembles the append separately through the overlay), override

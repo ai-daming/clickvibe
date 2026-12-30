@@ -299,6 +299,11 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		Queue: &p.QueueVerify{Review: slot.Review, Base: base, CandidateBase: slot.Base},
 		Board: s.board,
 	}
+	// No identity snapshot here (#1086 follow-up): the queue re-verification
+	// is a mechanical no-model job — team.QueueVerify integrates, proves and
+	// re-checks without starting any Team — so a malformed identity catalog
+	// must never hold up merge re-verification. The snapshot stays bound to
+	// ordinary team-round claims in the claim path.
 	// A real interruption of a dispatched verify job is settled before the
 	// platform gate has any say: the expired lease's run folds into the
 	// same transition, the interruption is charged exactly once, and a

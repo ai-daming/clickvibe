@@ -68,6 +68,13 @@ type Specialist struct {
 	Model       []string `json:"model,omitempty"`  // argv; empty keeps the role's configured command
 	Skills      []string `json:"skills,omitempty"` // paths of trusted skill files; contents load at Team start
 	Tools       []string `json:"tools,omitempty"`  // team tool allowlist; empty keeps the role's set
+	// Role is the unified identity's declared permission scope, set only
+	// for definitions that come from a frozen identity snapshot (#1086).
+	// Empty keeps the legacy Runner-local behaviour: any definition may be
+	// staffed into any role (the role's own tool ceiling still applies).
+	// A declared role restricts staffing to that role only — a frozen
+	// reviewer identity can never run as a worker, and vice versa.
+	Role string `json:"role,omitempty"`
 }
 
 // reservedIDs name built-in participants. They are never valid identifiers
@@ -359,7 +366,14 @@ type Job struct {
 	// and must never affect recovery or delivery decisions. Empty means no
 	// explanation was supplied, including by older Servers.
 	ResumeUnavailableReason string `json:"resume_unavailable_reason,omitempty"`
-	Feedback                string `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	// IdentitySnapshot is the optional frozen set of effective identities
+	// the Server resolved at claim time (#1086): enabled identities only,
+	// layer 2 already expanded, concrete model selection and the narrowed
+	// tool whitelist per identity, sealed with a content digest. A Team in
+	// flight consumes exactly this snapshot; absent (an old Server), the
+	// Runner falls back to its local specialists and Skills paths.
+	IdentitySnapshot *IdentitySnapshot `json:"identity_snapshot,omitempty"`
+	Feedback         string            `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
 	// FeedbackHuman is the claim-time digest of the thread's human feedback,
 	// persisted with the lease so a failed round can tell its own progress
 	// conversation apart from late user feedback after a restart. It is a
