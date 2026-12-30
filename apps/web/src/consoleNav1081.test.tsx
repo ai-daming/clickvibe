@@ -21,6 +21,7 @@ function stubConsoleFetch(items: ReturnType<typeof makeItem>[] = []) {
     'fetch',
     vi.fn(async (path: string) => {
       const url = String(path)
+      if (url.startsWith('/api/snippets')) return jsonResponse({ snippets: [] })
       if (url.startsWith('/api/projects')) return jsonResponse(projectsResponse())
       if (url.startsWith('/api/status')) return jsonResponse({ projects: [{ name: 'demo', base: 'dev' }] })
       if (url.startsWith('/api/conversations')) return jsonResponse({ conversations: [makeConv()] })
@@ -33,6 +34,12 @@ function stubConsoleFetch(items: ReturnType<typeof makeItem>[] = []) {
 }
 
 const topNav = () => within(screen.getByRole('tablist', { name: '主导航' }))
+
+// The identity pane is owned by the identity worker; the navigation test
+// only asserts the shell's sub-tab structure, so it is mocked out here.
+vi.mock('./components/teamConfig/IdentitySettings', () => ({
+  default: () => <div data-testid="identity-child" />,
+}))
 
 const ALL_ENTRIES = ['工作台', 'Runner 与 Team', '留言板', '团队与规范', '系统与管理']
 
@@ -93,15 +100,20 @@ describe('five-entry top bar (#1081)', () => {
     expect(within(screen.getByRole('main', { name: '运维与观察' })).getByText('留言板')).toBeInTheDocument()
   })
 
-  it('团队与规范 is an empty shell without forms', async () => {
+  it('团队与规范 hosts the two sub-tabs with the snippet library reachable', async () => {
     stubConsoleFetch()
     const user = userEvent.setup()
     render(<App />)
     await user.click(topNav().getByRole('tab', { name: '团队与规范' }))
     expect(screen.getByRole('main', { name: '团队与规范' })).toBeInTheDocument()
-    // No editable control may appear before C2a ships.
-    expect(within(screen.getByRole('main', { name: '团队与规范' })).queryByRole('textbox')).toBeNull()
-    expect(within(screen.getByRole('main', { name: '团队与规范' })).queryByRole('button')).toBeNull()
+    // C2a shipped: the reserved shell became the two 团队与规范 sub-tabs.
+    const sidebar = screen.getByRole('tablist', { name: '团队与规范子视图' })
+    expect(within(sidebar).getByRole('tab', { name: '成员身份与提示词', selected: true })).toBeTruthy()
+    expect(within(sidebar).getByRole('tab', { name: '全局规范片段库', selected: false })).toBeTruthy()
+    expect(screen.getByTestId('identity-child')).toBeInTheDocument()
+    await user.click(within(sidebar).getByRole('tab', { name: '全局规范片段库' }))
+    expect(within(sidebar).getByRole('tab', { name: '全局规范片段库', selected: true })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '新增规范片段' })).toBeInTheDocument()
   })
 
   it('switching to an entry whose group does not own the persisted subview lands on that entry default', async () => {
