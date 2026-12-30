@@ -7,6 +7,17 @@ import (
 
 var credentials = regexp.MustCompile(`(?i)(?:bearer\s+|basic\s+|(?:token|secret|password|authorization|api[_-]?key)\s*["']?\s*[:=]\s*["']?\s*(?:(?:bearer|basic)\s+)?|gh[pousr]_|github_pat_|sk-)[^\s"',;]+|https?://[^/\s@]+@`)
 
+// CarriesCredentialPattern reports whether the text matches the shared
+// credential-shaped pattern (bearer/basic prefixes, token/password/key
+// assignments, gh*_ and sk- prefixed tokens, userinfo URLs). It is the
+// whitespace-preserving, unbounded predicate behind Diagnostic's redaction:
+// a caller that must keep the text verbatim — with its exact spacing and
+// full length — can use it as a refusal gate instead of round-tripping
+// through Diagnostic, whose result collapses whitespace and truncates.
+func CarriesCredentialPattern(text string) bool {
+	return credentials.MatchString(text)
+}
+
 // Diagnostic keeps the phase and cause, without leaking credentials into
 // HTTP responses and user-facing errors. It does not shorten archived turns.
 func Diagnostic(text string) string {

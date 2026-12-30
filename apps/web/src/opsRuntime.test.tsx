@@ -826,7 +826,7 @@ describe('OpsRuntime failure paths', () => {
     const shortcut = screen.getByTestId('runner-config-shortcut')
     expect(shortcut).toHaveTextContent('前往系统与管理 →')
     fireEvent.click(shortcut)
-    expect(onEntryRequest).toHaveBeenCalledWith('system')
+    expect(onEntryRequest).toHaveBeenCalledWith('system', 'runner-config')
   })
 
   it('shows a redacted network error when the request rejects', async () => {

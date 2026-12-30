@@ -201,13 +201,21 @@ export default function App() {
 
   // Top-bar navigation. An ops entry normalizes the persisted subview: a
   // page owned by another entry falls back to that entry's default view,
-  // so the sidebar always shows the clicked entry's own views.
-  const changeView = useCallback((next: View) => {
+  // so the sidebar always shows the clicked entry's own views. An explicit
+  // page (issue #1088: Runner 与 Team shortcut into the Runner management
+  // subview) is normalized through the same entry ownership rule.
+  const changeView = useCallback((next: View, requestedPage?: OpsSubview) => {
     if (isOpsEntry(next)) {
       // Picking an ops entry from the top bar supersedes any pending
       // return-origin saved when an ops entry opened an issue.
       setFromEntry(null)
-      setSystemScope((current) => ({ project: current.project, pages: { ...current.pages, [next]: normalizeEntryPage(next, current.pages[next]) } }))
+      setSystemScope((current) => ({
+        project: current.project,
+        pages: {
+          ...current.pages,
+          [next]: normalizeEntryPage(next, requestedPage ?? current.pages[next]),
+        },
+      }))
     } else if (next !== 'workbench') {
       setFromEntry(null)
     }
