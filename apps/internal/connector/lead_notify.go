@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -668,24 +669,45 @@ func (h *feishuHub) ensureAutoRootConv(project, issue string, it protocol.Item) 
 	return conv, ""
 }
 
-// rootChatFor resolves the bound Feishu group that hosts an issue's
+// rootChatFor resolves the bound Feishu GROUP that hosts an issue's
 // dedicated auto topic (#1142): the hub's socket group when one is bound,
-// otherwise the original demand topic's chat for a Feishu-origin issue —
-// the same group the issue was created from, so the auto topic stays a
-// sibling of the demand topic and the (project, issue, group) uniqueness
-// invariant holds. An issue with no Feishu presence in a webhook-only hub
-// has no group to host a topic and gets none.
+// otherwise a group conversation the issue is bound to — the same group the
+// issue was created from, so the auto topic stays a sibling of the demand
+// topic and the (project, issue, group) uniqueness invariant holds. A P2P
+// conversation is never a hosting group: topics anchor only into bound
+// groups, so a p2p-origin issue in a webhook-only hub gets no topic. When
+// several bound groups know the issue, the group whose conversation's own
+// confirm record created the issue wins; otherwise the smallest chat id is
+// returned, so the map iteration order can never pick a group arbitrarily.
 func (h *feishuHub) rootChatFor(project, issue string) string {
 	if h.cfg.socketChat != "" {
 		return h.cfg.socketChat
 	}
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
+	var candidates, creators []string
+	seen := map[string]bool{}
 	for _, c := range h.eng.st.st.Convs {
-		if c.Kind == "feishu" && !c.Auto && !c.Reused && c.Root != "" &&
-			c.Project == project && c.hasIssue(issue) && h.eng.fsBotMatch(c) {
-			return c.Chat
+		if c.Kind != "feishu" || c.Auto || c.Reused || c.Root == "" ||
+			c.Project != project || !c.hasIssue(issue) || !h.eng.fsBotMatch(c) ||
+			!strings.HasPrefix(c.User, fsIDPre+fsChatGrp+":") {
+			continue
 		}
+		if !seen[c.Chat] {
+			seen[c.Chat] = true
+			candidates = append(candidates, c.Chat)
+			if c.createdIssue(issue) {
+				creators = append(creators, c.Chat)
+			}
+		}
+	}
+	sort.Strings(candidates)
+	sort.Strings(creators)
+	if len(creators) > 0 {
+		return creators[0]
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
 	}
 	return ""
 }

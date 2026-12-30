@@ -1255,19 +1255,10 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		}
 	}
 	h.eng.mu.Unlock()
-	// #957: the stable per-start progress card for the durable group this
-	// exact round authorized goes out regardless of the round's outcome:
-	// a partial or interrupted group reports its actual created/released
-	// counts, reason and recovery entry before the clicked card is patched.
-	// The group is resolved by the clicked card's own round token — never
-	// the conversation-wide newest group — so a stale or legacy callback can
-	// only ever deliver its own start's receipts. The stable group key keeps
-	// exactly one card per group across restarts and replayed callbacks
-	// (patch-on-changed-receipt); a failed send never blocks the display
-	// path and rebuilds through the existing delivery recovery.
-	if g, ok := h.scopeGroupForRound(id, b.Round); ok {
-		h.sendScopeGroupCard(id, b.Root, g.ID, eventID)
-	}
+	// #1142: the original demand topic keeps only the one-shot result
+	// display of its own start click below — never an execution-time
+	// progress card. Each released item's progress gathers on its dedicated
+	// auto topic through the existing per-issue mechanism.
 	if err != nil {
 		report(auditFailed, errMessage(err, h.secrets), "start development failed")
 		if turn.Item != nil {
@@ -1309,8 +1300,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// #957: a partial start group's confirmed receipts are facts — the
 		// clicked card reports the actual counts of the group this exact
 		// round authorized (never another start's receipts) instead of
-		// claiming that nothing was created; the full per-item receipt is
-		// the「开工进度」card sent above.
+		// claiming that nothing was created.
 		g, hasGroup := h.scopeGroupForRound(id, b.Round)
 		// #957: the exact round's durable terminal fact is read before any
 		// partial handling. A stale click on a completed round's retired card
@@ -1324,7 +1314,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 				"start entry refused; round already completed created="+strconv.Itoa(g.CountCreated())+" released="+strconv.Itoa(g.CountReleased()))
 			h.updateCard(b, msgID, eventID, cardResult{title: "开工完成",
 				body: "本次开工共 " + strconv.Itoa(len(g.Items)) + " 项：实际已建 " + strconv.Itoa(g.CountCreated()) +
-					" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；各工单的后续进展在各自的进展卡片中更新。本卡片按钮已失效。",
+					" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项；各工单的后续进展在各自工单专属话题更新。本卡片按钮已失效。",
 				color: "green"})
 			return
 		}
@@ -1334,7 +1324,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			h.updateCard(b, msgID, eventID, cardResult{title: "开工部分完成",
 				body: "本次开工实际已建 " + strconv.Itoa(g.CountCreated()) + " 项、已放行 " + strconv.Itoa(g.CountReleased()) +
 					" 项，已确认的结果保持不变；未完成事项的中断原因：" + clipRunes(g.Reason, 200) +
-					" 完整逐项回执见上方「开工进度」卡片；请在本话题继续发送消息，新的「开始开发」入口会按未完成事项继续，不会重复建单。",
+					" 已放行工单的进展在各自工单专属话题更新；请在本话题继续发送消息，新的「开始开发」入口会按未完成事项继续，不会重复建单。",
 				color: "orange"})
 			return
 		}
@@ -1382,12 +1372,12 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		h.audit(f)
 		h.updateCard(b, msgID, eventID, cardResult{title: "开工完成",
 			body: "本次开工共 " + strconv.Itoa(len(g.Items)) + " 项：实际已建 " + strconv.Itoa(g.CountCreated()) +
-				" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；各工单的后续进展在各自的进展卡片中更新。",
+				" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项；各工单的后续进展在各自工单专属话题更新。",
 			color: "green"})
 		return
 	case hasGroup && g.HasConfirmedCreates():
 		rejected = "部分结果已确认：已建 " + strconv.Itoa(g.CountCreated()) + " 项、已放行 " +
-			strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；剩余事项未创建 Issue"
+			strconv.Itoa(g.CountReleased()) + " 项；剩余事项未创建 Issue"
 	}
 	report(auditRejected, clipRunes(turn.Reply, 400), "create refused")
 	h.updateCard(b, msgID, eventID, cardResult{title: rejected, body: clipRunes(turn.Reply, 900), color: "orange"})

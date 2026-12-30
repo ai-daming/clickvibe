@@ -250,12 +250,6 @@ type conversation struct {
 	// active scope, so a second start never overwrites the first group's
 	// partial results. Absent in older state files reads as none.
 	StartGroups []StartGroup `json:"start_groups,omitempty"`
-	// ScopeGroupCards (#957) keeps each start group's one provider card
-	// slot: the confirmed message id (or the reserved sentinel before any
-	// send) and the digest of the content the card provably renders. It is
-	// the delivery-recovery fact for the per-start progress card — see
-	// sendScopeGroupCard. Absent in older state files reads as none.
-	ScopeGroupCards map[string]scopeCardSlot `json:"scope_group_cards,omitempty"`
 	// DeliveryCards (#958) keeps each settled start group's one delivery
 	// summary message slot: the confirmed provider message id (or the
 	// reserved sentinel before any send) and the DeliverySummary.Version the
@@ -526,25 +520,6 @@ func (c *conversation) setProgFact(issue string, s protocol.ProgressSummary) {
 	c.ProgFacts[issue] = scopeProgFact{Stage: s.Stage, NeedsAction: s.NeedsAction, Terminal: s.Terminal}
 }
 
-// scopeRuntimeLabel derives the group card's runtime display label for one
-// actual issue from the durable progress facts (#957) — never a second
-// status source: before the first confirmed tick the released item sits in
-// the queue (待领取); afterwards the last authoritative stage wins, with
-// the decision and terminal flags named explicitly. Caller holds eng.mu.
-func (c *conversation) scopeRuntimeLabel(issue string) string {
-	f, ok := c.ProgFacts[issue]
-	if !ok || f.Stage == "" {
-		return "待领取"
-	}
-	switch {
-	case f.Terminal:
-		return "已完成"
-	case f.NeedsAction:
-		return "待拍板"
-	}
-	return clipRunes(f.Stage, 40)
-}
-
 // progressAttemptFor returns the issue's runtime attempt state, creating
 // it on first use. Caller holds eng.mu.
 func (c *conversation) progressAttemptFor(issue string) *fsProgressAttempt {
@@ -566,6 +541,20 @@ func (c *conversation) hasIssue(id string) bool {
 	}
 	for _, l := range c.issueLinks() {
 		if l.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// createdIssue reports whether this conversation's own confirm record
+// created the issue: the durable 建单 fact, not a later weak association.
+func (c *conversation) createdIssue(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, r := range c.Confirms {
+		if r.IssueID == id {
 			return true
 		}
 	}

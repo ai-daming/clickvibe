@@ -41,8 +41,6 @@ const (
 	auditEntryCardNotice      = "card_notice"
 	auditEntryProgressSend    = "progress_card_send"
 	auditEntryProgressEdit    = "progress_card_patch"
-	auditEntryScopeGroupSend  = "scope_group_card_send"
-	auditEntryScopeGroupPatch = "scope_group_card_patch"
 	auditEntryDeliverySend    = "delivery_summary_send"
 	auditEntryDeliveryPatch   = "delivery_summary_patch"
 	auditEntryIntakeSend      = "intake_card_send"

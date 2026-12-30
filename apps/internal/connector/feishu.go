@@ -595,13 +595,12 @@ func (h *feishuHub) process(job fsJob) {
 		return
 	}
 	turn, attFailed, err := h.handle(ctx, job)
-	// #957: after the round, reconcile the #957 cards against the durable
-	// facts: a natural-language authorized start appends its own group and
-	// gets its own per-start progress card (even with no previous card to
-	// patch), a resume or withdrawal of a previously sent group patches it
-	// in place, and a superseded「开始开发」card is invalidated. A
-	// button-click start patches its clicked card through runStartAction
-	// instead, whose stable group key dedups.
+	// #957/#1142: after the round, the demand topic's own discussion
+	// artifact is reconciled: a superseded「开始开发」entry card is
+	// invalidated. Execution-time cards no longer live in the demand
+	// topic — each released item's progress gathers on its dedicated auto
+	// topic, and a button-click start patches its clicked card through
+	// runStartAction instead.
 	h.notifyScopeCardsAfterRound(job.Chat, job.Root, job.Who)
 	h.delivery.Lock()
 	defer h.delivery.Unlock()
