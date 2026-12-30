@@ -201,8 +201,15 @@ func decodeSnippetBody(w http.ResponseWriter, r *http.Request, dst *snippetWrite
 
 // writeSnippetFailure maps the library's sentinel errors to HTTP statuses.
 // Everything else is an internal failure with a bounded, redacted cause.
+//
+// ErrSnippetReferenced wraps p.ErrSnippetInvalid so a library caller that
+// only knows the protocol sentinel still recognizes the refusal, which means
+// the conflict case must be matched first: a referenced snippet is 409, not
+// the 400 that the wrapped sentinel would otherwise produce.
 func writeSnippetFailure(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrSnippetReferenced):
+		writeSnippetErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, p.ErrSnippetInvalid):
 		writeSnippetErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, p.ErrSnippetExists):
