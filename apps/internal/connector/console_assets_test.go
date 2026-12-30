@@ -185,6 +185,8 @@ func TestRootConsoleSPARoutes(t *testing.T) {
 		"/system/logs",
 		"/system/storage",
 		"/system/usage",
+		"/system/runner-config",
+		"/system/rules?project=demo",
 	}
 	for _, p := range paths {
 		res, body := c.do("GET", p, "", "", "")
