@@ -138,7 +138,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"# Associated Issues", "#42", "snapshot", "last-reported", "配置的默认模型不等于实际执行的模型", "不发表评论"} {
+	for _, want := range []string{"# Associated Issues", "#42", "snapshot", "last-reported", "配置的默认模型不等于实际执行的模型", "不发表评论", "不修改工单正文", "本轮消息中明确要求", "cv_prepare_issue", "cv_create_issue", "旧授权不能代替新的明确授权"} {
 		if !strings.Contains(string(prompt1), want) {
 			t.Fatalf("prompt missing %q: %s", want, prompt1)
 		}
@@ -354,6 +354,106 @@ esac
 	}
 	if creates := backend.createLog(); len(creates) != 0 {
 		t.Fatalf("unauthorized question round wrote an issue: %+v", creates)
+	}
+}
+
+// A conversation already associated with an issue stays fully functional:
+// when the user's current message explicitly asks to file a new issue for a
+// new requirement, the normal cv_prepare_issue + cv_create_issue flow files
+// and returns a new issue distinct from the associated one.
+func TestPostFilingAssociatedSessionCanFileNewIssueWithCurrentAuthorization(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setItems("demo", mergedClosedIssueFixture("42"))
+	backend.setEvidence("demo", "42", completeEvidenceFixture("42"))
+	dump := filepath.Join(t.TempDir(), "prompts.txt")
+	dir := t.TempDir()
+	prepOut := filepath.Join(dir, "prepare.json")
+	createOut := filepath.Join(dir, "create.json")
+
+	const newTitle = "修复导出报表超时"
+	newBody := "## Problem & Evidence\n- 导出报表超时\n\n## Goal\n- 修复导出报表超时"
+	newJSON, err := json.Marshal(newBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	b.WriteString("prompt=$(cat)\nprintf '%s\\n' \"$prompt\" >> \"$PROMPT_DUMP\"\ncase \"$prompt\" in\n")
+	b.WriteString("  *\"Determine only whether\"*)\n")
+	authz := issueTestRPC(t, 1, "cv_authorize_issue", `{}`)
+	fmt.Fprintf(&b, "    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data %s \"$CLICKVIBE_MCP\" >/dev/null || exit 23\n    printf '%%s' '已确认开工意愿。'\n    ;;\n  *)\n", issueTestShellQuote(authz))
+	for _, c := range []struct{ name, args, out string }{
+		{"cv_prepare_issue", `{}`, prepOut},
+		{"cv_create_issue", `{"title":"` + newTitle + `","body":` + string(newJSON) + `,"duplicates":[]}`, createOut},
+	} {
+		payload := issueTestRPC(t, 1, c.name, c.args)
+		fmt.Fprintf(&b, "    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data %s \"$CLICKVIBE_MCP\" > %s || exit 23\n", issueTestShellQuote(payload), issueTestShellQuote(c.out))
+	}
+	fmt.Fprintf(&b, "    printf '%%s' %s\n    ;;\nesac\n", issueTestShellQuote("已创建修复导出报表超时的新工单。"))
+	t.Setenv("PROMPT_DUMP", dump)
+	h := issueTestHandler(t, srv, issueTestWriteScript(t, "model.sh", b.String()))
+
+	q := dialog.Request{
+		Scope: "scope-associated-new-issue", Project: "demo", NextVersion: 1,
+		Issues:   []string{"42"},
+		Messages: []dialog.Message{{ID: "m-new", At: time.Now(), Role: "user", Text: "另外导出报表一直超时，请为这个问题建一张新工单修复"}},
+		Trigger:  dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: "m-new"},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Conflict != "" {
+		t.Fatalf("authorized new-requirement round must not conflict: %+v", resp)
+	}
+	creates := backend.createLog()
+	if len(creates) != 1 {
+		t.Fatalf("create calls = %d, want exactly the new issue: %+v", len(creates), creates)
+	}
+	if creates[0].Project != "demo" || creates[0].Title != newTitle || creates[0].Body != newBody {
+		t.Fatalf("created issue must carry the new requirement: %+v", creates[0])
+	}
+	if creates[0].RequestID == "" || resp.Draft == nil || resp.Draft.RequestID != creates[0].RequestID || resp.Draft.Title != newTitle {
+		t.Fatalf("created candidate must match the backend create: create=%+v resp=%+v", creates[0], resp)
+	}
+	// The prepare/duplicate check read the live open-issue list; the
+	// associated #42 is closed and merged, so it never blocks the new issue.
+	if got := backend.listCount("demo"); got < 1 {
+		t.Fatalf("prepare must read the live open-issue list, list calls = %d", got)
+	}
+	// The tool receipts prove the prepare returned the contract/duplicate
+	// snapshot and the create was accepted as a submission; the backend
+	// create log above proves the single real write of the new issue.
+	prepRaw, err := os.ReadFile(prepOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(prepRaw), `"isError":true`) {
+		t.Fatalf("cv_prepare_issue failed in an authorized round: %s", prepRaw)
+	}
+	createRaw, err := os.ReadFile(createOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(createRaw), `"isError":true`) {
+		t.Fatalf("cv_create_issue must succeed in an authorized round: %s", createRaw)
+	}
+	if !strings.Contains(string(createRaw), "已收到建单请求") {
+		t.Fatalf("cv_create_issue must be accepted as a submission: %s", createRaw)
+	}
+	// The independent authorization check judged only the current user
+	// message, and the round's context kept the associated issue readable.
+	prompts, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := string(prompts)
+	judge := strings.Index(all, "Determine only whether")
+	if judge < 0 {
+		t.Fatal("no independent current-message authorization check ran")
+	}
+	sec := all[judge:]
+	if !strings.Contains(sec, "请为这个问题建一张新工单修复") {
+		t.Fatalf("authorization must judge the current message's explicit request: %s", sec)
+	}
+	if !strings.Contains(all[:judge], "# Associated Issues") || !strings.Contains(all[:judge], "#42") {
+		t.Fatalf("associated issue context missing from the round prompt: %s", all[:judge])
 	}
 }
 
