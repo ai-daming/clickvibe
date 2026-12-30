@@ -13,7 +13,7 @@ export type ProjectRoute = { kind: 'project'; project: string } & (
 
 export type SystemRoute = { kind: 'system'; page: OpsSubview; project?: string }
 
-type ConsoleDestination =
+export type ConsoleDestination =
   | { kind: 'root' }
   | { kind: 'system-root'; project?: string }
   | ProjectRoute

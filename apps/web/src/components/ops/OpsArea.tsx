@@ -107,8 +107,31 @@ export default function OpsArea({
 
   // Keep manual system navigation independent from a one-shot deep link.
   useEffect(() => {
-    if (!locate && !collab) onScopeChange?.({ page: subview, project })
+    if (!locate && !collab) {
+      reportedScope.current = { page: subview, project }
+      onScopeChange?.({ page: subview, project })
+    }
   }, [subview, project, locate, collab, onScopeChange])
+
+  // Issue #1135: the URL is the location authority. When the shell delivers
+  // a scope that differs from what this mount last reported, the change came
+  // from the address bar (a landing or popstate): adopt it in place and drop
+  // the one-shot targets it supersedes. A scope equal to the last reported
+  // one is the echo of this mount's own report and must not revert it.
+  const reportedScope = useRef<{ page: OpsSubview; project: string } | null>(
+    scope ? { page: scope.page, project: scope.project ?? '' } : null,
+  )
+  useEffect(() => {
+    if (!scope) return
+    const next = { page: scope.page, project: scope.project ?? '' }
+    const last = reportedScope.current
+    if (last && last.page === next.page && last.project === next.project) return
+    reportedScope.current = next
+    setSubview((cur) => (cur === next.page ? cur : next.page))
+    setProject((cur) => (cur === next.project ? cur : next.project))
+    setLocate(null)
+    setCollab(null)
+  }, [scope])
 
   // The delivered entry belongs to this mount: report it consumed so App
   // clears it and a later manual re-entry cannot replay an old target.

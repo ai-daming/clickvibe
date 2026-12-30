@@ -5,7 +5,7 @@ import NavTabs, { type View } from './components/NavTabs'
 import TeamArea from './components/TeamArea'
 import OpsArea from './components/ops/OpsArea'
 import { DEFAULT_BOARD_SCOPE, OPS_ENTRY_LABELS, entryForPage, entryPages, normalizeEntryPage, type FocusIssue, type OpsEntry, type OpsLocateTarget, type OpsSubview } from './components/ops/contracts'
-import { readConfigReturn, stripConfigReturnState } from './workbenchNav'
+import { buildConsoleRoute, parseConsoleRoute, type ConsoleDestination, type ConsoleRoute, type ProjectRoute } from './consoleRoute'
 import { applyTheme, useTheme, type Theme } from './theme'
 import Workspace from './components/Workspace'
 
@@ -16,62 +16,44 @@ import Workspace from './components/Workspace'
 // workbench replay (CollabView through Canvas) switches to the ops area
 // with an entry the shell resolves — a collab target opens the specified
 // issue's replay, a logs/usage target lands on that subview with the
-// locate. App owns only the view switch; OpsArea is the single resolver.
-// An entry is consumed exactly once (OpsArea reports back through
+// locate. An entry is consumed exactly once (OpsArea reports back through
 // onEntryConsumed, mirroring focusIssue): after leaving the ops half the
 // stale entry is gone, so a manual re-entry cannot replay an old target
 // or re-fire its query — only a fresh locate (new nonce) ever re-fires.
 
-// Issue #946: the workbench address carries the selected project and the
-// displayed issue as same-domain query parameters on the existing root
-// path (/?project=X, /?project=X&issue=Y). A shared link opens that exact
-// resource, a refresh re-lands on it, and back/forward follow the browser
-// history. The shell owns the address bar: the workspace reports its
-// settled selection (project + displayed issue, or no issue for the desk
-// landing and unbound conversations) and the shell rewrites the query with
-// history.pushState; a popstate is read back into focusIssue (project+
-// issue) or the workspace project selection (project only). Transient UI
-// state (sidebar collapse, drawer, ops area, project observation pages)
-// never enters the URL, so it neither pollutes shared links nor history.
-export interface WorkbenchLinkSelection {
-  project: string
-  issue: string | null
-}
+// Issue #1135: the address bar is the single authority for the console's
+// position. The shell parses location.pathname/search through
+// parseConsoleRoute into the shell route state; every in-app navigation
+// goes through the history API first (pushState for real movements,
+// replaceState only for the two default entries / and /system) and then
+// re-reads the URL, so a refresh and a popstate restore the same page
+// through exactly the same code path. The workbench reports its settled
+// position through onProjectNavigate (App pushes it) and resolves the root
+// landing through onResolveRoot (App replaces only while the URL is still
+// /). Unknown or stale addresses are never rewritten silently: an invalid
+// route renders an in-page diagnostic and keeps its URL. Transient shell
+// state (sidebar collapse, drawer, theme, the reserved 团队与规范 entry)
+// never enters the URL.
 
-function readWorkbenchLink(): WorkbenchLinkSelection {
-  try {
-    const params = new URLSearchParams(window.location.search)
-    const project = (params.get('project') ?? '').trim()
-    const issue = (params.get('issue') ?? '').trim()
-    return { project, issue: issue || null }
-  } catch {
-    return { project: '', issue: null }
-  }
-}
-
-function workbenchLinkQuery(sel: WorkbenchLinkSelection): string {
-  if (!sel.project) return ''
-  const params = new URLSearchParams({ project: sel.project })
-  if (sel.issue) params.set('issue', sel.issue)
-  return `?${params.toString()}`
-}
-
-// Issue #1081: the top bar now carries five first-class entries. The
-// workbench entry hosts the Workspace unchanged; the three ops entries
-// (Runner 与 Team / 留言板 / 系统与管理) mount the same OpsArea with the
-// entry's own subview set; 团队与规范 is a reserved shell. Switching ops
-// entries remounts OpsArea with the entry's pages and, when the previous
-// subview belongs to another entry, that entry's default view.
+// Issue #1081: the top bar carries five first-class entries. The
+// workbench entry hosts the Workspace; the three ops entries mount the
+// same OpsArea with the entry's own subview set; 团队与规范 is a reserved
+// shell without its own address. The ops entry shown is derived from the
+// URL's /system/<page> via entry ownership; each entry remembers its last
+// subview so switching entries lands on that entry's own view.
 const isOpsEntry = (view: View): view is OpsEntry =>
   view === 'runners' || view === 'board' || view === 'system'
 
+const DEFAULT_ENTRY_PAGES: Record<OpsEntry, OpsSubview> = { runners: 'runtime', board: 'posts', system: 'overview' }
+
 export default function App() {
-  const [view, setView] = useState<View>('workbench')
+  // The route parsed from the current history entry. Every history write
+  // and every popstate re-reads the URL through this state — never the
+  // other way around.
+  const [route, setRoute] = useState<ConsoleRoute>(() =>
+    parseConsoleRoute(window.location.pathname, window.location.search),
+  )
   // Issue #1089: the presentation-only theme switch lives in the top bar.
-  // The hook returns the theme actually in effect: a restricted environment
-  // (denied storage) keeps the default 简洁主题 even when toggling, and
-  // the switch is otherwise reflected as data-theme on the document root
-  // and never touches routing, selection, drafts or any business state.
   const [theme, setThemeState] = useTheme()
   useEffect(() => {
     applyTheme(theme)
@@ -80,197 +62,182 @@ export default function App() {
   const toggleTheme = useCallback(() => {
     setTheme(theme === 'rpg' ? 'classic' : 'rpg')
   }, [theme, setTheme])
-  // A shared project+issue link is the initial focus request; the existing
-  // focus contract (useProjectScope requested project + ProjectDesk focus
-  // effect) resolves it once the project list and conversations load. A
-  // failed or restricted target surfaces through that contract's own
-  // diagnosable errors — the link itself is never silently rewritten to
-  // another project or issue.
-  // #946/#847 F1: the first focus nonce is the initial entry load — a
-  // shared link or a reload of its address. The counter starts at 1 and
-  // the initial request consumes 1, so every later in-app or history
-  // navigation gets 2, 3, …: no later request can be mistaken for the
-  // initial one.
-  const focusNonce = useRef(1)
-  const [focusIssue, setFocusIssue] = useState<FocusIssue | null>(() => {
-    const link = readWorkbenchLink()
-    return link.project && link.issue ? { project: link.project, issue: link.issue, nonce: focusNonce.current++ } : null
-  })
-  // Project-only deep links (initial load or popstate) select the project
-  // without naming an issue. The nonce makes each popstate a one-shot
-  // request: the workspace applies it once and later project changes by the
-  // user are never fought over.
-  const [deepLink, setDeepLink] = useState<{ project: string; nonce: number; hold?: boolean }>(() => {
-    const link = readWorkbenchLink()
-    return link.issue || !link.project ? { project: '', nonce: 0 } : { project: link.project, nonce: 1 }
-  })
-  // The address state the workbench selection last matched. It starts at
-  // the loaded URL so a shared link is recognised instead of being pushed
-  // twice; the sync only ever writes when the settled selection differs.
-  const linkSync = useRef(workbenchLinkQuery(readWorkbenchLink()))
-  const initialProject = useRef(readWorkbenchLink().project).current
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState(false)
-  // Per-entry ops subview memory (issue #1081): each ops entry remembers
-  // its own last view, so switching entries never loses it; the project
-  // filter stays shared. The runners entry boots on 系统总览, the board on
-  // its posts view, the system entry on 工单总览.
-  const [systemScope, setSystemScope] = useState(() => ({
-    project: '',
-    pages: { runners: 'runtime', board: 'posts', system: 'overview' } as Record<OpsEntry, OpsSubview>,
-  }))
-  // The ops entry the current issue jump came from, so 返回 goes back to it.
-  const [fromEntry, setFromEntry] = useState<OpsEntry | null>(null)
-  const [boardScope, setBoardScope] = useState(DEFAULT_BOARD_SCOPE)
   const menu = useRef<HTMLButtonElement>(null)
   const collapseButton = useRef<HTMLButtonElement>(null)
   const closeDrawer = useCallback(() => {
     setDrawer(false)
     menu.current?.focus()
   }, [])
-  useEffect(() => {
-    if (!drawer) return
-    const body = menu.current?.parentElement?.querySelectorAll<HTMLElement>('main')
-    body?.forEach((pane) => {
-      pane.inert = true
-    })
-    collapseButton.current?.focus()
-    const wide = window.matchMedia('(min-width: 781px)')
-    const resize = () => {
-      if (wide.matches) setDrawer(false)
-    }
-    wide.addEventListener('change', resize)
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeDrawer()
-    }
-    document.addEventListener('keydown', escape)
-    return () => {
-      body?.forEach((pane) => {
-        pane.inert = false
-      })
-      wide.removeEventListener('change', resize)
-      document.removeEventListener('keydown', escape)
-    }
-  }, [drawer, closeDrawer])
+  // The reserved 团队与规范 entry is shell state without an address: the
+  // URL keeps naming the last console position and switching back restores
+  // it from the URL alone.
+  const [teamOpen, setTeamOpen] = useState(false)
+  // Per-entry ops subview memory (issue #1081): each ops entry remembers
+  // its own last view, so switching entries never loses it. The shared
+  // project filter and the last visited project live alongside — all are
+  // shell conveniences re-derived from URL routes, never authority.
+  const entryPageMemory = useRef<Record<OpsEntry, OpsSubview>>({ ...DEFAULT_ENTRY_PAGES })
+  const systemProject = useRef('')
+  const lastProject = useRef('')
+  const [fromEntry, setFromEntry] = useState<OpsEntry | null>(null)
+  const [boardScope, setBoardScope] = useState(DEFAULT_BOARD_SCOPE)
   const [opsEntry, setOpsEntry] = useState<{ target: OpsLocateTarget; nonce: number } | null>(null)
   const opsNonce = useRef(0)
+  // The first focus nonce is the initial entry load (#946/#847 F1): every
+  // later in-app jump gets 2, 3, … so no request can be mistaken for the
+  // initial one.
+  const focusNonce = useRef(1)
+  const [focusIssue, setFocusIssue] = useState<FocusIssue | null>(null)
 
-  const openIssue = useCallback((project: string, issue: string, viaHistory = false) => {
-    // #946/#847 F1: a popstate back onto the very entry the rules page was
-    // opened from restores the rules page; any other focus request lands
-    // on the issue. The initial request keeps nonce 1; history and in-app
-    // navigations both consume fresh nonces from here on.
-    const origin = viaHistory ? readConfigReturn() : null
-    setFocusIssue({
-      project,
-      issue,
-      nonce: ++focusNonce.current,
-      ...(origin && origin.project === project && origin.issue === issue ? { restoreConfig: origin } : {}),
-    })
-    // A popstate re-enters an existing entry: its project-only request, if
-    // any, is already applied or superseded by this focus. Resetting the
-    // deep link here would fire a fresh project-only request and strip the
-    // entry's rules origin, so it is left untouched. In-app jumps keep the
-    // reset so no stale project selection fights the new focus.
-    if (!viaHistory) setDeepLink((current) => (current.project ? { project: '', nonce: current.nonce + 1 } : current))
-    setView('workbench')
+  // Which top-bar entry the URL names. A /system/<page> route maps through
+  // entry ownership; the reserved 团队与规范 entry is pure shell state.
+  const systemEntry: OpsEntry | null =
+    !teamOpen && route.kind === 'system' ? entryForPage(route.page) : null
+  const currentView: View = teamOpen ? 'team' : systemEntry ?? 'workbench'
+  const workbenchActive = !teamOpen && !systemEntry && (route.kind === 'project' || route.kind === 'root')
+
+  // /system names no page: the default system entry normalizes in place
+  // (replaceState) so the back stack is not polluted by a landing.
+  const normalizeRoute = useCallback((parsed: ConsoleRoute): ConsoleRoute => {
+    if (parsed.kind !== 'system-root') return parsed
+    const dest: ConsoleDestination = {
+      kind: 'system',
+      page: 'overview',
+      ...(parsed.project ? { project: parsed.project } : {}),
+    }
+    window.history.replaceState({}, '', buildConsoleRoute(dest))
+    return dest
   }, [])
 
-  // The workspace's settled selection is mirrored into the address bar. A
-  // selection that matches the known address state (including a just-popped
-  // one) writes nothing; a real navigation pushes a new history entry so
-  // back/forward can revisit previous projects and issues.
-  const onWorkbenchLink = useCallback((sel: WorkbenchLinkSelection) => {
-    const query = workbenchLinkQuery(sel)
-    if (query === linkSync.current) return
-    linkSync.current = query
-    // #946/#847 F1: a new entry never carries the rules-page origin —
-    // pushState clones the current entry's state, so it is stripped here.
-    // The origin stays on the entry it was bound to and can be restored
-    // only by a reload of, or a history return to, that entry.
-    window.history.pushState(stripConfigReturnState(), '', query || window.location.pathname)
-  }, [])
+  // One navigation primitive: write the history entry (push by default,
+  // replace only for default landings), then re-read the URL. A navigation
+  // to the address already shown is dropped entirely — no duplicate or
+  // meaningless history entry.
+  const navigate = useCallback(
+    (dest: ConsoleDestination, replace = false) => {
+      const href = buildConsoleRoute(dest)
+      if (window.location.pathname + window.location.search === href) return
+      if (replace) window.history.replaceState({}, '', href)
+      else window.history.pushState({}, '', href)
+      setRoute(normalizeRoute(parseConsoleRoute(window.location.pathname, window.location.search)))
+    },
+    [normalizeRoute],
+  )
 
-  // Back/forward: the popped address names the target again. A project+
-  // issue link reuses the ops jump contract; a project-only link selects
-  // the project through the workspace. The ops area keeps its own state —
-  // a workbench link always returns to the workbench view.
   useEffect(() => {
+    // Back/forward re-reads the URL. /system is normalized on the popped
+    // entry itself; everything else restores exactly what the URL names.
     const onPop = () => {
-      const link = readWorkbenchLink()
-      linkSync.current = workbenchLinkQuery(link)
-      if (link.project && link.issue) openIssue(link.project, link.issue, true)
-      else {
-        setFocusIssue(null)
-        // A popstate back to the original root entry holds the workspace's
-        // address sync: the desk must not push a project-only address over
-        // the popped / — that would drop the forward history.
-        setDeepLink((current) => ({ project: link.project, nonce: current.nonce + 1, hold: !link.project }))
-        setView('workbench')
-      }
+      setTeamOpen(false)
+      setRoute(normalizeRoute(parseConsoleRoute(window.location.pathname, window.location.search)))
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
-  }, [openIssue])
+  }, [normalizeRoute])
 
-  // Top-bar navigation. An ops entry normalizes the persisted subview: a
-  // page owned by another entry falls back to that entry's default view,
-  // so the sidebar always shows the clicked entry's own views. An explicit
-  // page (issue #1088: Runner 与 Team shortcut into the Runner management
-  // subview) is normalized through the same entry ownership rule.
-  const changeView = useCallback((next: View, requestedPage?: OpsSubview) => {
-    if (isOpsEntry(next)) {
-      // Picking an ops entry from the top bar supersedes any pending
-      // return-origin saved when an ops entry opened an issue.
-      setFromEntry(null)
-      setSystemScope((current) => ({
-        project: current.project,
-        pages: {
-          ...current.pages,
-          [next]: normalizeEntryPage(next, requestedPage ?? current.pages[next]),
-        },
-      }))
-    } else if (next !== 'workbench') {
-      setFromEntry(null)
-    }
-    setDrawer(false)
-    setView(next)
+  // Shell conveniences follow manual reports and explicit requests only:
+  // a locate landing (or any URL-driven route) is a position, not the
+  // entry's remembered view.
+  const rememberEntryPage = useCallback((page: OpsSubview, project?: string) => {
+    entryPageMemory.current[entryForPage(page)] = page
+    systemProject.current = project ?? ''
   }, [])
+  useEffect(() => {
+    if (route.kind === 'project') lastProject.current = route.project
+  }, [route])
+
+  // The workbench settles the root landing: replace / with the resolved
+  // project's address — only while the URL is still the root.
+  const onResolveRoot = useCallback(
+    (project: string) => {
+      if (window.location.pathname !== '/' || !project) return
+      navigate({ kind: 'project', project, page: 'home' }, true)
+    },
+    [navigate],
+  )
+
+  // The workbench's settled position is mirrored into the address bar.
+  const onProjectNavigate = useCallback(
+    (next: ProjectRoute) => {
+      navigate(next)
+    },
+    [navigate],
+  )
+
+  // Cross-half jump: open one project+issue. The URL moves to the issue's
+  // semantic path and the existing focus contract fires once per nonce.
+  const openIssue = useCallback(
+    (project: string, issue: string) => {
+      navigate({ kind: 'project', project, page: 'issue', issueId: issue })
+      setFocusIssue({ project, issue, nonce: ++focusNonce.current })
+      setTeamOpen(false)
+    },
+    [navigate],
+  )
+
+  // Top-bar navigation. An ops entry navigates to its remembered subview
+  // (or the requested page); the shown entry is derived from the resulting
+  // URL. The workbench returns to the last project's address — the URL,
+  // not shell memory, restores the exact page.
+  const changeView = useCallback(
+    (next: View, requestedPage?: OpsSubview) => {
+      if (isOpsEntry(next)) {
+        setFromEntry(null)
+        const page = normalizeEntryPage(next, requestedPage ?? entryPageMemory.current[next])
+        if (requestedPage) rememberEntryPage(page)
+        navigate({
+          kind: 'system',
+          page,
+          ...(systemProject.current ? { project: systemProject.current } : {}),
+        })
+      } else if (next === 'workbench') {
+        navigate(
+          lastProject.current
+            ? { kind: 'project', project: lastProject.current, page: 'home' }
+            : { kind: 'root' },
+        )
+      } else {
+        // 团队与规范: reserved shell, no address of its own.
+        setFromEntry(null)
+        setTeamOpen(true)
+      }
+      setDrawer(false)
+    },
+    [navigate, rememberEntryPage],
+  )
 
   const openSystemIssue = useCallback(
     (project: string, issue: string) => {
-      setFromEntry(isOpsEntry(view) ? view : 'system')
+      setFromEntry(systemEntry ?? 'system')
       openIssue(project, issue)
     },
-    [openIssue, view],
+    [openIssue, systemEntry],
   )
 
   const returnToSystem = useCallback(() => {
     const target = fromEntry ?? 'system'
-    setSystemScope((current) => ({ project: current.project, pages: { ...current.pages, [target]: normalizeEntryPage(target, current.pages[target]) } }))
+    navigate({
+      kind: 'system',
+      page: normalizeEntryPage(target, entryPageMemory.current[target]),
+      ...(systemProject.current ? { project: systemProject.current } : {}),
+    })
     setFromEntry(null)
     setDrawer(false)
-    setView(target)
-  }, [fromEntry])
+  }, [fromEntry, navigate])
 
   const focusConsumed = useCallback(() => setFocusIssue(null), [])
   const entryConsumed = useCallback(() => setOpsEntry(null), [])
 
-  // Persist the current ops entry's manual subview/project into its own
-  // memory slot. Returning the same state object when nothing changed keeps
-  // OpsArea's scope-sync effect from re-rendering the shell in a loop.
+  // OpsArea reports manual subview/project changes; the shell mirrors them
+  // into the URL. The ops entry that owns the page is derived from it.
   const changeOpsScope = useCallback(
     (s: { project: string; page: OpsSubview }) => {
-      setSystemScope((current) => {
-        const page = isOpsEntry(view) ? s.page : current.pages.system
-        if (current.project === s.project && (!isOpsEntry(view) || current.pages[view] === page)) return current
-        return {
-          project: s.project,
-          pages: { ...current.pages, ...(isOpsEntry(view) ? { [view]: page } : {}) },
-        }
-      })
+      rememberEntryPage(s.page, s.project)
+      navigate({ kind: 'system', page: s.page, ...(s.project ? { project: s.project } : {}) })
     },
-    [view],
+    [navigate, rememberEntryPage],
   )
 
   // From the workbench replay back into the ops area. A collab target from
@@ -282,18 +249,15 @@ export default function App() {
         openIssue(target.project, target.issue)
         return
       }
+      const project = target.locate.project ?? ''
+      navigate({ kind: 'system', page: target.view, ...(project ? { project } : {}) })
       setOpsEntry({ target, nonce: ++opsNonce.current })
-      // A locate names a logs/usage view: land on the entry that owns it
-      // and drop any earlier issue-return origin, mirroring the previous
-      // returnToSystem path.
       setFromEntry(null)
       setDrawer(false)
-      setView(entryForPage(target.view))
     },
-    [openIssue],
+    [navigate, openIssue],
   )
 
-  const system = isOpsEntry(view)
   return (
     <div className={`cv-app${collapsed ? ' compact' : ''}${drawer ? ' show-menu' : ''}`}>
       <button
@@ -337,35 +301,47 @@ export default function App() {
           </button>
         </div>
         <NavTabs
-          view={view}
+          view={currentView}
           onChange={changeView}
           rpg={theme === 'rpg'}
         />
       </header>
-      <div hidden={view !== 'workbench'} className={view === 'workbench' ? 'contents' : undefined}>
+      {route.kind === 'invalid' && (
+        <main aria-label="页面诊断" className="cv-main">
+          <div className="cv-page">
+            <div role="alert" className="cv-error" data-testid="route-error">
+              地址无法识别：<code>{route.pathname}</code>
+              。请检查链接是否完整，或从顶部导航进入。此地址不会被自动改写。
+            </div>
+          </div>
+        </main>
+      )}
+      <div hidden={!workbenchActive} className={workbenchActive ? 'contents' : undefined}>
         <Workspace
+          active={workbenchActive}
+          route={route.kind === 'project' ? route : undefined}
           focusIssue={focusIssue}
-          initialProject={initialProject}
-          deepLink={deepLink}
-          onWorkbenchLink={onWorkbenchLink}
           onFocusConsumed={focusConsumed}
+          onProjectNavigate={onProjectNavigate}
+          onResolveRoot={onResolveRoot}
           onLocate={onLocate}
-          onOpenIssue={openIssue}
-          active={view === 'workbench'}
-          onNavigate={() => setDrawer(false)}
           onReturnToSystem={fromEntry ? returnToSystem : undefined}
+          onNavigate={() => setDrawer(false)}
         />
       </div>
-      {view === 'team' && <TeamArea />}
-      {system && (
+      {teamOpen && <TeamArea />}
+      {systemEntry && route.kind === 'system' && (
         <OpsArea
-          key={view}
-          entryLabel={OPS_ENTRY_LABELS[view]}
-          pages={entryPages(view)}
+          key={systemEntry}
+          entryLabel={OPS_ENTRY_LABELS[systemEntry]}
+          pages={entryPages(systemEntry)}
           onOpenIssue={openSystemIssue}
           entry={opsEntry}
           onEntryConsumed={entryConsumed}
-          scope={{ project: systemScope.project, page: systemScope.pages[view] }}
+          scope={{
+            project: route.project ?? '',
+            page: route.page,
+          }}
           onScopeChange={changeOpsScope}
           boardScope={boardScope}
           onBoardScopeChange={setBoardScope}
