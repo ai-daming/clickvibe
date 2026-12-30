@@ -217,7 +217,7 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		// #1106: only the actual closed-and-merged terminal receipt takes the
 		// durable attempt barrier. Other deferred outcomes keep the ordinary
 		// best-effort card update semantics.
-		if it.Status == "closed" && it.Issue.Closed && it.PR.Merged && it.PR.Head != "" {
+		if terminalApprovalReceipt(it) {
 			h.updateTerminalReceiptCard(b, c.ID, "finish-"+c.ID, result)
 		} else {
 			h.updateCard(b, c.ID, "finish-"+c.ID, result)
