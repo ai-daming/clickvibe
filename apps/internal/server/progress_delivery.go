@@ -54,7 +54,17 @@ func (s *Server) progressChanged(project string, issue p.Issue, started bool) {
 	s.notifyEvents(project, issue.ID)
 	s.notifyMu.Lock()
 	for _, fn := range s.decisionSinks {
-		go fn(project, issue.ID)
+		s.decisionPending++
+		s.notifyBackgroundChanged()
+		go func(fn func(string, string)) {
+			defer func() {
+				s.notifyMu.Lock()
+				s.decisionPending--
+				s.notifyMu.Unlock()
+				s.notifyBackgroundChanged()
+			}()
+			fn(project, issue.ID)
+		}(fn)
 	}
 	defer s.notifyMu.Unlock()
 	if len(s.progressSinks) == 0 {
@@ -67,6 +77,7 @@ func (s *Server) progressChanged(project string, issue p.Issue, started bool) {
 	}
 	w := &progressWake{issue: issue, started: started}
 	s.pendingProgress[key] = w
+	s.notifyBackgroundChanged()
 	go s.sendProgress(key, w)
 }
 
@@ -112,6 +123,7 @@ func (s *Server) sendProgress(key [2]string, w *progressWake) {
 		if !w.dirty {
 			delete(s.pendingProgress, key)
 			s.notifyMu.Unlock()
+			s.notifyBackgroundChanged()
 			return
 		}
 		w.dirty = false

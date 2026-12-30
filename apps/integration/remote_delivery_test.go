@@ -476,8 +476,9 @@ func TestRemoteRunnerQueueVerifyInheritsApproval(t *testing.T) {
 		decision.Delivery.Approval.RequestID != "human-tail" {
 		t.Fatalf("the trace must still name the true human origin: %+v", decision.Delivery)
 	}
-	if got := git(t, f.project.Path, "rev-parse", "refs/heads/"+tail.job.Branch); got != synth {
-		t.Fatalf("the synthesized commit must stand on the task branch: %s", got)
+	assertBranchRemoved(t, f.project.Path, tail.job.Branch)
+	if got := git(t, f.project.Path, "rev-parse", "main"); got != synth {
+		t.Fatalf("the merged target must sit on the exact synthesized head: %s want %s", got, synth)
 	}
 	if got := git(t, f.project.Path, "log", "-1", "--format=%P", "main"); got != head.result.Head+" "+tail.result.Head {
 		t.Fatalf("synthesis parents: %s", got)

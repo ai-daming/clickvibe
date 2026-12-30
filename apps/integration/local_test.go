@@ -42,6 +42,16 @@ func git(t *testing.T, dir string, args ...string) string {
 	}
 	return strings.TrimSpace(string(out))
 }
+
+// assertBranchRemoved asserts that a terminal delivery's close-time cleanup
+// reclaimed the local task branch instead of leaving it for maintenance.
+func assertBranchRemoved(t *testing.T, dir, branch string) {
+	t.Helper()
+	if oid := git(t, dir, "for-each-ref", "--format=%(objectname)", "refs/heads/"+branch); oid != "" {
+		t.Fatalf("terminal delivery left local task branch %s at %s", branch, oid)
+	}
+}
+
 func open(t *testing.T, pr p.Project, archive string) (*server.Server, p.Host) {
 	t.Helper()
 	h, e := host.Open(pr, t.TempDir())

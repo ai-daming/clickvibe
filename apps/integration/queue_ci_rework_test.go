@@ -204,9 +204,7 @@ fi
 	if err != nil || landed.ID != standing.ID || landed.Head != final || !landed.Merged {
 		t.Fatalf("hosted PR did not record the final merge: %+v %v", landed, err)
 	}
-	if tip := git(t, pr.Path, "rev-parse", taskRef); tip != final {
-		t.Fatalf("task branch = %s, want %s", tip, final)
-	}
+	assertBranchRemoved(t, pr.Path, first.Branch)
 	if tip := git(t, pr.Path, "rev-parse", pr.Base); tip != final {
 		t.Fatalf("target = %s, want merged synthesis %s", tip, final)
 	}

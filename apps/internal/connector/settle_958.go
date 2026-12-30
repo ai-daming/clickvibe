@@ -432,13 +432,15 @@ type decisionEventSource interface {
 // settleOnDecisionEvent is the shared wake hook: a committed decision
 // transition on (project, issue) triggers the settlement pass for the
 // conversations whose start groups hold exactly that project's issue.
-// The hook only schedules its own goroutine — the Server's decision chain
-// never waits on settlement network reads.
+// The Server already invokes each registered sink on its own goroutine,
+// so the pass runs inside that detached task rather than spawning an
+// untracked child: the decision chain still never waits on settlement
+// network reads, and the Server's background quiescence covers it.
 func (e *Engine) settleOnDecisionEvent(project, issue string) {
 	if issue == "" {
 		return
 	}
-	go e.settleForIssue(project, issue)
+	e.settleForIssue(project, issue)
 }
 
 // settleForIssue settles every conversation whose unsettled start group

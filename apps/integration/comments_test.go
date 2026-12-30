@@ -501,6 +501,20 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	case <-time.After(15 * time.Second):
 		t.Fatal("confirmed delivery summary was never archived")
 	}
+	// The summary send is not the last asynchronous writer: the terminal
+	// completion notice callback (topic reply + reaction), the finish-notice
+	// clear and queued progress patches may still be settling through the
+	// connector and Server. Drain both through their real completion
+	// signals while the provider and TempDirs are still alive, so no late
+	// background write can race the test's TempDir cleanup.
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelDrain()
+	if err := ui.WaitFeishuDrained(drainCtx); err != nil {
+		t.Fatalf("Feishu background work did not drain: %v", err)
+	}
+	if err := desk.WaitBackground(drainCtx); err != nil {
+		t.Fatalf("Server background work did not settle: %v", err)
+	}
 }
 
 func TestWebIssueLifecycleWithoutIntake(t *testing.T) {
