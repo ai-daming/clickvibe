@@ -216,4 +216,50 @@ describe('workbench refresh failure contract (#1084)', () => {
     await waitFor(() => expect(screen.queryByTestId('workbench-items-error')).toBeNull())
     expect(screen.getByText('demo 工单 42')).toBeTruthy()
   })
+
+  it('a failed status refresh keeps the merge queue cards behind a bounded error, then recovers', async () => {
+    let failStatus = false
+    await openWorkbench(twoProjectRoutes({
+      '/api/status': () => {
+        if (failStatus) throw new Error('运行态不可用')
+        return statusPayload([{ issue: '42', stage: 'verify', drifts: 0 }])
+      },
+    }))
+    await waitFor(() => expect(screen.getByText('beta 工单 9')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('workbench-view-queue'))
+    await waitFor(() => expect(screen.getByTestId('workbench-queue')).toBeTruthy())
+    failStatus = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    const error = await screen.findByTestId('workbench-status-error')
+    expect(error.textContent).toContain('上次快照')
+    expect(error.textContent).toContain('网络异常')
+    // The last valid queue cards stay on screen behind the error.
+    expect(screen.getByTestId('workbench-queue').textContent).toContain('demo')
+    failStatus = false
+    fireEvent.click(screen.getByText('重试'))
+    await waitFor(() => expect(screen.queryByTestId('workbench-status-error')).toBeNull())
+  })
+
+  it('a failed conversations read keeps the Intake error retryable and recovers the sessions', async () => {
+    let failConvs = true
+    await openWorkbench(twoProjectRoutes({
+      '/api/conversations': () => {
+        if (failConvs) throw new Error('会话服务不可用')
+        return {
+          conversations: [
+            makeConv({ id: 'c-demo', project: 'demo', messages: [{ id: 'm1', role: 'user', text: '帮我做一个登录页。', at: '' }] }),
+            makeConv({ id: 'c-beta', project: 'beta' }),
+          ],
+        }
+      },
+    }))
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    const error = await screen.findByTestId('workbench-convs-error')
+    expect(error.textContent).toContain('网络异常')
+    failConvs = false
+    fireEvent.click(screen.getByText('重试'))
+    await waitFor(() => expect(screen.queryByTestId('workbench-convs-error')).toBeNull())
+    expect(screen.getByTestId('workbench-session-c-demo')).toBeTruthy()
+    expect(screen.getByTestId('workbench-session-c-beta')).toBeTruthy()
+  })
 })
