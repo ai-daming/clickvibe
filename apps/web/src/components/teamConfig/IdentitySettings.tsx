@@ -97,7 +97,9 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   const [globalIdentities, setGlobalIdentities] = useState<TeamIdentity[] | null>(null)
   const [globalError, setGlobalError] = useState<string | null>(null)
   const [projectViews, setProjectViews] = useState<Record<string, ProjectIdentitiesView>>({})
-  const [projectError, setProjectError] = useState<string | null>(null)
+  // Load errors are keyed per project so a failure on one project never
+  // suppresses the initial load of another project.
+  const [projectErrors, setProjectErrors] = useState<Record<string, string>>({})
 
   // ---- editor state ----
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -109,9 +111,15 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   const [modalError, setModalError] = useState<string | null>(null)
 
   // ---- preview state ----
+  // Each stored-preview request carries a token; only the response of the
+  // latest request may touch storedPreview/loading/error, so a slow response
+  // for a previous selection can never overwrite the current one.
+  const previewReqRef = useRef(0)
   const [storedPreview, setStoredPreview] = useState<IdentityPreviewResponse | null>(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState<string | null>(null)
+  // Bumped after a successful write so the stored preview refetches.
+  const [previewNonce, setPreviewNonce] = useState(0)
   const [builtinPreviews, setBuiltinPreviews] = useState<Partial<Record<IdentityRole, IdentityPreviewResponse>>>({})
 
   // ---- save state ----
@@ -136,14 +144,14 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   useEffect(loadGlobal, [loadGlobal])
 
   const loadProjectView = useCallback((project: string) => {
-    setProjectError(null)
+    setProjectErrors((prev) => ({ ...prev, [project]: '' }))
     listProjectIdentities(project)
       .then((view) => setProjectViews((prev) => ({ ...prev, [project]: view })))
-      .catch((e: Error) => setProjectError(e.message))
+      .catch((e: Error) => setProjectErrors((prev) => ({ ...prev, [project]: e.message })))
   }, [])
 
   useEffect(() => {
-    if (scope !== 'global' && !projectViews[scope] && !projectError) loadProjectView(scope)
+    if (scope !== 'global' && !projectViews[scope] && !projectErrors[scope]) loadProjectView(scope)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scope])
 
@@ -208,30 +216,44 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
 
   // ---- authoritative stored preview ----
   const refreshStoredPreview = useCallback(() => {
+    const token = ++previewReqRef.current
+    const stale = () => token !== previewReqRef.current
     setPreviewError(null)
+    setPreviewLoading(true)
     if (!editing || editing.pending) {
       // Unsaved new identity: the built-in identity of its role is the
       // authoritative stored base. Fetched once per role, globally scoped.
       const cached = builtinPreviews[role]
       if (cached) {
         setStoredPreview(cached)
+        setPreviewLoading(false)
         return
       }
-      setPreviewLoading(true)
       previewIdentity({ id: role })
         .then((resp) => {
+          if (stale()) return
           setBuiltinPreviews((prev) => ({ ...prev, [role]: resp }))
           setStoredPreview(resp)
         })
-        .catch((e: Error) => setPreviewError(e.message))
-        .finally(() => setPreviewLoading(false))
+        .catch((e: Error) => {
+          if (!stale()) setPreviewError(e.message)
+        })
+        .finally(() => {
+          if (!stale()) setPreviewLoading(false)
+        })
       return
     }
-    setPreviewLoading(true)
     previewIdentity({ project: scope === 'global' ? undefined : scope, id: editing.identity!.id })
-      .then(setStoredPreview)
-      .catch((e: Error) => setPreviewError(e.message))
-      .finally(() => setPreviewLoading(false))
+      .then((resp) => {
+        if (stale()) return
+        setStoredPreview(resp)
+      })
+      .catch((e: Error) => {
+        if (!stale()) setPreviewError(e.message)
+      })
+      .finally(() => {
+        if (!stale()) setPreviewLoading(false)
+      })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editing, scope, role, builtinPreviews])
 
@@ -240,7 +262,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
     setSaveError(null)
     if (editing) refreshStoredPreview()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, scope, selectedId, pendingNew?.id, pendingNew?.role])
+  }, [key, scope, selectedId, pendingNew?.id, pendingNew?.role, previewNonce])
 
   const preview = useMemo(() => {
     if (!draft) return null
@@ -307,6 +329,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   const afterSave = (refresh: () => void, clearKey?: string) => () => {
     if (clearKey) setDrafts((prev) => { const { [clearKey]: _drop, ...rest } = prev; return rest })
     setPendingNew(null)
+    setPreviewNonce((n) => n + 1) // stored data changed: refetch the authoritative preview
     refresh()
   }
 
@@ -383,6 +406,21 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   const retrySave = () => lastSaveRef.current?.()
 
   // ---- create modal ----
+  // A pending new identity holds an unsaved draft (also after a failed
+  // save). Switching scope or selection would strand it, so discard is
+  // confirmed explicitly; declining keeps the pending draft in place.
+  const confirmDiscardPending = () => {
+    if (!pendingNew) return true
+    // eslint-disable-next-line no-alert
+    return window.confirm(`「${pendingNew.name}」尚未保存，离开将丢弃这份新身份草稿。确定放弃吗？`)
+  }
+
+  const leavePending = () => {
+    if (!confirmDiscardPending()) return false
+    setPendingNew(null)
+    return true
+  }
+
   const openModal = () => {
     setModalName('')
     setModalRole('worker')
@@ -417,7 +455,12 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
         role="tab"
         aria-selected={scope === 'global'}
         className={`cv-id-tab ${scope === 'global' ? 'cv-id-tab-active' : ''}`}
-        onClick={() => { setPendingNew(null); setSelectedId(null); setScope('global') }}
+        onClick={() => {
+          if (scope === 'global') return
+          if (!leavePending()) return
+          setSelectedId(null)
+          setScope('global')
+        }}
       >
         全局默认
       </button>
@@ -428,7 +471,12 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
           role="tab"
           aria-selected={scope === name}
           className={`cv-id-tab ${scope === name ? 'cv-id-tab-active' : ''}`}
-          onClick={() => { setPendingNew(null); setSelectedId(null); setScope(name) }}
+          onClick={() => {
+          if (name === scope) return
+          if (!leavePending()) return
+          setSelectedId(null)
+          setScope(name)
+        }}
         >
           {name}
         </button>
@@ -501,8 +549,8 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
             </button>
           </div>
           {globalError && <LoadError message={`全局身份加载失败：${globalError}`} onRetry={loadGlobal} />}
-          {scope !== 'global' && projectError && (
-            <LoadError message={`项目身份加载失败：${projectError}`} onRetry={() => loadProjectView(scope)} />
+          {scope !== 'global' && projectErrors[scope] && (
+            <LoadError message={`项目身份加载失败：${projectErrors[scope]}`} onRetry={() => loadProjectView(scope)} />
           )}
           <ul className="space-y-1">
             {identityList.map((identity) => (
@@ -510,7 +558,15 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                 <button
                   type="button"
                   className={`cv-id-item w-full ${selectedId === identity.id && !pendingNew ? 'cv-id-item-active' : ''}`}
-                  onClick={() => { setPendingNew(null); setSelectedId(identity.id) }}
+                  onClick={() => {
+                  if (!pendingNew) {
+                    setSelectedId(identity.id)
+                    return
+                  }
+                  if (identity.id === selectedId) return
+                  if (!leavePending()) return
+                  setSelectedId(identity.id)
+                }}
                 >
                   <span className="font-semibold text-ink">{identity.name}</span>
                   <span className="cv-id-pill">{roleLabel(identity.role)}</span>

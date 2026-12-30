@@ -220,4 +220,96 @@ describe('IdentitySettings', () => {
     await user.type(promptBox, '!')
     expect(screen.getByDisplayValue('写手提示词!')).toBeTruthy()
   })
+
+  it('ignores a slow stale preview response after the selection changes', async () => {
+    let resolveWriter!: (r: IdentityPreviewResponse) => void
+    const user = await renderReady()
+    api.previewIdentity.mockImplementation(async (req: { id: string }) => {
+      if (req.id === 'custom-writer') {
+        return new Promise<IdentityPreviewResponse>((res) => {
+          resolveWriter = res
+        })
+      }
+      return previewResponse(req.id, 'worker')
+    })
+    await user.click(screen.getByRole('button', { name: /写手/ }))
+    await waitFor(() => {
+      expect(api.previewIdentity).toHaveBeenCalledWith({ id: 'custom-writer' })
+    })
+    // Switch away while the writer preview is still in flight.
+    await user.click(screen.getByRole('button', { name: /Lead/ }))
+    expect(await screen.findByText('L1 系统底座（服务器存储版本）')).toBeTruthy()
+    // The stale writer response arrives now and must not replace the
+    // Lead preview nor clear the settled state.
+    resolveWriter(previewResponse('custom-writer', 'worker'))
+    await waitFor(() => {
+      expect(api.previewIdentity.mock.calls.filter((c) => c[0].id === 'custom-writer')).toHaveLength(1)
+    })
+    expect(api.previewIdentity).toHaveBeenLastCalledWith({ id: 'lead' })
+    expect(screen.getByText('L1 系统底座（服务器存储版本）')).toBeTruthy()
+  })
+
+  it('scopes project load errors per project: an error on one project does not block another', async () => {
+    api.listProjectIdentities.mockImplementation(async (project: string) => {
+      if (project === 'demo') throw new ApiError(500, 'demo load failed')
+      return projectView
+    })
+    api.getProjects.mockResolvedValue({ projects: ['demo', 'beta'] })
+    api.listGlobalIdentities.mockResolvedValue({ identities: globalList })
+    const user = userEvent.setup()
+    render(<IdentitySettings snippets={[snippet]} snippetsReady />)
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: 'beta' })).toBeTruthy()
+    })
+    // demo fails, showing its own retryable error.
+    await user.click(screen.getByRole('tab', { name: 'demo' }))
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    // Switching to beta must still trigger its own initial load.
+    await user.click(screen.getByRole('tab', { name: 'beta' }))
+    await waitFor(() => {
+      expect(api.listProjectIdentities).toHaveBeenCalledWith('beta')
+    })
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('asks before discarding an unsaved new identity when switching selection', async () => {
+    const confirm = vi.fn(() => true)
+    vi.stubGlobal('confirm', confirm)
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: '+ 新增身份' }))
+    await user.type(screen.getByRole('dialog', { name: '新增身份' }).querySelector('input')!, '新助手')
+    await user.click(screen.getByRole('button', { name: '创建草稿' }))
+    const promptBox = await screen.findByLabelText(/层 2：专业提示词/)
+    await user.type(promptBox, '草稿内容')
+
+    // Declining keeps the pending draft in place.
+    confirm.mockReturnValue(false)
+    await user.click(screen.getByRole('button', { name: /Worker/ }))
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(within(screen.getByLabelText('身份列表')).getByText('未保存')).toBeTruthy()
+    expect(screen.getByDisplayValue('新助手')).toBeTruthy()
+    expect(screen.getByDisplayValue('草稿内容')).toBeTruthy()
+
+    // Confirming discards the pending draft and selects the identity.
+    confirm.mockReturnValue(true)
+    await user.click(screen.getByRole('button', { name: /Worker/ }))
+    await waitFor(() => {
+      expect(within(screen.getByLabelText('身份列表')).queryByText('未保存')).toBeNull()
+    })
+    vi.unstubAllGlobals()
+  })
+
+  it('refetches the stored preview after a successful save', async () => {
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: /写手/ }))
+    await screen.findByText('L1 系统底座（服务器存储版本）')
+    const callsAfterSelect = api.previewIdentity.mock.calls.length
+    api.updateGlobalIdentity.mockResolvedValue(globalIdentity({ id: 'custom-writer' }))
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(api.updateGlobalIdentity).toHaveBeenCalledOnce()
+      expect(api.previewIdentity.mock.calls.length).toBeGreaterThan(callsAfterSelect)
+    })
+    expect(api.previewIdentity).toHaveBeenLastCalledWith({ id: 'custom-writer' })
+  })
 })
