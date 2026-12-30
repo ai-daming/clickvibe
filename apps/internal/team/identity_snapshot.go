@@ -22,14 +22,46 @@ import (
 // starts, with the protocol validator's diagnosable cause.
 
 // identityModelArgv resolves one frozen concrete model preference to the
-// launch argv the member runs: the CLI as the entry, the model as --model,
-// with the optional thinking effort carried as the documented `:<effort>`
-// suffix on the model token (Pi's `provider/id:<thinking>` form). A frozen
-// preference is always concrete (protocol.Validate enforces cli and model);
-// a nil preference keeps the role's configured command.
+// launch argv the member runs, reusing each native adapter's own launch
+// convention (verified against the installed CLIs' --help):
+//
+//   - codex runs non-interactively through its native exec subcommand and
+//     reads the prompt from stdin via the trailing "-" (the member session
+//     adapter classifies `codex exec ... -`); the thinking effort rides the
+//     documented `-c model_reasoning_effort=<effort>` override;
+//   - claude runs non-interactively through its print entry `-p`, with
+//     `--model` and the native `--effort <effort>` flag;
+//   - pi runs non-interactively through its print entry `-p`, with the
+//     model as `--model` and the thinking effort carried as the documented
+//     `:<effort>` suffix on the model token (`provider/id:<thinking>`).
+//
+// Any other (wrapper) CLI keeps the bounded generic handling: the CLI as
+// the entry with `--model <model>[:<effort>]`. A frozen preference is
+// always concrete (protocol.Validate enforces cli and model); a nil
+// preference keeps the role's configured command.
 func identityModelArgv(m *protocol.IdentityModel) []string {
 	if m == nil || m.CLI == "" || m.Model == "" {
 		return nil
+	}
+	switch protocol.CommandName([]string{m.CLI}) {
+	case nativeCLICodex:
+		argv := []string{m.CLI, "exec", "--model", m.Model}
+		if m.Effort != "" {
+			argv = append(argv, "-c", "model_reasoning_effort="+m.Effort)
+		}
+		return append(argv, "-")
+	case nativeCLIClaude:
+		argv := []string{m.CLI, "-p", "--model", m.Model}
+		if m.Effort != "" {
+			argv = append(argv, "--effort", m.Effort)
+		}
+		return argv
+	case nativeCLIPi:
+		name := m.Model
+		if m.Effort != "" {
+			name += ":" + m.Effort
+		}
+		return []string{m.CLI, "--model", name, "-p"}
 	}
 	name := m.Model
 	if m.Effort != "" {
@@ -56,6 +88,7 @@ func snapshotModels(local protocol.Models, snap protocol.IdentitySnapshot) proto
 			Prompt:      id.Prompt,
 			Model:       identityModelArgv(id.Model),
 			Tools:       slices.Clone(id.Tools),
+			Role:        string(id.Role),
 		})
 	}
 	out.Bindings = map[string]string{
@@ -80,6 +113,9 @@ func bindFrozenRoles(models protocol.Models, skills map[string][]skill) (map[str
 		b := &roleBinding{argv: slices.Clone(models.Command(role))}
 		sp, err := bindSpecialist(models, role, skills)
 		if err != nil {
+			return nil, fmt.Errorf("frozen identity %q: %v", role, err)
+		}
+		if err := checkDeclaredRole(role, &sp); err != nil {
 			return nil, fmt.Errorf("frozen identity %q: %v", role, err)
 		}
 		if err := checkRoleTools(role, &sp); err != nil {
