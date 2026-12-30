@@ -215,4 +215,3 @@ describe('SnippetLibrary (#1087)', () => {
     expect(mocked.getSnippetReferences).not.toHaveBeenCalled()
   })
 })
-
