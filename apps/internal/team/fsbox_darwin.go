@@ -3,6 +3,7 @@
 package team
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -75,10 +76,41 @@ var sandboxSystemReads = []sandboxSystemRead{
 // extra writable directories and explicit read grants, regardless of where
 // the host HOME points. It also denies all file writes except the working
 // directory, the extra writable directories and the basic device nodes.
+// sandboxPreflight is a no-op on macOS: the sandbox prefix is applied
+// synchronously and its failure is already reported at launch.
+func sandboxPreflight() error { return nil }
+
 // Paths the identity legitimately needs elsewhere must arrive as explicit
 // read grants; no per-tool authorization exists here (#1016).
 func sandboxArgv(argv []string, dir string, writable []string) ([]string, error) {
 	return sandboxArgvRead(argv, dir, writable, nil, false)
+}
+
+func sandboxArgvEnvReadOnly(_ context.Context, argv []string, dir string, writable, _ []string, readOnlyDir bool) ([]string, error) {
+	return sandboxArgvReadOnly(argv, dir, writable, readOnlyDir)
+}
+
+// sandboxArgvCommandReadGrantReadOnly matches sandboxArgvCommandReadOnly and
+// applies the launch's explicit read grants (#1016: the exact selected
+// executable and, only for the trusted native-model entry, the identity
+// configuration entries).
+func sandboxArgvCommandReadGrantReadOnly(_ context.Context, argv []string, dir string, writable, readable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
+	boxed, err := sandboxArgvRead(argv, dir, writable, readable, readOnlyDir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return boxed, append([]string(nil), argv...), env, nil
+}
+
+// sandboxArgvCommandReadOnly builds the macOS sandbox prefix and returns the
+// exact inner argv it wraps plus the unchanged environment; macOS keeps the
+// original argv spelling and host paths.
+func sandboxArgvCommandReadOnly(_ context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
+	boxed, err := sandboxArgvEnvReadOnly(context.Background(), argv, dir, writable, env, readOnlyDir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return boxed, append([]string(nil), argv...), env, nil
 }
 
 func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {

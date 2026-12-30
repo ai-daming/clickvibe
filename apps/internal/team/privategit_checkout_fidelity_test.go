@@ -219,6 +219,7 @@ func TestPrivatePackRoundTripsBinaryUnicodeAndModes(t *testing.T) {
 	// from the objects the import deposited in this clone alone.
 	wt2 := filepath.Join(t.TempDir(), "wt2")
 	stage2Git(t, "", "clone", "--shared", "--no-checkout", "--", repo, wt2)
+	recordTrustedClone(repo, wt2)
 	stage2Git(t, wt2, "remote", "remove", "origin")
 	stage2Git(t, wt2, "checkout", "--detach", base)
 	t.Cleanup(func() { _ = os.RemoveAll(wt2) })

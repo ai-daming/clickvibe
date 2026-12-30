@@ -36,6 +36,7 @@ func TestEndWorktreeSnapshotDirtyWithUntracked(t *testing.T) {
 		}
 	}
 	run(wt, "clone", "--shared", "--no-checkout", repo, ".")
+	recordTrustedClone(repo, wt)
 	run(wt, "checkout", "--detach", "main")
 	// An untracked file stays behind a normal end that commits nothing of
 	// its own: exactly what the snapshot must name, untracked files included.
