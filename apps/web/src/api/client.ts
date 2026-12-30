@@ -3,17 +3,25 @@
 // server) and failures surface as a redacted, readable ApiError instead of
 // an uncaught exception: no stack traces, no tokens, no server internals.
 
+import { parseCapabilityFailure, type CapabilityFailure } from './capabilityFailure'
+
 export class ApiError extends Error {
   readonly status: number
   // The server's additive machine-readable failure phase (#952 contract),
   // when present and well-formed. Never displayed; only compared so a
   // caller can distinguish failure kinds without parsing localized text.
   readonly phase?: string
-  constructor(status: number, message: string, phase?: string) {
+  // The structured #1082 capability-gate refusal attached only to a 422
+  // JSON response matching the documented {error, runners} contract. The
+  // UI displays these bounded fields explicitly; other error bodies are
+  // still cancelled without being read.
+  readonly capability?: CapabilityFailure
+  constructor(status: number, message: string, phase?: string, capability?: CapabilityFailure) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.phase = phase
+    this.capability = capability
   }
 }
 
@@ -97,15 +105,28 @@ async function apiFetch<T>(
       // Error bodies can contain private diagnostics and may never complete:
       // the classification comes from the bounded header synchronously, the
       // wording from the local status map, and the body is cancelled without
-      // being awaited. Nothing from the body is ever read or shown.
+      // being awaited. The one exception is 422: the #1082 capability gate
+      // publishes its {error, runners} contract there, so only that status
+      // reads a bounded JSON body and extracts the documented fields.
       const phase = headerPhase(res)
-      void res.body?.cancel().catch(() => {})
-      throw new ApiError(res.status, friendly(res.status), phase)
+      const capability = res.status === 422 ? await readCapabilityFailure(res) : undefined
+      if (!capability) void res.body?.cancel().catch(() => {})
+      throw new ApiError(res.status, friendly(res.status), phase, capability)
     }
     return await read(res)
   } finally {
     // The fallback timer must not outlive the response body read.
     if (timer !== null) clearTimeout(timer)
+  }
+}
+
+async function readCapabilityFailure(res: Response): Promise<CapabilityFailure | undefined> {
+  const ct = res.headers.get('Content-Type') ?? ''
+  if (!ct.includes('json')) return undefined
+  try {
+    return parseCapabilityFailure(await res.json())
+  } catch {
+    return undefined
   }
 }
 

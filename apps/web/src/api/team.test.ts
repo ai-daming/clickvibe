@@ -1,15 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   BASE_IDENTITY_IDS,
+  clearProjectDefaultModel,
   createSnippet,
   deleteGlobalIdentity,
   getSnippetReferences,
   isBaseIdentityID,
   listProjectIdentities,
   previewIdentity,
+  setProjectDefaultModel,
   setProjectOverlay,
   updateGlobalIdentity,
 } from './team'
+import { ApiError } from './client'
 import type { IdentityPreviewResponse } from './team'
 
 // #1087 contract check: the typed team API module targets only the real
@@ -72,6 +75,50 @@ describe('team API contracts', () => {
     const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
     expect(init.method).toBe('POST')
     expect(init.body).toBe(JSON.stringify({ project: 'demo', id: 'worker' }))
+  })
+
+  it('writes and clears the project fallback tier through the real #1082 routes', async () => {
+    const calls: Array<{ path: string; init: RequestInit }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string, init?: RequestInit) => {
+        calls.push({ path, init: init ?? {} })
+        return ok({ ok: true, matched_runners: ['runner-a'] })
+      }),
+    )
+    await setProjectDefaultModel('proj/1', { cli: 'codex', model: 'gpt-x' })
+    await clearProjectDefaultModel('proj/1')
+    expect(calls.map((c) => [c.init.method ?? 'GET', c.path])).toEqual([
+      ['PUT', '/api/models/config/project/proj%2F1'],
+      ['DELETE', '/api/models/config/project/proj%2F1'],
+    ])
+    expect(calls[0].init.body).toBe(JSON.stringify({ model: { cli: 'codex', model: 'gpt-x' } }))
+    expect(calls[0].init.headers).toMatchObject({ 'Content-Type': 'application/json' })
+  })
+
+  it('preserves 422 capability diagnostics on the project fallback write', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            error: '项目 demo 没有满足全部必需身份模型的在线 Runner（worker→codex/missing）',
+            runners: [{ runner: 'runner-a', state: 'unavailable', reason: '身份 worker：缺少模型 missing' }],
+          }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    )
+    try {
+      await setProjectDefaultModel('demo', { cli: 'codex', model: 'missing' })
+      throw new Error('expected rejection')
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError)
+      const apiErr = err as ApiError
+      expect(apiErr.status).toBe(422)
+      expect(apiErr.capability?.runners[0].reason).toContain('缺少模型 missing')
+      expect(apiErr.capability?.error).toContain('worker→codex/missing')
+    }
   })
 
   it('keeps the three base identity IDs and their single-scope check', () => {

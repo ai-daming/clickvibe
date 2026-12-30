@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, apiGet, apiPost, apiTalk } from './client'
+import { ApiError, apiGet, apiPost, apiPut, apiTalk } from './client'
 
 // The API client contract from #626: no-store requests, readable redacted
 // errors on 401/500/network/timeout/non-JSON, never an uncaught exception.
@@ -248,6 +248,88 @@ describe('apiGet', () => {
     const err = await expectApiError(apiPost('/api/issues/body', {}))
     expect(err.status).toBe(409)
     expect(err.phase).toBeUndefined()
+  })
+})
+
+describe('422 capability-gate diagnostics', () => {
+  it('parses only the documented error/runners fields from a 422 JSON body', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        raw(
+          JSON.stringify({
+            error: '项目 demo 没有满足全部必需身份模型的在线 Runner（worker→codex/missing）',
+            runners: [
+              {
+                runner: 'runner-a',
+                state: 'unavailable',
+                reason: '身份 worker：缺少模型 missing',
+                secret: 'must not leak',
+              },
+            ],
+            extra: 'must not leak either',
+          }),
+          422,
+        ),
+      ),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', { model: { cli: 'codex', model: 'missing' } }))
+    expect(err.status).toBe(422)
+    expect(err.message).toBe('请求失败（422）')
+    expect(err.capability).toEqual({
+      error: '项目 demo 没有满足全部必需身份模型的在线 Runner（worker→codex/missing）',
+      runners: [{ runner: 'runner-a', state: 'unavailable', reason: '身份 worker：缺少模型 missing' }],
+    })
+    expect(JSON.stringify(err.capability)).not.toContain('must not leak')
+  })
+
+  it('accepts a null runners list and normalizes diagnostics to bounded single-line text', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        raw(
+          JSON.stringify({
+            error: '全局兜底模型没有可满足它的在线 Runner\n第二行 ' + 'x'.repeat(1500),
+            runners: null,
+          }),
+          422,
+        ),
+      ),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', { model: { cli: 'codex' } }))
+    expect(err.capability?.runners).toEqual([])
+    expect(err.capability?.error).not.toContain('\n')
+    expect(err.capability?.error.length).toBeLessThanOrEqual(1000)
+  })
+
+  it('falls back to the local 422 wording when the body is malformed or not JSON', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => raw('{broken', 422)),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', {}))
+    expect(err.status).toBe(422)
+    expect(err.message).toBe('请求失败（422）')
+    expect(err.capability).toBeUndefined()
+
+    let cancelled = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'text/plain' }),
+        body: {
+          cancel: () => {
+            cancelled = true
+            return Promise.resolve()
+          },
+        },
+      }) as unknown as Response),
+    )
+    const err2 = await expectApiError(apiPut('/api/models/config/project/demo', {}))
+    expect(err2.capability).toBeUndefined()
+    expect(cancelled).toBe(true)
   })
 })
 

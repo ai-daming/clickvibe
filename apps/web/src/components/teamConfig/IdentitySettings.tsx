@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ApiError } from '../../api/client'
+import type { CapabilityFailure } from '../../api/capabilityFailure'
+import CapabilityFailureNotice from './CapabilityFailureNotice'
 import IdentityModelFields from './IdentityModelFields'
 import IdentityPreviewPane from './IdentityPreviewPane'
+import ProjectFallbackModel from './ProjectFallbackModel'
 import {
   ROLE_OPTIONS,
   ROLE_TOOL_CATALOG,
@@ -54,11 +58,12 @@ import type { ProjectsResponse } from '../../api/types'
 // server never previews a draft. An unsaved new identity uses the built-in
 // identity of its chosen role as the stored base.
 //
-// Known absent backend APIs (see ../../api/team): no model/CLI capability
-// validation endpoint and no project fallback-model endpoint. Accordingly
-// this UI renders no availability counts and no fake validation status; the
-// server's save-time shape checks are the only gate and their failures are
-// surfaced verbatim with retry.
+// Model-bearing writes go through the Server's #1082 config-time capability
+// gate: a 422 response carries the missing CLI/model target and per-Runner
+// diagnostics, rendered prominently without dropping the draft, and retry
+// re-submits the latest draft. The project fallback tier lives in its own
+// component (ProjectFallbackModel) and reads/writes the real /api/models
+// project routes; there is no separate pre-check endpoint.
 
 export interface IdentitySettingsProps {
   snippets: PromptSnippet[]
@@ -71,6 +76,12 @@ interface PendingNew {
   id: string
   name: string
   role: IdentityRole
+}
+
+interface SaveFailure {
+  action: string
+  error: Error
+  capability?: CapabilityFailure
 }
 
 function draftKey(scope: Scope, identityKey: string): string {
@@ -124,7 +135,8 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
 
   // ---- save state ----
   const [saving, setSaving] = useState(false)
-  const [saveError, setSaveError] = useState<string | null>(null)
+  const [saveFailure, setSaveFailure] = useState<SaveFailure | null>(null)
+  const [fallbackBusy, setFallbackBusy] = useState(false)
   // A failed save keeps a retry plan bound to the draft key it was started
   // for. The plan re-derives the request body from the *current* draft at
   // retry time, so edits made after the failure are what gets submitted;
@@ -270,7 +282,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
 
   useEffect(() => {
     setStoredPreview(null)
-    setSaveError(null)
+    setSaveFailure(null)
     saveRetryRef.current = null
     if (editing) refreshStoredPreview()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -299,10 +311,14 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   // ---- save / delete / overlay reset ----
   const runSave = (action: string, fn: () => Promise<unknown>, after: () => void) => {
     setSaving(true)
-    setSaveError(null)
+    setSaveFailure(null)
     fn()
       .then(after)
-      .catch((e: Error) => setSaveError(`${action}失败：${e.message}`))
+      .catch((e: unknown) => {
+        const error = e instanceof Error ? e : new Error('操作失败，请稍后重试')
+        const capability = e instanceof ApiError ? e.capability : undefined
+        setSaveFailure({ action, error, capability })
+      })
       .finally(() => setSaving(false))
   }
 
@@ -437,10 +453,19 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   }
 
   const retrySave = () => {
+    if (saving) return
     const plan = saveRetryRef.current
     if (!plan || plan.key !== key || !editing || !draft) return
     plan.run(draft)
   }
+
+  const updateProjectDefault = useCallback((project: string, model: IdentityModel | null) => {
+    setProjectViews((prev) => {
+      const view = prev[project]
+      if (!view) return prev
+      return { ...prev, [project]: { ...view, default: model } }
+    })
+  }, [])
 
   // ---- create modal ----
   // A pending new identity holds an unsaved draft (also after a failed
@@ -506,7 +531,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
         type="button"
         role="tab"
         aria-selected={scope === 'global'}
-        disabled={saving}
+        disabled={saving || fallbackBusy}
         className={`cv-id-tab ${scope === 'global' ? 'cv-id-tab-active' : ''}`}
         onClick={() => {
           if (scope === 'global') return
@@ -523,7 +548,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
           type="button"
           role="tab"
           aria-selected={scope === name}
-          disabled={saving}
+          disabled={saving || fallbackBusy}
           className={`cv-id-tab ${scope === name ? 'cv-id-tab-active' : ''}`}
           onClick={() => {
           if (name === scope) return
@@ -590,6 +615,16 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
           renderScopeSwitcher()
         )}
       </div>
+
+      <ProjectFallbackModel
+        project={scope === 'global' ? null : scope}
+        loaded={scope !== 'global' && !!view}
+        stored={scope !== 'global' && view ? (view.default ?? null) : null}
+        loadError={scope === 'global' ? null : (projectErrors[scope] || null)}
+        onCommitted={updateProjectDefault}
+        onBusyChange={setFallbackBusy}
+        disabled={saving}
+      />
 
       <div className="cv-id-grid grid gap-3">
         {/* left: identity list */}
@@ -885,20 +920,21 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                 </div>
               </details>
 
-              <div className="flex items-center gap-2 border-t border-line pt-2">
+              <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2">
                 <button type="button" className="cv-id-btn cv-id-btn-primary" onClick={handleSave} disabled={saving}>
                   {saving ? '保存中…' : '保存'}
                 </button>
-                {saveError && (
-                  <span role="alert" className="text-danger">
-                    {saveError}
-                    <button type="button" className="cv-id-btn ml-1" onClick={retrySave}>
-                      重试
-                    </button>
-                  </span>
-                )}
-                {!saveError && <span className="text-inkMuted">改动在保存前仅保留在本页草稿中。</span>}
+                {!saveFailure && <span className="text-inkMuted">改动在保存前仅保留在本页草稿中。</span>}
               </div>
+              {saveFailure && (
+                <CapabilityFailureNotice
+                  title={`${saveFailure.action}失败`}
+                  error={saveFailure.error}
+                  capability={saveFailure.capability}
+                  onRetry={retrySave}
+                  retryDisabled={saving}
+                />
+              )}
             </div>
           )}
         </section>

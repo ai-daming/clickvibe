@@ -1,9 +1,10 @@
 // #1087: typed client contracts for the unified team-identity API
 // (apps/internal/server/identity_http.go), the global prompt snippet
-// library (snippets_http.go) and the status/project reads the
-// 「团队与规范」console entry needs. Wire shapes mirror
-// apps/internal/protocol/identity.go and snippet.go exactly — this module
-// holds contracts and transport only, never UI or state.
+// library (snippets_http.go), the #1082 model-configuration management API
+// (model_config_http.go) and the status/project reads the 「团队与规范」
+// console entry needs. Wire shapes mirror apps/internal/protocol/identity.go
+// and snippet.go exactly — this module holds contracts and transport only,
+// never UI or state.
 //
 // Endpoints covered (all real, behind the console gate):
 //
@@ -12,16 +13,19 @@
 //	GET/POST /api/projects/{project}/identities,
 //	         GET/PUT/DELETE /api/projects/{project}/identities/{id},
 //	         PUT/DELETE /api/projects/{project}/identities/{id}/overlay
+//	PUT/DELETE /api/models/config/project/{project}
 //	GET/POST /api/snippets, GET/PUT/DELETE /api/snippets/{id},
 //	         GET /api/snippets/{id}/references
 //	GET      /api/status, GET /api/projects (ProjectsResponse)
 //
-// Known missing backend APIs (verified absent in identity_http.go,
-// snippets_http.go and http.go — do not invent client calls for them):
-//   - no model/CLI capability validation endpoint (validation is
-//     server-side shape checks at save time only);
-//   - no project fallback-model endpoint (本项目兜底模型 has no API yet);
-//   - preview is assemble-only (POST), never stored or listed.
+// Model-bearing writes (identity create/update/overlay and the project
+// fallback PUT/DELETE) run the Server's config-time capability gate before
+// persistence and answer 422 with {error, runners} when no online Runner
+// satisfies the requirements. The ApiError carries those bounded fields as
+// `capability`; the UI displays the missing CLI/model and per-Runner reason.
+// There is no separate capability pre-check endpoint: the write itself is
+// the only validation authority. Preview is assemble-only (POST), never
+// stored or listed.
 
 import { apiDelete, apiGet, apiPost, apiPut } from './client'
 import type { ProjectsResponse, StatusResponse } from './types'
@@ -77,6 +81,15 @@ export interface ProjectIdentitiesView {
   identities: TeamIdentity[]
   local: TeamIdentity[]
   overlays?: Record<string, IdentityOverlay>
+  // #1082 project fallback model tier, echoed alongside the identity layers
+  // (nil/absent means the project sets no fallback).
+  default?: IdentityModel | null
+}
+
+// #1082 management responses for model-configuration writes.
+export interface ModelsConfigResult {
+  ok: boolean
+  matched_runners: string[] | null
 }
 
 // GET /api/projects/{project}/identities/{id}.
@@ -217,6 +230,17 @@ export const setProjectOverlay = (
 
 export const deleteProjectOverlay = (project: string, id: string) =>
   apiDelete<OkResult>(`/api/projects/${enc(project)}/identities/${enc(id)}/overlay`)
+
+// ---- #1082 model configuration (project fallback tier) ----
+
+// PUT /api/models/config/project/{project} — body {"model": {...}}. A clear
+// must use the DELETE route; the Server refuses a null/absent model PUT.
+export const setProjectDefaultModel = (project: string, model: IdentityModel) =>
+  apiPut<ModelsConfigResult>(`/api/models/config/project/${enc(project)}`, { model })
+
+// DELETE /api/models/config/project/{project} — explicit clear of the tier.
+export const clearProjectDefaultModel = (project: string) =>
+  apiDelete<ModelsConfigResult>(`/api/models/config/project/${enc(project)}`)
 
 // ---- global snippet library ----
 

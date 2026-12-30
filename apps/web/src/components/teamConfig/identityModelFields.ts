@@ -6,9 +6,9 @@
 // actually offers a CLI, model or effort level is a dispatch-time capability
 // question this module deliberately leaves out. Real availability comes from
 // the observed #1079 CLI / model-catalog facts in identityCLIObservation.ts.
-// The Server exposes no capability validation endpoint and no project
-// fallback-model endpoint (see api/team.ts header) — callers must not
-// present anything here as pair validation.
+// The Server's authoritative capability gate runs on the write itself and
+// answers 422 (see api/capabilityFailure.ts); callers must not present
+// anything here as pre-save pair validation.
 
 
 // Mirrors protocol.ValidIdentityCLI: ^[a-z0-9][a-z0-9._-]{0,63}$.

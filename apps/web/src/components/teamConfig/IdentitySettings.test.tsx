@@ -29,6 +29,8 @@ const api = vi.hoisted(() => ({
   deleteProjectIdentity: vi.fn(),
   setProjectOverlay: vi.fn(),
   deleteProjectOverlay: vi.fn(),
+  setProjectDefaultModel: vi.fn(),
+  clearProjectDefaultModel: vi.fn(),
 }))
 
 vi.mock('../../api/team', async (importOriginal) => {
@@ -563,5 +565,79 @@ describe('IdentitySettings', () => {
     expect((freshBox as HTMLTextAreaElement).value).toBe('')
     expect(screen.queryByDisplayValue('被替换的旧正文')).toBeNull()
     vi.unstubAllGlobals()
+  })
+
+  it('shows the project fallback tier on project switch and locks scope tabs during its save', async () => {
+    let resolveSave!: (v: { ok: boolean; matched_runners: string[] }) => void
+    const pending = new Promise<{ ok: boolean; matched_runners: string[] }>((res) => {
+      resolveSave = res
+    })
+    api.listProjectIdentities.mockResolvedValue({
+      ...projectView,
+      default: { cli: 'codex', model: 'gpt-x' },
+    })
+    api.setProjectDefaultModel.mockReturnValue(pending)
+    const user = await renderReady()
+    await user.click(screen.getByRole('tab', { name: 'demo' }))
+    const fallback = await screen.findByTestId('project-fallback-model')
+    expect(within(fallback).getByText('本项目兜底模型（demo）')).toBeTruthy()
+    const modelBox = await within(fallback).findByDisplayValue('gpt-x')
+    await user.clear(modelBox)
+    await user.type(modelBox, 'gpt-y')
+    await user.click(within(fallback).getByRole('button', { name: '保存本项目兜底' }))
+    expect(api.setProjectDefaultModel).toHaveBeenCalledWith('demo', { cli: 'codex', model: 'gpt-y' })
+    // In-flight project fallback save locks the scope switch too.
+    expect(screen.getByRole('tab', { name: '全局默认' })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('tab', { name: 'demo' })).toHaveProperty('disabled', true)
+    resolveSave({ ok: true, matched_runners: ['runner-a'] })
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: '全局默认' })).toHaveProperty('disabled', false)
+    })
+  })
+
+  it('shows 422 capability diagnostics for an identity save, keeps the draft and retries the latest model', async () => {
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: /写手/ }))
+    await screen.findByDisplayValue('写手提示词')
+    const cliBox = screen.getByPlaceholderText('如 codex / claude / pi')
+    const modelBox = screen.getByPlaceholderText('如 glm-5.3 或 provider/model')
+    await user.type(cliBox, 'codex')
+    await user.type(modelBox, 'missing-model')
+    api.updateGlobalIdentity.mockRejectedValueOnce(
+      new ApiError(422, '请求失败（422）', undefined, {
+        error: '项目 demo 没有满足全部必需身份模型的在线 Runner（custom-writer→codex/missing-model）',
+        runners: [
+          {
+            runner: 'runner-a',
+            state: 'unavailable',
+            reason: '身份 custom-writer：缺少模型 missing-model',
+          },
+        ],
+      }),
+    )
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('保存失败')
+    expect(alert.textContent).toContain('custom-writer→codex/missing-model')
+    expect(alert.textContent).toContain('缺少模型 missing-model')
+    expect(alert.textContent).toContain('runner-a')
+    // The unsaved identity draft keeps both model fields after the 422.
+    expect(screen.getByDisplayValue('missing-model')).toBeTruthy()
+    expect(screen.getByDisplayValue('codex')).toBeTruthy()
+
+    // Fix the model, then retry: the Server receives the current draft.
+    const fixed = screen.getByDisplayValue('missing-model')
+    await user.clear(fixed)
+    await user.type(fixed, 'gpt-fixed')
+    api.updateGlobalIdentity.mockResolvedValueOnce(globalIdentity({ id: 'custom-writer' }))
+    await user.click(screen.getByRole('button', { name: '重试' }))
+    await waitFor(() => {
+      expect(api.updateGlobalIdentity).toHaveBeenCalledTimes(2)
+    })
+    const body = api.updateGlobalIdentity.mock.calls[1][1] as TeamIdentity
+    expect(body.model).toMatchObject({ cli: 'codex', model: 'gpt-fixed' })
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
+    })
   })
 })

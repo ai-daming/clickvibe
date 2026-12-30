@@ -5,22 +5,20 @@
 // everything reports onChange(null) so the parent keeps the inherited state.
 //
 // Truthfulness invariants (issue #1087 / shared scope):
-//  - The Server validates tokens only at save; there is NO pre-save
-//    capability validation endpoint and NO verified CLI/model pair data.
-//    This component therefore keeps shape hints (mirroring
-//    protocol.ValidIdentityCLI/Model/Effort) and states plainly that the
-//    observation data is not a validation pass — it never fakes a
-//    validation result. The CLI and model controls are backed by the real
-//    #1079 observations (cli_tools, model_catalog) aggregated across online
-//    Runners (identityCLIObservation.ts): CLI first, then that CLI's
-//    observed models, with the count of online Runners shown. Values that
-//    are not currently reported (including an unreported stored config)
-//    stay visible, editable and clearable; they are labelled as unreported,
-//    never dropped. Absence of a report reads as unknown, known
-//    unavailable is labelled separately, and only a CLI with at least one
-//    online-runner 'available' observation is presented as available.
-//  - The 本项目兜底模型 setting has no API yet (see api/team.ts header);
-//    it is the parent's concern and is not rendered here.
+//  - Shape hints (mirroring protocol.ValidIdentityCLI/Model/Effort) are not
+//    capability validation: the Server runs the authoritative #1082 gate on
+//    the write itself and answers 422 when no online Runner satisfies it.
+//    The CLI and model controls are backed by the real #1079 observations
+//    (cli_tools, model_catalog) aggregated across online Runners
+//    (identityCLIObservation.ts): CLI first, then that CLI's observed models,
+//    with the count of online Runners shown. Values that are not currently
+//    reported (including an unreported stored config) stay visible, editable
+//    and clearable; they are labelled as unreported, never dropped. Absence
+//    of a report reads as unknown, known unavailable is labelled separately,
+//    and only a CLI with at least one online-runner 'available' observation
+//    is presented as available.
+//  - The same fields back the 本项目兜底模型 panel via the optional heading
+//    and empty-option labels; this component itself never calls /api/models.
 //
 // Loading /api/status keeps the user's draft: a status failure never blocks
 // editing, it only shows a bounded error with a retry.
@@ -44,6 +42,10 @@ export interface IdentityModelFieldsProps {
   value: IdentityModel | null | undefined
   onChange: (value: IdentityModel | null) => void
   disabled?: boolean
+  /** Optional section title; defaults to the identity-override wording. */
+  heading?: string
+  /** Label of the empty CLI/model option; defaults to 留空继承. */
+  emptyOptionLabel?: string
 }
 
 interface Draft {
@@ -81,6 +83,8 @@ export default function IdentityModelFields({
   value,
   onChange,
   disabled = false,
+  heading = '模型覆盖（留空则继承）',
+  emptyOptionLabel = '留空继承',
 }: IdentityModelFieldsProps) {
   const [draft, setDraft] = useState<Draft>(() => toDraft(value))
   const [status, setStatus] = useState<StatusResponse | null>(null)
@@ -184,7 +188,7 @@ export default function IdentityModelFields({
             emit({ ...draft, cli: e.target.value, model: '' })
           }
         >
-          <option value="">留空继承</option>
+          <option value="">{emptyOptionLabel}</option>
           {draftCLI !== '' && !observedCLINames.has(draftCLI) && (
             <option value={draft.cli}>{draftCLI}（未在观测中上报）</option>
           )}
@@ -222,7 +226,7 @@ export default function IdentityModelFields({
           disabled={disabled}
           onChange={(e) => emit({ ...draft, model: e.target.value })}
         >
-          <option value="">留空继承</option>
+          <option value="">{emptyOptionLabel}</option>
           {draft.model.trim() !== '' && !selectableNames.has(draft.model.trim()) && (
             <option value={draft.model}>
               {draftCatalogEntry!.models.includes(draft.model.trim())
@@ -260,7 +264,7 @@ export default function IdentityModelFields({
 
   return (
     <div data-testid="identity-model-fields" className="rounded-md bg-surface p-2">
-      <div className="mb-1 text-xs font-medium text-inkMuted">模型覆盖（留空则继承）</div>
+      <div className="mb-1 text-xs font-medium text-inkMuted">{heading}</div>
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         {cliField}
         {modelField}
