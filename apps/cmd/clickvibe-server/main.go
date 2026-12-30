@@ -215,6 +215,9 @@ func serve(file string) (serveErr error) {
 	go s.MaintainAuditPreservation(ctx)
 	go s.MaintainCopyRetention(ctx)
 	go s.MaintainMonitorExport(ctx)
+	// #1085: runtime capability alert sampling on its own maintenance
+	// goroutine; a slow Feishu channel never blocks serving.
+	go s.MaintainRuntimeAlerts(ctx)
 	done := make(chan error, 2)
 	if cfg.Socket != nil {
 		go func() { done <- cfg.Socket.Listen(ctx, ui, socketSecret) }()

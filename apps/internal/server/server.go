@@ -163,6 +163,10 @@ type Server struct {
 	notifyMu       sync.Mutex
 	notify         []notifySink
 	approval       []approvalSink
+	// #1085 runtime capability alert channels, behind their own mutex; the
+	// wiring lives in runtime_alert.go.
+	runtimeAlertMu sync.Mutex
+	runtimeAlerts  []runtimeAlertSink
 	finishMu       sync.Mutex
 	finishPending  map[string]bool
 	receiptPending map[string]bool // #1106 terminal receipt, guarded by finishMu
