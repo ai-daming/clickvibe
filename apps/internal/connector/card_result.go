@@ -135,6 +135,15 @@ func (h *feishuHub) approvalResult(b cardBind, it protocol.Item, actErr, readErr
 	return r
 }
 
+// terminalApprovalReceipt identifies the one terminal outcome of #1106: the
+// candidate was approved, CI passed, and the Server has closed the issue with
+// the PR merged. Both the deferred Server approval receipt (lead_notify) and
+// the immediate Feishu approve callback readback route this exact state
+// through the single durable attempt barrier.
+func terminalApprovalReceipt(it protocol.Item) bool {
+	return it.Status == "closed" && it.Issue.Closed && it.PR.Merged && it.PR.Head != ""
+}
+
 // updateCard patches the clicked card in place and reports the outcome:
 // auditConfirmed only after the provider accepted the patch, auditFailed
 // after a definite failure, auditUnconfirmed when the outcome is unknown

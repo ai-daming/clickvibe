@@ -30,19 +30,20 @@ type mockDesk struct {
 	// credential, so tests can assert the refused payload and that zero
 	// successful writes happened.
 	actAttempts []protocol.Action
-	events         []protocol.Event
-	posts          []protocol.Post
-	comments       []protocol.Comment // keyed by project/issue prefix
-	audits         []protocol.Event
-	createErr      error
-	itemErr        error
-	actErr         error
-	commentErr     error
-	pinErr         error
-	pinned         []string
-	createHook     func()
-	itemGate       chan struct{} // when set, every Item call blocks until it closes
-	progressFn     func(project, issue string, summary protocol.ProgressSummary, started bool)
+	events      []protocol.Event
+	posts       []protocol.Post
+	comments    []protocol.Comment // keyed by project/issue prefix
+	audits      []protocol.Event
+	createErr   error
+	itemErr     error
+	actErr      error
+	commentErr  error
+	pinErr      error
+	pinned      []string
+	createHook  func()
+	itemGate    chan struct{}           // when set, every Item call blocks until it closes
+	actHook     func(a protocol.Action) // when set, runs inside Act after a successful write
+	progressFn  func(project, issue string, summary protocol.ProgressSummary, started bool)
 }
 
 func newMockDesk() *mockDesk {
@@ -129,6 +130,9 @@ func (m *mockDesk) Act(_ context.Context, a protocol.Action) error {
 		return fmt.Errorf("%s requires text", a.Action)
 	}
 	m.acts = append(m.acts, a)
+	if m.actHook != nil {
+		m.actHook(a)
+	}
 	return nil
 }
 
@@ -233,6 +237,22 @@ func (m *mockDesk) addItem(project string, it protocol.Item) {
 	m.projects = appendUnique(m.projects, project)
 	it.Project = project
 	m.items[project] = append(m.items[project], it)
+}
+
+// setItemLocked replaces (or adds) one issue's item, for readback
+// transitions that a real Server applies between Act and the caller's
+// subsequent Item read. The caller must hold m.mu.
+func (m *mockDesk) setItemLocked(project string, it protocol.Item) {
+	list := m.items[project]
+	for i := range list {
+		if list[i].Issue.ID == it.Issue.ID {
+			list[i] = it
+			m.items[project] = list
+			return
+		}
+	}
+	it.Project = project
+	m.items[project] = append(list, it)
 }
 
 func appendUnique(list []string, v string) []string {

@@ -513,3 +513,156 @@ func TestCardFallbackOutcomeLogged1106(t *testing.T) {
 		t.Fatalf("audit must still record the delivered fallback notice")
 	}
 }
+
+// #1106 combined path: the immediate Feishu approve callback's readback can
+// already observe the closed-and-merged terminal state that the deferred
+// Server receipt will deliver later. Both legs must route through the same
+// durable claim on the origin mid:<msgID> record and the same stable
+// "finish-<msgID>" fallback identity, so exactly one patch and at most one
+// fallback notice ever reach the card — whichever leg arrives first.
+
+func approval1106Bind() cardBind {
+	return cardBind{Project: "demo", Issue: "1106", Root: "om_root",
+		Status: "approval", Head: "h1106", Action: "approve"}
+}
+
+func approval1106Item() protocol.Item {
+	return protocol.Item{Project: "demo",
+		Issue:  protocol.Issue{ID: "1106"},
+		Status: "approval", PR: protocol.PR{Head: "h1106", Base: "b1106"}}
+}
+
+// runApprove1106 performs one synchronous approve callback whose readback
+// observes the item the actHook installs after the successful Act — the
+// same transition a real Server applies between approval and merge.
+func runApprove1106(t *testing.T, h *feishuHub, desk *mockDesk, eventID, msgID string) {
+	t.Helper()
+	desk.actHook = func(a protocol.Action) {
+		if a.Action == "approve" {
+			// Runs inside Act with the desk mutex held: use the locked setter.
+			desk.setItemLocked(a.Project, receipt1106Done())
+		}
+	}
+	h.runCardAction(approval1106Bind(), "", eventID, msgID, "ou_app", "oc_g")
+}
+
+// Immediate callback first: the callback claims the terminal marker and
+// patches; the later deferred Server receipt of the same closure is fully
+// suppressed in-process and after a restart.
+func TestApproveCallbackTerminalClaimSuppressesReceipt1106(t *testing.T) {
+	fake := newCardFake()
+	dir := t.TempDir()
+	h, desk := newCardHub(t, fake, dir)
+	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	seedReceiptClick(t, h, "om_card1106")
+	desk.addItem("demo", approval1106Item())
+
+	runApprove1106(t, h, desk, "ev-cb1", "om_card1106")
+	fake.waitPatch(t, "om_card1106")
+	if st, ok := claimStatus1106(t, h, "om_card1106"); !ok || st != "" {
+		t.Fatalf("callback must hold the terminal claim after its patch: ok=%v status=%q", ok, st)
+	}
+	if n := len(fake.replies); n != 0 {
+		t.Fatalf("confirmed patch must not fall back: %d notices", n)
+	}
+
+	h.notifyIssue(receipt1106Done(), receipt1106Comment())
+	assertNoMoreFeishuWrites(t, fake, "deferred receipt after callback claim")
+	if !auditHas1106(t, desk, auditEntryCardPatch, auditDedup, "terminal_receipt_already_attempted") {
+		t.Fatalf("deferred receipt replay must be audited as suppressed")
+	}
+
+	fake2 := newCardFake()
+	h2, _ := newCardHub(t, fake2, dir)
+	h2.notifyIssue(receipt1106Done(), receipt1106Comment())
+	assertNoMoreFeishuWrites(t, fake2, "post-restart deferred receipt")
+}
+
+// Deferred Server receipt first: the receipt claims the marker and patches;
+// the later immediate callback whose readback sees the same closure is
+// suppressed by the claim — no second patch, no second fallback identity.
+func TestReceiptTerminalClaimSuppressesApproveCallback1106(t *testing.T) {
+	fake := newCardFake()
+	dir := t.TempDir()
+	h, desk := newCardHub(t, fake, dir)
+	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	seedReceiptClick(t, h, "om_card1106")
+	desk.addItem("demo", approval1106Item())
+
+	h.notifyIssue(receipt1106Done(), receipt1106Comment())
+	fake.waitPatch(t, "om_card1106")
+
+	runApprove1106(t, h, desk, "ev-cb2", "om_card1106")
+	assertNoMoreFeishuWrites(t, fake, "callback after receipt claim")
+	if !auditHas1106(t, desk, auditEntryCardPatch, auditDedup, "terminal_receipt_already_attempted") {
+		t.Fatalf("suppressed callback must be audited on the terminal path")
+	}
+}
+
+// Definite patch failure on the immediate callback falls back exactly once
+// with the stable finish-<msgID> identity; the later deferred receipt of the
+// same closure is fully suppressed, and a restart replay stays silent too.
+func TestApproveCallbackPatchFailureFallbackOnce1106(t *testing.T) {
+	fake := newCardFake()
+	dir := t.TempDir()
+	h, desk := newCardHub(t, fake, dir)
+	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	seedReceiptClick(t, h, "om_card1106")
+	desk.addItem("demo", approval1106Item())
+	fake.setPatchFailID("om_card1106", true)
+	fake.patchStatus = 400 // definite rejection -> fallback notice fires
+
+	runApprove1106(t, h, desk, "ev-cb3", "om_card1106")
+	<-fake.patches
+	if n := len(fake.replies); n != 1 {
+		t.Fatalf("fallback notices after callback patch failure: %d, want 1", n)
+	}
+	<-fake.replies
+	if st, ok := claimStatus1106(t, h, "om_card1106"); !ok || st != "" {
+		t.Fatalf("terminal claim after delivered fallback: ok=%v status=%q", ok, st)
+	}
+
+	h.notifyIssue(receipt1106Done(), receipt1106Comment())
+	assertNoMoreFeishuWrites(t, fake, "deferred receipt after callback fallback")
+	if n := sentCount1106(fake); n != 1 {
+		t.Fatalf("provider POSTs across both legs: %d, want 1", n)
+	}
+
+	fake2 := newCardFake()
+	h2, _ := newCardHub(t, fake2, dir)
+	h2.notifyIssue(receipt1106Done(), receipt1106Comment())
+	assertNoMoreFeishuWrites(t, fake2, "post-restart deferred receipt")
+}
+
+// A merged-but-not-yet-closed readback is not the terminal state: the
+// callback keeps the ordinary best-effort updateCard semantics, creates no
+// terminal claim, and the deferred terminal receipt still delivers its own
+// patch through a fresh claim.
+func TestApproveCallbackNonTerminalKeepsBestEffort1106(t *testing.T) {
+	fake := newCardFake()
+	dir := t.TempDir()
+	h, desk := newCardHub(t, fake, dir)
+	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	seedReceiptClick(t, h, "om_card1106")
+	desk.addItem("demo", approval1106Item())
+	desk.actHook = func(a protocol.Action) {
+		if a.Action == "approve" {
+			merging := approval1106Item()
+			merging.Status = "merging"
+			merging.PR.Merged = true               // merged but not yet closed: non-terminal
+			desk.setItemLocked(a.Project, merging) // runs inside Act, mutex held
+		}
+	}
+
+	h.runCardAction(approval1106Bind(), "", "ev-cb4", "om_card1106", "ou_app", "oc_g")
+	fake.waitPatch(t, "om_card1106")
+	if _, ok := claimStatus1106(t, h, "om_card1106"); ok {
+		t.Fatalf("non-terminal callback readback must not create a terminal claim")
+	}
+
+	h.notifyIssue(receipt1106Done(), receipt1106Comment())
+	fake.waitPatch(t, "om_card1106")
+	if st, ok := claimStatus1106(t, h, "om_card1106"); !ok || st != "" {
+		t.Fatalf("deferred terminal receipt must claim on its own path: ok=%v status=%q", ok, st)
+	}
+}
