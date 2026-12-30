@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,9 +22,15 @@ import (
 // including a custom identity whose layer-2 prompt and mounted canonical
 // snippet are already expanded — into the Job snapshot at claim time, the
 // real Team consumes that snapshot over an ordinary HTTP claim, the Lead
-// sees the custom identity under "# Specialists", and a custom assignment
+// sees the custom identity under "# Specialists", a custom assignment
 // staffed after the Server-side prompt edit, snippet edit and custom
-// identity deletion still renders exactly the frozen text and version.
+// identity deletion still renders exactly the frozen text and version, and
+// the two different member instances of the same frozen custom identity
+// (w1 before, w2 after the catalog deletion) attribute their real
+// cv_board_post/cv_board_read mine traffic through one unified server-side
+// profile: both archived board rows and both archived board reads carry the
+// frozen identity's ID, so each alias's mine read serves both aliases'
+// posts.
 //
 // Everything travels through the ordinary entry points: the catalog and
 // snippet writes go through the real HTTP admin APIs, the Worker claims
@@ -31,7 +38,7 @@ import (
 // fake-model scripts that capture the prompts the models actually receive
 // under each member's private CV_ARTIFACT_DIR.
 func TestIdentityFrozenClaimDriftRealServerClaim(t *testing.T) {
-	s, _, _, _ := setup(t, false)
+	s, _, _, _ := setup(t, true)
 	bin := progressTeamModelBin(t)
 	h := acc639Handler(t, s)
 	httpd := httptest.NewServer(h)
@@ -64,7 +71,7 @@ func TestIdentityFrozenClaimDriftRealServerClaim(t *testing.T) {
 	}
 	identityBody := `{"id":"` + customID + `","name":"` + customName + `","description":"` + customDesc +
 		`","role":"worker","prompt":` + jsonString(promptV1) +
-		`,"snippet_ids":["` + snippetID + `"],"tools":["cv_team","cv_talk","cv_inbox","cv_done"]}`
+		`,"snippet_ids":["` + snippetID + `"],"tools":["cv_team","cv_talk","cv_inbox","cv_board_read","cv_board_post","cv_done"]}`
 	if code, body := idCall("POST", "/api/identities", identityBody); code != 200 {
 		t.Fatalf("identity create: status %d body %s", code, body)
 	}
@@ -74,6 +81,9 @@ func TestIdentityFrozenClaimDriftRealServerClaim(t *testing.T) {
 	job, err := client.Claim(ctx, p.ClaimWork, true)
 	if err != nil || job.Claim == "" {
 		t.Fatalf("ordinary claim: %+v %v", job, err)
+	}
+	if !job.Board {
+		t.Fatal("claim did not enable the board; the server was built with the board disabled")
 	}
 	snap := job.IdentitySnapshot
 	if snap == nil {
@@ -99,7 +109,7 @@ func TestIdentityFrozenClaimDriftRealServerClaim(t *testing.T) {
 			t.Fatalf("frozen layer-2 prompt misses %q:\n%s", want, custom.Prompt)
 		}
 	}
-	if !equalStrings(custom.Tools, []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"}) {
+	if !equalStrings(custom.Tools, []string{"cv_team", "cv_talk", "cv_inbox", "cv_board_read", "cv_board_post", "cv_done"}) {
 		t.Fatalf("frozen narrowed tools = %v", custom.Tools)
 	}
 	for _, base := range p.BaseIdentityIDs {
@@ -156,11 +166,24 @@ fi
 		shellSingleQuote(assign("w2", workerTask2)),
 		shellSingleQuote(call("cv_no_changes", map[string]any{"summary": "frozen checks finished"}))))
 	// Each custom worker captures the prompt it actually receives, then
-	// finishes immediately; no member waits on the test.
+	// exercises its real board tools — one cv_board_post and one
+	// cv_board_read with the mine filter, whose raw MCP output it keeps in
+	// its private artifacts — and only then finishes; no member waits on
+	// the test. Identity never rides on the tool arguments: the session
+	// binds Agent and Role itself.
 	worker := writeProgressTeamModel(t, bin, "worker-frozen", fmt.Sprintf(`
+save() {
+  out=$(mcp "$1") || exit 23
+  printf '%%s' "$out" > "$2" || exit 25
+  case "$out" in *'"isError":true'*) echo "$out" >&2; exit 29 ;; esac
+}
 cat > "$CV_ARTIFACT_DIR/in.md" || exit 21
+save %s "$CV_ARTIFACT_DIR/post.json" || exit 26
+save %s "$CV_ARTIFACT_DIR/mine.json" || exit 27
 call %s
-`, shellSingleQuote(call("cv_done", map[string]any{"summary": "frozen snapshot verified"}))))
+`, shellSingleQuote(call("cv_board_post", map[string]any{"message": "unified attribution check from the frozen custom identity"})),
+		shellSingleQuote(call("cv_board_read", map[string]any{"mine": true})),
+		shellSingleQuote(call("cv_done", map[string]any{"summary": "frozen snapshot verified"}))))
 	models := p.Models{
 		Lead: []string{lead}, Worker: []string{worker}, Reviewer: []string{"/bin/true"},
 		MaxWorkers: 2, TimeoutSeconds: 90,
@@ -185,7 +208,7 @@ call %s
 	}
 	if code, body := idCall("PUT", "/api/identities/"+customID,
 		`{"id":"`+customID+`","name":"`+customName+`","role":"worker","prompt":`+jsonString(promptV2)+
-			`,"snippet_ids":["`+snippetID+`"],"tools":["cv_team","cv_talk","cv_inbox","cv_done"]}`); code != 200 {
+			`,"snippet_ids":["`+snippetID+`"],"tools":["cv_team","cv_talk","cv_inbox","cv_board_read","cv_board_post","cv_done"]}`); code != 200 {
 		t.Fatalf("identity prompt edit: status %d body %s", code, body)
 	}
 	if code, body := idCall("PUT", "/api/snippets/"+snippetID,
@@ -198,6 +221,11 @@ call %s
 	if code, body := idCall("DELETE", "/api/snippets/"+snippetID, ""); code != 200 {
 		t.Fatalf("snippet delete: status %d body %s", code, body)
 	}
+	// The second assignment must follow the background edits, the custom
+	// identity deletion and the first alias's real board post: the marker
+	// closes only after all three are server-side facts, never on
+	// parallel timing.
+	waitArchivedBoardPost(t, s.root, "w1", 30*time.Second)
 	closeMarker(t, marker)
 
 	// ---- the run must finish cleanly and the second instance stays frozen ----
@@ -229,6 +257,50 @@ call %s
 		if !strings.Contains(leadPrompt, want) {
 			t.Fatalf("lead prompt misses %q:\n%s", want, leadPrompt)
 		}
+	}
+
+	// ---- unified attribution across the two alias IDs ----
+	// Both archived board rows attribute to the same frozen custom identity
+	// — the Profile comes from the Server's unified binding over the real
+	// Team profile events, never from anything the model supplied.
+	w1Post := waitArchivedBoardPost(t, s.root, "w1", 30*time.Second)
+	w2Post := waitArchivedBoardPost(t, s.root, "w2", 30*time.Second)
+	for _, row := range []p.Post{w1Post, w2Post} {
+		if row.Profile == nil || row.Profile.ID != customID || row.Profile.Name != customName {
+			t.Fatalf("board row of %s attributes %+v, want the frozen identity %q/%q", row.Agent, row.Profile, customID, customName)
+		}
+		if row.Role != "worker" || row.Project != "demo" {
+			t.Fatalf("board row of %s carries role/project %+v", row.Agent, row)
+		}
+	}
+
+	// Each alias's real cv_board_read mine output is unified too: w1's read
+	// (taken before w2 posted) serves only its own post, while w2's read —
+	// after the custom identity is deleted from the catalog — serves both
+	// aliases' posts because the Server resolves one profile ID.
+	w1Mine := readArtifact(t, runtime, "w1", "mine.json")
+	if !strings.Contains(w1Mine, `agent\":\"w1\"`) || strings.Contains(w1Mine, `agent\":\"w2\"`) {
+		t.Fatalf("first alias's mine read must serve only its own post:\n%s", w1Mine)
+	}
+	w2Mine := readArtifact(t, runtime, "w2", "mine.json")
+	for _, want := range []string{`agent\":\"w1\"`, `agent\":\"w2\"`} {
+		if !strings.Contains(w2Mine, want) {
+			t.Fatalf("second alias's mine read misses %s after the catalog deletion:\n%s", want, w2Mine)
+		}
+	}
+
+	// The archived read facts agree: both mine reads attribute through the
+	// unified profile, and w2's read served both posts.
+	w2Read := waitArchivedBoardRead(t, s.root, "w2", 5*time.Second)
+	if w2Read.Profile == nil || w2Read.Profile.ID != customID {
+		t.Fatalf("archived mine read of w2 attributes %+v, want %q", w2Read.Profile, customID)
+	}
+	if !slices.Contains(w2Read.PostIDs, w1Post.ID) || !slices.Contains(w2Read.PostIDs, w2Post.ID) {
+		t.Fatalf("w2's archived mine read served %v, want both %q and %q", w2Read.PostIDs, w1Post.ID, w2Post.ID)
+	}
+	w1Read := waitArchivedBoardRead(t, s.root, "w1", 5*time.Second)
+	if w1Read.Profile == nil || w1Read.Profile.ID != customID {
+		t.Fatalf("archived mine read of w1 attributes %+v, want %q", w1Read.Profile, customID)
 	}
 }
 
@@ -310,4 +382,59 @@ func closeMarker(t *testing.T, marker string) {
 	if err := os.WriteFile(marker, []byte("done"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// waitArchivedBoardPost polls the Server's board archive for one post by a
+// member alias, returning the archived row once it exists.
+func waitArchivedBoardPost(t *testing.T, root, agent string, limit time.Duration) p.Post {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		rows, err := entries[boardRecord](filepath.Join(root, "board"))
+		if err != nil {
+			t.Fatalf("board archive: %v", err)
+		}
+		for i := range rows {
+			if rows[i].Agent == agent {
+				return rows[i].Post
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no archived board post by %q within %s", agent, limit)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// waitArchivedBoardRead polls the Server's board-read archive for the mine
+// read fact of one member alias.
+func waitArchivedBoardRead(t *testing.T, root, agent string, limit time.Duration) p.BoardRead {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		rows, err := entries[p.BoardRead](filepath.Join(root, "board_reads"))
+		if err != nil {
+			t.Fatalf("board read archive: %v", err)
+		}
+		for i := range rows {
+			if rows[i].Agent == agent && rows[i].Filter != nil && rows[i].Filter.Mine {
+				return rows[i]
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no archived mine read by %q within %s", agent, limit)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// readArtifact reads one file a fake model kept in its private per-member
+// artifacts directory.
+func readArtifact(t *testing.T, runtime, member, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(waitCapturedFile(t, runtime, filepath.Join("artifacts", member, name), 5*time.Second))
+	if err != nil {
+		t.Fatalf("member %s artifact %s: %v", member, name, err)
+	}
+	return string(b)
 }
