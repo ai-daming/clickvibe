@@ -27,7 +27,7 @@ export type CapabilityObservation =
   | { state: 'ready' | 'unavailable' }
   | { state: 'unknown'; reason: CapabilityReason }
 
-const CAPABILITY_REASON_NAMES: Record<CapabilityReason, string> = {
+export const CAPABILITY_REASON_NAMES: Record<CapabilityReason, string> = {
   'probe-failed': '探测失败',
   'probe-unsupported': '该 Runner 无法观测',
 }
@@ -163,6 +163,35 @@ export function normalizeRunnerCapabilities(raw: unknown): NormalizedRunnerCapab
 
 export function formatPlatform(platform?: RunnerCapabilitiesView['platform']): string {
   return platform ? `${platform.goos}/${platform.goarch}` : '未知'
+}
+
+// Issue #1084 follow-up: compact per-probe health chips on the Runner
+// cards. Pure projection of the already-validated #1064 observations; no
+// new facts and no mutation.
+export interface ProbeHealthChip {
+  label: string
+  state: CapabilityState
+  reason?: CapabilityReason
+}
+
+export function listProbeHealth(
+  capabilities: RunnerCapabilitiesView | undefined,
+): ProbeHealthChip[] {
+  if (!capabilities) return []
+  const chips: ProbeHealthChip[] = []
+  for (const login of capabilities.model_logins ?? []) {
+    chips.push({ label: login.id, state: login.state, reason: login.reason })
+  }
+  const intake = capabilities.intake
+  if (intake) chips.push({ label: 'Intake', state: intake.state, reason: intake.reason })
+  for (const entry of capabilities.entries ?? []) {
+    chips.push({
+      label: ENTRY_LABELS[entry.id as (typeof ENTRY_IDS)[number]] ?? entry.id,
+      state: entry.state,
+      reason: entry.reason,
+    })
+  }
+  return chips
 }
 
 export function capabilityObservationText(
