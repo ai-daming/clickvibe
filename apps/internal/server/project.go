@@ -218,6 +218,14 @@ func policy(pr p.Project) string {
 type delivery struct {
 	// Destination of the original approval if checks finish asynchronously.
 	ApprovalMessage string `json:",omitempty"`
+	// TerminalReceipt marks a terminal save that went through the afterMerge
+	// transition of #1106 with this approval receipt still armed: the
+	// receipt was handed off at the transition, so a crash between the
+	// terminal save and the emission (or the converging save) leaves the
+	// identifier owed — exactly once more, deduped by its stable id. A
+	// persisted terminal record with an approval identifier and without
+	// this marker is pre-#1106 residue, and it converges silently.
+	TerminalReceipt bool `json:",omitempty"`
 	// ApprovalReason explains why the verified candidate needs fresh human approval.
 	ApprovalReason string `json:",omitempty"`
 	// ApprovalContext is the display snapshot for this delivery's head and baseline.
