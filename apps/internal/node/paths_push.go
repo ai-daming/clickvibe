@@ -35,14 +35,6 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// pathsHeartbeatResponse is the optional downlink decoded from the
-// heartbeat-paths response body. A nil ExpectedPathConfig reads as "old
-// body shape or nothing to change"; a present message is validated before
-// it is applied.
-type pathsHeartbeatResponse struct {
-	ExpectedPaths *p.ExpectedPathConfig `json:"expected_paths"`
-}
-
 // pathsProbeResult is one completed remote probe pass for one revision,
 // published atomically; a beat reports it only while its revision is still
 // the current expected one.
@@ -68,9 +60,16 @@ func (c *Client) pathsSnapshot(snap p.RunnerSnapshot) p.RunnerSnapshot {
 
 // applyExpectedConfig installs one validated downlink. A strictly newer
 // revision replaces the current configuration and starts one asynchronous
-// probe pass; an equal or older revision — a resend, a duplicate beat, or
-// a lagging Server — is a no-op that can never re-probe or overwrite a
-// newer configuration.
+// probe pass. An equal revision with identical paths — the Server resending
+// the same configuration, a duplicate beat — is a no-op, so the resend
+// never re-probes and never loops; the probe already in flight or already
+// reported under that revision stays authoritative. An equal revision with
+// different paths is an authoritative replacement: the published results of
+// that revision are withdrawn and re-probed whole. An older revision — a
+// lagging Server — is always a no-op that can never overwrite a newer
+// configuration. After a Runner restart the first downlink of the current
+// revision therefore re-probes exactly once and reports once; a resend
+// while that report is in flight changes nothing.
 func (c *Client) applyExpectedConfig(next *p.ExpectedPathConfig) {
 	if next == nil {
 		return
@@ -83,14 +82,36 @@ func (c *Client) applyExpectedConfig(next *p.ExpectedPathConfig) {
 	}
 	for {
 		prev := c.pathsCfg.Load()
-		if prev != nil && next.Revision <= prev.Revision {
+		if prev != nil && next.Revision < prev.Revision {
 			return
+		}
+		if prev != nil && next.Revision == prev.Revision {
+			if sameExpectedPaths(prev, next) {
+				return // the resend of a configuration already owned here
+			}
+			// Authoritative replacement of the same revision: the published
+			// observations no longer match what the Server expects probed.
+			c.pathsProbe.Store(nil)
 		}
 		if c.pathsCfg.CompareAndSwap(prev, next) {
 			break
 		}
 	}
 	c.startPathsProbe(next)
+}
+
+// sameExpectedPaths reports whether two configurations of the same
+// revision carry identical pushed paths.
+func sameExpectedPaths(a, b *p.ExpectedPathConfig) bool {
+	if len(a.Paths) != len(b.Paths) {
+		return false
+	}
+	for i := range a.Paths {
+		if a.Paths[i] != b.Paths[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // startPathsProbe probes one revision's pushed paths on its own goroutine

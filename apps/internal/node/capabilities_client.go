@@ -43,7 +43,7 @@ func (c *Client) sendHeartbeat(ctx context.Context, snap p.RunnerSnapshot) error
 		c.pathsRouteUnsupported.Store(false)
 	}
 	if !c.pathsRouteUnsupported.Load() {
-		var down pathsHeartbeatResponse
+		var down p.HeartbeatPathsResponse
 		err := c.send(ctx, "heartbeat-paths", c.pathsSnapshot(snap), &down, false)
 		c.applyExpectedConfig(down.ExpectedPaths)
 		if failure, ok := err.(*serverFailure); ok && failure.status == http.StatusNotFound {

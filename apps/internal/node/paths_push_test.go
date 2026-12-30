@@ -298,32 +298,44 @@ func teamSandboxUsableForTest(t *testing.T) bool {
 	return sandboxBoundaryUsable()
 }
 
-// A resend of an equal or older revision is a no-op: it never re-probes
-// and never overwrites a newer configuration or its published results.
+// A resend of an equal or older revision is a no-op: identical content
+// never re-probes or overwrites; different content under the same revision
+// is an authoritative replacement that withdraws and re-probes whole.
 func TestPathsConfigResendNeverRewrites(t *testing.T) {
 	c := NewClient("http://test.invalid", "tok", "", t.TempDir())
-	newer := &p.ExpectedPathConfig{Revision: 5, Paths: []p.ExpectedPath{}}
-	c.applyExpectedConfig(newer)
-	published := waitPathsReported(t, c, 5)
+	rev5 := &p.ExpectedPathConfig{Revision: 5, Paths: []p.ExpectedPath{}}
+	c.applyExpectedConfig(rev5)
+	waitPathsReported(t, c, 5)
 	guard := c.pathsProbe.Load()
 
-	stale := &p.ExpectedPathConfig{Revision: 4, Paths: []p.ExpectedPath{{Kind: p.PathKindToolchain, Index: 0, Path: "/gone"}}}
-	c.applyExpectedConfig(stale)
-	same := &p.ExpectedPathConfig{Revision: 5, Paths: []p.ExpectedPath{{Kind: p.PathKindCLI, Index: 0, Path: "/also-gone"}}}
-	c.applyExpectedConfig(same)
+	// An identical resend, and a lagging older revision: no-ops.
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 5, Paths: []p.ExpectedPath{}})
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 4, Paths: []p.ExpectedPath{{Kind: p.PathKindToolchain, Index: 0, Path: "/gone"}}})
 	time.Sleep(200 * time.Millisecond) // a wrongly started probe would have concluded here
-
-	if cur := c.pathsCfg.Load(); cur != newer || cur.Revision != 5 || len(cur.Paths) != 0 {
+	if cur := c.pathsCfg.Load(); cur != rev5 || cur.Revision != 5 || len(cur.Paths) != 0 {
 		t.Fatalf("configuration drifted: %+v", c.pathsCfg.Load())
 	}
-	if res := c.pathsProbe.Load(); res != guard || res.revision != 5 || len(res.results) != len(published) {
+	if res := c.pathsProbe.Load(); res != guard || res.revision != 5 || len(res.results) != len(waitPathsReported(t, c, 5)) {
 		t.Fatalf("a stale or equal resend re-probed or overwrote the published pass: %+v", res)
 	}
+
+	// An equal revision with different paths is an authoritative
+	// replacement: the old observations are withdrawn, the replacement is
+	// probed for real, and the new results publish under the revision.
+	replaced := &p.ExpectedPathConfig{Revision: 5, Paths: []p.ExpectedPath{{Kind: p.PathKindToolchain, Index: 0, Path: "relative/nope"}}}
+	c.applyExpectedConfig(replaced)
+	if cur := c.pathsCfg.Load(); cur != replaced {
+		t.Fatalf("the replacement never landed: %+v", c.pathsCfg.Load())
+	}
+	results := waitPathsReported(t, c, 5)
+	if len(results) != 1 || results[0].Reason != p.CLIReasonPathInvalid {
+		t.Fatalf("the replacement probe reported %+v, want the new path's observation", results)
+	}
+
 	// And an invalid downlink is ignored whole: it never displaces the
 	// current configuration.
-	bad := &p.ExpectedPathConfig{Revision: 6, Paths: nil}
-	c.applyExpectedConfig(bad)
-	if cur := c.pathsCfg.Load(); cur != newer {
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 6, Paths: nil})
+	if cur := c.pathsCfg.Load(); cur != replaced {
 		t.Fatalf("a malformed downlink must be ignored: %+v", c.pathsCfg.Load())
 	}
 }
@@ -337,7 +349,7 @@ func TestReportLoopReportsProbedRevisionPromptly(t *testing.T) {
 	cfg := &p.ExpectedPathConfig{Revision: 7, Paths: []p.ExpectedPath{
 		{Kind: p.PathKindToolchain, Index: 0, Path: "relative/nope"}, // invalid: the probe concludes immediately
 	}}
-	body, _ := json.Marshal(pathsHeartbeatResponse{ExpectedPaths: cfg})
+	body, _ := json.Marshal(p.HeartbeatPathsResponse{ExpectedPaths: cfg})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/exec/heartbeat-paths", func(w http.ResponseWriter, r *http.Request) {
 		var s p.RunnerSnapshot
@@ -356,6 +368,7 @@ func TestReportLoopReportsProbedRevisionPromptly(t *testing.T) {
 	defer s.Close()
 	c := NewClient(s.URL, "tok", "", t.TempDir())
 	c.setRunner(probeConfig(t, nil, nil))
+	began := time.Now()
 	var active atomic.Int64
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -394,9 +407,7 @@ func TestReportLoopReportsProbedRevisionPromptly(t *testing.T) {
 		reported.Results[0].Reason != p.CLIReasonPathInvalid {
 		t.Fatalf("prompt report = %+v, want the invalid path's observation", reported)
 	}
-	if elapsed := time.Since(startedAt); elapsed > 6*time.Second {
+	if elapsed := time.Since(began); elapsed > heartbeatInterval {
 		t.Fatalf("the report waited %v, not one prompt beat", elapsed)
 	}
 }
-
-var startedAt = time.Now()
