@@ -1267,7 +1267,13 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 	if err != nil || !merged {
 		return err
 	}
-	return s.afterMerge(ctx, pr, i, d)
+	// The post-merge chain (#1133) also runs on a live context: a merge
+	// whose receipt was just confirmed live closes normally — bounded —
+	// even when the caller's context was canceled mid-merge, instead of
+	// the dead context forging an unknown close receipt.
+	actx, acancel := liveCancelCtx(ctx)
+	defer acancel()
+	return s.afterMerge(actx, pr, i, d)
 }
 
 // landLocked is land's guarded body: the merge guard is held on entry and
@@ -1444,7 +1450,14 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 			return false, s.returnCIFailed(ctx, pr, i, d, diag, Safe(writeErr))
 		}
 	}
-	if !p.WriteWasAttempted(writeErr) && p.IsTransient(writeErr) {
+	// A canceled context (#1133) is a transport or shutdown interruption,
+	// never a remote verdict: with no write attempted it joins the typed
+	// transient pre-write recovery below, and the persisted restore runs
+	// on a bounded live context so the dead one cannot forge a receipt.
+	canceled := errors.Is(writeErr, context.Canceled) || ctx.Err() != nil
+	pctx, pcancel := liveCancelCtx(ctx)
+	defer pcancel()
+	if !p.WriteWasAttempted(writeErr) && (p.IsTransient(writeErr) || canceled) {
 		// A typed transient failure of the merge gate's own reads proves no
 		// write was issued — a rate limit while reading the PR state must
 		// never read as a merge that was called. The pre-merge state is
@@ -1477,16 +1490,24 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		default:
 			d.Hold = "queue"
 		}
-		return false, s.armWait(ctx, pr, i, d, waitKind(pendingBefore), Safe(writeErr), proofPreWrite)
+		return false, s.armWait(pctx, pr, i, d, waitKind(pendingBefore), Safe(writeErr), proofPreWrite)
 	}
-	actual, e = h.Lookup(ctx, i.ID, x.PR.Branch)
+	// The post-write confirmation read (#1133) never reuses a canceled
+	// context: a dead ctx would turn even a successful merge into a forged
+	// "github lookup pr: context canceled" unknown receipt. A canceled
+	// caller confirms through one bounded live read; its own failure still
+	// follows the existing transient/persistent recovery below — never a
+	// second merge write.
+	lctx, lcancel := liveCancelCtx(ctx)
+	defer lcancel()
+	actual, e = h.Lookup(lctx, i.ID, x.PR.Branch)
 	if p.IsTransient(e) {
 		// The merge was issued; only its confirmation read is lost. The
 		// pending receipt stays and the backoff gates the re-read — the due
 		// reconciliation completes the delivery by reading, never a second
 		// merge.
 		s.auditWriteUnconfirmed(pr, i, d, "merge", Safe(e))
-		return false, s.armWait(ctx, pr, i, d, "merge", Safe(e), proofWritten)
+		return false, s.armWait(lctx, pr, i, d, "merge", Safe(e), proofWritten)
 	}
 	if e != nil || !actual.Merged || actual.ID != x.PR.ID || actual.Head != x.PR.Head {
 		return false, s.uncertain(pr, i, d, errors.Join(writeErr, e, errors.New("merge not confirmed")))
@@ -1500,8 +1521,15 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 // releasing the lane position — never masked by a spent wait, never
 // holding the queue head.
 func (s *Server) landRead(ctx context.Context, pr p.Project, i p.Issue, d *decision, err error) error {
-	if p.IsTransient(err) {
-		return s.armWait(ctx, pr, i, d, waitKind(d.Delivery.Pending), Safe(err), proofUnknown)
+	// A canceled context (#1133) is a lost poll or a shutdown, not a
+	// remote refusal: like a typed transient it arms the persisted backoff
+	// of the interrupted stage — never a needs_input manual hold. The
+	// persistence runs on a bounded live context so the record durably
+	// keeps its retryable pre-write state.
+	if p.IsTransient(err) || errors.Is(err, context.Canceled) {
+		wctx, wcancel := liveCancelCtx(ctx)
+		defer wcancel()
+		return s.armWait(wctx, pr, i, d, waitKind(d.Delivery.Pending), Safe(err), proofUnknown)
 	}
 	laneClear(d)
 	d.Wait = nil

@@ -123,6 +123,14 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 				response, e = s.platformVerifyReceipt(ctx, r.Header.Get(p.PlatformVerifyLeaseHeader), v)
 			}
 		case p.ClaimAny, p.ClaimQueue, p.ClaimWork:
+			// (#1133) The claim derives its delivery-driving context from the
+			// server lifecycle, never the poll request: a Runner poll
+			// connection's timeout or disconnect must not cancel an in-flight
+			// resolvePending/land chain mid-merge. The server's own shutdown
+			// cancels it; the timeout keeps one poll's work bounded.
+			claimCtx, cancelClaim := context.WithTimeout(s.lifecycleContext(), 30*time.Minute)
+			defer cancelClaim()
+			ctx = claimCtx
 			// The optional poll body (#1025): an empty body or JSON null is a
 			// poll without observations — the exact form older Runners send —
 			// and any other body must be exactly one ClaimPoll value.
