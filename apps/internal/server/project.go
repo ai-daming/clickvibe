@@ -218,6 +218,14 @@ func policy(pr p.Project) string {
 type delivery struct {
 	// Destination of the original approval if checks finish asynchronously.
 	ApprovalMessage string `json:",omitempty"`
+	// TerminalReceipt marks a terminal save that went through the afterMerge
+	// transition of #1106 with this approval receipt still armed: the
+	// receipt was handed off at the transition, so a crash between the
+	// terminal save and the emission (or the converging save) leaves the
+	// identifier owed — exactly once more, deduped by its stable id. A
+	// persisted terminal record with an approval identifier and without
+	// this marker is pre-#1106 residue, and it converges silently.
+	TerminalReceipt bool `json:",omitempty"`
 	// ApprovalReason explains why the verified candidate needs fresh human approval.
 	ApprovalReason string `json:",omitempty"`
 	// ApprovalContext is the display snapshot for this delivery's head and baseline.
@@ -400,6 +408,16 @@ func admits(pr p.Project, i p.Issue) bool {
 	if i.Closed {
 		return false
 	}
+	if pr.TrialIssueID != "" && i.ID != pr.TrialIssueID {
+		return false
+	}
+	// The single confirmed trial (#1028) scopes admission to exactly that
+	// issue: while a trial ID is configured, every other open issue — fresh
+	// or historical — stays out, on claim scan, dispatch, lease recovery,
+	// eligibility and display alike, before and after the trial closes,
+	// goes missing, reopens or the server restarts. Only removing the
+	// trial from the configuration widens the pool. The trial itself still
+	// answers to the label, exclusion and dependency rules below its gate.
 	return exclusionLabel(i) == "" && (pr.RequiredLabel == "" || hasRequiredLabel(pr, i))
 }
 
@@ -442,6 +460,9 @@ func stalledStatus(status string) bool {
 func stallDetail(pr p.Project, i p.Issue, status string) string {
 	switch status {
 	case "blocked":
+		if pr.TrialIssueID != "" && i.ID != pr.TrialIssueID {
+			return p.Diagnostic("项目已确认试单，仅处理指定工单，暂不领取")
+		}
 		if v := exclusionLabel(i); v != "" {
 			return p.Diagnostic("带排除标签 " + v + "，暂不领取")
 		}

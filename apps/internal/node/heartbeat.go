@@ -89,6 +89,7 @@ func reportLoop(ctx context.Context, c *Client, base p.RunnerSnapshot, active *a
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.beatNow: // a completed path probe reports without waiting the interval
 		case <-ticker.C:
 		}
 	}

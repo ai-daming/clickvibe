@@ -283,6 +283,13 @@ func decodeOverlayBody(w http.ResponseWriter, r *http.Request, dst *p.IdentityOv
 }
 
 func writeIdentityFailure(w http.ResponseWriter, err error) {
+	var capErr *ModelCapabilityError
+	if errors.As(err, &capErr) {
+		// #1082: a model-configuration write refused by the config-time
+		// capability gate answers 422 with its per-Runner diagnostics.
+		writeIdentityJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": capErr.Message, "runners": capErr.Runners})
+		return
+	}
 	switch {
 	case errors.Is(err, ErrIdentityExists):
 		writeIdentityErr(w, http.StatusConflict, err.Error())

@@ -218,8 +218,11 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 		// The snapshot only chose the lock; the reloaded record decides.
 		// A receipt that has already advanced, moved to another issue, or
 		// whose record became paused or cancelled no longer applies — and
-		// dereferencing its delivery would be wrong.
-		if x := d.Delivery; x == nil || x.Issue != r.id || (x.Pending == "" && d.FinishNotice == "" && d.ApprovalNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" {
+		// dereferencing its delivery would be wrong. A terminal record still
+		// carrying the #1106 TerminalReceipt marker, or only the pre-#1106
+		// approval-message residue, stays in: it owes its crash-window
+		// receipt exactly once, or converges silently.
+		if x := d.Delivery; x == nil || x.Issue != r.id || deliverySettled(&d) || d.Hold == "paused" || d.Hold == "cancelled" {
 			unlock()
 			continue
 		}
@@ -233,10 +236,12 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 			failures = errors.Join(failures, err)
 			continue
 		}
-		if d.Hold == "closed" && d.Delivery != nil && d.Delivery.Pending == "" && d.FinishNotice != "" {
-			// A settled terminal notice needs no remote read: the decision
-			// already carries the PR and merged branch, so replaying it is
-			// independent of whether the closed issue is still listed.
+		// A settled terminal record needs no remote read at all: the terminal
+		// save itself proved the merge and the closure, so resolvePending
+		// settles the owed receipts and converges the residual approval
+		// fields (#1106) without touching GitHub — and the record goes fully
+		// silent once nothing is owed.
+		if d.Hold == "closed" && d.Delivery != nil && d.Delivery.Pending == "" {
 			s.resolvePending(ctx, pr, p.Issue{ID: r.id, Closed: true}, &d, &failures)
 			unlock()
 			continue
@@ -256,11 +261,18 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 	return failures
 }
 
-func claimPages(ctx context.Context, h p.Host, at time.Time, records map[string]decision, now time.Time) iter.Seq2[[]p.Issue, error] {
+func claimPages(ctx context.Context, h p.Host, at time.Time, records map[string]decision, now time.Time, trialID string) iter.Seq2[[]p.Issue, error] {
 	if pager, ok := h.(p.IssuePager); ok {
 		var prior []string
 		if !at.IsZero() {
 			prior = priorIDs(records, now)
+			// The confirmed trial issue (#1028) predates the enrollment
+			// boundary by definition: the host's since-filter would never
+			// list it, so it rides the Prior channel like any other issue
+			// this project explicitly keeps in scope.
+			if trialID != "" {
+				prior = append(prior, trialID)
+			}
 		}
 		return pager.OpenIssues(ctx, at, prior)
 	}
@@ -286,14 +298,16 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 	h := s.hosts[pr.Name]
 	at := s.pl(pr.Name).enrolledAt()
 	open := map[string]bool{}
-	for page, err := range claimPages(ctx, h, at, records, s.now()) {
+	for page, err := range claimPages(ctx, h, at, records, s.now(), pr.TrialIssueID) {
 		if err != nil {
 			return p.Job{}, err
 		}
 		// Include later rows of this page, and retain earlier pages. Absence
 		// never proves closure: a target may be filtered or on a later page.
 		for _, i := range page {
-			if !i.Closed {
+			if i.Closed {
+				open[i.ID] = false
+			} else {
 				open[i.ID] = true
 			}
 		}
@@ -308,7 +322,9 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 			if expiredOnly && parked[i.ID] == "" {
 				continue
 			}
-			if d.revision == "" && historical(i, at) {
+			// The confirmed trial issue alone may predate the enrollment
+			// boundary (#1028); every other historical issue stays out.
+			if d.revision == "" && historical(i, at) && i.ID != pr.TrialIssueID {
 				continue
 			}
 			if (parked[i.ID] != "") != expiredOnly {
@@ -501,7 +517,10 @@ func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d 
 	if !admits(pr, fresh) {
 		return p.Job{}, s.dropLease(expiredKey)
 	}
-	if d.revision == "" && historical(fresh, at) {
+	// The confirmed trial issue alone may predate the enrollment boundary
+	// (#1028); every other historical issue stays out, before and after the
+	// trial closes — the trial authorization never widens.
+	if d.revision == "" && historical(fresh, at) && fresh.ID != pr.TrialIssueID {
 		return p.Job{}, nil
 	}
 	// A pending body proposal leaves the acceptance basis undecided (#971):
