@@ -236,17 +236,12 @@ func (m *mockDesk) addItem(project string, it protocol.Item) {
 	defer m.mu.Unlock()
 	m.projects = appendUnique(m.projects, project)
 	it.Project = project
-	m.setItemLocked(project, it)
+	m.items[project] = append(m.items[project], it)
 }
 
-// setItem replaces (or adds) one issue's item, for readback transitions that
-// a real Server applies between Act and the caller's subsequent Item read.
-func (m *mockDesk) setItem(project, issue string, it protocol.Item) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.setItemLocked(project, it)
-}
-
+// setItemLocked replaces (or adds) one issue's item, for readback
+// transitions that a real Server applies between Act and the caller's
+// subsequent Item read. The caller must hold m.mu.
 func (m *mockDesk) setItemLocked(project string, it protocol.Item) {
 	list := m.items[project]
 	for i := range list {

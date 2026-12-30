@@ -647,10 +647,10 @@ func TestApproveCallbackNonTerminalKeepsBestEffort1106(t *testing.T) {
 	desk.addItem("demo", approval1106Item())
 	desk.actHook = func(a protocol.Action) {
 		if a.Action == "approve" {
-			blocked := approval1106Item()
-			blocked.Status = "blocked"
-			blocked.PR.Merged = false
-			desk.setItemLocked(a.Project, blocked) // runs inside Act, mutex held
+			merging := approval1106Item()
+			merging.Status = "merging"
+			merging.PR.Merged = true               // merged but not yet closed: non-terminal
+			desk.setItemLocked(a.Project, merging) // runs inside Act, mutex held
 		}
 	}
 
