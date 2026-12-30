@@ -23,7 +23,7 @@ func TestOldTeamExitingDoesNotStopPolling(t *testing.T) {
 	defer f.Close()
 	called := make(chan bool, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/exec/heartbeat" || r.URL.Path == "/api/v1/exec/heartbeat-capabilities" || r.URL.Path == "/api/v1/exec/diagnostic" {
+		if r.URL.Path == "/api/v1/exec/heartbeat" || r.URL.Path == "/api/v1/exec/heartbeat-paths" || r.URL.Path == "/api/v1/exec/heartbeat-capabilities" || r.URL.Path == "/api/v1/exec/diagnostic" {
 			w.Write([]byte("{}"))
 			return
 		}
