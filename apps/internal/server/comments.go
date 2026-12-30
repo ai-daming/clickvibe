@@ -316,6 +316,11 @@ func (s *Server) onIssueMessage(notify func(p.Item, p.Comment), deferred bool) {
 			if prev != nil {
 				<-prev
 			}
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("issue notification failed", "err", p.Diagnostic(fmt.Sprint(r)))
+				}
+			}()
 			notify(it, c)
 		}()
 		return done
