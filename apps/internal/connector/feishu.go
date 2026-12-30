@@ -191,6 +191,18 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 	}); ok {
 		r.OnApprovalNotice(h.notifyApproval)
 	}
+	// #1085: the hub delivers the Server's deduped runtime capability alert
+	// to the project's bound group chat. A desk without the subscription
+	// keeps today's behaviour; the subscription declares the project it
+	// serves so an unrelated project is never routed to this channel, and
+	// the callback reports a NoticeReceipt-style outcome class (confirmed /
+	// not_sent / unknown) so the Server's durable dedup arms only on a
+	// confirmed send and never blindly retries an unknown outcome.
+	if r, ok := eng.desk.(interface {
+		OnRuntimeAlert(serves func(project string) bool, send func(ctx context.Context, project, requestID, text string) protocol.NoticeReceiptStatus)
+	}); ok {
+		r.OnRuntimeAlert(h.servesRuntimeAlert, h.notifyRuntimeAlert)
+	}
 	// Frozen optional interface: a desk may expose progress ticks. The
 	// Server serializes ticks per issue and invokes the callback outside
 	// every lock; the connector only registers h.onProgress for it.

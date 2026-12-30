@@ -240,6 +240,22 @@ type projectView struct {
 	QueueError  bool             `json:"queue_error,omitempty"`
 	Repo        *string          `json:"repo,omitempty"`
 	Approval    *approvalView    `json:"approval,omitempty"`
+	// Issue #1085: the project's runtime model-capability fact, computed
+	// from the shared RuntimeCapability read model at snapshot time. It is
+	// present only when the project actually imposes a resolved model
+	// requirement (or the fact itself failed to read), so projects without
+	// one keep the exact old envelope and the field is never a durable
+	// duplicate of a business state.
+	RuntimeCapability *runtimeCapabilityStatusView `json:"runtime_capability,omitempty"`
+}
+
+// runtimeCapabilityStatusView is the Web projection wrapper around the
+// shared RuntimeCapabilityFact. Error is a bounded, redacted diagnostic for
+// the rare case the identity catalog itself cannot be read; a fact-backed
+// view never carries it.
+type runtimeCapabilityStatusView struct {
+	RuntimeCapabilityFact
+	Error *string `json:"error,omitempty"`
 }
 
 type approvalView struct {
@@ -503,6 +519,7 @@ func (s *Server) projectViews(ctx context.Context, now time.Time) []projectView 
 		pr := s.projects[n]
 		approval := projectApproval(pr)
 		v := projectView{Name: n, Kind: pr.Kind, Base: pr.Base, Manual: pr.Manual, RequireSpec: pr.RequireSpec, Queue: []queueEntryView{}, Repo: projectRepo(pr), Approval: &approval}
+		v.RuntimeCapability = s.runtimeCapabilityStatus(n)
 		lane, err := laneEntries(ctx, pr)
 		if err != nil {
 			v.QueueError = true

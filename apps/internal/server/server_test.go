@@ -313,8 +313,16 @@ func setupRepo(t *testing.T, d string, manual bool) (*Server, *fixture, p.Projec
 	})
 	return s, f, project, root
 }
+// claimCtx is the Runner identity test claims dispatch as. Model-carrying
+// fixtures register this ID as a capable Runner so the #1085 runtime
+// capability gate admits the dispatch; projects without a model requirement
+// pass every Runner unconditionally.
+func claimCtx() context.Context {
+	return context.WithValue(context.Background(), claimRunnerKey{}, runnerIdentity{id: "aaaaaaaaaaaaaaaa"})
+}
+
 func ready(t *testing.T, s *Server) (p.Job, p.Result) {
-	j, err := s.Claim(t.Context())
+	j, err := s.Claim(claimCtx())
 	if err != nil || j.Claim == "" {
 		t.Fatalf("claim: %+v %v", j, err)
 	}

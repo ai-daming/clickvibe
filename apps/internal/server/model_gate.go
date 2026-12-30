@@ -52,7 +52,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -218,75 +217,11 @@ func requirementsActive(reqs []modelRequirement) bool {
 // observation's state and a bounded, credential-free diagnostic. Every
 // unknown fact — old Runner without the probe fields, absent sub-observation,
 // unreported model catalog — is diagnosed as unknown and never counts as
-// satisfied (no fabricated availability).
+// satisfied (no fabricated availability). The implementation lives in
+// runtime_capability.go so #1082 and #1085 share one matcher.
 func modelSatisfies(caps *p.RunnerCapabilities, m *p.IdentityModel) (bool, string, string) {
-	if m == nil || m.CLI == "" {
-		return true, "", ""
-	}
-	var tool *p.CLIToolObservation
-	if caps != nil {
-		for i := range caps.CLITools {
-			if caps.CLITools[i].Name == m.CLI {
-				tool = &caps.CLITools[i]
-				break
-			}
-		}
-	}
-	if tool == nil {
-		return false, p.CapabilityUnknown, "未上报 CLI " + m.CLI + " 的探测结果（旧 Runner 或探针未完成）"
-	}
-	if tool.State != p.ObservationAvailable {
-		reason := tool.Reason
-		if tool.State == p.ObservationUnavailable && reason == "" {
-			reason = p.CLIReasonNotFound
-		}
-		return false, tool.State, "CLI " + m.CLI + " 不可用（" + obs.Safe(reason) + "）"
-	}
-	switch {
-	case tool.Auth == nil:
-		return false, p.CapabilityUnknown, "CLI " + m.CLI + " 认证状态未知（未上报 auth 子观测）"
-	case tool.Auth.State != p.AuthConfigured:
-		reason := "缺少登录/认证配置"
-		if tool.Auth.State == p.AuthUnknown {
-			reason = "认证状态未知（" + obs.Safe(tool.Auth.Reason) + "）"
-		}
-		return false, p.CapabilityUnknown, "CLI " + m.CLI + " " + reason
-	}
-	switch {
-	case tool.Sandbox == nil:
-		return false, p.CapabilityUnknown, "CLI " + m.CLI + " 沙箱自检状态未知（未上报 sandbox 子观测）"
-	case tool.Sandbox.State != p.ObservationAvailable:
-		reason := tool.Sandbox.Reason
-		if reason == "" {
-			reason = p.CLIReasonSandboxRefused
-		}
-		return false, tool.Sandbox.State, "CLI " + m.CLI + " 沙箱自检未通过（" + obs.Safe(reason) + "）"
-	}
-	if m.Model != "" {
-		var catalog *p.CLIModels
-		if caps != nil {
-			for i := range caps.ModelCatalog {
-				if caps.ModelCatalog[i].CLI == m.CLI {
-					catalog = &caps.ModelCatalog[i]
-					break
-				}
-			}
-		}
-		if catalog == nil {
-			return false, p.CapabilityUnknown, "未上报 CLI " + m.CLI + " 的可用模型清单"
-		}
-		found := false
-		for _, name := range catalog.Models {
-			if name == m.Model {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false, p.CapabilityUnavailable, "缺少模型 " + m.Model
-		}
-	}
-	return true, "", ""
+	ok, fail := modelCapabilityFailure(caps, m)
+	return ok, fail.State, fail.Message
 }
 
 // requirementsSatisfied reports whether one Runner satisfies every
