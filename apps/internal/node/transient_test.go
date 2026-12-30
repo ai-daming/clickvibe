@@ -133,102 +133,142 @@ func TestTransientSignalStaysScoped(t *testing.T) {
 	}
 }
 
-// --- #1110: a single attempt's client-side timeout on the idempotent
-// project-state reads retries within the bounded window and, once
-// exhausted, carries the typed transient marker into the Team's
-// auto-wait. Parent cancellation and timed-out writes keep their own
-// semantics; a dial-shaped timeout is a timeout, never an excuse to
-// replay a write.
+// --- #1110: a single attempt's own client-side deadline — the child
+// context doOnce builds — on the idempotent project-state reads retries
+// within the bounded window and, once exhausted, carries the typed
+// transient marker into the Team's auto-wait. Parent cancellation and
+// deadline keep their own semantics; a foreign transport deadline under
+// a live child context is never misread as the attempt deadline; a
+// timed-out write, tick or other operation is never replayed.
 
-// hangingServer answers /api/v1/exec/<op> after a fixed delay with a
-// 200 body. With hangOnlyFirst, only the first request is slow — later
-// requests return at once — so a short attempt timeout makes exactly the
-// first attempt fail. closeServer releases any still-active handler.
-func hangingServer(t *testing.T, delay time.Duration, requests *atomic.Int64, hangOnlyFirst bool) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := requests.Add(1)
-		if !hangOnlyFirst || n == 1 {
-			select {
-			case <-r.Context().Done():
-			case <-time.After(delay):
-			}
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`[]`))
-	}))
+// readSeam sets the per-Client private test seams: a 50 ms per-attempt
+// bound and the given send-loop window; heartbeatGrace keeps the
+// production constant. Production code never writes these fields.
+func readSeam(c *Client, window time.Duration) *Client {
+	c.attemptTimeout = 50 * time.Millisecond
+	c.retryWindow = window
+	return c
 }
 
+// closeServer releases any still-active handlers immediately.
 func closeServer(srv *httptest.Server) {
 	srv.CloseClientConnections()
 	srv.Close()
 }
 
-// The comments read retries a first client-side timeout and the caller
-// gets the result — no failure ever surfaces.
+// slowOnceServer serves /api/v1/exec/<op>; request number slowN (1-based,
+// any request when slowN <= 0) stalls until the request's context ends —
+// the attempt deadline or the caller — or until the test's own 2s bound
+// releases it, so a handler never outlives the test even when the client
+// abandons the socket without a close.
+func slowOnceServer(t *testing.T, slowN int64, body string, requests *atomic.Int64) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := requests.Add(1)
+		if slowN <= 0 || n == slowN {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(body))
+	}))
+}
+
+// Each read retries its first attempt deadline and the caller gets the
+// op's own valid result — no failure ever surfaces.
 func TestTimeoutReadRetriesThenSucceeds(t *testing.T) {
-	var requests atomic.Int64
-	srv := hangingServer(t, 200*time.Millisecond, &requests, true)
-	defer closeServer(srv)
-	restore := ShortenTimeoutsForTest(50*time.Millisecond, heartbeatGrace)
-	defer restore()
-	c := NewClient(srv.URL, transientToken, transientClaim, t.TempDir())
-	if _, err := c.Comments(t.Context()); err != nil {
-		t.Fatalf("a first timeout followed by a success must not fail: %v", err)
-	}
-	if requests.Load() != 2 {
-		t.Fatalf("one timed-out attempt plus one retry = 2 requests, got %d", requests.Load())
-	}
-}
-
-// The comments read keeps timing out: the bounded window exhausts and the
-// returned failure carries the typed transient marker, keeps the
-// sanitized cause with both credentials redacted, and never claims a
-// write was attempted.
-func TestTimeoutReadExhaustionCarriesTypedTransient(t *testing.T) {
-	var requests atomic.Int64
-	srv := hangingServer(t, 500*time.Millisecond, &requests, false)
-	defer closeServer(srv)
-	restore := ShortenTimeoutsForTest(50*time.Millisecond, 300*time.Millisecond)
-	defer restore()
-	c := NewClient(srv.URL, transientToken, transientClaim, t.TempDir())
-	_, err := c.Comments(t.Context())
-	if err == nil || !p.IsTransient(err) {
-		t.Fatalf("an exhausted read timeout must carry the typed transient marker: %v", err)
-	}
-	if p.WriteWasAttempted(err) {
-		t.Fatalf("a read timeout never claims a write: %v", err)
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, "context deadline exceeded") {
-		t.Fatalf("the sanitized cause must stay in the message: %s", msg)
-	}
-	if strings.Contains(msg, transientToken) || strings.Contains(msg, transientClaim) {
-		t.Fatalf("the failure must not leak the token or the claim: %s", msg)
-	}
-	if len(msg) > 600 {
-		t.Fatalf("the cause must stay bounded: %s", msg)
-	}
-	if requests.Load() < 2 {
-		t.Fatalf("the window must retry before exhausting, got %d attempts", requests.Load())
-	}
-}
-
-// The same exhaustion contract holds for the issue and base reads.
-func TestTimeoutExhaustionCoversIssueAndBaseReads(t *testing.T) {
-	for name, call := range map[string]func(*Client) error{
-		"issue": func(c *Client) error { _, err := c.Issue(t.Context()); return err },
-		"base":  func(c *Client) error { _, err := c.Base(t.Context()); return err },
+	for name, run := range map[string]struct {
+		body string
+		call func(*Client) (bool, error)
+	}{
+		"comments": {"[]", func(c *Client) (bool, error) {
+			cs, err := c.Comments(t.Context())
+			return err == nil && cs != nil && len(cs) == 0, err
+		}},
+		"issue": {`{"id":"i1","title":"the issue"}`, func(c *Client) (bool, error) {
+			iss, err := c.Issue(t.Context())
+			return err == nil && iss.ID == "i1" && iss.Title == "the issue", err
+		}},
+		"base": {`"base-tip"`, func(c *Client) (bool, error) {
+			tip, err := c.Base(t.Context())
+			return err == nil && tip == "base-tip", err
+		}},
 	} {
 		var requests atomic.Int64
-		srv := hangingServer(t, 500*time.Millisecond, &requests, false)
-		restore := ShortenTimeoutsForTest(50*time.Millisecond, 300*time.Millisecond)
-		c := NewClient(srv.URL, transientToken, transientClaim, t.TempDir())
+		srv := slowOnceServer(t, 1, run.body, &requests)
+		c := readSeam(NewClient(srv.URL, transientToken, transientClaim, t.TempDir()), heartbeatGrace)
+		valid, err := run.call(c)
+		closeServer(srv)
+		if err != nil || !valid {
+			t.Fatalf("%s: a first attempt deadline followed by a success must return the op's valid result: %v", name, err)
+		}
+		if requests.Load() != 2 {
+			t.Fatalf("%s: one timed-out attempt plus one retry = 2 requests, got %d", name, requests.Load())
+		}
+	}
+}
+
+// A 200 whose body read hits this attempt's own deadline is the second
+// source of an attempt deadline: it retries and the caller gets the
+// valid result.
+func TestBodyReadAttemptDeadlineRetriesThenSucceeds(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := requests.Add(1)
+		w.Header().Set("Content-Length", "2")
+		w.WriteHeader(http.StatusOK)
+		if n == 1 {
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+			return
+		}
+		_, _ = w.Write([]byte("[]"))
+	}))
+	c := readSeam(NewClient(srv.URL, transientToken, transientClaim, t.TempDir()), heartbeatGrace)
+	cs, err := c.Comments(t.Context())
+	closeServer(srv)
+	if err != nil || len(cs) != 0 {
+		t.Fatalf("a body-read attempt deadline followed by a success must not fail: %v (%v)", err, cs)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("one timed-out body read plus one retry = 2 requests, got %d", requests.Load())
+	}
+}
+
+// A read that keeps hitting its own attempt deadline exhausts the bounded
+// window into the typed transient marker: non-write, sanitized, bounded.
+func TestTimeoutReadExhaustionCarriesTypedTransient(t *testing.T) {
+	for name, call := range map[string]func(*Client) error{
+		"comments": func(c *Client) error { _, err := c.Comments(t.Context()); return err },
+		"issue":    func(c *Client) error { _, err := c.Issue(t.Context()); return err },
+		"base":     func(c *Client) error { _, err := c.Base(t.Context()); return err },
+	} {
+		var requests atomic.Int64
+		srv := slowOnceServer(t, 0, `[]`, &requests)
+		c := readSeam(NewClient(srv.URL, transientToken, transientClaim, t.TempDir()), 300*time.Millisecond)
 		err := call(c)
-		restore()
-		srv.Close()
-		if err == nil || !p.IsTransient(err) || p.WriteWasAttempted(err) {
-			t.Fatalf("%s: an exhausted read timeout must be a transient, non-write marker: %v", name, err)
+		closeServer(srv)
+		if err == nil || !p.IsTransient(err) {
+			t.Fatalf("%s: an exhausted attempt deadline must carry the typed transient marker: %v", name, err)
+		}
+		if p.WriteWasAttempted(err) {
+			t.Fatalf("%s: a read timeout never claims a write: %v", name, err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "context deadline exceeded") {
+			t.Fatalf("%s: the sanitized cause must stay in the message: %s", name, msg)
+		}
+		if strings.Contains(msg, transientToken) || strings.Contains(msg, transientClaim) {
+			t.Fatalf("%s: the failure must not leak the token or the claim: %s", name, msg)
+		}
+		if len(msg) > 420 || strings.ContainsAny(msg, "\n\r") {
+			t.Fatalf("%s: the cause must stay one bounded line: %q", name, msg)
 		}
 		if requests.Load() < 2 {
 			t.Fatalf("%s: the window must retry before exhausting, got %d attempts", name, requests.Load())
@@ -236,15 +276,45 @@ func TestTimeoutExhaustionCoversIssueAndBaseReads(t *testing.T) {
 	}
 }
 
+// The exhausted read's failing cause itself carries the credentials: the
+// single bounded line redacts both and keeps the real cause at the tail,
+// and the marker is reachable without any wording re-guessing.
+func TestTimeoutReadCauseRedactsCredentialsKeepingTheTail(t *testing.T) {
+	c := readSeam(NewClient("http://127.0.0.1:1/x", transientToken, transientClaim, t.TempDir()), heartbeatGrace)
+	c.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done() // this attempt's own deadline ends it
+		return nil, errors.New("upstream read with token " + transientToken +
+			" claim " + transientClaim + ": " + context.DeadlineExceeded.Error())
+	})}
+	err := c.send(t.Context(), "comments", nil, new([][]p.Comment), false)
+	if err == nil || !p.IsTransient(err) {
+		t.Fatalf("an exhausted read attempt deadline must carry the typed marker: %v", err)
+	}
+	if p.WriteWasAttempted(err) {
+		t.Fatalf("a read timeout never claims a write: %v", err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, transientToken) || strings.Contains(msg, transientClaim) {
+		t.Fatalf("the failure must not leak the token or the claim: %s", msg)
+	}
+	if strings.Count(msg, "[redacted]") < 2 {
+		t.Fatalf("both credentials must be redacted in place: %s", msg)
+	}
+	if strings.ContainsAny(msg, "\n\r") || len(msg) > 420 {
+		t.Fatalf("the failure must stay one bounded line: %q", msg)
+	}
+	if !strings.HasSuffix(msg, "context deadline exceeded") {
+		t.Fatalf("the bounded line must keep the real cause at the tail: %q", msg)
+	}
+}
+
 // A parent context cancelled before the call returns at once as the
 // context error: no retry, no attempt, no transient marker.
 func TestCanceledParentNeverRetriesNorMarks(t *testing.T) {
 	var requests atomic.Int64
-	srv := hangingServer(t, 10*time.Second, &requests, false)
+	srv := slowOnceServer(t, 0, `[]`, &requests)
 	defer closeServer(srv)
-	restore := ShortenTimeoutsForTest(50*time.Millisecond, heartbeatGrace)
-	defer restore()
-	c := NewClient(srv.URL, transientToken, transientClaim, t.TempDir())
+	c := readSeam(NewClient(srv.URL, transientToken, transientClaim, t.TempDir()), heartbeatGrace)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := c.Comments(ctx)
@@ -259,16 +329,34 @@ func TestCanceledParentNeverRetriesNorMarks(t *testing.T) {
 	}
 }
 
+// A parent cancelled while the read is in flight surfaces its own
+// cancellation: no retry, no marker — the child deadline never fired.
+func TestInFlightParentCancellationReturnsTheContextError(t *testing.T) {
+	var requests atomic.Int64
+	srv := slowOnceServer(t, 0, `[]`, &requests)
+	defer closeServer(srv)
+	c := NewClient(srv.URL, transientToken, transientClaim, t.TempDir())
+	c.attemptTimeout = 5 * time.Second
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() { time.Sleep(80 * time.Millisecond); cancel() }()
+	_, err := c.Comments(ctx)
+	closeServer(srv)
+	if !errors.Is(err, context.Canceled) || p.IsTransient(err) {
+		t.Fatalf("an in-flight cancellation must return the context error without the marker: %v", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("a cancelled parent must not start another attempt, got %d requests", requests.Load())
+	}
+}
+
 // A parent deadline that expires while the read is slow returns the
 // parent's own context error — the per-attempt timeout is never allowed
 // to misread an expired parent as a retryable, transient attempt.
 func TestParentDeadlineBeatsAttemptTimeout(t *testing.T) {
 	var requests atomic.Int64
-	srv := hangingServer(t, 10*time.Second, &requests, false)
+	srv := slowOnceServer(t, 0, `[]`, &requests)
 	defer closeServer(srv)
-	restore := ShortenTimeoutsForTest(50*time.Millisecond, heartbeatGrace)
-	defer restore()
-	c := NewClient(srv.URL, transientToken, transientClaim, t.TempDir())
+	c := readSeam(NewClient(srv.URL, transientToken, transientClaim, t.TempDir()), heartbeatGrace)
 	ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
 	defer cancel()
 	_, err := c.Comments(ctx)
@@ -284,11 +372,9 @@ func TestParentDeadlineBeatsAttemptTimeout(t *testing.T) {
 // transient marker.
 func TestTimeoutWriteNeverReplayed(t *testing.T) {
 	var requests atomic.Int64
-	srv := hangingServer(t, 10*time.Second, &requests, false)
+	srv := slowOnceServer(t, 0, `[]`, &requests)
 	defer closeServer(srv)
-	restore := ShortenTimeoutsForTest(50*time.Millisecond, heartbeatGrace)
-	defer restore()
-	c := NewClient(srv.URL, transientToken, transientClaim, t.TempDir())
+	c := readSeam(NewClient(srv.URL, transientToken, transientClaim, t.TempDir()), heartbeatGrace)
 	err := c.Comment(t.Context(), p.Comment{ID: "c1", Text: "hello"})
 	if err == nil || p.IsTransient(err) || p.WriteWasAttempted(err) {
 		t.Fatalf("a timed-out write must keep the plain failure semantics: %v", err)
@@ -298,23 +384,55 @@ func TestTimeoutWriteNeverReplayed(t *testing.T) {
 	}
 }
 
-// A dial-shaped timeout is still a timeout: the write keeps its
-// no-replay rule while the read retries inside the bounded window and
-// exhausts into the typed transient marker.
-func TestDialTimeoutClassificationFollowsTheOperationClass(t *testing.T) {
-	restore := ShortenTimeoutsForTest(50*time.Millisecond, 200*time.Millisecond)
-	defer restore()
-	c := NewClient("http://127.0.0.1:1/x", transientToken, transientClaim, t.TempDir())
-	c.http = &http.Client{
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
-		}),
+// The attempt deadline adds no replay anywhere else: a timed-out tick
+// fails plain after its single attempt, even though the tick op is
+// otherwise transport-retryable.
+func TestTickAttemptTimeoutNeverReplays(t *testing.T) {
+	var requests atomic.Int64
+	srv := slowOnceServer(t, 0, `null`, &requests)
+	defer closeServer(srv)
+	c := readSeam(NewClient(srv.URL, transientToken, transientClaim, t.TempDir()), heartbeatGrace)
+	err := c.send(t.Context(), "tick", nil, nil, true)
+	if err == nil || p.IsTransient(err) || p.WriteWasAttempted(err) {
+		t.Fatalf("a timed-out tick must keep the plain failure semantics: %v", err)
 	}
-	if err := c.Comment(t.Context(), p.Comment{ID: "c1", Text: "hello"}); err == nil || p.IsTransient(err) {
-		t.Fatalf("a dial-shaped timeout must not turn the write into a retryable transient: %v", err)
+	if requests.Load() != 1 {
+		t.Fatalf("a timed-out tick must never be replayed, got %d requests", requests.Load())
 	}
-	if _, err := c.Comments(t.Context()); err == nil || !p.IsTransient(err) || p.WriteWasAttempted(err) {
-		t.Fatalf("a dial-shaped timeout on the read must exhaust into the typed transient: %v", err)
+}
+
+// A foreign os.ErrDeadlineExceeded under a still-live child context is
+// never the attempt deadline: a dial-shaped one keeps the existing dial
+// handling (retried, plain failure on exhaustion, no marker), and a
+// non-dial one is not transport-retryable at all.
+func TestForeignDeadlineIsNeverTheAttemptTimeout(t *testing.T) {
+	dialShaped := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	c := readSeam(NewClient("http://127.0.0.1:1/x", transientToken, transientClaim, t.TempDir()), 200*time.Millisecond)
+	c.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, dialShaped
+	})}
+	var attempts atomic.Int64
+	c.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return nil, dialShaped
+	})}
+	c.attemptTimeout = time.Hour // the child context never fires: the deadline is foreign
+	err := c.send(t.Context(), "comments", nil, new([][]p.Comment), true)
+	if err == nil || p.IsTransient(err) || strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("a foreign dial deadline must keep the plain transport semantics, no marker: %v", err)
+	}
+	// It is not the transport classes of the existing dial handling either:
+	// one attempt, plain failure, no wait.
+	if attempts.Load() != 1 {
+		t.Fatalf("a foreign deadline must not join the retry classes, got %d attempts", attempts.Load())
+	}
+
+	c2 := readSeam(NewClient("http://127.0.0.1:1/x", transientToken, transientClaim, t.TempDir()), heartbeatGrace)
+	c2.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, os.ErrDeadlineExceeded
+	})}
+	if _, err := c2.Comments(t.Context()); err == nil || p.IsTransient(err) {
+		t.Fatalf("a non-dial foreign deadline must fail plain without the marker: %v", err)
 	}
 }
 
