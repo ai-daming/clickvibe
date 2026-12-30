@@ -115,6 +115,7 @@ type Server struct {
 	// consoleLogin is the Web Console's optional in-site login gate (#995).
 	// It defaults to false; cmd enables it only when the configuration
 	// explicitly opts in with both admin credentials present.
+	lifecycle    atomic.Pointer[context.Context]
 	consoleLogin bool
 	now          func() time.Time
 	// locks serializes each project's decisions and deliveries. A slow
@@ -263,6 +264,23 @@ type Server struct {
 // explicit admin username and password; the gate itself stays closed-by-
 // default whenever this is not called.
 func (s *Server) EnableConsoleLogin() { s.consoleLogin = true }
+
+// SetLifecycle wires the server's own lifecycle context (#1133): the
+// Claim poll handler derives its delivery-driving context from it, so a
+// Runner poll connection's timeout or disconnect never cancels an
+// in-flight resolvePending/land chain while the server's own shutdown
+// (the process signal context) still cancels it promptly. Serving must
+// not start before it is set; unset, every claim runs on a plain
+// background context — the shape tests and a crash-recovering server see.
+func (s *Server) SetLifecycle(ctx context.Context) { s.lifecycle.Store(&ctx) }
+
+// lifecycleContext is the context claims drive deliveries under.
+func (s *Server) lifecycleContext() context.Context {
+	if v := s.lifecycle.Load(); v != nil {
+		return *v
+	}
+	return context.Background()
+}
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
 	s := &Server{waits: map[string]waitNote{}, envRunners: map[string]envRunnerFact{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}, pathProbeWait: 20 * time.Second, pathProbePoll: 100 * time.Millisecond}

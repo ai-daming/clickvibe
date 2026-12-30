@@ -101,20 +101,30 @@ func TestQueuePollDiscard(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if mode == "cancel" {
-				// Cancel as admission starts the lease clock, after the lane transition.
+				// (#1133) The poll request no longer owns the claim: the
+				// server lifecycle does. Cancel it as admission starts the
+				// lease clock, after the lane transition — a shutdown must
+				// still abort the claim and discard the turn cleanly.
+				lifecycle, stopLifecycle := context.WithCancel(context.Background())
+				defer stopLifecycle()
+				s.SetLifecycle(lifecycle)
 				now := s.now
 				s.now = func() time.Time {
 					if lane := laneOf(t, pr, "opaque"); lane != nil && lane.Stage == laneVerify {
-						cancel()
+						stopLifecycle()
 					}
 					return now()
 				}
 				w := httptest.NewRecorder()
 				slotRequest(ctx, s, "claim/queue", w)
 				s.now = now
-				if ctx.Err() == nil || w.Code != 422 {
-					t.Fatalf("cancelled=%v status=%d", ctx.Err(), w.Code)
+				if lifecycle.Err() == nil || w.Code != 422 {
+					t.Fatalf("cancelled=%v status=%d", lifecycle.Err(), w.Code)
 				}
+				// The discarded turn must redispatch once the server is
+				// serving again.
+				stopLifecycle()
+				s.SetLifecycle(context.Background())
 			} else {
 				slotRequest(ctx, s, "claim/queue", failedClaimWriter{httptest.NewRecorder()})
 			}

@@ -304,6 +304,12 @@ func (s *Server) runnerContract(id string) (online, supports bool) {
 // revision completely. An omitted expected_paths field means "no update".
 func (s *Server) heartbeatPaths(snap p.RunnerSnapshot, headerID, execToken, adminPassword string) (p.HeartbeatPathsResponse, error) {
 	var resp p.HeartbeatPathsResponse
+	// #1132: every Server that routes heartbeat-paths and validates the
+	// current reason allowlist proves it here, so the Runner may report
+	// runtime-missing verbatim instead of the degraded conservative
+	// sandbox-refused. An error answer carries no marker (the Runner
+	// keeps degrading).
+	resp.CLIReasonSupport = p.CLIREasonsSupportRuntimeMissing
 	if !runnerIDPattern.MatchString(headerID) || headerID != snap.ID {
 		return resp, errors.New("runner id header and body must be the same valid runner id")
 	}
