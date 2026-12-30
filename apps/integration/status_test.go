@@ -1,8 +1,10 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -105,11 +107,26 @@ func TestFullRunnerInConsole(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// This Server carries the #1064 capabilities route, so the full
-		// Runner must beat there; the legacy heartbeat is only a definitive
-		// old-Server 404 fallback and must not fire unprompted.
-		if r.URL.Path != "/api/v1/exec/heartbeat-capabilities" {
-			t.Errorf("full Runner sent %s", r.URL.Path)
+		// This Server carries the #1082 heartbeat-paths route, the primary
+		// full-snapshot beat, so the full Runner must beat there with its
+		// capability block and path-push fields intact; the #1064
+		// capabilities route and the legacy heartbeat are only definitive
+		// old-Server 404 fallbacks and must not fire unprompted.
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/exec/heartbeat-paths" {
+			t.Errorf("full Runner sent %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer runner-key" || r.Header.Get("X-ClickVibe-Claim") != "" {
+			t.Errorf("paths heartbeat must be a claimless bearer POST: %v", r.Header)
+		}
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var snap p.RunnerSnapshot
+		if err := json.Unmarshal(body, &snap); err != nil {
+			t.Errorf("full Runner heartbeat body: %v", err)
+		} else if r.Header.Get("X-ClickVibe-Runner-ID") == "" || r.Header.Get("X-ClickVibe-Runner-ID") != snap.ID ||
+			snap.PathsSupport != p.PathPushSupportV1 || snap.Capabilities == nil {
+			t.Errorf("full Runner heartbeat body/header: id=%q header=%q support=%q caps=%v",
+				snap.ID, r.Header.Get("X-ClickVibe-Runner-ID"), snap.PathsSupport, snap.Capabilities != nil)
 		}
 		h.ServeHTTP(w, r)
 		cancel() // The Server has handled the report. No polling or sleep needed.
@@ -176,6 +193,9 @@ func TestFullRunnerInConsole(t *testing.T) {
 		if !p.ValidCapabilityState(entry.State) || (entry.Reason != "" && !p.ValidCapabilityReason(entry.Reason)) {
 			t.Fatalf("invalid entry observation: %+v", entry)
 		}
+	}
+	if r.PathsSupport != p.PathPushSupportV1 || r.RemotePaths != nil {
+		t.Fatalf("unexpected path-push projection: %+v", r.RunnerSnapshot)
 	}
 	if !r.Online || r.Active != 1 || r.Capacity != 1 || r.ID == "" || r.Version == "" || r.StartedAt.IsZero() ||
 		len(data.Teams) != 0 || data.Channels.Intake.State != "disabled" || data.Channels.Feishu.State != "disabled" {
