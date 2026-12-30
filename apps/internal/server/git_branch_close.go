@@ -234,6 +234,6 @@ func (s *Server) removeDeliveredTaskBranch(ctx context.Context, pr p.Project, is
 // leaseNamesBranch reports whether any live lease of the project names
 // the branch: a lease shields only the branches it is working on.
 func (s *Server) leaseNamesBranch(project, name string) bool {
-	_, leased := s.activeLeaseTargets(project)
+	_, leased, _ := s.activeLeaseTargets(project)
 	return leased[name]
 }

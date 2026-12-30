@@ -733,10 +733,11 @@ func TestGitMaintenanceDeferredProjectNotMaskedByLaterReport(t *testing.T) {
 	}
 }
 
-// TestGitMaintenanceActiveLeaseUnrelatedRegistrationRemoved proves a stale
-// integrate registration of a different, fully delivered issue is removed
-// while another issue holds a live lease.
-func TestGitMaintenanceActiveLeaseUnrelatedRegistrationRemoved(t *testing.T) {
+// TestGitMaintenanceActiveLeaseDefersRegistrationIdleOnly proves stale
+// integrate registration removal stays project-idle-only: any live lease
+// on the project keeps every registration, and the deferred round's
+// short backoff re-runs the removal once the project is idle (#1127).
+func TestGitMaintenanceActiveLeaseDefersRegistrationIdleOnly(t *testing.T) {
 	t.Parallel()
 	s, _, proj, root := setup(t, false)
 	ctx := t.Context()
@@ -761,12 +762,33 @@ func TestGitMaintenanceActiveLeaseUnrelatedRegistrationRemoved(t *testing.T) {
 	s.maintainGitRound(ctx)
 
 	wts, err := git(ctx, proj.Path, nil, "worktree", "list", "--porcelain")
-	if err != nil || strings.Contains(wts, claim) {
-		t.Fatalf("stale registration of another delivered issue kept under an unrelated lease:\n%s %v", wts, err)
+	if err != nil || !strings.Contains(wts, claim) {
+		t.Fatalf("stale registration removed while the project holds a live lease:\n%s %v", wts, err)
 	}
 	rep := gitReport(t, root, "demo")
 	if rep.ConsecutiveFailures != 0 || !rep.Deferred {
-		t.Fatalf("unexpected report after reclaiming under another issue's lease: %+v", rep)
+		t.Fatalf("deferred round must be marked for a short idle re-run, not a failure: %+v", rep)
+	}
+
+	// The idle follow-up: the lease is gone, the short-backoff re-run
+	// completes the deferred registration removal.
+	s.leases.Lock()
+	delete(s.active, "lease-other")
+	s.leases.Unlock()
+	rep.At = rep.At.Add(-gitDeferredRetry - time.Minute)
+	if err := s.atomicWrite(filepath.Join(root, "storage", "git.json"), map[string]gitMaintenanceReport{"demo": rep}); err != nil {
+		t.Fatal(err)
+	}
+
+	s.maintainGitRound(ctx)
+
+	wts, err = git(ctx, proj.Path, nil, "worktree", "list", "--porcelain")
+	if err != nil || strings.Contains(wts, claim) {
+		t.Fatalf("idle follow-up did not remove the stale registration:\n%s %v", wts, err)
+	}
+	rep = gitReport(t, root, "demo")
+	if rep.Deferred || rep.ConsecutiveFailures != 0 {
+		t.Fatalf("idle follow-up must complete the round cleanly: %+v", rep)
 	}
 }
 

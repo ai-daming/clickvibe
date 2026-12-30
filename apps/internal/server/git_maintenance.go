@@ -34,13 +34,16 @@ package server
 //     delivered round, the working directory is really gone (a dangling
 //     symlink is not absence), the recorded HEAD is a detached commit
 //     merged into the current baseline, the registration is unlocked,
-//     its commondir, index and reflog carry nothing undelivered, and the
-//     origin's issue holds no live lease. Removal goes through
+//     its commondir, index and reflog carry nothing undelivered, and no
+//     lease is live on the project: the removal is project-idle-only,
+//     deferred with the commit-graph build while a lease is live and
+//     retried on the idle follow-up. Removal goes through
 //     `git worktree remove --`, which refuses anything uncertain; a
 //     refusal is a counted failure. There is no blanket prune.
 //   - The commit-graph build is the one project-wide mutation: it runs
-//     only while no lease is live. While a lease defers it, the round
-//     still reclaims delivered branches, and the scheduler re-runs the
+//     only while no lease is live. While a lease defers it — together
+//     with the project-idle-only worktree registration removal — the
+//     round still reclaims delivered branches, and the scheduler re-runs the
 //     project after a short backoff instead of spending the weekly
 //     cycle, so a busy project is never starved of its full round. The
 //     short retry runs only the projects that are due: an unrelated
@@ -471,11 +474,13 @@ func (s *Server) maintainGitProject(ctx context.Context, name string, before int
 	defer cancel()
 
 	// The live leases of this project, keyed by issue, and every branch
-	// they name. A lease shields only its own branch (and its own stale
-	// worktree registration); unrelated delivered branches are reclaimed
-	// even while the project is busy.
-	leaseIssues, leaseBranches := s.activeLeaseTargets(name)
-	deferred := len(leaseIssues) > 0
+	// they name. A lease shields only its own branch; unrelated delivered
+	// branches are reclaimed even while the project is busy. The project-
+	// wide mutations — stale worktree registration removal and the
+	// commit-graph build — wait for an idle project and are retried by
+	// the short deferred follow-up.
+	_, leaseBranches, liveLease := s.activeLeaseTargets(name)
+	deferred := liveLease
 
 	fail := func(cause string) gitMaintenanceReport {
 		return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: before + 1, Reason: cause}
@@ -496,7 +501,7 @@ func (s *Server) maintainGitProject(ctx context.Context, name string, before int
 		return fail("decision records unreadable: maintenance stopped")
 	}
 	var notes []string
-	wtFreed, wtNotes, wtRefused, err := s.removeStaleWorktreeRegistrations(pctx, pr, name, evidence, baseTip, realGitDir, leaseIssues)
+	wtFreed, wtNotes, wtRefused, err := s.removeStaleWorktreeRegistrations(pctx, pr, name, evidence, baseTip, realGitDir, !deferred)
 	if err != nil {
 		return fail("worktree registrations unreadable: maintenance stopped")
 	}
@@ -519,7 +524,7 @@ func (s *Server) maintainGitProject(ctx context.Context, name string, before int
 		// being written. The round reports the deferral as due for a
 		// short-backoff re-run, never as a failure and never as a spent
 		// weekly cycle.
-		notes = append(notes, "active lease: commit-graph deferred")
+		notes = append(notes, "active lease: project-wide mutations deferred")
 		return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: 0,
 			Reason: s.capReason(notes), Deferred: true}
 	}
@@ -890,20 +895,24 @@ func dirSize(root string) int64 {
 // and every task branch a live lease can be working on: the job's own
 // submission branch, its prior PR branch, the issue's derived branch and
 // the branch a partial-delivery rework derives from the job head. Only
-// these branches (and only these issues' stale worktree registrations)
-// are shielded by a lease; everything else the round proves delivered is
-// reclaimed while the project is busy. An expired or released lease
-// shields nothing.
-func (s *Server) activeLeaseTargets(name string) (map[string]bool, map[string]bool) {
+// these branches are shielded by a lease; everything else the round
+// proves delivered is reclaimed while the project is busy. The live
+// flag reports whether the project holds any live lease at all: the
+// project-wide mutations (stale worktree registration removal and the
+// commit-graph build) wait for a fully idle project. An expired or
+// released lease shields nothing.
+func (s *Server) activeLeaseTargets(name string) (map[string]bool, map[string]bool, bool) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	now := s.now()
 	issues := map[string]bool{}
 	branches := map[string]bool{}
+	live := false
 	for _, l := range s.active {
 		if l == nil || l.Released || !now.Before(l.Until) || l.Job.Project.Name != name {
 			continue
 		}
+		live = true
 		if id := l.Job.Issue.ID; id != "" {
 			issues[id] = true
 			branches[branch(id)] = true
@@ -918,5 +927,5 @@ func (s *Server) activeLeaseTargets(name string) (map[string]bool, map[string]bo
 			branches[p] = true
 		}
 	}
-	return issues, branches
+	return issues, branches, live
 }

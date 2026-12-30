@@ -26,9 +26,9 @@ func refExists(t *testing.T, repo, name string) bool {
 	return out != ""
 }
 
-// terminalDecision is a fully delivered, closed and merged record for id
+// closedMergedDecision is a fully delivered, closed and merged record for id
 // on the derived task branch at the baseline tip.
-func terminalDecision(proj p.Project, id string) decision {
+func closedMergedDecision(proj p.Project, id string) decision {
 	return decision{Hold: "closed", Delivery: &delivery{Issue: id, Policy: policy(proj),
 		PR: p.PR{ID: "pr", Branch: branch(id), Head: seed.base, Base: seed.base, BaseBranch: proj.Base, Merged: true}}}
 }
@@ -43,7 +43,7 @@ func TestCloseTaskBranchRemovesDeliveredBranch(t *testing.T) {
 	ctx := t.Context()
 	name := branch("opaque")
 	gitTest(t, proj.Path, "update-ref", "refs/heads/"+name, seed.base)
-	d := terminalDecision(proj, "opaque")
+	d := closedMergedDecision(proj, "opaque")
 	if err := d.save(ctx, proj, "opaque"); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestCloseTaskBranchMovedTipKept(t *testing.T) {
 	name := branch("opaque")
 	moved := gitTest(t, proj.Path, "commit-tree", "HEAD^{tree}", "-p", seed.base, "-m", "moved")
 	gitTest(t, proj.Path, "update-ref", "refs/heads/"+name, moved)
-	d := terminalDecision(proj, "opaque")
+	d := closedMergedDecision(proj, "opaque")
 	if err := d.save(ctx, proj, "opaque"); err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestCloseTaskBranchUnmergedKept(t *testing.T) {
 	name := branch("opaque")
 	unmerged := gitTest(t, proj.Path, "commit-tree", "HEAD^{tree}", "-p", seed.base, "-m", "unmerged")
 	gitTest(t, proj.Path, "update-ref", "refs/heads/"+name, unmerged)
-	d := terminalDecision(proj, "opaque")
+	d := closedMergedDecision(proj, "opaque")
 	d.Delivery.PR.Head = unmerged
 	if err := d.save(ctx, proj, "opaque"); err != nil {
 		t.Fatal(err)
@@ -197,7 +197,7 @@ func TestCloseTaskBranchBusyRepositoryKept(t *testing.T) {
 	ctx := t.Context()
 	name := branch("opaque")
 	gitTest(t, proj.Path, "update-ref", "refs/heads/"+name, seed.base)
-	d := terminalDecision(proj, "opaque")
+	d := closedMergedDecision(proj, "opaque")
 	if err := d.save(ctx, proj, "opaque"); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestCloseTaskBranchHeldWhileCallerOwnsIssueLock(t *testing.T) {
 	ctx := t.Context()
 	name := branch("opaque")
 	gitTest(t, proj.Path, "update-ref", "refs/heads/"+name, seed.base)
-	d := terminalDecision(proj, "opaque")
+	d := closedMergedDecision(proj, "opaque")
 	if err := d.save(ctx, proj, "opaque"); err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ func TestCloseTaskBranchActiveLeaseKeepsBranch(t *testing.T) {
 	ctx := t.Context()
 	name := branch("opaque")
 	gitTest(t, proj.Path, "update-ref", "refs/heads/"+name, seed.base)
-	d := terminalDecision(proj, "opaque")
+	d := closedMergedDecision(proj, "opaque")
 	if err := d.save(ctx, proj, "opaque"); err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +325,7 @@ func TestCloseTaskBranchRejectsForeignBranch(t *testing.T) {
 	// A delivery record for opaque that names a foreign task branch.
 	foreign := branch("another")
 	gitTest(t, proj.Path, "update-ref", "refs/heads/"+foreign, seed.base)
-	d := terminalDecision(proj, "opaque")
+	d := closedMergedDecision(proj, "opaque")
 	d.Delivery.PR.Branch = foreign
 	if err := d.save(ctx, proj, "opaque"); err != nil {
 		t.Fatal(err)
@@ -360,7 +360,7 @@ func TestCloseTaskBranchHeldByOtherRecord(t *testing.T) {
 	ctx := t.Context()
 	name := branch("opaque")
 	gitTest(t, proj.Path, "update-ref", "refs/heads/"+name, seed.base)
-	d := terminalDecision(proj, "opaque")
+	d := closedMergedDecision(proj, "opaque")
 	if err := d.save(ctx, proj, "opaque"); err != nil {
 		t.Fatal(err)
 	}
