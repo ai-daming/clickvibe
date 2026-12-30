@@ -168,6 +168,12 @@ func slowOnceServer(t *testing.T, slowN int64, body string, requests *atomic.Int
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := requests.Add(1)
 		if slowN <= 0 || n == slowN {
+			// The client abandons its attempt on the per-attempt deadline
+			// without the server seeing a close while the POST body stays
+			// unread: consuming the body first is what lets the server
+			// observe the cancellation immediately instead of stalling for
+			// the full fallback bound.
+			_, _ = io.Copy(io.Discard, r.Body)
 			select {
 			case <-r.Context().Done():
 			case <-time.After(2 * time.Second):
@@ -220,6 +226,9 @@ func TestBodyReadAttemptDeadlineRetriesThenSucceeds(t *testing.T) {
 	var requests atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := requests.Add(1)
+		// Drain the request body so the server observes the client's
+		// attempt deadline immediately (see slowOnceServer).
+		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Length", "2")
 		w.WriteHeader(http.StatusOK)
 		if n == 1 {
