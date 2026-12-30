@@ -516,6 +516,13 @@ func (s *Server) maintainGitProject(ctx context.Context, name string, before int
 	}
 	notes = append(notes, delNotes...)
 	if pctx.Err() != nil {
+		// A refusal recorded before the budget expired must survive the
+		// failure report: the next round and the operator need both causes.
+		if wtRefused || delRefused {
+			notes = append(notes, "maintenance budget exhausted: remaining work deferred")
+			return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: before + 1,
+				Reason: s.capReason(notes)}
+		}
 		return fail("maintenance budget exhausted: remaining work deferred")
 	}
 	if deferred {
@@ -525,10 +532,24 @@ func (s *Server) maintainGitProject(ctx context.Context, name string, before int
 		// short-backoff re-run, never as a failure and never as a spent
 		// weekly cycle.
 		notes = append(notes, "active lease: project-wide mutations deferred")
-		return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: 0,
-			Reason: s.capReason(notes), Deferred: true}
+		// A refusal from Git is a failure of the round even while the
+		// round is deferred: the short-backoff re-run still counts it and
+		// the report still carries the refusal reason, so a refused delete
+		// is never reported as a clean deferral.
+		rep := gitMaintenanceReport{At: s.now(), Reason: s.capReason(notes), Deferred: true}
+		if wtRefused || delRefused {
+			rep.ConsecutiveFailures = before + 1
+		}
+		return rep
 	}
 	if _, err := git(pctx, pr.Path, nil, "-c", "gc.auto=0", "maintenance", "run", "--task=commit-graph"); err != nil {
+		// A refusal recorded earlier must not be swallowed by the idle
+		// commit-graph failure: both causes reach the report.
+		if wtRefused || delRefused {
+			notes = append(notes, "commit-graph build failed: maintenance stopped")
+			return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: before + 1,
+				Reason: s.capReason(notes)}
+		}
 		return fail("commit-graph build failed: maintenance stopped")
 	}
 	// A refusal from Git is a failure of the round, never a success.

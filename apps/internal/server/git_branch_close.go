@@ -112,7 +112,15 @@ func (s *Server) releaseTerminalBranch(ctx context.Context, pr p.Project, issueI
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitCloseCleanupBudget)
 	defer cancel()
 	d, err := readDecision(cleanupCtx, pr, issueID)
-	if err != nil || !terminalBranchCandidate(issueID, d) {
+	if err != nil {
+		// Without the persisted record the terminal decision cannot be
+		// verified, so the attempt never acts; the cause stays a bounded,
+		// redacted diagnostic instead of being discarded silently.
+		slog.Warn("terminal branch cleanup after release: decision unreadable, attempt skipped",
+			"project", pr.Name, "issue", issueID, "err", Safe(err))
+		return
+	}
+	if !terminalBranchCandidate(issueID, d) {
 		return
 	}
 	// A live lease of the issue — a genuinely new round — keeps its branch.

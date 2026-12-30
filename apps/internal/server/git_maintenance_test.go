@@ -1744,3 +1744,87 @@ func TestGitMaintenanceMultiProjectRestartReadsReport(t *testing.T) {
 		t.Fatalf("restart did not continue both counts: %s", data)
 	}
 }
+
+// TestGitMaintenanceDeferredRefusedDeleteStillCountsFailure proves the
+// #1127 acceptance boundary: a live lease on one issue defers the
+// project-wide mutations, but when Git itself refuses the reference
+// deletion of an unrelated delivered branch — through a real
+// reference-transaction hook — the deferred report must record
+// before+1 consecutive failures with the refusal reason retained, and
+// still select the short-backoff re-run, never a clean deferral.
+func TestGitMaintenanceDeferredRefusedDeleteStillCountsFailure(t *testing.T) {
+	t.Parallel()
+	s, _, proj, root := setup(t, false)
+	ctx := t.Context()
+	// An unrelated delivered branch no lease names: the round tries to
+	// reclaim it even while the project is busy.
+	other := branch("older")
+	s.mkBranch(t, proj, other)
+	delivered := decision{Hold: "closed", Delivery: &delivery{Issue: "older", Policy: policy(proj),
+		PR: p.PR{Branch: other, Head: seed.base, Base: seed.base, BaseBranch: proj.Base, Merged: true}}}
+	if err := delivered.save(ctx, proj, "older"); err != nil {
+		t.Fatal(err)
+	}
+	// A live lease on a different issue: the round is deferred.
+	live := branch("lively")
+	s.mkBranch(t, proj, live)
+	liveDecision := decision{Hold: "closed", Delivery: &delivery{Issue: "lively", Policy: policy(proj),
+		PR: p.PR{Branch: live, Head: seed.base, Base: seed.base, BaseBranch: proj.Base, Merged: true}}}
+	if err := liveDecision.save(ctx, proj, "lively"); err != nil {
+		t.Fatal(err)
+	}
+	s.leases.Lock()
+	s.active["lease-live"] = &lease{Job: p.Job{Project: proj, Issue: p.Issue{ID: "lively"}, Branch: live, Claim: "lease-live"}, Until: s.now().Add(time.Hour)}
+	s.leases.Unlock()
+	// A reference-transaction hook that refuses every reference update:
+	// the CAS delete of the unrelated delivered branch really fails.
+	hooks := filepath.Join(proj.Path, ".git", "refuse-hooks")
+	if err := os.MkdirAll(hooks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hooks, "reference-transaction"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, proj.Path, "config", "core.hooksPath", hooks)
+	t.Cleanup(func() {
+		gitTest(t, proj.Path, "config", "--unset", "core.hooksPath")
+		os.RemoveAll(hooks)
+	})
+	// A prior failure count seeds continuity: the refused deferred round
+	// must continue it, not reset it.
+	if err := os.MkdirAll(filepath.Join(root, "storage"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prev := map[string]gitMaintenanceReport{proj.Name: {At: s.now().Add(-gitDeferredRetry - time.Minute), ConsecutiveFailures: 2}}
+	prevJSON, err := json.Marshal(prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "storage", "git.json"), prevJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s.maintainGitRound(ctx)
+
+	rep := gitReport(t, root, proj.Name)
+	if !rep.Deferred {
+		t.Fatalf("a live lease must still mark the round deferred for a short re-run: %+v", rep)
+	}
+	if rep.ConsecutiveFailures != 3 {
+		t.Fatalf("a refused delete inside a deferred round must record before+1: %+v", rep)
+	}
+	if !strings.Contains(rep.Reason, "reference update refused") {
+		t.Fatalf("refusal reason lost from the deferred report: %q", rep.Reason)
+	}
+	// The refused branch and the leased branch both survive.
+	if out, err := git(ctx, proj.Path, nil, "for-each-ref", "refs/heads/"+other); err != nil || out == "" {
+		t.Fatalf("refused delete must keep the branch: %q %v", out, err)
+	}
+	if out, err := git(ctx, proj.Path, nil, "for-each-ref", "refs/heads/"+live); err != nil || out == "" {
+		t.Fatalf("the active lease's own branch was removed: %q %v", out, err)
+	}
+	// The Deferred flag selects the short backoff, never the weekly cycle.
+	if d := s.gitRoundDelay(nil); d <= 0 || d > gitDeferredRetry {
+		t.Fatalf("deferred refused round delay %v is not the short backoff", d)
+	}
+}
