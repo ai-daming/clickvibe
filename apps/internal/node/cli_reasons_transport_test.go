@@ -39,12 +39,13 @@ func runtimeMissingSnapshot() p.RunnerSnapshot {
 // heartbeatTestServer scripts the heartbeat-paths and fallback routes,
 // recording the reason tokens each received body carries.
 type reasonRecordingServer struct {
-	pathsStatus  int          // heartbeat-paths answer status
-	pathsMarker  string       // cli_reason_support in the answer
-	pathsBeats   atomic.Int64 // definitive answers given
-	capsReasons  atomic.Value // []string reasons seen on heartbeat-capabilities
-	legacyBeats  atomic.Int64
-	capsResponse func(w http.ResponseWriter) // optional scripted answer for the caps route
+	pathsStatus   int          // heartbeat-paths answer status
+	pathsMarker   string       // cli_reason_support in the answer
+	pathsBeats    atomic.Int64 // definitive answers given
+	capsReasons   atomic.Value // []string reasons seen on heartbeat-capabilities
+	legacyReasons atomic.Value // []string reasons seen on the legacy heartbeat
+	legacyBeats   atomic.Int64
+	capsResponse  func(w http.ResponseWriter) // optional scripted answer for the caps route
 }
 
 func (s *reasonRecordingServer) start(t *testing.T) *httptest.Server {
@@ -82,6 +83,11 @@ func (s *reasonRecordingServer) start(t *testing.T) *httptest.Server {
 			w.WriteHeader(http.StatusOK)
 		case "/api/v1/exec/heartbeat":
 			s.legacyBeats.Add(1)
+			b, _ := io.ReadAll(r.Body)
+			var snap p.RunnerSnapshot
+			if json.Unmarshal(b, &snap) == nil {
+				s.legacyReasons.Store(collectReasonTokens(snap))
+			}
 			w.WriteHeader(http.StatusOK)
 		default:
 			http.NotFound(w, r)
@@ -226,6 +232,133 @@ func TestRuntimeMissingOldServer404FallsBackDegraded(t *testing.T) {
 	}
 	if s.legacyBeats.Load() != 0 {
 		t.Fatalf("a live capabilities route must not fall through to the legacy heartbeat, legacy=%d", s.legacyBeats.Load())
+	}
+}
+
+func TestRuntimeMissingProvenThen404FallbackRegeneratesDegraded(t *testing.T) {
+	// A proven Runner meets a Server that was replaced with an old one at
+	// the same path: heartbeat-paths answers the definitive 404, both the
+	// capabilities route and the legacy heartbeat still answer. The proof
+	// is withdrawn inside the beat, and the fallback routes below it must
+	// travel on the freshly unproven state — never on the snapshot that
+	// was composed while the support was still proven.
+	caps404 := atomic.Bool{}
+	capsStatus := func() int {
+		if caps404.Load() {
+			return http.StatusNotFound
+		}
+		return http.StatusOK
+	}
+	s := &reasonRecordingServer{capsResponse: func(w http.ResponseWriter) { w.WriteHeader(capsStatus()) }}
+	srv := s.start(t)
+	c := NewClient(srv.URL, "token", "", t.TempDir())
+	c.setRunner(Config{Runtime: t.TempDir()})
+
+	// Beat 1: the Server proves support and the next beats report the real
+	// reason.
+	s.pathsMarker = p.CLIREasonsSupportRuntimeMissing
+	if err := c.sendHeartbeat(t.Context(), runtimeMissingSnapshot()); err != nil {
+		t.Fatalf("proving beat: %v", err)
+	}
+	if !c.cliReasonSupport.Load() {
+		t.Fatal("setup: the marker must prove support")
+	}
+	if err := c.sendHeartbeat(t.Context(), runtimeMissingSnapshot()); err != nil {
+		t.Fatalf("proven beat: %v", err)
+	}
+	tokens, _ := s.capsReasons.Load().([]string)
+	if !containsReason(tokens, p.CLIReasonRuntimeMissing) {
+		t.Fatalf("setup: the proven beat must report runtime-missing, got %v", tokens)
+	}
+
+	// Beat 3: the same Server now answers heartbeat-paths with the old
+	// Server's definitive 404 while still proving at compose time. Its
+	// capabilities fallback must already be degraded — the withdrawal
+	// applies to this same beat's fallback routes.
+	caps404.Store(false)
+	s.pathsStatus = http.StatusNotFound
+	if err := c.sendHeartbeat(t.Context(), runtimeMissingSnapshot()); err != nil {
+		t.Fatalf("404 beat: %v", err)
+	}
+	if c.cliReasonSupport.Load() {
+		t.Fatal("the definitive 404 must withdraw the proof")
+	}
+	tokens, _ = s.capsReasons.Load().([]string)
+	if containsReason(tokens, p.CLIReasonRuntimeMissing) || !containsReason(tokens, p.CLIReasonSandboxRefused) {
+		t.Fatalf("the same beat's capabilities fallback must be regenerated degraded, got %v", tokens)
+	}
+
+	// Beat 4: the capabilities route is old too (definitive 404) and the
+	// beat lands on the legacy heartbeat — the legacy strict decoder must
+	// never see runtime-missing on this beat either.
+	caps404.Store(true)
+	if err := c.sendHeartbeat(t.Context(), runtimeMissingSnapshot()); err != nil {
+		t.Fatalf("legacy beat: %v", err)
+	}
+	tokens, _ = s.legacyReasons.Load().([]string)
+	if containsReason(tokens, p.CLIReasonRuntimeMissing) || len(tokens) != 0 {
+		t.Fatalf("the legacy fallback strips the capability block entirely, got %v", tokens)
+	}
+	if s.legacyBeats.Load() != 1 {
+		t.Fatalf("legacy beats = %d, want 1", s.legacyBeats.Load())
+	}
+}
+
+func TestRuntimeMissingExplicit4xxThenNextBeatRecovers(t *testing.T) {
+	// A Server replaced by an older one that answers heartbeat-paths with
+	// an explicit non-404 4xx refusal: the proof is withdrawn, the beat's
+	// error surfaces (no blind in-place retry), the paths route is not
+	// marked unsupported, and the next beat retries it and re-proves
+	// support from the upgraded Server's marker.
+	s := &reasonRecordingServer{}
+	srv := s.start(t)
+	c := NewClient(srv.URL, "token", "", t.TempDir())
+	c.setRunner(Config{Runtime: t.TempDir()})
+
+	// Proven first.
+	s.pathsMarker = p.CLIREasonsSupportRuntimeMissing
+	if err := c.sendHeartbeat(t.Context(), runtimeMissingSnapshot()); err != nil {
+		t.Fatalf("proving beat: %v", err)
+	}
+	if !c.cliReasonSupport.Load() {
+		t.Fatal("setup: the marker must prove support")
+	}
+
+	// An explicit typed refusal: nothing was stored, nothing is retried
+	// inside the beat.
+	s.pathsStatus = http.StatusGone
+	if err := c.sendHeartbeat(t.Context(), runtimeMissingSnapshot()); err == nil {
+		t.Fatal("an explicit 4xx refusal must surface as an error")
+	}
+	if c.cliReasonSupport.Load() {
+		t.Fatal("the explicit refusal must withdraw the proof")
+	}
+	if c.pathsRouteUnsupported.Load() {
+		t.Fatal("an explicit non-404 4xx must not mark the paths route unsupported")
+	}
+
+	// The next beat retries the same paths route, answers with the marker,
+	// and re-proves support — recovery without any Runner restart.
+	s.pathsStatus = http.StatusOK
+	if err := c.sendHeartbeat(t.Context(), runtimeMissingSnapshot()); err != nil {
+		t.Fatalf("re-proving beat: %v", err)
+	}
+	if !c.cliReasonSupport.Load() {
+		t.Fatal("the marker-bearing answer must re-prove support")
+	}
+	tokens, _ := s.capsReasons.Load().([]string)
+	if containsReason(tokens, p.CLIReasonRuntimeMissing) {
+		t.Fatalf("the re-proving beat itself was still unproven at compose time, got %v", tokens)
+	}
+	if err := c.sendHeartbeat(t.Context(), runtimeMissingSnapshot()); err != nil {
+		t.Fatalf("recovered beat: %v", err)
+	}
+	tokens, _ = s.capsReasons.Load().([]string)
+	if !containsReason(tokens, p.CLIReasonRuntimeMissing) {
+		t.Fatalf("the recovered beat must report runtime-missing verbatim, got %v", tokens)
+	}
+	if s.legacyBeats.Load() != 0 {
+		t.Fatalf("a live paths route must never reach the legacy heartbeat, legacy=%d", s.legacyBeats.Load())
 	}
 }
 
