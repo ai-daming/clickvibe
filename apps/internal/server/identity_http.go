@@ -2,7 +2,8 @@ package server
 
 // #1083: the HTTP management API of the unified team-identity catalog and
 // the segmented full-prompt preview. Storage and validation live in
-// identity_store.go / identity_prompt.go; this file maps them onto
+// identity_store.go / identity_ops.go / identity_refs.go / identity_prompt.go;
+// this file maps them onto
 // /api/identities and /api/projects/{project}/identities behind the Server
 // console gate.
 //
@@ -409,6 +410,13 @@ func (s *Server) serveProjectIdentities(w http.ResponseWriter, r *http.Request) 
 			if err != nil {
 				writeIdentityFailure(w, err)
 				return
+			}
+			// The detail read reports the same effective identity the project
+			// list resolves (overlay applied: prompt, enabled, model, narrowed
+			// tools) so the two views can never disagree. The stored overlay
+			// is echoed alongside it as before.
+			if !local && overlay != nil {
+				identity = resolvedGlobalIdentity(identity, *overlay)
 			}
 			writeIdentityJSON(w, http.StatusOK, map[string]any{
 				"identity": identity, "overlay": overlay, "local": local,

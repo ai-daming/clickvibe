@@ -107,7 +107,7 @@ func TestIdentityHTTPCRUD(t *testing.T) {
 	t.Parallel()
 	_, h, _ := identityEnv(t, false)
 
-	body := `{"id":"integrator","name":"整合者","description":"合并产出","role":"worker","prompt":"integrate","snippet_ids":["go-test-discipline"],"tools":["cv_comment","cv_team","cv_talk","cv_inbox","cv_done"],"model":{"cli":"pi","model":"glm-5.3","effort":"high"}}`
+	body := `{"id":"integrator","name":"整合者","description":"合并产出","role":"worker","prompt":"integrate","snippet_ids":["go-test-discipline"],"tools":["cv_team","cv_talk","cv_inbox","cv_done"],"model":{"cli":"pi","model":"glm-5.3","effort":"high"}}`
 	var created p.TeamIdentity
 	decodeID(t, idReq(t, h, "POST", "/api/identities", body, true), &created)
 	if created.ID != "integrator" || created.Role != p.IdentityRoleWorker || created.Name != "整合者" || created.Model == nil || created.Model.CLI != "pi" || created.Model.Effort != "high" {
@@ -181,13 +181,13 @@ func TestIdentityToolNarrowingRefusals(t *testing.T) {
 		t.Fatal("refused create must not be stored")
 	}
 	// Stripping a required tool is refused.
-	if w := idReq(t, h, "POST", "/api/identities", `{"id":"strip","name":"S","role":"worker","tools":["cv_comment"]}`, true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "needs") {
+	if w := idReq(t, h, "POST", "/api/identities", `{"id":"strip","name":"S","role":"worker","tools":["cv_team","cv_talk","cv_inbox"]}`, true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "needs") {
 		t.Fatalf("strip required status %d body %s", w.Code, w.Body.String())
 	}
 	// A valid narrowing (required + some optional, dropping board) is stored.
 	var ok p.TeamIdentity
-	decodeID(t, idReq(t, h, "POST", "/api/identities", `{"id":"narrow","name":"N","role":"worker","tools":["cv_comment","cv_team","cv_talk","cv_inbox","cv_done"]}`, true), &ok)
-	if !slices.Equal(ok.Tools, []string{"cv_comment", "cv_team", "cv_talk", "cv_inbox", "cv_done"}) {
+	decodeID(t, idReq(t, h, "POST", "/api/identities", `{"id":"narrow","name":"N","role":"worker","tools":["cv_team","cv_talk","cv_inbox","cv_done"]}`, true), &ok)
+	if !slices.Equal(ok.Tools, []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"}) {
 		t.Fatalf("narrow tools = %v", ok.Tools)
 	}
 	// nil (omitted) tools keep the full set and survive the disk round trip.
@@ -212,11 +212,87 @@ func TestIdentityToolNarrowingRefusals(t *testing.T) {
 	if cat.Global["narrow"].Tools == nil {
 		t.Fatalf("explicit tools must persist non-nil")
 	}
-	// Explicit empty is preserved as non-nil across storage, and refused only
-	// because every role needs required tools — so an identity that lists its
-	// required tools but none optional is a valid "empty optional" narrowing.
-	if w := idReq(t, h, "POST", "/api/identities", `{"id":"empty","name":"E","role":"worker","tools":[]}`, true); w.Code != http.StatusBadRequest {
-		t.Fatalf("explicit empty tools status %d body %s", w.Code, w.Body.String())
+	// Explicit empty is the wire/store contract's deliberate "narrow to no
+	// tools": it is accepted and kept non-nil across the disk round trip.
+	var empty p.TeamIdentity
+	decodeID(t, idReq(t, h, "POST", "/api/identities", `{"id":"empty","name":"E","role":"worker","tools":[]}`, true), &empty)
+	if empty.Tools == nil || len(empty.Tools) != 0 {
+		t.Fatalf("explicit empty tools must stay non-nil empty, got %#v", empty.Tools)
+	}
+	data, err = os.ReadFile(filepath.Join(root, "identities.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &cat); err != nil {
+		t.Fatal(err)
+	}
+	if cat.Global["empty"].Tools == nil {
+		t.Fatalf("explicit empty tools must persist non-nil, got %#v", cat.Global["empty"].Tools)
+	}
+}
+
+// TestIdentityToolCatalogMatchesRoleRuntime pins the tool catalog against the
+// real team runtime: cv_comment is offered only to the lead scope, so a
+// worker or reviewer allowlist naming it is refused as never offered, while
+// each role's legitimate required-only allowlist is accepted.
+func TestIdentityToolCatalogMatchesRoleRuntime(t *testing.T) {
+	t.Parallel()
+	sets := identityToolSets()
+	for _, role := range []p.IdentityRole{p.IdentityRoleWorker, p.IdentityRoleReviewer} {
+		if slices.Contains(sets[role].offered(), "cv_comment") {
+			t.Fatalf("%s must not be offered cv_comment: %v", role, sets[role].offered())
+		}
+		if slices.Contains(sets[role].required, "cv_comment") {
+			t.Fatalf("%s must not require cv_comment: %v", role, sets[role].required)
+		}
+	}
+	if !slices.Contains(sets[p.IdentityRoleLead].required, "cv_comment") {
+		t.Fatalf("lead must require cv_comment: %v", sets[p.IdentityRoleLead].required)
+	}
+	// The shared communication trio is common to every role.
+	for _, role := range []p.IdentityRole{p.IdentityRoleLead, p.IdentityRoleWorker, p.IdentityRoleReviewer} {
+		for _, name := range []string{"cv_team", "cv_talk", "cv_inbox"} {
+			if !slices.Contains(sets[role].offered(), name) || !slices.Contains(sets[role].required, name) {
+				t.Fatalf("%s must offer and require %s", role, name)
+			}
+		}
+	}
+
+	s, h, _ := identityEnv(t, false)
+	// Lead-only cv_comment is refused for worker and reviewer, and not stored.
+	for _, role := range []string{"worker", "reviewer"} {
+		body := `{"id":"leadonly-` + role + `","name":"X","role":"` + role + `","tools":["cv_comment","cv_team","cv_talk","cv_inbox","cv_done"]}`
+		if role == "reviewer" {
+			body = `{"id":"leadonly-` + role + `","name":"X","role":"reviewer","tools":["cv_comment","cv_team","cv_talk","cv_inbox","cv_approve","cv_changes","cv_wait"]}`
+		}
+		if w := idReq(t, h, "POST", "/api/identities", body, true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "never offered") {
+			t.Fatalf("lead-only cv_comment for %s: status %d body %s", role, w.Code, w.Body.String())
+		}
+		if _, err := s.GetGlobalIdentity("leadonly-" + role); err == nil {
+			t.Fatalf("refused %s allowlist must not be stored", role)
+		}
+	}
+	// The legitimate worker allowlist (its required handoffs) succeeds.
+	var worker p.TeamIdentity
+	decodeID(t, idReq(t, h, "POST", "/api/identities", `{"id":"ok-worker","name":"W","role":"worker","tools":["cv_team","cv_talk","cv_inbox","cv_done"]}`, true), &worker)
+	if !slices.Equal(worker.Tools, []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"}) {
+		t.Fatalf("worker allowlist = %v", worker.Tools)
+	}
+	// The legitimate reviewer allowlist (its required handoffs) succeeds.
+	var reviewer p.TeamIdentity
+	decodeID(t, idReq(t, h, "POST", "/api/identities", `{"id":"ok-reviewer","name":"R","role":"reviewer","tools":["cv_team","cv_talk","cv_inbox","cv_approve","cv_changes","cv_wait"]}`, true), &reviewer)
+	if !slices.Equal(reviewer.Tools, []string{"cv_team", "cv_talk", "cv_inbox", "cv_approve", "cv_changes", "cv_wait"}) {
+		t.Fatalf("reviewer allowlist = %v", reviewer.Tools)
+	}
+	// The lead allowlist keeps cv_comment and its formal handoffs.
+	var lead p.TeamIdentity
+	decodeID(t, idReq(t, h, "POST", "/api/identities", `{"id":"ok-lead","name":"L","role":"lead","tools":["cv_comment","cv_team","cv_talk","cv_inbox","cv_assign","cv_stop","cv_wait","cv_integrate","cv_review","cv_needs_input","cv_no_changes"]}`, true), &lead)
+	if !slices.Contains(lead.Tools, "cv_comment") || len(lead.Tools) != 11 {
+		t.Fatalf("lead allowlist = %v", lead.Tools)
+	}
+	// A worker allowlist stripping cv_done is refused.
+	if w := idReq(t, h, "POST", "/api/identities", `{"id":"noworker","name":"N","role":"worker","tools":["cv_team","cv_talk","cv_inbox"]}`, true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "cv_done") {
+		t.Fatalf("strip cv_done status %d body %s", w.Code, w.Body.String())
 	}
 }
 
@@ -519,15 +595,20 @@ func TestIdentityRestartAndDeletedMigration(t *testing.T) {
 	}
 }
 
-// TestIdentityBaseCollisionMigrationReconciles pins that a legacy WorkerProfile
-// whose ID collides with a base identity fills the base's display fields when
-// still factory-default and never creates a duplicate with the wrong role.
-func TestIdentityBaseCollisionMigrationReconciles(t *testing.T) {
+// TestIdentityBaseCollisionMigrationKeepsGlobalBase pins that a legacy
+// WorkerProfile whose ID collides with a base identity never rewrites the
+// global base identity: the base stays canonical (factory name, description
+// and role) in every project, the project keeps no duplicate local record,
+// and Project.WorkerProfiles stays untouched so legacy claims, log archives
+// and board `mine` attribution continue to read it directly.
+func TestIdentityBaseCollisionMigrationKeepsGlobalBase(t *testing.T) {
 	t.Parallel()
 	demo, fd := boardRepo(t, "demo", "t1")
 	demo.WorkerProfiles = map[string]p.Profile{"w": {ID: "worker", Name: "Legacy Worker", Description: "legacy desc"}}
+	beta, fb := boardRepo(t, "beta", "t1")
+	beta.WorkerProfiles = map[string]p.Profile{"api": {ID: "backend", Name: "Beta明"}}
 	root := t.TempDir()
-	s, err := New(root, []p.Project{demo}, map[string]p.Host{"demo": fd}, true)
+	s, err := New(root, []p.Project{demo, beta}, map[string]p.Host{"demo": fd, "beta": fb}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -536,20 +617,103 @@ func TestIdentityBaseCollisionMigrationReconciles(t *testing.T) {
 		defer s.indexMu.Unlock()
 		s.dropLogIndexLocked()
 	})
+
+	// The factory base identity is not modified by demo's legacy profile.
+	factory := map[string]p.TeamIdentity{}
+	for _, v := range factoryTeamIdentities() {
+		factory[v.ID] = v
+	}
 	w, err := s.GetGlobalIdentity("worker")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w.Role != p.IdentityRoleWorker || w.Name != "Legacy Worker" || w.Description != "legacy desc" {
-		t.Fatalf("base collision reconcile = %+v", w)
+	if w.Role != p.IdentityRoleWorker || w.Name != factory["worker"].Name || w.Description != factory["worker"].Description {
+		t.Fatalf("project legacy profile rewrote the global base: %+v", w)
 	}
-	view, err := s.ProjectIdentities("demo")
+	if w.Name == "Legacy Worker" || w.Description == "legacy desc" {
+		t.Fatalf("demo's legacy name leaked into the global base: %+v", w)
+	}
+
+	// Neither project sees a local duplicate for the base ID, and beta (which
+	// has no such legacy profile) resolves the same canonical global base.
+	for _, project := range []string{"demo", "beta"} {
+		view, err := s.ProjectIdentities(project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(view.Local) != 0 && project == "demo" {
+			t.Fatalf("base collision must not create a local duplicate: %+v", view.Local)
+		}
+		if project == "beta" {
+			if len(view.Local) != 1 || view.Local[0].ID != "backend" {
+				t.Fatalf("beta local = %+v", view.Local)
+			}
+		}
+		m := findIdentity(view.Identities, "worker")
+		if m.Name != factory["worker"].Name || m.Description != factory["worker"].Description || m.Role != p.IdentityRoleWorker {
+			t.Fatalf("%s sees a changed global base: %+v", project, m)
+		}
+	}
+
+	// Legacy attribution data is untouched: WorkerProfiles still carries the
+	// project's own legacy profile, which the legacy readers keep using.
+	if got := s.projects["demo"].WorkerProfiles["w"]; got.ID != "worker" || got.Name != "Legacy Worker" {
+		t.Fatalf("legacy WorkerProfiles rewritten: %+v", got)
+	}
+}
+
+// TestIdentityProjectLocalSameIDScopeIsolated pins that project-exclusive
+// identities are scope-isolated: two unrelated projects may each hold a local
+// identity with the same ID, each resolving its own record; the same project
+// still refuses a duplicate; and a global identity of that ID stays a
+// deterministic collision.
+func TestIdentityProjectLocalSameIDScopeIsolated(t *testing.T) {
+	t.Parallel()
+	s, h, _ := identityEnv(t, false)
+
+	// The same local ID in demo and beta is allowed and resolves per project.
+	decodeID(t, idReq(t, h, "POST", "/api/projects/demo/identities", `{"id":"ui","name":"UI Demo","role":"worker","prompt":"DEMO_UI"}`, true), &p.TeamIdentity{})
+	decodeID(t, idReq(t, h, "POST", "/api/projects/beta/identities", `{"id":"ui","name":"UI Beta","role":"worker","prompt":"BETA_UI"}`, true), &p.TeamIdentity{})
+	demoView, err := s.ProjectIdentities("demo")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(view.Local) != 0 {
-		t.Fatalf("base collision must not create a local duplicate: %+v", view.Local)
+	betaView, err := s.ProjectIdentities("beta")
+	if err != nil {
+		t.Fatal(err)
 	}
+	if got := findIdentity(demoView.Local, "ui"); got.Name != "UI Demo" || got.Prompt != "DEMO_UI" {
+		t.Fatalf("demo local ui = %+v", got)
+	}
+	if got := findIdentity(betaView.Local, "ui"); got.Name != "UI Beta" || got.Prompt != "BETA_UI" {
+		t.Fatalf("beta local ui = %+v", got)
+	}
+
+	// The same project still refuses a duplicate local ID (409).
+	if w := idReq(t, h, "POST", "/api/projects/demo/identities", `{"id":"ui","name":"UI Again","role":"worker"}`, true); w.Code != http.StatusConflict {
+		t.Fatalf("duplicate local within one project status %d body %s", w.Code, w.Body.String())
+	}
+
+	// A global identity of that ID is a deterministic collision: refused
+	// (409) so a project's local record can never shadow a global identity.
+	if w := idReq(t, h, "POST", "/api/identities", `{"id":"ui","name":"Global UI","role":"worker"}`, true); w.Code != http.StatusConflict {
+		t.Fatalf("global create over local id status %d body %s", w.Code, w.Body.String())
+	}
+
+	// A global identity created first (service) blocks a same-ID local in
+	// either project, and an overlay on the global ID is not confused with a
+	// local of the same ID in another project.
+	decodeID(t, idReq(t, h, "POST", "/api/identities", `{"id":"shared","name":"Shared","role":"worker","prompt":"G"}`, true), &p.TeamIdentity{})
+	if w := idReq(t, h, "POST", "/api/projects/demo/identities", `{"id":"shared","name":"X","role":"worker"}`, true); w.Code != http.StatusConflict {
+		t.Fatalf("local over global id status %d body %s", w.Code, w.Body.String())
+	}
+	// demo has a local "ui"; an overlay on "ui" in demo is read-only (the
+	// local is edited directly), while in beta (also local) likewise — and a
+	// global overlay for a truly global ID still works.
+	if w := idReq(t, h, "PUT", "/api/projects/demo/identities/ui/overlay", `{"prompt_append":"X"}`, true); w.Code != http.StatusBadRequest {
+		t.Fatalf("overlay over project-local id status %d body %s", w.Code, w.Body.String())
+	}
+	decodeID(t, idReq(t, h, "PUT", "/api/projects/demo/identities/shared/overlay", `{"prompt_append":"X"}`, true), &p.IdentityOverlay{})
 }
 
 // TestIdentityAuthAndMutationContract pins the console gate: reads ride the
@@ -604,38 +768,103 @@ func TestIdentityAuthAndMutationContract(t *testing.T) {
 // resolution: an effort-only overlay keeps the global CLI/model, an explicit
 // CLI switch drops the old CLI's model, and project tools may only narrow
 // the global whitelist.
+//
+// List, detail and preview must all report the same effective model. Every
+// response is decoded into a fresh value (and the check reads the raw JSON
+// as well): decoding consecutive responses into one reused view would leave
+// an omitted model sub-field from the previous response in place, because Go
+// does not zero fields absent from the JSON when unmarshaling into a reused
+// struct/pointer. That was a test-side stale read, not a server result.
 func TestIdentityProjectOverlayModelAndTools(t *testing.T) {
 	t.Parallel()
 	_, h, _ := identityEnv(t, false)
 
-	idReq(t, h, "POST", "/api/identities", `{"id":"m","name":"M","role":"worker","prompt":"P","model":{"cli":"codex","model":"gpt-5","effort":"medium"},"tools":["cv_comment","cv_team","cv_talk","cv_inbox","cv_done","cv_board_read"]}`, true)
+	idReq(t, h, "POST", "/api/identities", `{"id":"m","name":"M","role":"worker","prompt":"P","model":{"cli":"codex","model":"gpt-5","effort":"medium"},"tools":["cv_team","cv_talk","cv_inbox","cv_done","cv_board_read"]}`, true)
+
+	// listModel decodes the list endpoint into a fresh view every time.
+	listModel := func() *p.IdentityModel {
+		var view ProjectIdentitiesView
+		decodeID(t, idReq(t, h, "GET", "/api/projects/demo/identities", "", false), &view)
+		return findIdentity(view.Identities, "m").Model
+	}
+	// detailModel decodes the single project identity into a fresh value.
+	detailModel := func() *p.IdentityModel {
+		var read struct {
+			Identity p.TeamIdentity `json:"identity"`
+		}
+		decodeID(t, idReq(t, h, "GET", "/api/projects/demo/identities/m", "", false), &read)
+		return read.Identity.Model
+	}
+	// previewModel decodes the preview into a fresh value.
+	previewModel := func() *p.IdentityModel {
+		var prev p.IdentityPreviewResponse
+		decodeID(t, idReq(t, h, "POST", "/api/identities/preview", `{"project":"demo","id":"m"}`, false), &prev)
+		return prev.Model
+	}
+	// seedModel is the global identity's own model, unchanged by overlays.
+	globalModel := func() *p.IdentityModel {
+		var g p.TeamIdentity
+		decodeID(t, idReq(t, h, "GET", "/api/identities/m", "", false), &g)
+		return g.Model
+	}
+	assertModel := func(wantCLI, wantModel, wantEffort, note string) {
+		t.Helper()
+		for name, got := range map[string]*p.IdentityModel{
+			"list":    listModel(),
+			"detail":  detailModel(),
+			"preview": previewModel(),
+		} {
+			if got == nil || got.CLI != wantCLI || got.Model != wantModel || got.Effort != wantEffort {
+				t.Fatalf("%s: %s resolved model = %+v, want {%s %s %s}", note, name, got, wantCLI, wantModel, wantEffort)
+			}
+		}
+		// The global identity itself is never rewritten by a project overlay.
+		if g := globalModel(); g != nil && (g.CLI != "codex" || g.Model != "gpt-5" || g.Effort != "medium") {
+			t.Fatalf("%s: global model changed: %+v", note, g)
+		}
+	}
 
 	// effort-only overlay keeps the global cli/model.
 	decodeID(t, idReq(t, h, "PUT", "/api/projects/demo/identities/m/overlay", `{"model":{"effort":"high"}}`, true), &p.IdentityOverlay{})
-	var view ProjectIdentitiesView
-	decodeID(t, idReq(t, h, "GET", "/api/projects/demo/identities", "", false), &view)
-	m := findIdentity(view.Identities, "m")
-	if m.Model == nil || m.Model.CLI != "codex" || m.Model.Model != "gpt-5" || m.Model.Effort != "high" {
-		t.Fatalf("effort-only resolved model = %+v", m.Model)
-	}
+	assertModel("codex", "gpt-5", "high", "effort-only")
 
-	// explicit CLI switch does not inherit the old CLI's model.
+	// explicit CLI switch does not inherit the old CLI's model. Also read the
+	// raw list JSON to show the wire itself omits the stale model.
 	decodeID(t, idReq(t, h, "PUT", "/api/projects/demo/identities/m/overlay", `{"model":{"cli":"claude","effort":"low"}}`, true), &p.IdentityOverlay{})
-	decodeID(t, idReq(t, h, "GET", "/api/projects/demo/identities", "", false), &view)
-	m = findIdentity(view.Identities, "m")
-	if m.Model == nil || m.Model.CLI != "claude" || m.Model.Model != "" || m.Model.Effort != "low" {
-		t.Fatalf("cli-switch resolved model = %+v", m.Model)
+	assertModel("claude", "", "low", "cli-switch")
+	var raw struct {
+		Identities []struct {
+			ID    string          `json:"id"`
+			Model json.RawMessage `json:"model"`
+		}
+	}
+	decodeID(t, idReq(t, h, "GET", "/api/projects/demo/identities", "", false), &raw)
+	for _, v := range raw.Identities {
+		if v.ID != "m" {
+			continue
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(v.Model, &wire); err != nil {
+			t.Fatalf("raw model decode: %v (%s)", err, v.Model)
+		}
+		if _, hasModel := wire["model"]; hasModel {
+			t.Fatalf("cli-switch wire response kept a stale model field: %s", v.Model)
+		}
+		if wire["cli"] != "claude" || wire["effort"] != "low" {
+			t.Fatalf("cli-switch wire model = %s", v.Model)
+		}
 	}
 
 	// Project tools narrowing: a subset of the global list is accepted.
-	decodeID(t, idReq(t, h, "PUT", "/api/projects/demo/identities/m/overlay", `{"tools":["cv_comment","cv_team","cv_talk","cv_inbox","cv_done"]}`, true), &p.IdentityOverlay{})
+	decodeID(t, idReq(t, h, "PUT", "/api/projects/demo/identities/m/overlay", `{"tools":["cv_team","cv_talk","cv_inbox","cv_done"]}`, true), &p.IdentityOverlay{})
+	var view ProjectIdentitiesView
 	decodeID(t, idReq(t, h, "GET", "/api/projects/demo/identities", "", false), &view)
-	m = findIdentity(view.Identities, "m")
-	if !slices.Equal(m.Tools, []string{"cv_comment", "cv_team", "cv_talk", "cv_inbox", "cv_done"}) {
+	m := findIdentity(view.Identities, "m")
+	if !slices.Equal(m.Tools, []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"}) {
 		t.Fatalf("narrowed tools = %v", m.Tools)
 	}
 	// A tool outside the global whitelist is refused even when the role offers it.
-	if w := idReq(t, h, "PUT", "/api/projects/demo/identities/m/overlay", `{"tools":["cv_comment","cv_team","cv_talk","cv_inbox","cv_done","cv_board_post"]}`, true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "outside the global allowlist") {
+	if w := idReq(t, h, "PUT", "/api/projects/demo/identities/m/overlay", `{"tools":["cv_team","cv_talk","cv_inbox","cv_done","cv_board_post"]}`, true); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "outside the global allowlist") {
 		t.Fatalf("broadening overlay status %d body %s", w.Code, w.Body.String())
 	}
 	// A tool outside the role ceiling is refused.
@@ -645,7 +874,7 @@ func TestIdentityProjectOverlayModelAndTools(t *testing.T) {
 	// Preview renders the narrowed tools.
 	var prev p.IdentityPreviewResponse
 	decodeID(t, idReq(t, h, "POST", "/api/identities/preview", `{"project":"demo","id":"m"}`, false), &prev)
-	if len(prev.Tools) != 5 || slices.Contains(prev.Tools, "cv_board_read") {
+	if len(prev.Tools) != 4 || slices.Contains(prev.Tools, "cv_board_read") {
 		t.Fatalf("preview tools = %v", prev.Tools)
 	}
 }
