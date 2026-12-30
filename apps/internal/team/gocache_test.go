@@ -226,9 +226,24 @@ func TestRunReleasesCacheLease(t *testing.T) {
 	target := commitTree(t, repo, j.Head, "target advance")
 	privateGitTestRun(t, repo, "update-ref", "refs/heads/main", target)
 	probeRan := filepath.Join(bin, "lead.probe-ran")
+	// The managed cache is the sandbox-writable root; put the probe binary
+	// inside it so the fake model can execute the real probe in isolation.
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	probeBin := filepath.Join(bin, "team-probe")
+	if err := os.Link(exe, probeBin); err != nil {
+		data, rerr := os.ReadFile(exe)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if werr := os.WriteFile(probeBin, data, 0o755); werr != nil {
+			t.Fatal(werr)
+		}
+	}
 	lead := fakeModelIn(t, bin, "lead", fmt.Sprintf(
 		"EXPECT_MANAGED_CACHE=%q %q -test.run='^TestCacheLeaseProbe$' >&2 || exit 31",
-		cache, exe), []string{`{"name":"cv_no_changes","arguments":{"summary":"done"}}`})
+		cache, probeBin), []string{`{"name":"cv_no_changes","arguments":{"summary":"done"}}`})
 	reads := 0
 	sink := &memSink{repo: repo, readBase: func() (string, error) {
 		reads++

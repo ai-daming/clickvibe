@@ -91,13 +91,13 @@ func TestShareLongHistoryStartRecoversOriginalAgreementThroughProductionEntries(
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The dump path and payload are baked into the script: the model process
-	// runs in the intake's working directory with no inherited TMPDIR, so an
-	// absolute test-isolated path is baked in; overlapping runs never share
-	// or delete each other's capture.
-	dump := filepath.Join(t.TempDir(), "prompt.log")
+	// The sink URL and payload are baked into the script as literals: the
+	// model process runs under the sandbox boundary (#1017), so round
+	// captures cross to the test over the loopback fixture sink, and
+	// overlapping runs never share each other's capture.
+	sink := newFixtureSink(t)
 	script := writeScript(t, "share.sh", fmt.Sprintf(`prompt=$(cat)
-printf '%%s\n%%s\n' "=====ROUND=====" "$prompt" >> %q
+printf '%%s\n%%s\n' "=====ROUND=====" "$prompt" | curl -fsS --noproxy '*' --data-binary @- '%s/append/prompt-rounds' >/dev/null
 case "$prompt" in
   *"## Current Operation"*)
     curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 22
@@ -115,7 +115,7 @@ case "$prompt" in
   *)
     printf '范围不变，继续。'
     ;;
-esac`, dump, string(payload)))
+esac`, sink.url, string(payload)))
 
 	desk := &shareDesk{archiveMockDesk: newArchiveMockDesk(), files: map[string]string{appPath: appTSX}}
 	cfg := archiveTestConfig(t, t.TempDir(), nil)
@@ -272,11 +272,7 @@ esac`, dump, string(payload)))
 		t.Fatalf("no-prerequisite body must keep the standalone None dependency line:\n%s", created[0].Body)
 	}
 
-	raw, err := os.ReadFile(dump)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prompt := string(raw)
+	prompt := sink.get(t, "prompt-rounds")
 	// The last captured round is the Start click; Recovery Notes and the
 	// recovered evidence sections precede the Current Operation marker.
 	seg := strings.LastIndex(prompt, "=====ROUND=====")

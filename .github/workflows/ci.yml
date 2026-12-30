@@ -74,6 +74,49 @@ jobs:
           go-version-file: apps/go.mod
           cache: true
           cache-dependency-path: apps/go.sum
+      - name: Prepare Runner filesystem isolation
+        run: |
+          if [ ! -x /usr/bin/bwrap ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          # The fsbox nested-isolation entry (#1017) needs a real bwrap-in-bwrap
+          # sandbox; GitHub's ephemeral Ubuntu runners restrict that in two
+          # independent ways, and this step lifts both on the VM only:
+          #   1. kernel.apparmor_restrict_unprivileged_userns=1 funnels unconfined
+          #      userns creators into the unprivileged_userns profile; set to 0
+          #      (candidates before ec7c66b7 did only this).
+          #   2. On the ubuntu-26.04 image (20261214.36, go-core job 162792268603)
+          #      the sysctl write succeeded and a bwrap run still failed.
+          #      runner-images #14748 (mpatel66, 2025-11-18) documents the same
+          #      26.04 behavior: single-layer bwrap works, but profiles stacking
+          #      bwrap's children into the unpriv_bwrap profile deny
+          #      CAP_SYS_ADMIN to sandboxed descendants regardless of the
+          #      sysctl, and temporarily unloading the configs containing
+          #      unpriv_bwrap fixed it. Local host files are not evidence of
+          #      what a runner loads, so match by content, not by file name.
+          # Unload only profiles whose text references unpriv_bwrap; keep every
+          # /etc file on disk and any profile not restricting bwrap descendants,
+          # and let a real unload failure surface (no rm, no `|| true`). The
+          # probes below run as the non-root runner user and stay the
+          # authoritative check; hosted verification on the 26.04 image has not
+          # been executed yet.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if command -v apparmor_parser >/dev/null 2>&1; then
+            grep -l unpriv_bwrap /etc/apparmor.d/* 2>/dev/null |
+              while IFS= read -r profile; do
+                sudo apparmor_parser -R "$profile"
+              done
+          fi
+          # Stage: single-layer bwrap probe (non-root runner user).
+          echo 'stage=runner-isolation-probe layer=single'
+          /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
+          # Stage: nested bwrap probe (non-root runner user): the environment
+          # must support real nesting; regressions fail here instead of inside
+          # the fsbox live tests.
+          echo 'stage=runner-isolation-probe layer=nested'
+          /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- \
+            /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
       - name: Test core packages with race detector
         shell: bash
         run: |

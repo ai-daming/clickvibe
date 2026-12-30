@@ -437,6 +437,25 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.serveTier(w, r)
 			return
 		}
+		if r.URL.Path == "/api/snippets" || strings.HasPrefix(r.URL.Path, "/api/snippets/") {
+			// #1080: the global prompt snippet library management API. Reads
+			// ride the console gate like /api/status; writes require the
+			// verified admin stamp the gate set above. A browser session
+			// write (not the Basic operator) additionally obeys the console
+			// mutation contract: same-origin and JSON content type.
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && !consoleBasicOK(r, user, password) {
+				if !sameOriginLogin(r) {
+					http.Error(w, "拒绝跨站请求", http.StatusForbidden)
+					return
+				}
+				if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+					http.Error(w, "请求体必须为 application/json", http.StatusUnsupportedMediaType)
+					return
+				}
+			}
+			s.serveSnippets(w, r)
+			return
+		}
 		desk.ServeHTTP(w, r)
 	})
 	return s.observe(mux, append([]string{secret, password}, extraSecrets...)...)

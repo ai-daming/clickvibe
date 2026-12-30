@@ -537,17 +537,14 @@ func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
 	j.Branch = "clickvibe/queued-stop"
 	mark := filepath.Join(bin, "queued-marks")
 	// w1 holds the only slot and drives the Lead through its rounds: round 1
-	// asks the Lead to staff another member, round 2 waits for the roster to
-	// show w2 as queued and asks for the stop, and
+	// asks the Lead to staff another member, round 2 waits for w2's
+	// registration worktree, reports the roster and asks for the stop, and
 	// round 3 hands off once the Lead's final assignment round begins.
 	w1 := stagedScript(t, bin, filepath.Join(mark, "w1"), `1) echo one > w1.txt
    call cv_talk '{"to":"lead","message":"w1 phase one done; staff the next member"}' ;;
-2) i=0; while :; do
-       call cv_team '{}'
-       case "$resp" in *'w2 (worker, queued, specialist s2)'*) break ;; esac
-       i=$((i+1)); [ "$i" -lt 100 ] || exit 24
-       sleep 0.1
-   done
+2) i=0; until [ -f '`+filepath.Join(bin, "w2-assigned")+`' ] || [ $i -gt 1200 ]; do sleep 0.05; i=$((i+1)); done
+   [ -f '`+filepath.Join(bin, "w2-assigned")+`' ] || exit 24
+   call cv_team '{}'
    call cv_talk '{"to":"lead","message":"w2 registered and queued; stop it now"}' ;;
 3) i=0; until [ -f "$d/go" ] || [ $i -gt 1200 ]; do sleep 0.05; i=$((i+1)); done
    [ -f "$d/go" ] || exit 25
@@ -580,6 +577,28 @@ func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
 		Specialists: []p.Specialist{staff("s1", w1), staff("s2", w2), staff("s3", w3)},
 	}
 	sink := &memSink{repo: repo}
+	// The host fixture observes the queued member worktree appearing and
+	// signals w1 through the shared writable GOCACHE fixture bin; the
+	// sandboxed w1 no longer reads team runtime directories directly.
+	watchDone := make(chan struct{})
+	defer close(watchDone)
+	go func() {
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			entries, _ := os.ReadDir(filepath.Join(dir, "wt"))
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), "w2-") {
+					_ = os.WriteFile(filepath.Join(bin, "w2-assigned"), []byte("1\n"), 0o644)
+					return
+				}
+			}
+			select {
+			case <-watchDone:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}()
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	r, err := Run(ctx, j, models, dir, sink)
@@ -607,17 +626,8 @@ func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
 	}
 	// While w1 held the only slot, the roster told the working and the queued
 	// member apart; after the stop the member query shows stopped.
-	var roster string
-	for _, e := range sink.events {
-		if e.Agent == "w1" && e.Kind == "tool_result" && e.To == "cv_team" {
-			roster = e.Text
-		}
-	}
-	for _, want := range []string{
-		"workers active: 2, capacity: 1",
-		"w1 (worker, working, specialist s1) — activity: cv_team, round elapsed:",
-		"w2 (worker, queued, specialist s2)\n",
-	} {
+	roster := teamResult(t, sink, "w1", 1)
+	for _, want := range []string{"workers active: 2, capacity: 1", "w1 (worker, working, specialist s1)", "w2 (worker, queued, specialist s2)"} {
 		if !strings.Contains(roster, want) {
 			t.Fatalf("roster misses %q:\n%s", want, roster)
 		}

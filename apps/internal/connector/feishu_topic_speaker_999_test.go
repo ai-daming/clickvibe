@@ -1,7 +1,6 @@
 package connector
 
 import (
-	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -16,7 +15,7 @@ func TestFeishuTopicSpeakerLabelBindsCurrentSenderNickname999(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("scripted CLI fake requires a POSIX shell")
 	}
-	dir := t.TempDir()
+	sink := newFixtureSink(t)
 	ft := newFeishuTest(t, "", nil)
 	ft.feishu.setUniqueReplyIDs(true)
 	fthub := ft.hub
@@ -59,13 +58,12 @@ func TestFeishuTopicSpeakerLabelBindsCurrentSenderNickname999(t *testing.T) {
 
 	// 2) 新成员李四在已续接的话题中首次发言：提示中的当前发言人标签必须是
 	// 真实群昵称 + 稳定尾号，绝不是复合身份查表失败降级的裸尾号。
-	dumpLisi := filepath.Join(dir, "prompt-lisi.txt")
-	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `cat > "$1"
-printf '好的，记下了。'`, "dump", dumpLisi})
+	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `curl -fsS --noproxy '*' -X PUT --data-binary @- "$1/file/prompt-lisi" >/dev/null
+printf '好的，记下了。'`, "dump", sink.url})
 	if got := send("om_sp3", "ou_lisi9999", "我这边也遇到了，先补充网关日志"); !strings.Contains(got, "记下了") {
 		t.Fatalf("lisi reply: %q", got)
 	}
-	lisiPrompt := readDump(t, dumpLisi)
+	lisiPrompt := readDump(t, sink, "prompt-lisi")
 	wantLisi := "[本条发言人：成员 李四（ID 尾号 9999）]"
 	if !strings.Contains(lisiPrompt, wantLisi) {
 		t.Fatalf("current speaker's real nickname must enter the resumed prompt: want %q in %q", wantLisi, lisiPrompt)
@@ -76,24 +74,22 @@ printf '好的，记下了。'`, "dump", dumpLisi})
 
 	// 3) 两人再插话：每轮提示各自绑定当前发言人的昵称，且共享上下文里
 	// 李四的建议带其昵称标签，模型能区分发言人。
-	dumpWang := filepath.Join(dir, "prompt-wang.txt")
-	dumpZhang := filepath.Join(dir, "prompt-zhang.txt")
-	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `cat > "$1"
-printf '收到。'`, "dump", dumpWang})
+	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `curl -fsS --noproxy '*' -X PUT --data-binary @- "$1/file/prompt-wang" >/dev/null
+printf '收到。'`, "dump", sink.url})
 	if got := send("om_sp4", "ou_wangwu01", "按李四刚才的建议继续"); !strings.Contains(got, "收到") {
 		t.Fatalf("wang reply: %q", got)
 	}
-	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `cat > "$1"
-printf '明白。'`, "dump", dumpZhang})
+	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `curl -fsS --noproxy '*' -X PUT --data-binary @- "$1/file/prompt-zhang" >/dev/null
+printf '明白。'`, "dump", sink.url})
 	if got := send("om_sp5", "ou_a", "我按王五刚才的说法试了一下"); !strings.Contains(got, "明白") {
 		t.Fatalf("zhang reply: %q", got)
 	}
 	// 每轮的当前发言人标签互不相同且与真实身份一致。
 	wantWang := "[本条发言人：成员 王五（ID 尾号 " + fsIDTail("ou_wangwu01") + "）]"
-	if !strings.Contains(readDump(t, dumpWang), wantWang) {
+	if !strings.Contains(readDump(t, sink, "prompt-wang"), wantWang) {
 		t.Fatalf("wang's round must carry his own label %q", wantWang)
 	}
-	zhangPrompt := readDump(t, dumpZhang)
+	zhangPrompt := readDump(t, sink, "prompt-zhang")
 	wantZhang := "[本条发言人：成员 张三（ID 尾号 " + fsIDTail("ou_a") + "）]"
 	if !strings.Contains(zhangPrompt, wantZhang) {
 		t.Fatalf("zhang's round must carry his own label %q in %q", wantZhang, zhangPrompt)
@@ -105,7 +101,7 @@ printf '明白。'`, "dump", dumpZhang})
 	}
 	// 任何提示都不得泄漏原始 open_id（允许名单里的 ou_a 本身就出现在
 	// 提示的成员表上下文之外不会出现；逐一检查新成员 id）。
-	for _, p := range []string{lisiPrompt, readDump(t, dumpWang), zhangPrompt} {
+	for _, p := range []string{lisiPrompt, readDump(t, sink, "prompt-wang"), zhangPrompt} {
 		if strings.Contains(p, "ou_lisi") || strings.Contains(p, "ou_wangwu") {
 			t.Fatalf("model prompt must never carry a raw open id: %q", p)
 		}
