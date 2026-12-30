@@ -332,6 +332,9 @@ func TestUncertain1117LegacyEvidenceCompatibility(t *testing.T) {
 	})
 	t.Run("legacy pre-merge breakpoint stays resumable without notice", func(t *testing.T) {
 		s, f, pr, _ := setup(t, true)
+		// The resume completes merge and close, so its completion-notice
+		// clear must settle before cleanup removes the repository.
+		t.Cleanup(func() { drainReworkNotices761(t, s) })
 		ctx := t.Context()
 		j := breakpoint(t, s, f, pr)
 		before := readDecisionOr(t, ctx, pr, j.Issue.ID)
@@ -501,6 +504,10 @@ func TestUncertain1117NotificationFailureKeepsDecisionAndSafeDiagnostic(t *testi
 func TestUncertain1117RecoverableUIResumeActionFromModelItem(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
+	// The resume converges the delivery and emits a completion notice whose
+	// asynchronous clear writes storage after Act returns; settle it before
+	// cleanup removes the repository (same fixture contract as #761/#870).
+	t.Cleanup(func() { drainReworkNotices761(t, s) })
 	ctx := t.Context()
 	f.pr = p.PR{ID: "pr", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque"}
 	d := decision{Hold: "needs_input", Detail: "Checking merge",
