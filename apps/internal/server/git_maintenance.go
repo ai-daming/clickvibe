@@ -20,10 +20,12 @@ package server
 //     refs/remotes/origin/<base> for a hosted one, never fetched), the
 //     tip is an ancestor of the current baseline, and nothing else —
 //     another decision record holding the branch, a symbolic ref, a
-//     worktree checkout, an active lease, a protected branch — still
-//     needs it. The delete is a compare-and-swap on the tip, so a branch
-//     that moved in between survives, and a refusal is counted as a
-//     failure, never a success.
+//     worktree checkout, an active lease naming that branch, a protected
+//     branch — still needs it. The delete is a compare-and-swap on the
+//     tip, so a branch that moved in between survives, and a refusal is
+//     counted as a failure, never a success. A lease live on another
+//     branch never shields a delivered branch: the branch of every live
+//     lease is excluded by name and the rest of the round proceeds.
 //   - A Team integrate worktree registration is removed only when the
 //     registration names the Team's real scratch layout
 //     (<runtime>/<48-hex claim>/integrate-<6-hex>) and ends exactly in
@@ -32,10 +34,17 @@ package server
 //     delivered round, the working directory is really gone (a dangling
 //     symlink is not absence), the recorded HEAD is a detached commit
 //     merged into the current baseline, the registration is unlocked,
-//     its commondir, index and reflog carry nothing undelivered, and no
-//     lease is live. Removal goes through `git worktree remove --`,
-//     which refuses anything uncertain; a refusal is a counted failure.
-//     There is no blanket prune.
+//     its commondir, index and reflog carry nothing undelivered, and the
+//     origin's issue holds no live lease. Removal goes through
+//     `git worktree remove --`, which refuses anything uncertain; a
+//     refusal is a counted failure. There is no blanket prune.
+//   - The commit-graph build is the one project-wide mutation: it runs
+//     only while no lease is live. While a lease defers it, the round
+//     still reclaims delivered branches, and the scheduler re-runs the
+//     project after a short backoff instead of spending the weekly
+//     cycle, so a busy project is never starved of its full round. The
+//     short retry runs only the projects that are due: an unrelated
+//     project keeps its own weekly schedule and is not re-run early.
 //   - Any uncertainty — lock contention, a moved tip, an unreadable or
 //     forged record, a path outside the Team layout, a locked or live
 //     worktree, a budget overrun — keeps the state and reports a
@@ -48,9 +57,11 @@ package server
 // The result of every round is written atomically by this single writer
 // to data_dir/storage/git.json, one top-level object keyed by project
 // name; views only read it and filter to projects they may show. The
-// last report is also the only persistent maintenance state: the weekly
-// schedule reads it, so a restart within the week never re-runs a round,
-// and consecutive failure counts survive restarts.
+// last report of each project is also the only persistent maintenance
+// state: the schedule reads it — weekly, or the short retry backoff for a
+// round that a live lease deferred or a busy lock skipped — so a restart
+// within the interval never re-runs a round, and consecutive failure
+// counts survive restarts.
 
 import (
 	"context"
@@ -77,6 +88,11 @@ const (
 	// lock, far inside the maintenance TTL, so maintenance can never
 	// hold a project or delay a delivery hostage for long.
 	gitProjectBudget = 10 * time.Second
+	// gitDeferredRetry is the short backoff before a round that was
+	// deferred by a live lease — the project-wide commit-graph build
+	// waits for an idle project — is re-run, so a continuously busy
+	// project never waits a whole weekly cycle for its full round.
+	gitDeferredRetry = time.Hour
 )
 
 // gitClaimWorktree matches the Team's real integrate worktree layout:
@@ -98,6 +114,15 @@ type gitMaintenanceReport struct {
 	ReclaimableBytes    *int64    `json:"reclaimable_bytes"`
 	ConsecutiveFailures int       `json:"consecutive_failures"`
 	Reason              string    `json:"reason"`
+	// Deferred marks a round that was incomplete for a transient reason —
+	// a live lease deferred the project-wide steps, or the project or
+	// repository lock was busy so the round was skipped. It keeps its
+	// timestamp and reason for the report, and the scheduler re-runs the
+	// project after the short gitDeferredRetry backoff instead of the
+	// weekly interval, so a busy project or a busy lock never spends the
+	// week. A report written before this field existed reads as not
+	// deferred.
+	Deferred bool `json:"deferred,omitempty"`
 }
 
 // gitReportReadLimit caps the aggregated report read: it must hold every
@@ -125,15 +150,20 @@ type gitEvidenceSet struct {
 	held              map[string]bool
 }
 
-// MaintainGit runs one maintenance round only when the last report is a
-// week old or missing, then weekly for the life of the Server's context.
-// The report file is the persistent schedule state, so a restart never
+// MaintainGit runs each project's maintenance round when its own last
+// report is due: a week old or missing for a complete round, or the short
+// gitDeferredRetry backoff for a round a live lease deferred. Only the
+// projects that are due run; the others keep their previous report. The
+// report file is the persistent schedule state, so a restart never
 // re-runs a recent round and never double-frees. A failing round never
 // stops the loop and never blocks claims or deliveries.
 func (s *Server) MaintainGit(ctx context.Context) {
-	var inMemory time.Time
+	// pending holds projects whose last round could not be persisted
+	// (the report write failed) with the time of that attempt: they are
+	// skipped until their next due time instead of spinning the loop.
+	pending := map[string]time.Time{}
 	for {
-		wait := s.gitRoundDelay(&inMemory)
+		wait := s.gitRoundDelay(pending)
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -141,27 +171,90 @@ func (s *Server) MaintainGit(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		s.maintainGitRound(ctx)
-		inMemory = s.now()
+		ran, written := s.maintainGitDue(ctx, pending)
+		for _, name := range ran {
+			if written {
+				delete(pending, name)
+			} else {
+				pending[name] = s.now()
+			}
+		}
+		if len(ran) == 0 {
+			// Nothing was due when the round ran (a clock step between
+			// the wait and the scan): wait briefly instead of spinning.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
 	}
 }
 
-// gitRoundDelay returns how long to wait before the next round: never
-// less than the gap between now and the last round actually run or last
-// reported, whichever is later.
-func (s *Server) gitRoundDelay(inMemory *time.Time) time.Duration {
-	if !inMemory.IsZero() {
-		if d := gitRoundInterval - s.now().Sub(*inMemory); d > 0 {
-			return d
-		}
-		return 0
+// gitRoundDue reports when one project's next round is due. A report
+// written before the request carries no deferred flag and keeps the
+// weekly interval; a round a live lease deferred is due after the short
+// gitDeferredRetry backoff, so the deferred project-wide steps complete
+// once the project is idle. A project whose last round could not be
+// persisted is due by its attempt time and retried after the same short
+// backoff — its round ran, only the report write failed, so the retry
+// re-attempts cheaply instead of losing a weekly cycle over a failed
+// write.
+func gitRoundDue(report gitMaintenanceReport, ok bool, attempt time.Time) time.Time {
+	if !ok && attempt.IsZero() {
+		return time.Time{}
 	}
-	if last, ok := s.lastGitReport(); ok {
-		if d := gitRoundInterval - s.now().Sub(last.At); d > 0 {
-			return d
+	at := report.At
+	interval := gitRoundInterval
+	if ok && report.Deferred {
+		interval = gitDeferredRetry
+	}
+	if attempt.After(at) {
+		at = attempt
+		interval = gitDeferredRetry
+	}
+	return at.Add(interval)
+}
+
+// gitRoundDelay returns how long to wait before the next round is due:
+// the earliest due time across every managed project, never negative. A
+// project without a trusted report (or without any report) is due now, so
+// a missing or untrusted schedule runs the round. A deferred project does
+// not mask another project's weekly schedule, and the weekly projects are
+// not re-run by a deferred project's short retry: each only runs when its
+// own due time arrives.
+func (s *Server) gitRoundDelay(pending map[string]time.Time) time.Duration {
+	names := s.Projects()
+	if len(names) == 0 {
+		return gitRoundInterval
+	}
+	reports := s.readGitReports()
+	now := s.now()
+	var next time.Time
+	for _, name := range names {
+		report, ok := reports[name]
+		due := gitRoundDue(report, ok, pending[name])
+		if due.IsZero() {
+			return 0
 		}
+		if next.IsZero() || due.Before(next) {
+			next = due
+		}
+	}
+	if d := next.Sub(now); d > 0 {
+		return d
 	}
 	return 0
+}
+
+// gitRoundSkipped reports whether a project, in the middle of a round,
+// stays untouched because its own due time has not arrived. A deferred
+// project waits the short backoff; every other project waits the weekly
+// interval; a project whose last attempt could not be persisted is due
+// by its attempt time.
+func gitRoundSkipped(report gitMaintenanceReport, ok bool, attempt, now time.Time) bool {
+	due := gitRoundDue(report, ok, attempt)
+	return !due.IsZero() && now.Before(due)
 }
 
 // gitReportPath resolves the report file only when the storage directory
@@ -204,20 +297,30 @@ func (s *Server) readGitReports() map[string]gitMaintenanceReport {
 	return all
 }
 
-// lastGitReport reads the latest round result from the shared report
-// state: the newest timestamp is the "last ran" fact. Untrusted state
-// means "no schedule": the round runs.
-func (s *Server) lastGitReport() (gitMaintenanceReport, bool) {
-	var last gitMaintenanceReport
-	for _, r := range s.readGitReports() {
-		if r.At.After(last.At) {
-			last = r
-		}
+// writeGitReports persists the aggregated per-project report through the
+// one bounded, no-follow storage path. A failed report write must still
+// surface: the report is the only persistent maintenance state, so losing
+// it silently would re-run rounds and lose failure counts across
+// restarts. The diagnostic is bounded and redacted; the next round
+// retries the write. It reports whether the write landed.
+func (s *Server) writeGitReports(reports map[string]gitMaintenanceReport) bool {
+	if err := os.MkdirAll(filepath.Join(s.root, "storage"), 0o700); err != nil {
+		slog.Error("git maintenance report unavailable", "err", Safe(err))
+		return false
 	}
-	if last.At.IsZero() {
-		return gitMaintenanceReport{}, false
+	path, err := s.gitReportPath()
+	if err != nil {
+		// The storage directory itself is not trusted — most notably a
+		// symlink — so the write is refused and nothing outside is ever
+		// reached through it.
+		slog.Error("git maintenance report path untrusted", "err", Safe(err))
+		return false
 	}
-	return last, true
+	if err := s.atomicWrite(path, reports); err != nil {
+		slog.Error("git maintenance report write failed", "err", Safe(err))
+		return false
+	}
+	return true
 }
 
 // maintainGitRound maintains every managed project and atomically writes
@@ -232,20 +335,36 @@ func (s *Server) maintainGitRound(ctx context.Context) {
 		}
 		reports[name] = s.maintainGitProject(ctx, name, before)
 	}
-	// A failed report write must still surface: the report is the only
-	// persistent maintenance state, so losing it silently would re-run
-	// rounds and lose failure counts across restarts. The diagnostic is
-	// bounded and redacted; the next round retries the write.
-	if err := os.MkdirAll(filepath.Join(s.root, "storage"), 0o700); err != nil {
-		slog.Error("git maintenance report unavailable", "err", Safe(err))
-	} else if path, err := s.gitReportPath(); err != nil {
-		// The storage directory itself is not trusted — most notably a
-		// symlink — so the write is refused and nothing outside is ever
-		// reached through it.
-		slog.Error("git maintenance report path untrusted", "err", Safe(err))
-	} else if err := s.atomicWrite(path, reports); err != nil {
-		slog.Error("git maintenance report write failed", "err", Safe(err))
+	s.writeGitReports(reports)
+}
+
+// maintainGitDue runs the round for the projects whose own due time has
+// arrived and carries every other project's previous report forward
+// untouched, so a deferred project's short retry never re-runs the
+// expensive idle steps of an unrelated project. It returns the names that
+// ran and whether the report write landed.
+func (s *Server) maintainGitDue(ctx context.Context, pending map[string]time.Time) ([]string, bool) {
+	prev := s.readGitReports()
+	now := s.now()
+	reports := map[string]gitMaintenanceReport{}
+	var ran []string
+	for _, name := range s.Projects() {
+		report, ok := prev[name]
+		if gitRoundSkipped(report, ok, pending[name], now) {
+			reports[name] = report
+			continue
+		}
+		ran = append(ran, name)
+		var before int
+		if ok {
+			before = report.ConsecutiveFailures
+		}
+		reports[name] = s.maintainGitProject(ctx, name, before)
 	}
+	if len(ran) == 0 {
+		return nil, true
+	}
+	return ran, s.writeGitReports(reports)
 }
 
 // baselineRef is the protected baseline ref of a project: the local
@@ -338,23 +457,25 @@ func (s *Server) maintainGitProject(ctx context.Context, name string, before int
 	lk := s.pl(name)
 	if !lk.TryLock() {
 		return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: before + 1,
-			Reason: "project busy: maintenance skipped under the project lock"}
+			Reason: "project busy: maintenance skipped under the project lock", Deferred: true}
 	}
 	defer lk.Unlock()
 	rl := s.repoLock(pr)
 	if !rl.TryLock() {
 		return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: before + 1,
-			Reason: "repository busy: maintenance skipped under the repository refresh lock"}
+			Reason: "repository busy: maintenance skipped under the repository refresh lock", Deferred: true}
 	}
 	defer rl.Unlock()
 
 	pctx, cancel := context.WithTimeout(ctx, gitProjectBudget)
 	defer cancel()
 
-	// An active lease defers every mutation for this project, the
-	// commit-graph build included: a vanished worktree could belong to
-	// the lease and only reads are safe.
-	deferMutations := s.hasActiveLease(name)
+	// The live leases of this project, keyed by issue, and every branch
+	// they name. A lease shields only its own branch (and its own stale
+	// worktree registration); unrelated delivered branches are reclaimed
+	// even while the project is busy.
+	leaseIssues, leaseBranches := s.activeLeaseTargets(name)
+	deferred := len(leaseIssues) > 0
 
 	fail := func(cause string) gitMaintenanceReport {
 		return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: before + 1, Reason: cause}
@@ -362,13 +483,6 @@ func (s *Server) maintainGitProject(ctx context.Context, name string, before int
 	realGitDir, err := repoLayout(pctx, pr)
 	if err != nil {
 		return fail("repository layout untrusted: maintenance stopped")
-	}
-	// A live lease short-circuits the whole round: scanning hundreds of
-	// decision records only to defer every mutation would hold the
-	// project's lock for nothing and delay a waiting delivery.
-	if deferMutations {
-		return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: 0,
-			Reason: "active lease: mutations deferred"}
 	}
 	if gitLocksPresent(realGitDir) {
 		return fail("git lock files present: maintenance skipped")
@@ -382,7 +496,7 @@ func (s *Server) maintainGitProject(ctx context.Context, name string, before int
 		return fail("decision records unreadable: maintenance stopped")
 	}
 	var notes []string
-	wtFreed, wtNotes, wtRefused, err := s.removeStaleWorktreeRegistrations(pctx, pr, name, evidence, baseTip, realGitDir, !deferMutations)
+	wtFreed, wtNotes, wtRefused, err := s.removeStaleWorktreeRegistrations(pctx, pr, name, evidence, baseTip, realGitDir, leaseIssues)
 	if err != nil {
 		return fail("worktree registrations unreadable: maintenance stopped")
 	}
@@ -391,13 +505,23 @@ func (s *Server) maintainGitProject(ctx context.Context, name string, before int
 		freed = wtFreed
 	}
 	notes = append(notes, wtNotes...)
-	delNotes, delRefused, err := s.deleteDeliveredBranches(pctx, pr, evidence.byBranch, evidence.held, baseTip, !deferMutations)
+	delNotes, delRefused, err := s.deleteDeliveredBranches(pctx, pr, evidence.byBranch, evidence.held, leaseBranches, baseTip)
 	if err != nil {
 		return fail("local branches unreadable: maintenance stopped")
 	}
 	notes = append(notes, delNotes...)
 	if pctx.Err() != nil {
 		return fail("maintenance budget exhausted: remaining work deferred")
+	}
+	if deferred {
+		// The project-wide commit-graph build needs an idle project: a
+		// live lease may still be using a worktree whose objects are
+		// being written. The round reports the deferral as due for a
+		// short-backoff re-run, never as a failure and never as a spent
+		// weekly cycle.
+		notes = append(notes, "active lease: commit-graph deferred")
+		return gitMaintenanceReport{At: s.now(), ConsecutiveFailures: 0,
+			Reason: s.capReason(notes), Deferred: true}
 	}
 	if _, err := git(pctx, pr.Path, nil, "-c", "gc.auto=0", "maintenance", "run", "--task=commit-graph"); err != nil {
 		return fail("commit-graph build failed: maintenance stopped")
@@ -511,14 +635,36 @@ func (s *Server) deliveredEvidence(ctx context.Context, pr p.Project, baseTip st
 		return set, err
 	}
 	isHex := func(s string) bool { return len(s) == 40 && strings.Trim(s, "0123456789abcdef") == "" }
+	// Read every record's blob in one cat-file --batch process: the
+	// close-time cleanup (#1127) runs this scan on every terminal close,
+	// and hundreds of per-record Git processes would eat the cleanup
+	// budget. Identical records share one blob and still belong to their
+	// own ref lines.
+	var lines [][]string
+	var shas []string
+	seen := map[string]bool{}
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 2 {
 			continue
 		}
-		content, err := git(ctx, pr.Path, nil, "cat-file", "blob", fields[0])
+		lines = append(lines, fields)
+		if !seen[fields[0]] {
+			seen[fields[0]] = true
+			shas = append(shas, fields[0])
+		}
+	}
+	blobs := map[string]string{}
+	if len(shas) > 0 {
+		blobs, err = readBlobs(ctx, pr.Path, shas)
 		if err != nil {
 			return set, err
+		}
+	}
+	for _, fields := range lines {
+		content, ok := blobs[fields[0]]
+		if !ok {
+			return set, fmt.Errorf("decision record unreadable: %s", Safe(errors.New(fields[1])))
 		}
 		var d decision
 		// A corrupted record is never skipped: it may be the only proof a
@@ -658,9 +804,12 @@ func safeBranchName(name string) string {
 // equals the delivered evidence and whose delivered commit is an ancestor
 // of the current baseline, through a compare-and-swap delete that fails
 // safely if the ref moved. Any mismatch — a moved tip, a protected name,
-// a branch another record holds, a refused update — keeps the branch,
-// reports a reason category, and counts a refusal as a round failure.
-func (s *Server) deleteDeliveredBranches(ctx context.Context, pr p.Project, delivered map[string]gitEvidence, held map[string]bool, baseTip string, allow bool) ([]string, bool, error) {
+// a branch another record holds, a branch a live lease names (leased),
+// a refused update — keeps the branch, reports a reason category, and
+// counts a refusal as a round failure. A lease shields only the branches
+// it names, so unrelated delivered history is reclaimed while the project
+// stays busy.
+func (s *Server) deleteDeliveredBranches(ctx context.Context, pr p.Project, delivered map[string]gitEvidence, held map[string]bool, leased map[string]bool, baseTip string) ([]string, bool, error) {
 	branches, err := localBranches(ctx, pr)
 	if err != nil {
 		return nil, false, err
@@ -686,6 +835,10 @@ func (s *Server) deleteDeliveredBranches(ctx context.Context, pr p.Project, deli
 			notes = append(notes, "kept "+name+": checked out in a worktree")
 			continue
 		}
+		if leased[b.branch] {
+			notes = append(notes, "kept "+name+": active lease")
+			continue
+		}
 		if held[b.branch] {
 			notes = append(notes, "kept "+name+": another record still references the branch")
 			continue
@@ -701,10 +854,6 @@ func (s *Server) deleteDeliveredBranches(ctx context.Context, pr p.Project, deli
 		}
 		if _, err := git(ctx, pr.Path, nil, "merge-base", "--is-ancestor", b.tip+"^{commit}", baseTip+"^{commit}"); err != nil {
 			notes = append(notes, "kept "+name+": delivered commit not on the protected baseline")
-			continue
-		}
-		if !allow {
-			notes = append(notes, "kept "+name+": active lease")
 			continue
 		}
 		if ctx.Err() != nil {
@@ -737,15 +886,37 @@ func dirSize(root string) int64 {
 	return total
 }
 
-// hasActiveLease reports whether the project currently holds any live
-// lease: a vanished worktree could belong to it.
-func (s *Server) hasActiveLease(name string) bool {
+// activeLeaseTargets returns the issue IDs of the project's live leases
+// and every task branch a live lease can be working on: the job's own
+// submission branch, its prior PR branch, the issue's derived branch and
+// the branch a partial-delivery rework derives from the job head. Only
+// these branches (and only these issues' stale worktree registrations)
+// are shielded by a lease; everything else the round proves delivered is
+// reclaimed while the project is busy. An expired or released lease
+// shields nothing.
+func (s *Server) activeLeaseTargets(name string) (map[string]bool, map[string]bool) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
+	now := s.now()
+	issues := map[string]bool{}
+	branches := map[string]bool{}
 	for _, l := range s.active {
-		if s.now().Before(l.Until) && l.Job.Project.Name == name {
-			return true
+		if l == nil || l.Released || !now.Before(l.Until) || l.Job.Project.Name != name {
+			continue
+		}
+		if id := l.Job.Issue.ID; id != "" {
+			issues[id] = true
+			branches[branch(id)] = true
+			if l.Job.Head != "" {
+				branches[branch(id+"-"+l.Job.Head)] = true
+			}
+		}
+		if b := l.Job.Branch; b != "" {
+			branches[b] = true
+		}
+		if p := l.Job.PriorPR.Branch; p != "" {
+			branches[p] = true
 		}
 	}
-	return false
+	return issues, branches
 }
