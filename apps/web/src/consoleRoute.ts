@@ -5,7 +5,7 @@ const projectPages = ['chats', 'todo', 'queue', 'config', 'logs', 'usage', 'stor
 export type IssueListView = 'list' | 'graph'
 
 export type ProjectRoute = { kind: 'project'; project: string } & (
-  | { page: 'home' | (typeof projectPages)[number] }
+  | { page: 'home' | 'workbench' | (typeof projectPages)[number] }
   | { page: 'chat'; chatId: string }
   | { page: 'issues'; view: IssueListView }
   | { page: 'issue'; issueId: string }
@@ -57,6 +57,7 @@ export function parseConsoleRoute(pathname: string, search = ''): ConsoleRoute {
   const base = { kind: 'project', project } as const
   if (segments.length === 2) return { ...base, page: 'home' }
   if (segments.length === 3) {
+    if (section === 'workbench') return { ...base, page: 'workbench' }
     if (section === 'issues') {
       return { ...base, page: 'issues', view: query.get('view') === 'graph' ? 'graph' : 'list' }
     }
@@ -86,6 +87,7 @@ export function buildConsoleRoute(route: ConsoleDestination): string {
   const path = '/projects/' + encodeSegment(route.project)
   switch (route.page) {
     case 'home': return path
+    case 'workbench': return path + '/workbench'
     case 'chat': return path + '/chats/' + encodeSegment(route.chatId)
     case 'issue': return path + '/issues/' + encodeSegment(route.issueId)
     case 'issues': return path + '/issues' + (route.view === 'graph' ? '?view=graph' : '')

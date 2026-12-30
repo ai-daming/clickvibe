@@ -30,6 +30,7 @@ func decodedDotSegment(d string) bool {
 
 // consoleProjectSections are the single-section pages under /projects/<p>.
 var consoleProjectSections = map[string]bool{
+	"workbench": true,
 	"chats": true, "issues": true, "todo": true, "queue": true,
 	"config": true, "logs": true, "usage": true, "storage": true,
 }

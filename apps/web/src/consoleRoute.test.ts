@@ -5,6 +5,7 @@ describe('console route contract', () => {
   const routes: [string, Exclude<ConsoleRoute, { kind: 'invalid' }>][] = [
     ['/', { kind: 'root' }],
     ['/projects/demo', { kind: 'project', project: 'demo', page: 'home' }],
+    ['/projects/demo/workbench', { kind: 'project', project: 'demo', page: 'workbench' }],
     ['/projects/demo/chats', { kind: 'project', project: 'demo', page: 'chats' }],
     ['/projects/demo/issues', { kind: 'project', project: 'demo', page: 'issues', view: 'list' }],
     ['/projects/demo/issues?view=graph', { kind: 'project', project: 'demo', page: 'issues', view: 'graph' }],

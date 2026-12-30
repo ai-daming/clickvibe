@@ -76,13 +76,14 @@ function isProjectStatus(v: unknown): v is ProjectStatusView {
   return typeof name === 'string' && name.trim() !== ''
 }
 
-export function useProjectScope(focus?: FocusIssue | null, initialProject?: string) {
+export function useProjectScope(focus?: FocusIssue | null, routeProject?: string) {
   const [directory, setDirectory] = useState<ProjectsResponse>()
   const [info, setInfo] = useState<ProjectStatusView[]>([])
   const [read, setRead] = useState<ProjectReadState>(INITIAL_PROJECT_READ)
-  // #946: a shared /?project=X link names the initial project; without one
-  // the last visited project (or the first known) stays the landing.
-  const [selection, setSelection] = useState(() => initialProject || loadLastProject())
+  // #1135: the route names the project (address authority); a shared
+  // focus names one too; without either the last visited project (or the
+  // first known) stays the landing.
+  const [selection, setSelection] = useState(() => loadLastProject())
   const [error, setError] = useState('')
   const [attempt, retry] = useState(0)
   useEffect(() => {
@@ -132,7 +133,7 @@ export function useProjectScope(focus?: FocusIssue | null, initialProject?: stri
     }
   }, [attempt])
   const projects = directory?.projects ?? []
-  const requested = focus?.project ?? selection
+  const requested = routeProject ?? focus?.project ?? selection
   const missing = requested && projects.length && !projects.includes(requested)
   const project = missing ? '' : requested || projects[0] || ''
   useEffect(() => {

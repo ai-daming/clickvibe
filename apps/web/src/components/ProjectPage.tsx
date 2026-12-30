@@ -51,6 +51,10 @@ interface Props {
   onGraphOpenTeam?: (project: string, id: string) => void
   onLocate?: (target: OpsLocateTarget) => void
   initialLocate?: LogLocate | UsageLocate | null
+  /** #1135: the list/graph view of the 工单列表 page is the route's
+   *  `issues` view; toggling reports the new view through the route. */
+  view?: 'list' | 'graph'
+  onViewChange?: (view: 'list' | 'graph') => void
   // #847: the approval card that opened this project's rules page and the
   // callback leading back to it. Return behavior stays explicit: without a
   // recorded origin the config page shows no 返回工单 entry.
@@ -74,6 +78,8 @@ export default function ProjectPage({
   onGraphOpenTeam = onOpenTeam,
   onLocate,
   initialLocate,
+  view: viewProp = 'list',
+  onViewChange,
   configReturn = null,
   onClearConfigReturn,
   onReturnToIssue,
@@ -84,8 +90,10 @@ export default function ProjectPage({
   // stay server-side.
   const [status, setStatus] = useState('')
   // Issue #844: the 工单列表 page toggles between the list and the shared
-  // dependency graph over the same project's open items.
-  const [view, setView] = useState<'list' | 'graph'>('list')
+  // dependency graph. #1135: the view is the route's `issues` view; the
+  // toggle reports the new view to the host instead of holding state here.
+  const view = viewProp
+  const setView = (next: 'list' | 'graph') => onViewChange?.(next)
   // Issue #843: list scope. 开放 keeps the default /api/items list (with
   // the #974 pre-enrollment rows filtered below); 历史 and 全部 page through GET /api/items/history for this project and
   // merge with the open list (deduplicated by project+issue id, open record

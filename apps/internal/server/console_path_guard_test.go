@@ -71,6 +71,7 @@ func TestConsoleIllegalPathRejectedAtProductionEntry(t *testing.T) {
 	legal := []string{
 		"/",
 		"/projects/demo",
+		"/projects/demo/workbench",
 		"/projects/a%2Fb",
 		"/projects/%2F",
 		"/projects/demo/chats/c1",
