@@ -29,6 +29,46 @@ func TestNativeOptionsMissingPlatformGuidance(t *testing.T) {
 	}
 }
 
+// A needs_input environment recheck must carry its confirmed outcome to a
+// later cv_wait in the same run: the refreshed inventory and its confirmation
+// are the one effective inventory, so the second handoff is judged from the
+// same evidence without another live query (#1128).
+func TestEnvironmentRecheckCarriesOutcomeToNativeWait(t *testing.T) {
+	repo, bin, dir := teamBehaviorFixture(t)
+	j := baseJob(repo)
+	j.Base = headSHA(t, repo)
+	j.Branch = "clickvibe/recheck-carry"
+	j.Platforms = []string{runtime.GOOS + "/" + runtime.GOARCH}
+	j.PriorPR.ID = "47"
+	target := "windows/amd64"
+	if runtime.GOOS == "windows" {
+		target = "darwin/arm64"
+	}
+	// The live inventory excludes the handoff target; the third prompt (after
+	// the needs_input recheck note and the rejected cv_wait) must already show
+	// the confirmed absence, and the handoff must be rejected with no second
+	// live query.
+	sink := &inventorySink{memSink: &memSink{repo: repo}, target: j.Platforms[0]}
+	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 3 ]; then grep -q 'does not include `+target+`' "$d.in-$n.md" || exit 75; fi`, []string{
+		`{"name":"cv_needs_input","arguments":{"summary":"move acceptance?"}}`,
+		`{"name":"cv_wait","arguments":{"platform":"` + target + `","summary":"requires authorized desktop"}}`,
+		`{"name":"cv_needs_input","arguments":{"summary":"the ` + target + ` environment is missing; how should the untested items be handled?"}}`})
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	got, err := Run(ctx, j, p.Models{Lead: lead, TimeoutSeconds: 15}, dir, sink)
+	// The run ends when the follow-up question is posted: reaching the ask at
+	// all proves the carry-over cv_wait was rejected (the run never settled a
+	// handoff) and the rejection note reached the next prompt (the scripted
+	// grep at n=3 would otherwise fail the model call).
+	assertAsked(t, sink.memSink, got, err, "the "+target+" environment is missing; how should the untested items be handled?")
+	if sink.reads != 1 {
+		t.Fatalf("live inventory reads: %d", sink.reads)
+	}
+	if got.Status != "" || got.Wait != nil {
+		t.Fatalf("carry-over cv_wait must be rejected without a wait result: %+v", got)
+	}
+}
+
 func TestEnvironmentRecheck(t *testing.T) {
 	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
@@ -64,8 +104,8 @@ func TestNativeWaitRejectsMissingAndUnknownInventory(t *testing.T) {
 	tm.base = tm.pvHead
 	op := operation{Platform: target, Summary: "test login " + tm.job.Claim}
 	// Confirmed missing: a successful live refresh that excludes the target.
-	live := []string{runtime.GOOS + "/" + runtime.GOARCH}
-	got, note := tm.nativeWait(t.Context(), op, nil, live, true)
+	platforms := []string{runtime.GOOS + "/" + runtime.GOARCH}
+	got, note := tm.nativeWait(t.Context(), op, platforms, true)
 	if got.Status != "" || got.Wait != nil {
 		t.Fatalf("missing target must be rejected, got %+v", got)
 	}
@@ -82,9 +122,9 @@ func TestNativeWaitRejectsMissingAndUnknownInventory(t *testing.T) {
 	if strings.Contains(note, "is unknown") {
 		t.Errorf("missing-target note must not claim unknown availability: %s", note)
 	}
-	// Unknown inventory: the live query never ran or failed, and the cached
-	// inventory does not include the target either.
-	got, note = tm.nativeWait(t.Context(), op, nil, nil, false)
+	// Unknown inventory: the live query never ran or failed, and neither the
+	// cached nor the refreshed inventory includes the target.
+	got, note = tm.nativeWait(t.Context(), op, nil, false)
 	if got.Status != "" || got.Wait != nil {
 		t.Fatalf("unknown inventory must be rejected, got %+v", got)
 	}
@@ -107,7 +147,7 @@ func TestNativeHandoffPreservesWork(t *testing.T) {
 	op := operation{Platform: target, Summary: "test login " + tm.job.Claim}
 	check := func(want bool) {
 		t.Helper()
-		got, note := tm.nativeWait(t.Context(), op, tm.job.Platforms, nil, false)
+		got, note := tm.nativeWait(t.Context(), op, tm.job.Platforms, false)
 		if strings.Contains(got.Summary, tm.job.Claim) {
 			t.Fatal("claim in handoff")
 		}

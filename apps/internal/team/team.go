@@ -774,8 +774,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		t.wg.Add(1)
 		go t.watchIdleBoard()
 	}
-	var live []string
-	liveConfirmed := false
+	var liveConfirmed bool
 	var checkedEnvironment bool
 	platforms := job.Platforms
 	if len(job.Platforms) > 0 {
@@ -909,10 +908,10 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 			if out.Platform != "" {
 				if !checkedEnvironment && !slices.Contains(platforms, out.Platform) {
-					live, liveConfirmed = t.refreshPlatforms(ctx, platforms)
+					platforms, liveConfirmed = t.refreshPlatforms(ctx, platforms)
 					checkedEnvironment = true
 				}
-				result, note := t.nativeWait(ctx, out, platforms, live, liveConfirmed)
+				result, note := t.nativeWait(ctx, out, platforms, liveConfirmed)
 				if note == "" {
 					return result, nil
 				}
@@ -979,7 +978,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		case "needs_input":
 			if !checkedEnvironment && out.ProposedTitle == "" && out.ProposedBody == "" && (fact != "" || (len(t.job.Platforms) > 0 && (t.job.PriorPR.ID != "" || t.job.Progress != nil))) {
 				checkedEnvironment = true
-				platforms, _ = t.refreshPlatforms(ctx, platforms)
+				platforms, liveConfirmed = t.refreshPlatforms(ctx, platforms)
 				t.note("lead", "Question not sent. Reconsider in light of these facts. If a human decision remains, identify the specific missing permission or choice and ask it directly. "+nativeOptions(platforms))
 				continue
 			}

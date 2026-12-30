@@ -494,7 +494,7 @@ func TestCapabilityWaitLeavesOrdinaryWaitsUntouched(t *testing.T) {
 	tm.job.Platforms = []string{target}
 	tm.base = tm.pvHead
 	op := operation{Platform: target, Summary: "test login " + tm.job.Claim}
-	got, note := tm.nativeWait(t.Context(), op, tm.job.Platforms, nil, false)
+	got, note := tm.nativeWait(t.Context(), op, tm.job.Platforms, false)
 	if note != "" || got.Status != "wait" || got.Wait == nil || got.Wait.Capability != nil {
 		t.Fatalf("platform wait changed: %+v note %q", got, note)
 	}
