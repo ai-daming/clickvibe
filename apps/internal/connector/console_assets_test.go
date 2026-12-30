@@ -145,3 +145,131 @@ func assertAppSecurityHeaders(t *testing.T, what string, res *http.Response) {
 		t.Fatalf("%s: got X-Content-Type-Options %q, want nosniff", what, got)
 	}
 }
+
+// SPA page routes served end to end through the real HTTP entry: known
+// frontend paths (with encoded segments and query strings) return the
+// embedded index.html with the HTML content type and console headers.
+func TestRootConsoleSPARoutes(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+
+	paths := []string{
+		"/",
+		"/?tab=chats",
+		"/projects/demo",
+		"/projects/demo?x=1",
+		"/projects/demo/chats",
+		"/projects/demo/issues",
+		"/projects/demo/todo",
+		"/projects/demo/queue",
+		"/projects/demo/config",
+		"/projects/demo/logs",
+		"/projects/demo/usage",
+		"/projects/demo/storage",
+		"/projects/demo/chats/c1",
+		"/projects/demo/issues/i2",
+		"/projects/%E9%A1%B9%E7%9B%AEA",
+		"/projects/demo/chats/chat%20one",
+		"/system",
+		"/system/overview",
+		"/system/runtime",
+		"/system/runner-team",
+		"/system/project-runtime",
+		"/system/channels",
+		"/system/audit",
+		"/system/posts",
+		"/system/logs",
+		"/system/storage",
+		"/system/usage",
+	}
+	for _, p := range paths {
+		res, body := c.do("GET", p, "", "", "")
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status %d body %s", p, res.StatusCode, body)
+		}
+		if ct := res.Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
+			t.Fatalf("GET %s: content type %q", p, ct)
+		}
+		assertAppSecurityHeaders(t, "GET "+p, res)
+		if !strings.Contains(string(body), `id="root"`) {
+			t.Fatalf("GET %s: body must be the app shell, got %s", p, body)
+		}
+	}
+}
+
+// Failure paths end to end: retired /app routes, unknown pages, overlong
+// segments, missing assets and traversal attempts all stay 404 on the first
+// response — the no-redirect client proves no intermediate 301 masks them.
+func TestRootConsoleUnknownAndTraversalNotFound(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+
+	for _, p := range []string{
+		"/app",
+		"/app/",
+		"/app/assets/app.js",
+		"/unknown",
+		"/projects",
+		"/projects/",
+		"/projects/demo/unknown",
+		"/projects/demo/chats/c1/extra",
+		"/projects/demo/issues/i2/x",
+		"/system/unknown",
+		"/system/overview/extra",
+		"/assets/does-not-exist.js",
+		"/assets/",
+		"/assets/%2e%2e/index.html",
+	} {
+		res, body := c.do("GET", p, "", "", "")
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: status %d body %s, want 404", p, res.StatusCode, body)
+		}
+		if res.StatusCode/100 == 3 {
+			t.Fatalf("GET %s: unexpected redirect", p)
+		}
+		assertAppSecurityHeaders(t, "GET "+p, res)
+		if strings.Contains(string(body), `id="root"`) {
+			t.Fatalf("GET %s must not fall back to index.html", p)
+		}
+	}
+
+	// Traversal with encoded dot segments: ServeMux leaves %2e%2e untouched,
+	// so the first response from the console handler itself must be a plain
+	// 404 — no redirect, no app shell.
+	for _, p := range []string{"/assets/%2e%2e/index.html", "/projects/%2e%2e/index.html", "/%2e%2e/index.html", "/%2e%2e/%2e%2e/etc/passwd"} {
+		res, _ := c.do("GET", p, "", "", "")
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: first response status %d, want 404", p, res.StatusCode)
+		}
+		assertAppSecurityHeaders(t, "GET "+p, res)
+	}
+
+	// Unencoded dot segments and duplicate slashes are cleaned by the
+	// top-level ServeMux before the console handler runs; the pre-existing
+	// mux contract answers a single redirect (301 historically, 307 on Go
+	// toolchains that preserve the method) to the canonical path. The
+	// no-redirect client pins the first response so the console handler can
+	// never serve traversal content behind a followed redirect: the target
+	// of the mux clean-up is always a canonical root or asset path, never an
+	// escaping path outside the embedded subtree.
+	for _, tc := range []struct{ path, loc string }{
+		{"/../index.html", "/index.html"},
+		{"/./index.html", "/index.html"},
+		{"/projects/../index.html", "/index.html"},
+		{"//evil.example/x", "/evil.example/x"},
+		{"/assets//index.html", "/assets/index.html"},
+	} {
+		res, _ := c.do("GET", tc.path, "", "", "")
+		if res.StatusCode < 300 || res.StatusCode > 399 {
+			t.Fatalf("GET %s: first response status %d, want the mux redirect to %s", tc.path, res.StatusCode, tc.loc)
+		}
+		got := res.Header.Get("Location")
+		if got != tc.loc {
+			t.Fatalf("GET %s: Location %q, want %q", tc.path, got, tc.loc)
+		}
+		// The redirect target stays inside the console subtree.
+		if strings.Contains(got, "..") || strings.Contains(got, "//") {
+			t.Fatalf("GET %s: mux target %q escapes the console subtree", tc.path, got)
+		}
+	}
+}

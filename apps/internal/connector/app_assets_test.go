@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -59,47 +60,140 @@ func TestAppAssetsServeEmbeddedFiles(t *testing.T) {
 	}
 }
 
-// The retired /app/ mount redirects to the canonical root, preserving the
-// remaining path and query for old asset links. A crafted path never leaves
-// the host as a protocol-relative redirect.
-func TestAppLegacyRedirects(t *testing.T) {
+// The retired /app mount is removed completely: every /app path answers a
+// plain 404 with the console headers, never a redirect or the app shell.
+func TestAppLegacyPathsRemoved(t *testing.T) {
 	a := &appAssets{files: fstest.MapFS{
 		"index.html": &fstest.MapFile{Data: []byte(`<div id="root"></div>`)},
 	}}
-	for _, tc := range []struct{ path, loc string }{
-		{"/app", "/"},
-		{"/app/", "/"},
-		{"/app/logo.svg", "/logo.svg"},
-		{"/app/assets/index-a1.js?v=2", "/assets/index-a1.js?v=2"},
-		{"/app//evil.example/x", "/evil.example/x"},
-		{"/app/../evil", "/evil"},
+	for _, path := range []string{
+		"/app",
+		"/app/",
+		"/app/logo.svg",
+		"/app/assets/index-a1.js?v=2",
+		"/app//evil.example/x",
+		"/app/../evil",
 	} {
 		w := httptest.NewRecorder()
-		a.serve(w, httptest.NewRequest("GET", tc.path, nil))
-		if w.Code != http.StatusMovedPermanently {
-			t.Fatalf("GET %s: status %d, want 301", tc.path, w.Code)
+		a.serve(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: status %d, want 404", path, w.Code)
 		}
-		if got := w.Header().Get("Location"); got != tc.loc {
-			t.Fatalf("GET %s: Location %q, want %q", tc.path, got, tc.loc)
+		if loc := w.Header().Get("Location"); loc != "" {
+			t.Fatalf("GET %s: unexpected redirect to %q", path, loc)
 		}
-		assertAppSecurityHeaders(t, "GET "+tc.path, w.Result())
+		assertAppSecurityHeaders(t, "GET "+path, w.Result())
 	}
 
-	// End to end through the real handler, the compatibility mount answers
-	// the redirect with the console headers instead of the old static shell.
+	// End to end through the real handler, no /app path redirects.
 	srv := newTestServer(t, nil, "")
 	c := newClient(t, srv)
-	for _, tc := range []struct{ path, loc string }{
-		{"/app", "/"},
-		{"/app/", "/"},
-		{"/app/logo.svg", "/logo.svg"},
-	} {
-		res, _ := c.do("GET", tc.path, "", "", "")
-		if res.StatusCode != http.StatusMovedPermanently || res.Header.Get("Location") != tc.loc {
-			t.Fatalf("GET %s: status %d location %q, want 301 %q", tc.path, res.StatusCode, res.Header.Get("Location"), tc.loc)
+	for _, path := range []string{"/app", "/app/", "/app/logo.svg", "/app/assets/app.js"} {
+		res, _ := c.do("GET", path, "", "", "")
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: status %d, want 404", path, res.StatusCode)
 		}
-		assertAppSecurityHeaders(t, "GET "+tc.path, res)
+		if res.StatusCode/100 == 3 {
+			t.Fatalf("GET %s: unexpected redirect", path)
+		}
+		assertAppSecurityHeaders(t, "GET "+path, res)
 	}
+}
+
+// Known frontend page routes fall back to index.html with the HTML content
+// type; encoded segments and query strings are accepted, while unknown or
+// overlong routes keep the plain 404.
+func TestAppSPAFallback(t *testing.T) {
+	a := &appAssets{files: fstest.MapFS{
+		"index.html":          &fstest.MapFile{Data: []byte(`<div id="root">console</div>`)},
+		"assets/index-a1.js":  &fstest.MapFile{Data: []byte(`console.log("ok")`)},
+		"assets/index-b2.css": &fstest.MapFile{Data: []byte(`body{margin:0}`)},
+	}}
+	okPaths := []string{
+		"/",
+		"/?tab=chats",
+		"/projects/demo",
+		"/projects/demo?x=1",
+		"/projects/demo/chats",
+		"/projects/demo/issues",
+		"/projects/demo/todo",
+		"/projects/demo/queue",
+		"/projects/demo/config",
+		"/projects/demo/logs",
+		"/projects/demo/usage",
+		"/projects/demo/storage",
+		"/projects/demo/chats/c1",
+		"/projects/demo/issues/i2",
+		"/projects/%E9%A1%B9%E7%9B%AEA",
+		"/projects/demo/chats/chat%2Fid-encoded",
+		"/system",
+		"/system/overview",
+		"/system/runtime",
+		"/system/runner-team",
+		"/system/project-runtime",
+		"/system/channels",
+		"/system/audit",
+		"/system/posts",
+		"/system/logs",
+		"/system/storage",
+		"/system/usage",
+	}
+	for _, p := range okPaths {
+		w := httptest.NewRecorder()
+		a.serve(w, httptest.NewRequest("GET", p, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s: status %d, want 200", p, w.Code)
+		}
+		if ct := w.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
+			t.Fatalf("GET %s: content type %q", p, ct)
+		}
+		if !strings.Contains(w.Body.String(), "console") {
+			t.Fatalf("GET %s: body %q, want index.html fallback", p, w.Body.String())
+		}
+		assertAppSecurityHeaders(t, "GET "+p, w.Result())
+	}
+
+	for _, p := range []string{
+		"/unknown",
+		"/projects",
+		"/projects/",
+		"/projects/demo/unknown",
+		"/projects/demo/chats/c1/extra",
+		"/projects/demo/issues/i2/x",
+		"/projects/demo/chats/",
+		"/projects/demo/chats/..",
+		"/projects/..",
+		"/system/unknown",
+		"/system/overview/extra",
+		"/assets/index-a1.js/x",
+		"/projects/demo/%2e%2e",
+	} {
+		w := httptest.NewRecorder()
+		a.serve(w, httptest.NewRequest("GET", p, nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: status %d, want 404", p, w.Code)
+		}
+		assertAppSecurityHeaders(t, "GET "+p, w.Result())
+	}
+
+	// Encoded traversal through the handler never escapes: a decoded ".."
+	// segment is not a page route and never reaches the embedded FS.
+	if isConsolePagePath(mustURL(t, "/projects/%2e%2e")) {
+		t.Fatalf("decoded traversal segment must not be a page route")
+	}
+	// An encoded slash stays inside one raw segment and is a valid page route.
+	if !isConsolePagePath(mustURL(t, "/projects/a%2Fb")) {
+		t.Fatalf("encoded characters inside one segment must be a page route")
+	}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse %s: %v", raw, err)
+	}
+	return u
 }
 
 // Handler-level coverage: real embedded resources answer 200 for GET and 405
@@ -120,7 +214,7 @@ func TestAppAssetsHeadRejectedOnRealResource(t *testing.T) {
 		{"/assets/index-a1.js", "HEAD", http.StatusMethodNotAllowed},
 		{"/assets/missing.js", "HEAD", http.StatusMethodNotAllowed},
 		{"/app", "HEAD", http.StatusMethodNotAllowed},
-		{"/app/", "POST", http.StatusMethodNotAllowed},
+		{"/system/overview", "POST", http.StatusMethodNotAllowed},
 	} {
 		w := httptest.NewRecorder()
 		a.serve(w, httptest.NewRequest(tc.method, tc.path, nil))
