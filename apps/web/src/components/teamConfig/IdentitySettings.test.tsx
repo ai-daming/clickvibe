@@ -420,4 +420,95 @@ describe('IdentitySettings', () => {
     })
     expect(api.previewIdentity).toHaveBeenLastCalledWith({ id: 'custom-writer' })
   })
+
+  // #1087 regression: a write in flight must lock every control that could
+  // rewrite or switch the identity draft. A deferred promise keeps the
+  // request pending so the locked state is observable mid-flight.
+  function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void; reject: (e: Error) => void } {
+    let resolve!: (v: T) => void
+    let reject!: (e: Error) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  it('locks draft editing, switching and creating while a save is in flight', async () => {
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: /写手/ }))
+    const promptBox = await screen.findByDisplayValue('写手提示词')
+    await user.type(promptBox, '（飞行中）')
+
+    const gate = deferred<TeamIdentity>()
+    api.updateGlobalIdentity.mockReturnValue(gate.promise)
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    expect(screen.getByRole('button', { name: '保存中…' })).toBeTruthy()
+
+    // Draft-rewriting controls are disabled mid-flight.
+    expect(screen.getByLabelText('启用')).toHaveProperty('disabled', true)
+    expect(screen.getByDisplayValue('写手提示词（飞行中）')).toHaveProperty('disabled', true)
+    expect(screen.getByLabelText('名称')).toHaveProperty('disabled', true)
+    const snippetFieldset = screen.getByText('挂载全局规范片段').closest('fieldset')!
+    expect(within(snippetFieldset).getAllByRole('checkbox')[0]).toHaveProperty('disabled', true)
+    // Scope and identity switching plus 新建 are disabled mid-flight.
+    expect(screen.getByRole('tab', { name: 'demo' })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('button', { name: '+ 新增身份' })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('button', { name: /Lead/ })).toHaveProperty('disabled', true)
+    // Exactly one request was sent and it was not re-sent.
+    expect(api.updateGlobalIdentity).toHaveBeenCalledTimes(1)
+
+    // Completing the request unlocks everything and reseeds the editor.
+    gate.resolve(globalIdentity({ id: 'custom-writer', prompt: '已保存' }))
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '保存' })).toBeTruthy()
+    })
+    expect(screen.getByLabelText('名称')).toHaveProperty('disabled', false)
+    expect(screen.getByRole('tab', { name: 'demo' })).toHaveProperty('disabled', false)
+    expect(screen.getByRole('button', { name: '+ 新增身份' })).toHaveProperty('disabled', false)
+    expect(api.updateGlobalIdentity).toHaveBeenCalledTimes(1)
+  })
+
+  it('unlocks and keeps the draft when the in-flight save fails', async () => {
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: /写手/ }))
+    const promptBox = await screen.findByDisplayValue('写手提示词')
+    await user.type(promptBox, '（飞行中失败）')
+
+    const gate = deferred<TeamIdentity>()
+    api.updateGlobalIdentity.mockReturnValue(gate.promise)
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    expect(screen.getByRole('button', { name: '保存中…' })).toBeTruthy()
+
+    gate.reject(new ApiError(400, 'invalid tool name "nope"'))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('保存失败')
+    // Controls unlock again and the unsaved draft survives the failure.
+    expect(screen.getByLabelText('名称')).toHaveProperty('disabled', false)
+    expect(screen.getByDisplayValue('写手提示词（飞行中失败）')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '重试' })).toBeTruthy()
+  })
+
+  it('a confirmed discard does not revive the old pending draft when recreating the same name', async () => {
+    const confirm = vi.fn(() => true)
+    vi.stubGlobal('confirm', confirm)
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: '+ 新增身份' }))
+    await user.type(screen.getByRole('dialog', { name: '新增身份' }).querySelector('input')!, '新助手')
+    await user.click(screen.getByRole('button', { name: '创建草稿' }))
+    const promptBox = await screen.findByLabelText(/层 2：专业提示词/)
+    await user.type(promptBox, '被放弃的旧输入')
+
+    // Confirm the discard when switching selection, then recreate the same name.
+    await user.click(screen.getByRole('button', { name: /Worker/ }))
+    await waitFor(() => {
+      expect(within(screen.getByLabelText('身份列表')).queryByText('未保存')).toBeNull()
+    })
+    await user.click(screen.getByRole('button', { name: '+ 新增身份' }))
+    await user.type(screen.getByRole('dialog', { name: '新增身份' }).querySelector('input')!, '新助手')
+    await user.click(screen.getByRole('button', { name: '创建草稿' }))
+    const freshBox = await screen.findByLabelText(/层 2：专业提示词/)
+    expect((freshBox as HTMLTextAreaElement).value).toBe('')
+    vi.unstubAllGlobals()
+  })
 })

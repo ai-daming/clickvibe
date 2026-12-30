@@ -207,6 +207,12 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
 
   const updateDraft = useCallback(
     (patch: Partial<IdentityDraft> | ((d: IdentityDraft) => Partial<IdentityDraft>)) => {
+      // A write in flight locks every control that could rewrite or switch
+      // this identity's draft (#1087 regression): a late success clears the
+      // whole draft via afterSave, so edits typed during the request would
+      // be silently lost. The disabled attributes are the visible half of
+      // this guard; this no-op is the uniform half.
+      if (saving) return
       setDrafts((prev) => {
         const current = prev[key] ?? draft
         if (!current) return prev
@@ -214,7 +220,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
         return { ...prev, [key]: { ...current, ...p } }
       })
     },
-    [key, draft],
+    [key, draft, saving],
   )
 
   const role: IdentityRole = editing?.pending?.role ?? editing?.identity?.role ?? 'worker'
@@ -447,7 +453,17 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   }
 
   const leavePending = () => {
+    if (!pendingNew) return true
     if (!confirmDiscardPending()) return false
+    // Confirmed discard drops the pending draft from the map too, so
+    // recreating an identity with the same name cannot revive the old
+    // abandoned input (its id is derived deterministically from the name).
+    const dropped = draftKey(scope, `pending:${pendingNew!.id}`)
+    setDrafts((prev) => {
+      if (!prev[dropped]) return prev
+      const { [dropped]: _drop, ...rest } = prev
+      return rest
+    })
     setPendingNew(null)
     return true
   }
@@ -485,6 +501,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
         type="button"
         role="tab"
         aria-selected={scope === 'global'}
+        disabled={saving}
         className={`cv-id-tab ${scope === 'global' ? 'cv-id-tab-active' : ''}`}
         onClick={() => {
           if (scope === 'global') return
@@ -501,6 +518,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
           type="button"
           role="tab"
           aria-selected={scope === name}
+          disabled={saving}
           className={`cv-id-tab ${scope === name ? 'cv-id-tab-active' : ''}`}
           onClick={() => {
           if (name === scope) return
@@ -575,7 +593,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
             <span className="text-xs font-semibold text-inkMuted">
               成员身份（{identityList.length}{pendingNew ? ' + 1 未保存' : ''}）
             </span>
-            <button type="button" className="cv-id-btn cv-id-btn-primary" onClick={openModal}>
+            <button type="button" className="cv-id-btn cv-id-btn-primary" onClick={openModal} disabled={saving}>
               + 新增身份
             </button>
           </div>
@@ -588,6 +606,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
               <li key={identity.id}>
                 <button
                   type="button"
+                  disabled={saving}
                   className={`cv-id-item w-full ${selectedId === identity.id && !pendingNew ? 'cv-id-item-active' : ''}`}
                   onClick={() => {
                   if (!pendingNew) {
@@ -648,6 +667,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                   <input
                     type="checkbox"
                     checked={draft.enabled}
+                    disabled={saving}
                     onChange={(e) => updateDraft({ enabled: e.target.checked })}
                   />
                   启用
@@ -660,6 +680,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                   <div className="flex gap-1.5">
                     <button
                       type="button"
+                      disabled={saving}
                       className={`cv-id-btn ${draft.overlayMode === 'append' ? 'cv-id-btn-primary' : ''}`}
                       onClick={() =>
                         updateDraft((d) =>
@@ -673,6 +694,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                     </button>
                     <button
                       type="button"
+                      disabled={saving}
                       className={`cv-id-btn ${draft.overlayMode === 'override' ? 'cv-id-btn-primary' : ''}`}
                       onClick={() =>
                         updateDraft((d) =>
@@ -702,6 +724,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                   type="text"
                   className="cv-id-input"
                   value={draft.name}
+                  disabled={saving}
                   onChange={(e) => updateDraft({ name: e.target.value })}
                 />
               </label>
@@ -715,6 +738,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                     className="cv-id-input"
                     rows={2}
                     value={draft.description}
+                    disabled={saving}
                     onChange={(e) => updateDraft({ description: e.target.value })}
                   />
                 </label>
@@ -733,6 +757,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                     className="cv-id-input"
                     rows={6}
                     value={draft.promptAppend}
+                    disabled={saving}
                     onChange={(e) => updateDraft({ promptAppend: e.target.value })}
                   />
                 ) : (
@@ -740,6 +765,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                     className="cv-id-input"
                     rows={6}
                     value={draft.prompt}
+                    disabled={saving}
                     onChange={(e) => updateDraft({ prompt: e.target.value })}
                   />
                 )}
@@ -764,7 +790,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                               type="checkbox"
                               className="mt-0.5"
                               checked={mountedIds.has(sn.id)}
-                              disabled={inherited}
+                              disabled={inherited || saving}
                               onChange={() => toggleSnippet(sn.id)}
                             />
                             <span className="min-w-0">
@@ -786,6 +812,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                 <div className="font-semibold text-ink">模型覆盖（先选 CLI，再选模型；留空使用兜底模型）</div>
                 <IdentityModelFields
                   value={draft.model ?? null}
+                  disabled={saving}
                   onChange={(v: IdentityModel | null) =>
                     updateDraft({ model: v ? { cli: v.cli, model: v.model } : null })
                   }
@@ -801,6 +828,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                       type="text"
                       className="cv-id-input"
                       value={draft.effort}
+                      disabled={saving}
                       onChange={(e) => updateDraft({ effort: e.target.value })}
                       placeholder="如 high"
                     />
@@ -813,6 +841,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                         type="radio"
                         name={`tools-${key}`}
                         checked={!toolsCustom}
+                        disabled={saving}
                         onChange={() => updateDraft({ tools: null })}
                       />
                       继承该权限范围的完整工具集
@@ -822,6 +851,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                         type="radio"
                         name={`tools-${key}`}
                         checked={toolsCustom}
+                        disabled={saving}
                         onChange={() => updateDraft({ tools: [] })}
                       />
                       自定义白名单（只能做减法收窄）
@@ -834,6 +864,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                               <input
                                 type="checkbox"
                                 checked={draft.tools?.includes(name) ?? false}
+                                disabled={saving}
                                 onChange={() => toggleTool(name)}
                               />
                               {name}
