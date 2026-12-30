@@ -247,20 +247,21 @@ type workResult struct {
 type team struct {
 	pendingProposal *protocol.Proposal // Lead loop only, refreshed after a proposal until decided
 
-	job        protocol.Job
-	models     protocol.Models
-	session    string                  // non-secret per-run marker recorded on every event; derived from the claim, never the claim itself
-	binds      map[string]*roleBinding // per-role frozen definition snapshot and resolved command
-	skills     map[string][]skill      // shared skill cache: one read per definition per run
-	specs      map[string]boundWorker  // Lead-chosen definitions resolved so far (Lead goroutine only)
-	rspecs     map[string]boundWorker  // Lead-chosen reviewer definitions resolved so far
-	dir        string
-	sink       protocol.Sink
-	repo       string
-	base       string // current assignment/integration base (advances after rework)
-	branch     string
-	checksDesc string
-	oldRef     string // expected task branch tip before publication
+	job             protocol.Job
+	models          protocol.Models
+	session         string                  // non-secret per-run marker recorded on every event; derived from the claim, never the claim itself
+	binds           map[string]*roleBinding // per-role frozen definition snapshot and resolved command
+	identityVersion string                  // the claimed frozen identity snapshot's digest; empty on the legacy path
+	skills          map[string][]skill      // shared skill cache: one read per definition per run
+	specs           map[string]boundWorker  // Lead-chosen definitions resolved so far (Lead goroutine only)
+	rspecs          map[string]boundWorker  // Lead-chosen reviewer definitions resolved so far
+	dir             string
+	sink            protocol.Sink
+	repo            string
+	base            string // current assignment/integration base (advances after rework)
+	branch          string
+	checksDesc      string
+	oldRef          string // expected task branch tip before publication
 
 	checkTestScopes []string
 
@@ -269,50 +270,50 @@ type team struct {
 	approvalRec *protocol.Review // the approving round's full record
 	passed      *roundBinding    // the round the configured checks last passed on
 
-	mu             sync.Mutex
-	recMu          sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
-	members        map[string]*member
-	archiveErrs    map[string]string // member\x00slash-name -> real artifact publication failure; guarded by mu
-	revOrder       []string          // reviewer member ids in invitation order
-	inbox          map[string][]msg
-	groupLog       []msg           // bounded team-wide talk history, newest last; newcomers read it in their first prompt
-	groupSeq       uint64          // last assigned group post order; guarded by mu
-	busy           map[string]bool // member currently inside a model session
-	spec           string          // applicable plan, bound to the current issue version
-	priorSpec      string          // plan recorded for an older issue version: context only
-	wts            []string
-	res            map[string]*workResult
-	cachePath      string         // managed build cache from the run context; empty keeps the team-local fallback
-	cacheMu        sync.Mutex     // guards the cache resolution and leases against concurrent memberEnv calls
-	cacheLease     *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
-	cacheIssue     string         // redacted reason the managed cache was refused, "" while it serves
-	toolCacheLease *gocache.Lease // shared lease on the managed shared tool cache, held for the team's lifetime
-	toolCacheIssue string         // redacted reason the managed tool cache was refused, "" while it serves
-	order          []string
-	promptFeedback string
+	mu                    sync.Mutex
+	recMu                 sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
+	members               map[string]*member
+	archiveErrs           map[string]string // member\x00slash-name -> real artifact publication failure; guarded by mu
+	revOrder              []string          // reviewer member ids in invitation order
+	inbox                 map[string][]msg
+	groupLog              []msg           // bounded team-wide talk history, newest last; newcomers read it in their first prompt
+	groupSeq              uint64          // last assigned group post order; guarded by mu
+	busy                  map[string]bool // member currently inside a model session
+	spec                  string          // applicable plan, bound to the current issue version
+	priorSpec             string          // plan recorded for an older issue version: context only
+	wts                   []string
+	res                   map[string]*workResult
+	cachePath             string         // managed build cache from the run context; empty keeps the team-local fallback
+	cacheMu               sync.Mutex     // guards the cache resolution and leases against concurrent memberEnv calls
+	cacheLease            *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
+	cacheIssue            string         // redacted reason the managed cache was refused, "" while it serves
+	toolCacheLease        *gocache.Lease // shared lease on the managed shared tool cache, held for the team's lifetime
+	toolCacheIssue        string         // redacted reason the managed tool cache was refused, "" while it serves
+	order                 []string
+	promptFeedback        string
 	capabilityContextDone bool              // the work-start capability note fired once (#1064)
-	replyQuestions map[string]int    // user comment ID -> original question position, for model context only
-	seen           map[string]string // digested user comment ID -> text (Lead goroutine only)
-	feedbackHuman  string            // digest of the human feedback the Lead actually processed on this claim
-	adopted        []workResult      // integrated worker contributions, provenance kept
-	reviewLaunches []LaunchIdent     // reviewer launches planned or started on this run
-	lastReview     string            // most recent reviewer decision, shown on rework reviews
-	rounds         []protocol.Review // the issue's recorded review history, oldest first
-	unrecorded     bool              // a conclusion this claim made failed to reach the Server
-	pendingReview  *protocol.Review  // formal record whose persistence was not confirmed on this claim
-	pendingErr     error             // last bounded cause for the pending record
-	evSeq          int
-	evdSeq         map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
-	execObsMu      sync.Mutex        // guards the bounded recent execution facts (#824)
-	execObs        []ExecObservation // recent execution facts, oldest first, kept for reviewer handoff (#824)
-	checkObs       []ExecObservation // current review's project test evidence, retained across unrelated commands
-	pvEvidenceMu   sync.Mutex
-	pvEvidence     []platformVerifyRecord // recent cv_platform_verify outcomes, oldest first, kept for reviewer handoff (#828)
-	logErr         error
-	originalMu     sync.Mutex
-	originals      map[string]bool   // digests of beyond-limit model originals this team already spooled
-	launch         LaunchJournal     // per-CLI-launch journal; attached to every run, capture has no switch (#705)
-	reviewAnswered map[string]string // answered in review, checked by the next formal Lead turn
+	replyQuestions        map[string]int    // user comment ID -> original question position, for model context only
+	seen                  map[string]string // digested user comment ID -> text (Lead goroutine only)
+	feedbackHuman         string            // digest of the human feedback the Lead actually processed on this claim
+	adopted               []workResult      // integrated worker contributions, provenance kept
+	reviewLaunches        []LaunchIdent     // reviewer launches planned or started on this run
+	lastReview            string            // most recent reviewer decision, shown on rework reviews
+	rounds                []protocol.Review // the issue's recorded review history, oldest first
+	unrecorded            bool              // a conclusion this claim made failed to reach the Server
+	pendingReview         *protocol.Review  // formal record whose persistence was not confirmed on this claim
+	pendingErr            error             // last bounded cause for the pending record
+	evSeq                 int
+	evdSeq                map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
+	execObsMu             sync.Mutex        // guards the bounded recent execution facts (#824)
+	execObs               []ExecObservation // recent execution facts, oldest first, kept for reviewer handoff (#824)
+	checkObs              []ExecObservation // current review's project test evidence, retained across unrelated commands
+	pvEvidenceMu          sync.Mutex
+	pvEvidence            []platformVerifyRecord // recent cv_platform_verify outcomes, oldest first, kept for reviewer handoff (#828)
+	logErr                error
+	originalMu            sync.Mutex
+	originals             map[string]bool   // digests of beyond-limit model originals this team already spooled
+	launch                LaunchJournal     // per-CLI-launch journal; attached to every run, capture has no switch (#705)
+	reviewAnswered        map[string]string // answered in review, checked by the next formal Lead turn
 
 	wctx   context.Context
 	cancel context.CancelFunc
@@ -425,6 +426,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	}
 	if branch == job.Project.Base || slices.Contains(job.Project.ProtectedBranches, branch) {
 		return protocol.Result{}, fmt.Errorf("team: refusing protected branch %s", branch)
+	}
+	// #1086: the Server-frozen identity snapshot is validated before anything
+	// else in the run. A present-but-invalid or over-privileged snapshot
+	// fails here with a diagnosable cause — never a silent fallback or a
+	// partial start; an absent snapshot keeps the local path untouched.
+	models, err = applyIdentitySnapshot(models, job.IdentitySnapshot)
+	if err != nil {
+		return protocol.Result{}, err
 	}
 	// The session marker is derived from the claim, so the Server ties this
 	// run's archived events to the active lease without seeing the claim;
@@ -602,14 +611,25 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		defer reg.SetTeamSnapshot(nil)
 	}
 	// Freeze, once for this run, what each role runs with: the professional
-	// definition snapshot and the resolved command. Conflicts, missing skill
-	// files and over-broad allowlists fail here with a diagnosis, before any
-	// member, worktree or log event exists.
-	binds, err := bindRoles(models, t.skills)
+	// definition snapshot and the resolved command. With a frozen identity
+	// snapshot (#1086) the canonical roles bind from the Server's frozen
+	// identities — the Lead staffs workers and reviewers from the same set;
+	// without one, the legacy Runner-local path binds unchanged. Conflicts,
+	// missing skill files and over-broad allowlists fail here with a
+	// diagnosis, before any member, worktree or log event exists.
+	var binds map[string]*roleBinding
+	if job.IdentitySnapshot != nil {
+		binds, err = bindFrozenRoles(models, t.skills)
+	} else {
+		binds, err = bindRoles(models, t.skills)
+	}
 	if err != nil {
 		return protocol.Result{}, err
 	}
 	t.binds = binds
+	if job.IdentitySnapshot != nil {
+		t.identityVersion = job.IdentitySnapshot.Version
+	}
 	t.wctx, t.cancel = context.WithCancel(ctx)
 	if models.MaxWorkers > 0 {
 		t.sem = make(chan struct{}, models.MaxWorkers)
@@ -734,6 +754,15 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	// above must leave no start event behind.
 	if err := t.logf(ctx, "team", "system", "start", "", branch+" "+t.base); err != nil {
 		return protocol.Result{}, err
+	}
+	// The frozen identity snapshot's content digest is the Team's judgment-
+	// basis hash (#1086): one archived event names the exact frozen set the
+	// whole run consumed, so a review audit can bind every member's
+	// per-member profile event to the same Server-frozen snapshot without
+	// re-deriving it. A failed write is logged and forgotten — it never
+	// changes the run's outcome.
+	if job.IdentitySnapshot != nil {
+		t.logf(ctx, "team", "system", "note", "", "identity snapshot "+job.IdentitySnapshot.Version)
 	}
 	if job.Board {
 		t.wg.Add(1)
