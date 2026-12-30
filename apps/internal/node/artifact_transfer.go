@@ -289,14 +289,22 @@ func permanentRefusal(err error) bool {
 		return true
 	}
 	var sf *serverFailure
-	if !errors.As(err, &sf) || sf.status != http.StatusUnprocessableEntity {
-		return false
+	return errors.As(err, &sf) && sf.eventIDConflict
+}
+
+// refusalReason is the fixed, sanitized fact behind a permanent refusal,
+// for the retirement log: a pending entry's own name may carry arbitrary
+// tokens, and a server body never belongs in a process log, so only the
+// typed fact is named.
+func refusalReason(err error) string {
+	if errors.Is(err, ErrRevoked) {
+		return "claim revoked"
 	}
-	// The send path prefixes its op onto the diagnostic; the exact body
-	// the archive endpoint answers is "event ID conflict" and nothing else.
-	cause := strings.TrimSpace(sf.msg)
-	return cause == "HTTP 422: event ID conflict" ||
-		strings.HasSuffix(cause, ": HTTP 422: event ID conflict")
+	var sf *serverFailure
+	if errors.As(err, &sf) && sf.eventIDConflict {
+		return "event ID conflict"
+	}
+	return "permanent server refusal"
 }
 
 // retirePendingEntry moves one permanently refused entry out of the retry
