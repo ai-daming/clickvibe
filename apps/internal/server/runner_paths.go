@@ -145,10 +145,8 @@ func (s *Server) SetRunnerPaths(ctx context.Context, id string, in []RunnerPathI
 		if err := e.Validate(); err != nil {
 			return out, errors.New("invalid path: " + err.Error())
 		}
-		for _, cred := range creds {
-			if cred != "" && strings.Contains(e.Path, cred) {
-				return out, errors.New("configured path must not carry a Server credential")
-			}
+		if carriesCredentialExact(e.Path, creds...) {
+			return out, errors.New("configured path must not carry a Server credential")
 		}
 	}
 
