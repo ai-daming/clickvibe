@@ -33,7 +33,7 @@ it('returns from a verified board source to the submitted search and member view
   vi.stubGlobal('fetch', fetchMock)
   render(<App />)
 
-  await user.click(screen.getByRole('tab', { name: '系统中心' }))
+  await user.click(screen.getByRole('tab', { name: '留言板' }))
   await user.click(screen.getByRole('tab', { name: 'Agent 留言板' }))
   await user.selectOptions(await screen.findByLabelText('来源项目'), 'beta')
   const search = screen.getByRole('searchbox', { name: '留言关键词' })
@@ -48,7 +48,7 @@ it('returns from a verified board source to the submitted search and member view
   expect(screen.getByLabelText('需求讨论输入框')).toBeVisible()
 
   fetchMock.mockClear()
-  await user.click(screen.getByRole('tab', { name: '系统中心' }))
+  await user.click(screen.getByRole('tab', { name: '留言板' }))
   expect(await screen.findByText('部署结果')).toBeVisible()
   expect(screen.queryByText('部署进展')).toBeNull()
   expect(screen.getByLabelText('来源项目')).toHaveValue('beta')

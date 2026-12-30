@@ -1518,7 +1518,7 @@ function ProjectDesk({
               className="inline-flex min-h-8 items-center gap-1.5 rounded px-2 text-sm font-medium text-accent hover:bg-accentSoft"
               onClick={onReturnToSystem}
             >
-              <ArrowLeft size={15} aria-hidden="true" /> 返回系统中心
+              <ArrowLeft size={15} aria-hidden="true" /> 返回系统与管理
             </button>
           </div>
         )}

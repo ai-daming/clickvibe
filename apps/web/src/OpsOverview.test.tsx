@@ -303,7 +303,7 @@ describe('OpsOverview jumps into the requirement workspace', () => {
     const user = userEvent.setup()
     render(<App />)
 
-    await user.click(screen.getByRole('tab', { name: '系统中心' }))
+    await user.click(screen.getByRole('tab', { name: '系统与管理' }))
     await user.click(await screen.findByTestId('ops-item-demo-42'))
 
     expect(await screen.findByText('工单42的会话内容')).toBeInTheDocument()
@@ -338,7 +338,7 @@ describe('OpsOverview jumps into the requirement workspace', () => {
     const user = userEvent.setup()
     render(<App />)
 
-    await user.click(screen.getByRole('tab', { name: '系统中心' }))
+    await user.click(screen.getByRole('tab', { name: '系统与管理' }))
     await user.click(await screen.findByTestId('ops-item-demo-99'))
 
     // #953: the plain Lead reply reads back in the detail comments as well

@@ -67,7 +67,7 @@ async function open(entry: 'bound' | 'direct') {
   if (entry === 'bound') {
     fireEvent.click(screen.getByRole('button', { name: /#42 登录页记住我/ }))
   } else {
-    fireEvent.click(screen.getByRole('tab', { name: '系统中心' }))
+    fireEvent.click(screen.getByRole('tab', { name: '系统与管理' }))
     await advance(0)
     fireEvent.click(screen.getByTestId('ops-item-demo-42'))
   }
@@ -233,7 +233,7 @@ describe('source-less direct entry ticket detail', () => {
     stubSourceless(posts, messages)
     render(<App />)
     await advance(0)
-    fireEvent.click(screen.getByRole('tab', { name: '系统中心' }))
+    fireEvent.click(screen.getByRole('tab', { name: '系统与管理' }))
     await advance(0)
     fireEvent.click(screen.getByTestId('ops-item-demo-42'))
     await advance(0)
@@ -298,7 +298,7 @@ describe('source-less direct entry ticket detail', () => {
     vi.stubGlobal('fetch', fetchMock)
     render(<App />)
     await advance(0)
-    fireEvent.click(screen.getByRole('tab', { name: '系统中心' }))
+    fireEvent.click(screen.getByRole('tab', { name: '系统与管理' }))
     await advance(0)
     fireEvent.click(screen.getByTestId('ops-item-demo-42'))
     await advance(0)
@@ -561,7 +561,7 @@ describe('source-less direct entry ticket detail', () => {
     }))
     render(<App />)
     await advance(0)
-    fireEvent.click(screen.getByRole('tab', { name: '系统中心' }))
+    fireEvent.click(screen.getByRole('tab', { name: '系统与管理' }))
     await advance(0)
     fireEvent.click(screen.getByTestId('ops-item-demo-42'))
     await advance(0)
@@ -586,7 +586,7 @@ describe('source-less direct entry ticket detail', () => {
     expect(screen.queryByTestId('ticket-detail')).toBeNull()
 
     // Ticket B: its own note starts empty — nothing from A crosses over.
-    fireEvent.click(screen.getByRole('tab', { name: '系统中心' }))
+    fireEvent.click(screen.getByRole('tab', { name: '系统与管理' }))
     await advance(0)
     fireEvent.click(screen.getByTestId('ops-item-demo-43'))
     await advance(0)
@@ -599,7 +599,7 @@ describe('source-less direct entry ticket detail', () => {
 
     // Back to A: the same draft, the same material and the same unknown
     // request identity — the retry reconciles the ORIGINAL request.
-    fireEvent.click(screen.getByRole('tab', { name: '系统中心' }))
+    fireEvent.click(screen.getByRole('tab', { name: '系统与管理' }))
     await advance(0)
     fireEvent.click(screen.getByTestId('ops-item-demo-42'))
     await advance(0)

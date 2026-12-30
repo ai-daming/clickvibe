@@ -148,7 +148,7 @@ export function StorageInventory({ inventory, projects, project, onProjectChange
           {lockedProject && (
             <p className="mt-1 text-xs text-inkMuted">
               仅显示可核实归属到项目 {project || '（未选择）'} 的占用。共享缓存、系统占用等无项目归属的数据不归入单个项目，
-              请在系统中心查看。
+              请在系统与管理查看。
             </p>
           )}
           {!lockedProject && project && (
