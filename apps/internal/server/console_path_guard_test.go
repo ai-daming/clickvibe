@@ -82,6 +82,9 @@ func TestConsoleIllegalPathRejectedAtProductionEntry(t *testing.T) {
 		"/assets//index.html",
 		"/%2e%2e/index.html",
 		"/%00hidden",
+		// /%2F stays a plain first-response 404: neither a page route nor a
+		// file, and neither mux layer redirects it. Legal encoded-slash ids
+		// (a%2Fb, chat%2Fid-encoded, /projects/%2F) are asserted 200 above.
 		"/%2F",
 	} {
 		res, body := srv.Get(t, p)
@@ -97,5 +100,47 @@ func TestConsoleIllegalPathRejectedAtProductionEntry(t *testing.T) {
 		if cc := res.Header.Get("Cache-Control"); cc != "no-store" {
 			t.Fatalf("GET %s: Cache-Control %q", p, cc)
 		}
+	}
+
+	// The service namespaces are matched on the exact first path segment,
+	// never a raw prefix: look-alike console paths such as /apiary and
+	// /feishux belong to the console, stay guarded, and must not receive the
+	// API or webhook response (#1134).
+	for _, p := range []string{"/apiary/projects", "/feishux/webhook", "/apiary"} {
+		res, body := srv.Get(t, p)
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: status %d body %.100s, want console 404", p, res.StatusCode, body)
+		}
+		if loc := res.Header.Get("Location"); loc != "" {
+			t.Fatalf("GET %s: unexpected Location %q", p, loc)
+		}
+		if strings.Contains(string(body), `id="root"`) {
+			t.Fatalf("GET %s must not fall back to index.html", p)
+		}
+	}
+
+	// Before/after contrast over the same real entry: the true /api and
+	// /feishu namespaces keep their own JSON dispatch, untouched by the
+	// console guard.
+	res, body := srv.Get(t, "/api/projects")
+	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("GET /api/projects: content type %q body %.100s, want the API JSON response", ct, body)
+	}
+	req, err := http.NewRequest(http.MethodPost, srv.url+"/feishu/webhook", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("POST /feishu/webhook: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res2, err := srv.client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /feishu/webhook: %v", err)
+	}
+	defer res2.Body.Close()
+	body2, err := io.ReadAll(res2.Body)
+	if err != nil {
+		t.Fatalf("POST /feishu/webhook: read body: %v", err)
+	}
+	if ct := res2.Header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("POST /feishu/webhook: content type %q body %.100s, want the webhook JSON response", ct, body2)
 	}
 }

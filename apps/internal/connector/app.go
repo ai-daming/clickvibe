@@ -7,6 +7,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/consolepath"
 	webembed "github.com/ai-daming/clickvibe/apps/web/embed"
 )
 
@@ -56,57 +57,11 @@ func (a *appAssets) serve(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-// consoleProjectSections are the single-section pages under /projects/<p>.
-var consoleProjectSections = map[string]bool{
-	"chats": true, "issues": true, "todo": true, "queue": true,
-	"config": true, "logs": true, "usage": true, "storage": true,
-}
-
-// consoleSystemSections are the single-section pages under /system.
-var consoleSystemSections = map[string]bool{
-	"overview": true, "runtime": true, "runner-team": true,
-	"project-runtime": true, "channels": true, "audit": true,
-	"posts": true, "logs": true, "storage": true, "usage": true,
-}
-
-// isConsolePagePath reports whether u is a known Web Console frontend page
-// route that should fall back to index.html. A <project>, <chatId> or
-// <issueId> is exactly one non-empty path segment: segments are split on the
-// raw slash of the escaped path, so URL-encoded characters — including a
-// %2F-encoded slash — stay inside one segment and are allowed, because the
-// fallback serves index.html and never touches the embedded filesystem by
-// segment content. The literal dots "." and ".." and NUL bytes are rejected
-// so a crafted segment can never express traversal. Static assets such as
-// /assets/app.js are not page routes.
+// // isConsolePagePath delegates the single authoritative page-route rule to
+// the shared consolepath package, which also guards illegal paths at both
+// mux layers (#1134).
 func isConsolePagePath(u *url.URL) bool {
-	esc := u.EscapedPath()
-	if esc == "/" {
-		return true
-	}
-	segs := strings.Split(strings.TrimPrefix(esc, "/"), "/")
-	decoded := make([]string, len(segs))
-	for i, s := range segs {
-		d, err := url.PathUnescape(s)
-		if err != nil || d == "" || d == "." || d == ".." || strings.Contains(d, "\x00") {
-			return false
-		}
-		decoded[i] = d
-	}
-	switch {
-	case len(decoded) == 2 && decoded[0] == "projects":
-		return true
-	case len(decoded) == 3 && decoded[0] == "projects" && consoleProjectSections[decoded[2]]:
-		return true
-	case len(decoded) == 4 && decoded[0] == "projects" &&
-		(decoded[2] == "chats" || decoded[2] == "issues"):
-		return true
-	case len(decoded) == 1 && decoded[0] == "system":
-		return true
-	case len(decoded) == 2 && decoded[0] == "system" && consoleSystemSections[decoded[1]]:
-		return true
-	default:
-		return false
-	}
+	return consolepath.IsPagePath(u)
 }
 
 // safeAppPath rejects anything that is not a clean relative slash path, so a
