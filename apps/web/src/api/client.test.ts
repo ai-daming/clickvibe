@@ -333,6 +333,68 @@ describe('422 capability-gate diagnostics', () => {
     expect(cancelled).toBe(true)
   })
 
+  it('bounds a real streaming 422 body: crossing the limit across chunks cancels without waiting for the rest', async () => {
+    // A genuine ReadableStream: the limit is crossed across two chunks, and
+    // the stream never completes afterwards. The ApiError must still settle
+    // (proving the read did not await further chunks) and the stream must
+    // have been cancelled.
+    let cancelled = false
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"error":"' + 'x'.repeat(40 * 1024)))
+        controller.enqueue(encoder.encode('x'.repeat(40 * 1024)))
+        // Total > 64 KiB now; nothing more is ever enqueued or closed.
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        body: stream,
+      }) as unknown as Response),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+    expect(err.status).toBe(422)
+    expect(err.capability).toBeUndefined()
+    expect(err.message).toBe('请求失败（422）')
+    expect(cancelled).toBe(true)
+  })
+
+  it('assembles a valid streaming 422 body that arrives across chunks', async () => {
+    const encoder = new TextEncoder()
+    const chunks = [
+      encoder.encode('{"error":"gate refused","run'),
+      encoder.encode('ners":[{"runner":"r","state":"unavaila'),
+      encoder.encode('ble","reason":"missing"}]}'),
+    ]
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const c of chunks) controller.enqueue(c)
+        controller.close()
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        body: stream,
+      }) as unknown as Response),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+    expect(err.capability).toEqual({
+      error: 'gate refused',
+      runners: [{ runner: 'r', state: 'unavailable', reason: 'missing' }],
+    })
+  })
+
   it('rejects payloads that do not match the strict {error, runners} shape', async () => {
     const shapes: unknown[] = [
       { error: 'refused', runners: 'runner-a' }, // runners must be null or an array
@@ -395,37 +457,40 @@ describe('422 capability-gate diagnostics', () => {
     expect(cancelled).toBe(true)
   })
 
-  it('survives a 422 whose JSON body never resolves or rejects', async () => {
-    // A hanging stream: the bounded body read must not be awaited forever —
-    // parseCapabilityFailure rejects through the same catch path, so the
-    // ApiError still surfaces with the local wording.
+  it('survives a 422 whose streaming body never completes or rejects', async () => {
+    // A real stream that never enqueues or closes: the bounded read stays
+    // pending (the request timeout remains the only bound on it) instead of
+    // crashing, and a stream that rejects falls back to the local 422
+    // wording.
+    const hang = new ReadableStream<Uint8Array>({ start() {} })
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({
         ok: false,
         status: 422,
         headers: new Headers({ 'Content-Type': 'application/json' }),
-        json: () => new Promise<never>(() => {}),
-        body: { cancel: () => Promise.resolve() },
+        body: hang,
       }) as unknown as Response),
     )
-    const hanging = expectApiError(apiPut('/api/models/config/project/demo', {}, true))
-    // The pending json() would resolve the request only via timeout; here we
-    // assert the request itself is still pending after a microtask flush.
+    const pending = expectApiError(apiPut('/api/models/config/project/demo', {}, true))
     let settled = false
-    hanging.then(() => { settled = true }, () => { settled = true })
+    pending.then(() => { settled = true }, () => { settled = true })
     await new Promise((r) => setTimeout(r, 20))
     expect(settled).toBe(false)
 
     // A rejecting body read: falls back to the local 422 wording.
+    const broken = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error('stream aborted'))
+      },
+    })
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({
         ok: false,
         status: 422,
         headers: new Headers({ 'Content-Type': 'application/json' }),
-        json: () => Promise.reject(new Error('stream aborted')),
-        body: { cancel: () => Promise.resolve() },
+        body: broken,
       }) as unknown as Response),
     )
     const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))

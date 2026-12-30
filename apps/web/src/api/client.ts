@@ -124,11 +124,36 @@ async function apiFetch<T>(
   }
 }
 
+// The 422 capability body is documented as a tiny {error, runners} object;
+// the read is byte-bounded so a broken or oversized stream can neither grow
+// the read without end nor hold the error classification hostage: once the
+// limit is crossed the stream is cancelled and the local 422 wording wins.
+const CAPABILITY_BODY_LIMIT = 64 * 1024
+
 async function readCapabilityFailure(res: Response): Promise<CapabilityFailure | undefined> {
   const ct = res.headers.get('Content-Type') ?? ''
   if (!ct.includes('json')) return undefined
+  const body = res.body
+  if (!body || typeof body.getReader !== 'function') return undefined
+  const reader = body.getReader()
   try {
-    return parseCapabilityFailure(await res.json())
+    const decoder = new TextDecoder()
+    let total = 0
+    let text = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > CAPABILITY_BODY_LIMIT) {
+        // Over limit: stop consuming immediately and cancel the rest of
+        // the stream without waiting for further chunks or completion.
+        void reader.cancel().catch(() => {})
+        return undefined
+      }
+      text += decoder.decode(value, { stream: true })
+    }
+    text += decoder.decode()
+    return parseCapabilityFailure(JSON.parse(text))
   } catch {
     return undefined
   }

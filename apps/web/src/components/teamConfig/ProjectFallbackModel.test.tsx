@@ -214,6 +214,41 @@ describe('ProjectFallbackModel', () => {
     expect(api.clearProjectDefaultModel).toHaveBeenLastCalledWith('demo')
   })
 
+  // #1087 regression: with a stored default, clicking 清除 fails, then the
+  // user edits the model in the editor. The old clear-failure retry must be
+  // gone (it would re-run DELETE and wipe the new draft on success), and
+  // the regular save sends the new value instead.
+  it('drops a stale clear-failure retry when the draft is edited; the regular save sends the new value', async () => {
+    api.clearProjectDefaultModel.mockRejectedValueOnce(new ApiError(500, '服务出现内部错误，请稍后重试'))
+    api.setProjectDefaultModel.mockResolvedValue(savedResult)
+    const onCommitted = vi.fn()
+    renderPanel({ stored: { cli: 'codex', model: 'gpt-x' }, onCommitted })
+    const user = userEvent.setup()
+
+    await user.click(screen.getByRole('button', { name: '清除本项目兜底' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('清除本项目兜底失败')
+    expect(api.clearProjectDefaultModel).toHaveBeenCalledTimes(1)
+
+    // The user changes the model in the editor instead of retrying.
+    const modelBox = screen.getByDisplayValue('gpt-x')
+    await user.clear(modelBox)
+    await user.type(modelBox, 'gpt-new')
+    // Editing invalidates the old clear failure/retry: no notice, no 重试.
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
+    })
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
+
+    // The regular save sends the edited value as a PUT, never the old DELETE.
+    await user.click(screen.getByRole('button', { name: '保存本项目兜底' }))
+    await waitFor(() => {
+      expect(api.setProjectDefaultModel).toHaveBeenCalledWith('demo', { cli: 'codex', model: 'gpt-new' })
+    })
+    expect(api.clearProjectDefaultModel).toHaveBeenCalledTimes(1)
+    expect(onCommitted).toHaveBeenCalledWith('demo', { cli: 'codex', model: 'gpt-new' })
+  })
+
   it('preserves per-project drafts across switching and keeps failures scoped to their project', async () => {
     api.setProjectDefaultModel.mockRejectedValueOnce(
       new ApiError(422, '请求失败（422）', undefined, {

@@ -129,6 +129,13 @@ export default function ProjectFallbackModel({
       return { ...prev, [project]: normalized }
     })
     setSuccesses((prev) => removeKey(prev, project))
+    // An edit invalidates a stored clear-failure retry (#1087): re-running
+    // its DELETE after the user changed the editor would wipe the new value
+    // on success (the identity side already drops destructive retry plans
+    // on edit). The failure notice goes with it; the regular save button is
+    // the only path for the edited value. Save-failure retries stay valid —
+    // they resubmit the latest draft.
+    setFailures((prev) => (prev[project]?.action === 'clear' ? removeKey(prev, project) : prev))
   }
 
   const perform = (

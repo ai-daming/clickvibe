@@ -730,6 +730,100 @@ describe('IdentitySettings', () => {
     expect(within(fallback).getByTestId('project-fallback-success')).toBeTruthy()
   })
 
+  // #1087 regression: after a successful identity save, its refresh must
+  // land even around fallback-model writes — a failed fallback write must
+  // not discard the refreshed identity list, and a successful one keeps the
+  // locally committed default while still accepting the fresh identities.
+  it('keeps an identity save refresh around failed and then successful fallback writes', async () => {
+    let resolveRefresh!: (v: ProjectIdentitiesView) => void
+    const refresh = new Promise<ProjectIdentitiesView>((res) => { resolveRefresh = res })
+    const viewOld: ProjectIdentitiesView = {
+      ...projectView,
+      default: { cli: 'codex', model: 'old-model' },
+    }
+    api.listProjectIdentities
+      .mockResolvedValueOnce(viewOld) // initial project view on scope switch
+      .mockReturnValueOnce(refresh) // refresh after the identity save
+    api.updateProjectIdentity.mockResolvedValue(globalIdentity({ id: 'proj-only', prompt: '新提示词' }))
+    const user = await renderReady()
+    await user.click(screen.getByRole('tab', { name: 'demo' }))
+    const fallback = await screen.findByTestId('project-fallback-model')
+    await within(fallback).findByDisplayValue('old-model')
+
+    // Save the local identity; its afterSave refresh hangs in flight.
+    await user.click(within(screen.getByLabelText('身份列表')).getByRole('button', { name: /项目专属身份/ }))
+    const promptBox = await screen.findByDisplayValue('项目专属提示词')
+    await user.type(promptBox, '新')
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(api.listProjectIdentities).toHaveBeenCalledTimes(2)
+    })
+
+    // First a fallback write FAILS: it must not invalidate the pending read.
+    api.setProjectDefaultModel.mockRejectedValueOnce(new ApiError(500, 'fallback save failed'))
+    const modelBox = await within(fallback).findByDisplayValue('old-model')
+    await user.clear(modelBox)
+    await user.type(modelBox, 'new-model')
+    await user.click(within(fallback).getByRole('button', { name: '保存本项目兜底' }))
+    expect((await within(fallback).findByRole('alert')).textContent).toContain('fallback save failed')
+
+    // The refresh lands: new prompt (identity list refreshed), old default.
+    resolveRefresh({ ...viewOld, local: [globalIdentity({ id: 'proj-only', name: '项目专属身份', role: 'worker', prompt: '新提示词' })] })
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('新提示词')).toBeTruthy()
+    })
+    expect(within(fallback).getByDisplayValue('new-model')).toBeTruthy() // the failed draft survives
+
+    // Now the fallback save SUCCEEDS: default patches to the committed value
+    // while the refreshed identity list stays.
+    api.setProjectDefaultModel.mockResolvedValueOnce({ ok: true, matched_runners: [] })
+    await user.click(within(fallback).getByRole('button', { name: '保存本项目兜底' }))
+    await waitFor(() => {
+      expect(within(fallback).getByTestId('project-fallback-success')).toBeTruthy()
+    })
+    expect(within(fallback).getByDisplayValue('new-model')).toBeTruthy()
+    expect(screen.getByDisplayValue('新提示词')).toBeTruthy()
+  })
+
+  // #1087 regression: a write issued from project B (or the global scope)
+  // must not invalidate project A's read that is still in flight — the old
+  // global write sequence dropped A's ordinary read when B saved.
+  it('a fallback write in B does not drop project A still-loading read', async () => {
+    let resolveDemoRead!: (v: ProjectIdentitiesView) => void
+    const demoRead = new Promise<ProjectIdentitiesView>((res) => { resolveDemoRead = res })
+    api.getProjects.mockResolvedValue({ projects: ['demo', 'beta'] })
+    api.listProjectIdentities
+      .mockReturnValueOnce(demoRead) // demo's initial read stays pending
+      .mockResolvedValueOnce({ ...projectView, default: { cli: 'codex', model: 'beta-model' } }) // beta's initial read
+    api.setProjectDefaultModel.mockResolvedValue({ ok: true, matched_runners: [] })
+    api.clearProjectDefaultModel.mockResolvedValue({ ok: true, matched_runners: [] })
+    const user = userEvent.setup()
+    render(<IdentitySettings snippets={[snippet]} snippetsReady />)
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: 'demo' })).toBeTruthy()
+    })
+
+    // Open demo (read pending), then switch to beta and save a fallback there.
+    await user.click(screen.getByRole('tab', { name: 'demo' }))
+    await user.click(screen.getByRole('tab', { name: 'beta' }))
+    const betaFallback = await screen.findByTestId('project-fallback-model')
+    expect(within(betaFallback).getByText('本项目兜底模型（beta）')).toBeTruthy()
+    await user.click(within(betaFallback).getByRole('button', { name: '清除本项目兜底' }))
+    await waitFor(() => {
+      expect(within(betaFallback).getByTestId('project-fallback-success')).toBeTruthy()
+    })
+
+    // Demo's read lands after beta's write: it must be applied, not dropped.
+    resolveDemoRead(projectView)
+    await waitFor(() => {
+      expect(api.listProjectIdentities).toHaveBeenCalledTimes(2)
+    })
+    await user.click(screen.getByRole('tab', { name: 'demo' }))
+    expect(
+      await within(screen.getByLabelText('身份列表')).findByRole('button', { name: /项目专属身份/ }),
+    ).toBeTruthy()
+  })
+
   // #1087: identity writes and fallback-model writes are one serialized
   // lock — while a fallback save is in flight no identity write entry can
   // start, and vice versa (locked editing/scope switching).

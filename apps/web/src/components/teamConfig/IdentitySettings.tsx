@@ -146,14 +146,16 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   // re-running their DELETE would wipe the new edits on success, so the
   // regular save button takes over instead.
   const saveRetryRef = useRef<{ key: string; staleOnEdit?: boolean; run: (d: IdentityDraft) => void } | null>(null)
-  // #1087 race guards: every mutating entry point (identity save/delete/
-  // overlay reset/retry and a fallback-model write) bumps `writeSeqRef`. A
-  // shared project-view read started before a write records the sequence it
-  // saw and discards its response if a write began meanwhile — otherwise a
-  // late stale read could overwrite the freshly committed project default
-  // (or identity list) with pre-write data. Per-project read tokens keep
-  // concurrent reads of one project from landing out of order.
-  const writeSeqRef = useRef(0)
+  // #1087 race guards: project-view reads are ordered per project by
+  // `viewReadSeqRef`, so two reads of one project can never land out of
+  // order. Successful fallback-model commits are counted per project in
+  // `defaultWriteGenRef`: a read started before such a commit still applies
+  // the fresh identity fields from its response, but keeps the locally
+  // committed `default` instead of the read's pre-write one. Writes and
+  // reads are serialized by the shared busy lock; a failed fallback write
+  // never bumps the generation, so a successful identity save's refresh is
+  // never dropped.
+  const defaultWriteGenRef = useRef<Record<string, number>>({})
   const viewReadSeqRef = useRef<Record<string, number>>({})
 
   const loadProjects = useCallback(() => {
@@ -175,18 +177,27 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   const loadProjectView = useCallback((project: string) => {
     const readSeq = (viewReadSeqRef.current[project] ?? 0) + 1
     viewReadSeqRef.current[project] = readSeq
-    const writeMark = writeSeqRef.current
+    const defaultGenMark = defaultWriteGenRef.current[project] ?? 0
     setProjectErrors((prev) => ({ ...prev, [project]: '' }))
     listProjectIdentities(project)
       .then((view) => {
-        // Drop a read that overlaps a write or a newer read of the same
-        // project: the write path itself refreshes/patches the view, and a
-        // stale response must never clobber newer data (#1087).
-        if (viewReadSeqRef.current[project] !== readSeq || writeSeqRef.current !== writeMark) return
-        setProjectViews((prev) => ({ ...prev, [project]: view }))
+        // Only a newer read of the same project drops this response; data
+        // from other projects' reads or writes never interferes (#1087).
+        if (viewReadSeqRef.current[project] !== readSeq) return
+        setProjectViews((prev) => {
+          // A fallback-model commit of this project that happened after the
+          // read started owns the `default` field; the read still refreshes
+          // the identity fields (a failed fallback write bumps nothing, so
+          // ordinary refreshes always land).
+          const committed = prev[project]
+          if ((defaultWriteGenRef.current[project] ?? 0) !== defaultGenMark && committed) {
+            return { ...prev, [project]: { ...view, default: committed.default } }
+          }
+          return { ...prev, [project]: view }
+        })
       })
       .catch((e: Error) => {
-        if (viewReadSeqRef.current[project] !== readSeq || writeSeqRef.current !== writeMark) return
+        if (viewReadSeqRef.current[project] !== readSeq) return
         setProjectErrors((prev) => ({ ...prev, [project]: e.message }))
       })
   }, [])
@@ -357,7 +368,6 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   // start a shared read that clobbers the other's committed result.
   const runSave = (action: string, fn: () => Promise<unknown>, after: () => void) => {
     if (saving || fallbackBusy) return
-    writeSeqRef.current += 1
     setSaving(true)
     setSaveFailure(null)
     fn()
@@ -509,10 +519,9 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   }
 
   const updateProjectDefault = useCallback((project: string, model: IdentityModel | null) => {
-    // A committed fallback write bumps the write sequence so any project
-    // read still in flight from before the write is discarded instead of
-    // restoring the old default over the new one (#1087).
-    writeSeqRef.current += 1
+    // Only a successful fallback commit advances this project's write
+    // generation and patches the `default` field (#1087).
+    defaultWriteGenRef.current[project] = (defaultWriteGenRef.current[project] ?? 0) + 1
     setProjectViews((prev) => {
       const view = prev[project]
       if (!view) return prev
@@ -521,7 +530,9 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   }, [])
 
   const handleFallbackBusy = useCallback((busy: boolean) => {
-    if (busy) writeSeqRef.current += 1
+    // No generation bump here: the busy lock alone serializes writes, and
+    // an in-flight (possibly failing) fallback request must not invalidate
+    // concurrent project reads of other projects.
     setFallbackBusy(busy)
   }, [])
 
