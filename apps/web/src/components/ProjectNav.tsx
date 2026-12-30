@@ -6,6 +6,7 @@ import {
   GitMerge,
   Inbox,
   Layers,
+  LayoutDashboard,
   List,
   Search,
   SquarePen,
@@ -20,6 +21,7 @@ import { INITIAL_PROJECT_READ, ProjectIdentity, type ProjectReadState } from './
 import type { FocusIssue } from './ops/contracts'
 
 export const pages = {
+  workbench: '工作台',
   desk: '新建需求',
   conversations: '全部会话',
   todo: '待我处理',
@@ -206,6 +208,7 @@ interface Props {
 
 export function ProjectNav({ page, activeSession, count, go, search, children }: Props) {
   const icons = {
+    workbench: LayoutDashboard,
     desk: SquarePen,
     todo: Inbox,
     list: List,
@@ -235,6 +238,7 @@ export function ProjectNav({ page, activeSession, count, go, search, children }:
         <Search />
         搜索项目内工单<kbd>⌘ K</kbd>
       </button>
+      {link('workbench')}
       {link('desk')}
       <hr className="my-2 border-line" />
       {link('todo')}

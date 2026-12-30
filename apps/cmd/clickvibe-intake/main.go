@@ -2,20 +2,16 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
-	"io"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
-	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
 )
@@ -39,29 +35,9 @@ func serve(file string) error {
 		return errors.New("set a separate CV_INTAKE_TOKEN")
 	}
 	intake.ClearCredentials()
-	f, err := os.Open(file)
+	cfg, err := intake.LoadConfig(file)
 	if err != nil {
-		return errors.New("cannot open intake configuration")
-	}
-	defer f.Close()
-	var cfg intake.Config
-	d := json.NewDecoder(f)
-	d.DisallowUnknownFields()
-	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || !dialog.ValidURL(cfg.Server) || len(cfg.Model) == 0 || cfg.Model[0] == "" || cfg.ModelTimeout < 0 {
-		return errors.New("invalid intake configuration: check server, model and model_timeout")
-	}
-	// Startup admission (#998): the model command must carry an explicit
-	// session-resume contract, checked before any round is served.
-	if err := intake.ValidateModelCommand(cfg.Model); err != nil {
-		return errors.New("invalid intake configuration: " + err.Error())
-	}
-	if cfg.DataDir != "" && !filepath.IsAbs(cfg.DataDir) {
-		return errors.New("invalid intake configuration: data_dir must be absolute")
-	}
-	for i, a := range cfg.Transcribe {
-		if a == "" || i == 0 && strings.ContainsAny(a, "\x00") {
-			return errors.New("invalid intake configuration: transcribe must be a non-empty command")
-		}
+		return fmt.Errorf("invalid intake configuration: %w", err)
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:8788"

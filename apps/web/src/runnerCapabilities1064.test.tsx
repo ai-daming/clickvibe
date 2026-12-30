@@ -109,6 +109,12 @@ describe('Runner capability display on the console route (#1064)', () => {
     )
     expect(linux).toHaveTextContent('Intake：未知（该 Runner 无法观测）')
     expect(linux).not.toHaveTextContent('能力状态未上报')
+    // Issue #1084 follow-up: compact per-probe health chips on the card.
+    expect(linux).toHaveTextContent('探针健康')
+    expect(linux).toHaveTextContent('openai 可用')
+    expect(linux).toHaveTextContent('anthropic 未知（探测失败）')
+    expect(linux).toHaveTextContent('zhipu 不可用')
+    expect(linux).toHaveTextContent('Intake 未知（该 Runner 无法观测）')
 
     const empty = runnerCard('runner-empty')
     expect(empty).toHaveTextContent('平台：darwin/arm64')
@@ -117,6 +123,8 @@ describe('Runner capability display on the console route (#1064)', () => {
 
     const old = runnerCard('runner-old')
     expect(old).toHaveTextContent('能力状态未上报（旧版 Runner 或 Server）')
+    expect(old).toHaveTextContent('探针健康')
+    expect(old).toHaveTextContent('探针状态未上报')
     expect(old).toHaveTextContent('平台：未知')
     expect(old).toHaveTextContent('模型登录：未知')
     expect(old).toHaveTextContent('Intake：未知')
@@ -124,6 +132,8 @@ describe('Runner capability display on the console route (#1064)', () => {
 
     const partial = runnerCard('runner-partial')
     expect(partial).toHaveTextContent('平台：linux/arm64')
+    expect(partial).toHaveTextContent('探针健康')
+    expect(partial).toHaveTextContent('本次上报未包含探针状态')
     expect(partial).toHaveTextContent('模型登录：未知')
     expect(partial).toHaveTextContent('Intake：未知')
     expect(partial).not.toHaveTextContent('能力状态未上报')
@@ -160,6 +170,11 @@ describe('Runner capability display on the console route (#1064)', () => {
     expect(history).toHaveTextContent('平台：linux/amd64')
     expect(history).toHaveTextContent('模型登录：openai：最近上报可用')
     expect(history).toHaveTextContent('Intake：最近上报不可用')
+    // Issue #1084 follow-up: the same chips are shown but flagged as
+    // last-reported history, not live availability.
+    expect(history).toHaveTextContent('最近上报 · 历史，不代表当前可用')
+    expect(history).toHaveTextContent('openai 可用')
+    expect(history).toHaveTextContent('Intake 不可用')
     expect(history).not.toHaveTextContent('能力状态（本次在线上报）')
     expect(history).not.toHaveTextContent('openai：可用')
 
@@ -168,6 +183,8 @@ describe('Runner capability display on the console route (#1064)', () => {
     expect(offlineEmpty).toHaveTextContent(
       'Runner 当前离线且未上报能力状态：平台、模型登录与 Intake 状态未知。',
     )
+    expect(offlineEmpty).toHaveTextContent('探针健康')
+    expect(offlineEmpty).toHaveTextContent('离线 · 探针状态未知')
     expect(offlineEmpty).not.toHaveTextContent('最近上报可用')
 
     const contactUnknown = runnerCard('runner-contact-unknown')
@@ -179,6 +196,9 @@ describe('Runner capability display on the console route (#1064)', () => {
     )
     expect(contactUnknown).toHaveTextContent('模型登录：anthropic：最近上报未知（探测失败）')
     expect(contactUnknown).toHaveTextContent('Intake：最近上报可用')
+    expect(contactUnknown).toHaveTextContent('最近上报 · 历史，不代表当前可用')
+    expect(contactUnknown).toHaveTextContent('anthropic 未知（探测失败）')
+    expect(contactUnknown).toHaveTextContent('Intake 可用')
     expect(contactUnknown).not.toHaveTextContent('能力状态（本次在线上报）')
 
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
@@ -221,6 +241,8 @@ describe('Runner capability display on the console route (#1064)', () => {
 
     const ok = runnerCard('runner-entries')
     expect(ok).toHaveTextContent('附加入口：平台核验命令启动：可用')
+    // Issue #1084 follow-up: the entry probe also appears as a chip.
+    expect(ok).toHaveTextContent('平台核验命令启动 可用')
 
     const probeFailed = runnerCard('runner-entries-probe-failed')
     expect(probeFailed).toHaveTextContent('附加入口：平台核验命令启动：未知（探测失败）')

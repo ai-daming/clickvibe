@@ -336,6 +336,7 @@ export default function App() {
           boardScope={boardScope}
           onBoardScopeChange={setBoardScope}
           onNavigate={() => setDrawer(false)}
+          onEntryChange={changeView}
         />
       )}
     </div>

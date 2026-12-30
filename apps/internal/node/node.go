@@ -56,6 +56,22 @@ type Config struct {
 }
 type RunTeam func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error)
 
+// ServerURLProblem reports why raw is not a usable Server address for a
+// runner configuration, or "" when it is. The rule is exactly the URL rule
+// of Config.Validate, extracted here so a reader of an existing
+// configuration file can apply the same check side-effect free: no field is
+// defaulted, nothing is written, and a value the rule refuses (no http(s)
+// scheme, no host, or one carrying credentials, a query or a fragment) is
+// never printed back — callers show only a safe scheme://host form for
+// values that pass.
+func ServerURLProblem(raw string) string {
+	u, e := url.Parse(raw)
+	if e != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.RawQuery != "" || u.Fragment != "" {
+		return "invalid server URL"
+	}
+	return ""
+}
+
 func (c *Config) removeFunc() func(string) error {
 	if c.removeOverride != nil {
 		return c.removeOverride
@@ -68,9 +84,8 @@ func (c *Config) Validate() error {
 		c.Name, _ = os.Hostname()
 	}
 	c.Name = p.RunnerName(c.Name)
-	u, e := url.Parse(c.Server)
-	if e != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("invalid server URL")
+	if problem := ServerURLProblem(c.Server); problem != "" {
+		return errors.New(problem)
 	}
 	if !filepath.IsAbs(c.Runtime) {
 		return errors.New("runtime must be absolute")
