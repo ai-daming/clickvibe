@@ -23,11 +23,20 @@ const modelsConfigPath = "/api/models/config"
 
 // serveModelsConfig mounts:
 //
-//	GET    /api/models/config                    — every configured tier
-//	PUT    /api/models/config/project/{project}  — {"model": {...}|null}
+//	GET    /api/models/config                    — every configured tier (incl. global)
+//	PUT    /api/models/config/global             — {"model": {...}}; JSON null or an
+//	                                               absent model is refused: clearing
+//	                                               requires DELETE, never a silent
+//	                                               empty PUT
+//	DELETE /api/models/config/global             — clear the global fallback
+//	PUT    /api/models/config/project/{project}  — {"model": {...}} (same PUT rule)
 //	DELETE /api/models/config/project/{project}  — clear the project fallback
-//	PUT    /api/models/config/runner/{runner}    — {"model": {...}|null}
+//	PUT    /api/models/config/runner/{runner}    — {"model": {...}} (same PUT rule)
 //	DELETE /api/models/config/runner/{runner}    — clear the Runner default
+//	GET    /api/models/config/effective          — resolve one identity's effective
+//	                                               four-tier model through the one
+//	                                               authoritative fold;
+//	                                               ?project=&identity=&runner=
 func (s *Server) serveModelsConfig(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, modelsConfigPath)
 	switch {
@@ -42,6 +51,12 @@ func (s *Server) serveModelsConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeIdentityJSON(w, http.StatusOK, view)
+		return
+	case rest == "/global":
+		s.serveModelsConfigWrite(w, r, s.SetGlobalDefaultModel)
+		return
+	case rest == "/effective":
+		s.serveModelsConfigEffective(w, r)
 		return
 	case strings.HasPrefix(rest, "/project/"):
 		name, err := url.PathUnescape(strings.TrimPrefix(rest, "/project/"))
@@ -91,6 +106,12 @@ func (s *Server) serveModelsConfigWrite(w http.ResponseWriter, r *http.Request, 
 			writeIdentityErr(w, http.StatusBadRequest, "trailing content after request body")
 			return
 		}
+		if body.Model == nil {
+			// A PUT with JSON null or an absent model is never an implicit
+			// clear: clearing is the explicit DELETE's meaning.
+			writeIdentityErr(w, http.StatusBadRequest, "PUT 需要明确的 model 字段；清空该档请使用 DELETE")
+			return
+		}
 		res, err := set(body.Model)
 		if err != nil {
 			writeModelConfigFailure(w, err)
@@ -107,6 +128,33 @@ func (s *Server) serveModelsConfigWrite(w http.ResponseWriter, r *http.Request, 
 	default:
 		modelsConfigMethod(w, "PUT, DELETE")
 	}
+}
+
+// serveModelsConfigEffective answers GET /api/models/config/effective with
+// one identity's effective four-tier model in one project under one Runner's
+// default tier, resolved through the same authoritative fold the gate
+// validates with. Reads ride the console gate like the tier view; query
+// parameters name the scope: project, identity, and the optional runner
+// (omitted resolves without a Runner default tier).
+func (s *Server) serveModelsConfigEffective(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		modelsConfigMethod(w, "GET, HEAD")
+		return
+	}
+	q := r.URL.Query()
+	res := struct {
+		Project  string           `json:"project"`
+		Runner   string           `json:"runner,omitempty"`
+		Identity string           `json:"identity"`
+		Model    *p.IdentityModel `json:"model"`
+	}{Project: q.Get("project"), Runner: q.Get("runner"), Identity: q.Get("identity")}
+	m, err := s.EffectiveModel(res.Project, res.Runner, res.Identity)
+	if err != nil {
+		writeIdentityFailure(w, err)
+		return
+	}
+	res.Model = m
+	writeIdentityJSON(w, http.StatusOK, res)
 }
 
 func modelsConfigMethod(w http.ResponseWriter, allow string) {

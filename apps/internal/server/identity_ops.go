@@ -106,7 +106,7 @@ func (s *Server) CreateGlobalIdentity(in p.TeamIdentity) (p.TeamIdentity, error)
 	}
 	next := cloneIdentityCatalog(cat)
 	next.Global[norm.ID] = cloneIdentity(norm)
-	if err := s.validateGlobalIdentityModelChangeLocked(cat, next, norm.ID); err != nil {
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
 		return p.TeamIdentity{}, err
 	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
@@ -181,7 +181,7 @@ func (s *Server) UpdateGlobalIdentity(id string, in p.TeamIdentity) (p.TeamIdent
 	}
 	next := cloneIdentityCatalog(cat)
 	next.Global[id] = cloneIdentity(norm)
-	if err := s.validateGlobalIdentityModelChangeLocked(cat, next, id); err != nil {
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
 		return p.TeamIdentity{}, err
 	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
@@ -222,6 +222,12 @@ func (s *Server) DeleteGlobalIdentity(id string) error {
 			delete(pj.Overlays, id)
 			next.Projects[name] = pj
 		}
+	}
+	// The identity (and its dropped overlays) leave every project's model
+	// requirements; the gate runs only over the projects that actually
+	// change, and a pure requirement-removal change passes by construction.
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
+		return err
 	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
 		return err
@@ -425,7 +431,7 @@ func (s *Server) CreateProjectLocalIdentity(project string, in p.TeamIdentity) (
 	pj := next.Projects[project]
 	pj.Local = append(pj.Local, cloneIdentity(norm))
 	next.Projects[project] = pj
-	if err := s.validateProjectModelChangeLocked(cat, next, project); err != nil {
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
 		return p.TeamIdentity{}, err
 	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
@@ -478,7 +484,7 @@ func (s *Server) UpdateProjectLocalIdentity(project, id string, in p.TeamIdentit
 	npj := next.Projects[project]
 	npj.Local[idx] = cloneIdentity(norm)
 	next.Projects[project] = npj
-	if err := s.validateProjectModelChangeLocked(cat, next, project); err != nil {
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
 		return p.TeamIdentity{}, err
 	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
@@ -513,7 +519,7 @@ func (s *Server) DeleteProjectLocalIdentity(project, id string) error {
 	npj := next.Projects[project]
 	npj.Local = append(npj.Local[:idx], npj.Local[idx+1:]...)
 	next.Projects[project] = npj
-	if err := s.validateProjectModelChangeLocked(cat, next, project); err != nil {
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
 		return err
 	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
@@ -579,7 +585,7 @@ func (s *Server) SetProjectOverlay(project, id string, o p.IdentityOverlay) (p.I
 	}
 	npj.Overlays[id] = cloneOverlay(norm)
 	next.Projects[project] = npj
-	if err := s.validateProjectModelChangeLocked(cat, next, project); err != nil {
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
 		return p.IdentityOverlay{}, err
 	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
@@ -612,7 +618,7 @@ func (s *Server) DeleteProjectOverlay(project, id string) error {
 	npj := next.Projects[project]
 	delete(npj.Overlays, id)
 	next.Projects[project] = npj
-	if err := s.validateProjectModelChangeLocked(cat, next, project); err != nil {
+	if err := s.validateModelChangeLocked(cat, next); err != nil {
 		return err
 	}
 	if err := s.saveIdentitiesLocked(next); err != nil {
