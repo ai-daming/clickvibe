@@ -203,6 +203,18 @@ func (h *launchTestHarness) writeServerConfig() {
 	}
 }
 
+func (h *launchTestHarness) writeIntakeConfig(addr string) {
+	h.t.Helper()
+	data, _ := json.Marshal(map[string]any{
+		"listen": addr,
+		"server": "http://127.0.0.1:9",
+		"model":  []string{"pi"},
+	})
+	if err := os.WriteFile(filepath.Join(h.root, "intake.json"), data, 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 func (h *launchTestHarness) writeRunnerConfig(runtimeDir string) {
 	h.t.Helper()
 	data, _ := json.Marshal(map[string]any{
@@ -220,7 +232,7 @@ func (h *launchTestHarness) writeRunnerConfig(runtimeDir string) {
 func (h *launchTestHarness) postReady(services ServiceSet) *PostReadyContext {
 	h.t.Helper()
 	choices := Choices{Mode: ModeNew, Services: services, Hosting: HostingLocal}
-	if services.Runner {
+	if services.Runner || services.Intake {
 		choices.ModelCLI = "pi"
 	}
 	return NewPostReadyContext(NewContext(h.root, choices), nil)
@@ -250,13 +262,14 @@ func (h *launchTestHarness) helperEnv(t *testing.T, extra map[string]string) {
 // them afterwards.
 func shortenLaunchWaits(t *testing.T) {
 	t.Helper()
-	savedPoll, savedStart, savedRunner, savedIntake := launchPollInterval, launchStartWait, launchRunnerWait, launchIntakeWait
+	savedPoll, savedStart, savedRunner, savedIntake, savedProbe := launchPollInterval, launchStartWait, launchRunnerWait, launchIntakeWait, launchProbeTimeout
 	launchPollInterval = 50 * time.Millisecond
 	launchStartWait = 5 * time.Second
 	launchRunnerWait = 5 * time.Second
 	launchIntakeWait = 5 * time.Second
+	launchProbeTimeout = 500 * time.Millisecond
 	t.Cleanup(func() {
-		launchPollInterval, launchStartWait, launchRunnerWait, launchIntakeWait = savedPoll, savedStart, savedRunner, savedIntake
+		launchPollInterval, launchStartWait, launchRunnerWait, launchIntakeWait, launchProbeTimeout = savedPoll, savedStart, savedRunner, savedIntake, savedProbe
 	})
 }
 
@@ -581,5 +594,101 @@ func TestLaunchEntryGuards(t *testing.T) {
 	res = launchEntry(context.Background(), h.postReady(ServiceSet{Server: true}), h.entry(), "demo")
 	if res.Status != StatusMissing || !strings.Contains(res.Detail, "clickvibe-server") {
 		t.Fatalf("missing program: status = %s detail = %q", res.Status, res.Detail)
+	}
+}
+
+// stallListener accepts TCP connections and never answers HTTP, so the
+// Server liveness probe neither proves a listener (it times out) nor a
+// free address.
+func stallListener(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				close(done)
+				return
+			}
+			_ = c
+		}
+	}()
+	t.Cleanup(func() { ln.Close(); <-done })
+	return ln.Addr().String()
+}
+
+func TestLaunchEntryUnknownAddressStateStartsNothing(t *testing.T) {
+	shortenLaunchWaits(t)
+	h := newLaunchTestHarness(t, "exit-fast")
+	h.install("clickvibe-server")
+	port := stallListener(t)
+	h.port = strings.TrimPrefix(port, "127.0.0.1:")
+	h.writeServerConfig()
+	h.helperEnv(t, nil)
+
+	res := launchEntry(context.Background(), h.postReady(ServiceSet{Server: true}), h.entry(), "demo")
+	if res.Status != StatusFailed {
+		t.Fatalf("status = %s (%s / %s)", res.Status, res.Detail, res.RecoveryHint)
+	}
+	if !strings.Contains(res.Detail, "unknown before any start") {
+		t.Fatalf("detail = %q", res.Detail)
+	}
+	// No second writer on an unknown answer: nothing was started at all.
+	if entries, _ := os.ReadDir(filepath.Join(h.root, "logs")); len(entries) != 0 {
+		t.Fatalf("a service was started on an unknown address state: %v", entries)
+	}
+}
+
+func TestLaunchEntryIntakeOccupiedByNonIntakeIsActionableUnknown(t *testing.T) {
+	shortenLaunchWaits(t)
+	occupied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer occupied.Close()
+	h := newLaunchTestHarness(t, "exit-fast")
+	h.install("clickvibe-intake")
+	h.writeIntakeConfig(strings.TrimPrefix(occupied.URL, "http://"))
+	h.helperEnv(t, map[string]string{"CV_INTAKE_TOKEN": "tok-intake"})
+
+	res := launchEntry(context.Background(), h.postReady(ServiceSet{Intake: true}), h.entry(), "demo")
+	if res.Status != StatusFailed {
+		t.Fatalf("status = %s (%s / %s)", res.Status, res.Detail, res.RecoveryHint)
+	}
+	if !strings.Contains(res.Detail, "does not answer the Intake health endpoint") {
+		t.Fatalf("detail = %q", res.Detail)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(h.root, "logs")); len(entries) != 0 {
+		t.Fatalf("a second intake was started on an occupied address: %v", entries)
+	}
+}
+
+func TestLaunchEntryIntakeRecognizedThroughHealthShapeWithLimit(t *testing.T) {
+	shortenLaunchWaits(t)
+	occupied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok\n"))
+	}))
+	defer occupied.Close()
+	h := newLaunchTestHarness(t, "exit-fast")
+	h.install("clickvibe-intake")
+	h.writeIntakeConfig(strings.TrimPrefix(occupied.URL, "http://"))
+	h.helperEnv(t, map[string]string{"CV_INTAKE_TOKEN": "tok-intake"})
+
+	res := launchEntry(context.Background(), h.postReady(ServiceSet{Intake: true}), h.entry(), "demo")
+	if res.Status != StatusReady {
+		t.Fatalf("status = %s (%s / %s)", res.Status, res.Detail, res.RecoveryHint)
+	}
+	// Occupancy is recognized through the health shape, and its limit —
+	// no authenticated identity probe — is stated, never absorbed.
+	for _, want := range []string{"Intake already listening", "answers the Intake health endpoint", "identity is unverified"} {
+		if !strings.Contains(h.out.String(), want) {
+			t.Fatalf("handoff output missing %q:\n%s", want, h.out.String())
+		}
+	}
+	if entries, _ := os.ReadDir(filepath.Join(h.root, "logs")); len(entries) != 0 {
+		t.Fatalf("a second intake was started on an occupied address: %v", entries)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/internal/servercfg"
 )
@@ -37,8 +38,10 @@ func makeLaunchStatusCredential(cfg *servercfg.Config, adminPW string) launchSta
 }
 
 // probeHealthz reports whether the configured Server answers its liveness
-// probe. A network error means nothing is listening (free address); any
-// HTTP answer means the address is occupied.
+// probe. A connection refused proves no listener: the address is free and
+// the error is nil. Any other transport failure leaves the address state
+// unknown — returned as the error, because the launch must never start a
+// second Server on an unknown answer. Any HTTP answer means occupied.
 func probeHealthz(ctx context.Context, serverURL string) (bool, error) {
 	if serverURL == "" {
 		return false, errors.New("no server address")
@@ -52,13 +55,39 @@ func probeHealthz(ctx context.Context, serverURL string) (bool, error) {
 	resp, err := probeClient().Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, ctx.Err()
+			return false, errors.New("the liveness probe was interrupted")
+		}
+		if errors.Is(err, syscall.ECONNREFUSED) {
+			return false, nil
 		}
 		return false, err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64))
 	return true, nil
+}
+
+// probeIntakeHealth reads the Intake health endpoint once and reports
+// whether the answer carries the Intake's health shape. The endpoint is
+// unauthenticated, so this is occupancy evidence only — never identity.
+// An error means the occupant could not be probed at all: an unknown.
+func probeIntakeHealth(ctx context.Context, addr string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, launchProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/healthz", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := probeClient().Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, errors.New("the Intake health probe was interrupted")
+		}
+		return false, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	return err == nil && resp.StatusCode == http.StatusOK && strings.TrimSpace(string(body)) == "ok", nil
 }
 
 // dialLaunch reports whether a TCP address is already listening.
