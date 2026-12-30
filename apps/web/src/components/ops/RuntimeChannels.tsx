@@ -38,7 +38,7 @@ export default function RuntimeChannels({ status }: RuntimeViewProps) {
           atLabel="最近状态时间"
         />
       </div>
-      <p className="text-sm text-inkMuted">已有工单仍可在项目工作台处理。</p>
+      <p className="text-sm text-inkMuted">已有工单仍可在工作台处理。</p>
     </section>
   )
 }

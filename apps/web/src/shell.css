@@ -23,8 +23,18 @@
   grid-column: 1;
   min-width: 0;
 }
-.cv-brand { grid-row: 1; padding: 0 9px; }
-.cv-brand > div:first-child { height: var(--bar); padding: 0 5px 0 9px; }
+.cv-brand {
+  grid-row: 1;
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: var(--bar);
+  padding: 0 12px;
+  border-right: none;
+  border-bottom: 1px solid var(--cv-line);
+}
+.cv-brand > div:first-child { height: auto; padding: 0 5px 0 2px; flex: none; }
 .cv-brand strong { font-size: 18px; font-weight: 700; letter-spacing: -.6px; }
 .cv-icon {
   display: inline-flex;
@@ -38,23 +48,31 @@
 }
 .cv-icon:hover, .cv-link:hover { background: #edf0f5; }
 .cv-icon svg, .cv-link > svg { width: 17px; height: 17px; stroke-width: 1.8; }
-.cv-spaces { display: flex; border-radius: 10px; background: #e9edf4; padding: 3px; gap: 2px; }
+.cv-spaces { display: flex; flex: 1; min-width: 0; max-width: 760px; border-radius: 10px; background: #e9edf4; padding: 3px; gap: 2px; }
 .cv-spaces button {
   flex: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   height: 33px;
+  padding: 0 10px;
   border-radius: 7px;
   gap: 5px;
   color: #5c6880;
   font-size: 13px;
   font-weight: 550;
+  white-space: nowrap;
 }
 .cv-spaces [aria-selected=true] {
   background: white;
   color: #214fcf;
   box-shadow: 0 1px 4px #1a33581a;
+}
+.cv-nav-divider {
+  width: 1px;
+  align-self: stretch;
+  margin: 4px 3px;
+  background: #d3d9e4;
 }
 .cv-side {
   grid-row: 2;
@@ -137,7 +155,7 @@
 .cv-app :is(.cv-recent svg,.cv-badge).tone-developing { color: var(--cv-accent); }
 .cv-app :is(.cv-recent svg,.cv-badge).tone-stalled { color: var(--cv-danger); }
 .cv-main {
-  grid-area: 1 / 2 / 3 / 3;
+  grid-area: 2 / 2 / 3 / 3;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -221,7 +239,10 @@
   .cv-side, .cv-brand { display: none; }
   .show-menu :is(.cv-side,.cv-brand) { grid-column: 1 / -1; z-index: 31; width: min(88vw,280px); }
   .show-menu .cv-side { display: flex; }
-  .show-menu .cv-brand { display: block; }
+  .show-menu .cv-brand { display: block; padding: 0 9px; border-bottom: none; }
+  .show-menu .cv-brand > div:first-child { height: var(--bar); padding: 0 5px 0 9px; }
+  .show-menu .cv-spaces { flex-wrap: wrap; }
+  .show-menu .cv-spaces button { flex: 1 1 auto; }
   .show-menu .cv-backdrop { z-index: 30; }
   .cv-start { padding-inline: 18px; }
   .cv-intro { padding-block: 30px; }

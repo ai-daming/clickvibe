@@ -209,7 +209,7 @@ describe('V4 project observation and system center navigation', () => {
     const user = userEvent.setup()
     render(<App />)
     expect(await screen.findByLabelText('选择项目')).toHaveValue('alpha')
-    await user.click(screen.getByRole('tab', { name: '系统中心' }))
+    await user.click(screen.getByRole('tab', { name: '系统与管理' }))
     await user.click(screen.getByRole('tab', { name: '原始日志' }))
     await user.selectOptions(await screen.findByLabelText('日志项目筛选'), 'beta')
     await user.type(screen.getByLabelText('日志工单号筛选'), '42')
@@ -221,7 +221,7 @@ describe('V4 project observation and system center navigation', () => {
     expect(screen.getByLabelText('选择项目')).toHaveValue('beta')
     expect(calls).toContain('/api/issues/discussion?project=beta&issue=42')
 
-    await user.click(screen.getByRole('tab', { name: '系统中心' }))
+    await user.click(screen.getByRole('tab', { name: '系统与管理' }))
     expect(screen.getByRole('tab', { name: '原始日志' })).toHaveAttribute('aria-selected', 'true')
     expect(await screen.findByLabelText('日志项目筛选')).toHaveValue('beta')
   })
