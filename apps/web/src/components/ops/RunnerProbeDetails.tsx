@@ -1,8 +1,10 @@
 import {
   authText,
+  isRuntimeMissing,
   observationText,
   pathKindLabel,
   pathObservationText,
+  RUNTIME_MISSING_HINT,
   sandboxText,
 } from './runnerManagementModel'
 import { Badge } from './RuntimePresentation'
@@ -64,6 +66,11 @@ export default function ProbeDetails({ runner }: { runner: RuntimeRunner }) {
                   <span>认证：{authText(tool.auth)}</span>
                   <span>沙箱自检：{sandboxText(tool.sandbox)}</span>
                 </div>
+                {(isRuntimeMissing(tool.reason) || isRuntimeMissing(tool.sandbox?.reason)) && (
+                  <div data-testid={`cli-runtime-hint-${tool.name}`} className="mt-1 text-inkMuted">
+                    {RUNTIME_MISSING_HINT}
+                  </div>
+                )}
                 <div className="mt-1 text-inkMuted">
                   模型清单：
                   {catalogs === undefined || !catalog

@@ -174,6 +174,15 @@ type Client struct {
 	// receiving the path-push fields again without a Runner restart.
 	pathsRouteUnsupported atomic.Bool
 	pathsRouteRetryAt     atomic.Int64
+	// cliReasonSupport records that the Server has proven — via the
+	// heartbeat-paths downlink marker (#1132) — that its reason allowlist
+	// accepts CLIReasonRuntimeMissing. Until proven, and again whenever a
+	// definitive Server answer lacks the marker, every uplink capability
+	// block degrades runtime-missing to the conservative sandbox-refused.
+	// A transport-level unknown outcome never changes it, and a Client
+	// restart starts unproven, so the first beat after a reconnect is
+	// degraded and re-proven from the Server's own answer.
+	cliReasonSupport atomic.Bool
 	// beatNow coalesces at most one prompt-beat request; a completed
 	// probe asks for an immediate report instead of waiting the interval.
 	beatNow                 chan struct{}

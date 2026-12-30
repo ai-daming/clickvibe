@@ -125,6 +125,39 @@ type ExpectedPathConfig struct {
 // keeps its current pushed configuration.
 type HeartbeatPathsResponse struct {
 	ExpectedPaths *ExpectedPathConfig `json:"expected_paths,omitempty"`
+	// CLIReasonSupport declares the Server's supported CLI probe reason
+	// vocabulary extension (#1132). Empty means "this Server only knows
+	// the pre-#1132 reasons": the Runner must degrade any
+	// runtime-missing reason to the conservative sandbox-refused before
+	// sending a capability block on any route. The only supported value
+	// today is CLIREasonsSupportRuntimeMissing; the heartbeat-paths
+	// response is the one negotiated downlink both sides already share,
+	// so the support proof rides it instead of a new route or header.
+	CLIReasonSupport string `json:"cli_reason_support,omitempty"`
+}
+
+// CLIREasonsSupportRuntimeMissing is the Server's downlink support marker:
+// a heartbeat-paths response carrying exactly this value proves the
+// Server's reason allowlist accepts CLIReasonRuntimeMissing (and the
+// whole current fixed vocabulary), so the Runner may report it verbatim.
+const CLIREasonsSupportRuntimeMissing = "runtime-missing-v1"
+
+// Validate checks one downlink message's structure, including the reason
+// support marker: an unknown marker is a Server-side defect the Runner
+// must treat as "support not proven", never as proven.
+func (c *HeartbeatPathsResponse) Validate() error {
+	if c == nil {
+		return errCapability("nil heartbeat paths response")
+	}
+	switch c.CLIReasonSupport {
+	case "", CLIREasonsSupportRuntimeMissing:
+	default:
+		return errCapability("unknown cli reason support marker")
+	}
+	if c.ExpectedPaths != nil {
+		return c.ExpectedPaths.Validate()
+	}
+	return nil
 }
 
 // Validate checks one downlink message's structure.
