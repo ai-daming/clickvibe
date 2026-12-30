@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -436,6 +437,190 @@ func TestFinishNotice1106ReplayStaysIndependent(t *testing.T) {
 			t.Fatalf("the completion notice never settled: %+v", d.FinishNotice)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	assertTerminalSilence(t, ctx, s, pr, "opaque", ch, h)
+}
+
+// An approval that went out with an empty RequestID arms the #783 notice
+// but leaves no receipt identifier behind. The afterMerge terminal save
+// clears the obsolete notice atomically with the transition — no scan, no
+// restart and no lane predicate ever finds a settled terminal record that
+// still owes an approval reminder, and the #624 completion notice beside it
+// keeps its own semantics.
+func TestEmptyRequestIDApprove1106ClearsNoticeAtTerminal(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, true)
+	clk := armClock(s)
+	h := gate(t, s, f)
+	ctx := t.Context()
+	j, r := ready(t, s)
+	sub := approvalSubscriber{status: p.ReceiptUnknown}
+	sub.register(s)
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	d := gatePassToApproval(t, ctx, s, h, clk, pr, j.Issue.ID)
+	if d.ApprovalNotice == "" {
+		t.Fatalf("the unknown receipt keeps the identifier armed: %+v", d)
+	}
+	ch := collectServerComments(s, pr, j.Issue.ID)
+	// The human approves with no RequestID: no receipt identifier exists,
+	// yet the approval notice must still converge at the terminal save.
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "approve", Head: r.Head}); err != nil {
+		t.Fatal(err)
+	}
+	if f.merges != 1 || f.closes != 1 {
+		t.Fatalf("the approval merges and closes: %+v", f)
+	}
+	got := drainCommentChannel(ch)
+	var finishes int
+	finishID := hash(pr.Name + "/" + j.Issue.ID, "finish")
+	for _, c := range got {
+		if c.ID == "" && c.RequestID == finishID {
+			finishes++
+			continue
+		}
+		if c.ID != "" {
+			t.Fatalf("no receipt identifier exists for an empty RequestID: %+v", c)
+		}
+	}
+	if finishes != 1 {
+		t.Fatalf("exactly one completion notice at the transition: %+v", got)
+	}
+	d = waitForTerminalResidueSettled(t, ctx, pr, j.Issue.ID)
+	if d.Hold != "closed" || d.Delivery.TerminalReceipt {
+		t.Fatalf("the record settles terminal and converged: %+v", d)
+	}
+	assertTerminalSilence(t, ctx, s, pr, j.Issue.ID, ch, nil)
+}
+
+// A blocked deferred sink holds the receipt owed: the identifier and the
+// TerminalReceipt marker persist while the connector callback is still in
+// flight, duplicate passes enqueue nothing a second time, and a restart
+// over the still-armed record replays the very same identifier exactly
+// once. Once the callbacks return, the record converges and stays silent.
+func TestTerminalReceipt1106HoldsAcrossBlockedDeferredSink(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	h := &silentHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	d := decision{Hold: "closed", Detail: "已完成。已合并到 " + pr.Base,
+		Delivery: &delivery{Issue: "opaque", Summary: "已完成。已合并到 " + pr.Base,
+			PR: p.PR{ID: "pr1", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque", Merged: true}}}
+	d.Delivery.ApprovalMessage = "req-approval"
+	d.Delivery.TerminalReceipt = true
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	var enqueues atomic.Int32
+	s.OnIssueMessageDeferred(func(it p.Item, c p.Comment) {
+		if c.ID != "req-approval" {
+			return
+		}
+		enqueues.Add(1)
+		<-release
+	})
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for enqueues.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the blocked deferred sink never received the receipt")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Delivery.ApprovalMessage != "req-approval" || !d.Delivery.TerminalReceipt {
+		t.Fatalf("the receipt stays owed while the deferred callback is in flight: %+v", d.Delivery)
+	}
+	// Duplicate passes while the emission is pending: no second enqueue,
+	// no second in-process callback, the record stays armed.
+	for i := 0; i < 2; i++ {
+		if _, err := s.Claim(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if enqueues.Load() != 1 {
+		t.Fatalf("a pending emission is never enqueued twice: %d", enqueues.Load())
+	}
+	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Delivery.ApprovalMessage != "req-approval" || !d.Delivery.TerminalReceipt {
+		t.Fatalf("the receipt stays owed across the duplicate passes: %+v", d.Delivery)
+	}
+	// Restart over the still-armed record: the same stable identifier
+	// replays exactly once to the new process's channels.
+	s2 := restart(t, s, pr)
+	release2 := make(chan struct{})
+	var enqueues2 atomic.Int32
+	s2.OnIssueMessageDeferred(func(it p.Item, c p.Comment) {
+		if c.ID != "req-approval" {
+			return
+		}
+		enqueues2.Add(1)
+		<-release2
+	})
+	ch2 := collectServerComments(s2, pr, "opaque")
+	if _, err := s2.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for enqueues2.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the restarted process never replayed the owed receipt")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := drainCommentChannel(ch2)
+	if len(got) != 1 || got[0].ID != "req-approval" {
+		t.Fatalf("the restart replays the owed receipt exactly once: %+v", got)
+	}
+	// The callbacks return: the record converges only now, once, and every
+	// later pass and restart stays fully silent.
+	close(release)
+	close(release2)
+	d = waitForTerminalResidueSettled(t, ctx, pr, "opaque")
+	if d.Hold != "closed" || d.Delivery.TerminalReceipt {
+		t.Fatalf("the record settles terminal and converged after the callbacks: %+v", d)
+	}
+	assertTerminalSilence(t, ctx, s2, pr, "opaque", ch2, h)
+}
+
+// A pure legacy cleanup is a revision-only change: it settles the residue
+// onto the record with zero progress posts, zero decision events and zero
+// server comments — no channel or connector callback of any kind fires.
+func TestClosedResidue1106CleanupStaysSilent(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	h := &silentHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	d := decision{Hold: "closed", Detail: "已完成。已合并到 " + pr.Base,
+		Delivery: &delivery{Issue: "opaque", Summary: "已完成。已合并到 " + pr.Base,
+			PR: p.PR{ID: "pr1", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque", Merged: true}}}
+	d.Delivery.ApprovalMessage = "req-legacy"
+	d.ApprovalNotice = approvalNoticeID(pr.Name, "opaque", seed.head)
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	var progress, events atomic.Int32
+	s.OnProgress(func(string, string, p.ProgressSummary, bool) { progress.Add(1) })
+	s.OnDecisionEvent(func(string, string) { events.Add(1) })
+	ch := collectServerComments(s, pr, "opaque")
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := drainCommentChannel(ch); len(got) != 0 {
+		t.Fatalf("the pure cleanup emits no comment: %+v", got)
+	}
+	d = waitForTerminalResidueSettled(t, ctx, pr, "opaque")
+	if d.Hold != "closed" {
+		t.Fatalf("the record stays terminal: %+v", d)
+	}
+	// Give any wrongly woken asynchronous sink a bounded window to surface.
+	time.Sleep(100 * time.Millisecond)
+	if progress.Load() != 0 || events.Load() != 0 {
+		t.Fatalf("the pure legacy cleanup wakes no progress or decision sink: progress=%d events=%d", progress.Load(), events.Load())
 	}
 	assertTerminalSilence(t, ctx, s, pr, "opaque", ch, h)
 }

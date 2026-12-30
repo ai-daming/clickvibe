@@ -1614,10 +1614,12 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	// one. A crash between the save and the emission (or the converging
 	// save below) leaves the identifier armed beside the durable
 	// TerminalReceipt marker: the recovery announces it once more under the
-	// same id — the channels dedupe it, never the human. The converging
-	// save clears the replay identifier and the unsettled approval notice,
-	// so no scan or restart ever finds a converged record that still owes a
-	// receipt: anything persisted in the terminal shape without the marker
+	// same id — the channels dedupe it, never the human. The transition
+	// save clears the unsettled approval notice atomically, and the receipt
+	// identifier and its marker clear only once every channel callback has
+	// returned (#624 ack pattern), so no scan or restart ever finds a
+	// converged record that still owes a receipt: anything persisted in the
+	// terminal shape without the marker
 	// is pre-#1106 residue, and it converges silently (#1106 acceptance:
 	// zero receipt emits from a persisted closed record with nothing
 	// pending and no owed notice, even on the first scan).
@@ -1625,6 +1627,15 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if receipt != "" {
 		x.TerminalReceipt = true
 	}
+	// The approval notice (#783) is obsolete at the terminal transition
+	// itself, regardless of the receipt identifier: an approval that went
+	// out on an empty RequestID, a settle callback that never confirmed, or
+	// an identifier still armed from the approval hold must never keep the
+	// settled record in the scan or replay a reminder for a merged
+	// candidate. Clearing it inside the terminal save makes the convergence
+	// atomic with the transition — no scan or restart ever observes a
+	// terminal record that still owes an approval reminder.
+	d.ApprovalNotice = ""
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
@@ -1638,14 +1649,11 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if receipt != "" {
 		// The close was confirmed above; the item the receipt travels with
 		// must render the settled terminal state, not the stale pre-close
-		// issue copy the post-merge chain started from.
+		// issue copy the post-merge chain started from. The identifier and
+		// the marker stay armed until the channel callbacks return — never
+		// cleared at the in-memory enqueue (#1106).
 		i.Closed = true
-		it := s.item(pr.Name, i, *d)
-		s.emit(it, p.Comment{Role: "server", ID: receipt, Text: it.Reply(), At: s.now().UTC()})
-		x.ApprovalMessage = ""
-		x.TerminalReceipt = false
-		d.ApprovalNotice = ""
-		if err := d.save(ctx, pr, i.ID); err != nil {
+		if err := s.emitTerminalReceipt(ctx, pr, i, d, receipt); err != nil {
 			return err
 		}
 	}
