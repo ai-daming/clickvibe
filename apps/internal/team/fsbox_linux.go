@@ -32,6 +32,20 @@ func sandboxArgv(argv []string, dir string, writable []string) ([]string, error)
 	return sandboxArgvEnvReadOnly(context.Background(), argv, dir, writable, procBaseEnv(), false)
 }
 
+// SandboxArgvRead is the Linux read-grant form of SandboxArgv: readable adds
+// entries the command may read but not write — a directory grants its
+// recursive subpath, a regular file its exact real literal. On Linux these
+// entries are only validated for the shared contract (absolute, existing,
+// regular file or directory, not the filesystem root); they add no mounts of
+// their own. linuxSandboxSpec builds a closed synthetic root from the trusted
+// launch layout and explicit grants, so every sandboxed read comes from that
+// constructed root, not from the readable list. An error means the boundary
+// could not be established and the command must not run.
+func SandboxArgvRead(argv []string, dir string, writable, readable []string) ([]string, error) {
+	boxed, _, _, err := sandboxArgvCommandReadGrantReadOnly(context.Background(), argv, dir, writable, readable, procBaseEnv(), false)
+	return boxed, err
+}
+
 func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {
 	return sandboxArgvEnvReadOnly(context.Background(), argv, dir, writable, procBaseEnv(), readOnlyDir)
 }

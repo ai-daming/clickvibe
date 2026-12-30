@@ -204,6 +204,33 @@ func dedupeReadGrants(paths []string) []string {
 	return out
 }
 
+// SandboxArgvReadLaunch is the native-launch grant form of SandboxArgvRead
+// for a read-only self-check of one native model CLI (the Runner's `--version`
+// probe, #1079): the read grants are exactly the verified native launch
+// grants the real model launch would carry for the same argv and environment
+// — the program's exact executable file, the entry's verified managed npm
+// payload (#1023) and the Pi runtime/sibling helper reads — derived from the
+// same (sanitized) environment, never widened, and no identity configuration
+// grant applies because the probe passes no private CLI state. On Darwin the
+// granted executable file is what actually execs, exactly like
+// sandboxCommandReadOnly. An error means the boundary could not be
+// established or the program could not be resolved to an exact executable
+// file, and the command must not run.
+func SandboxArgvReadLaunch(argv []string, dir string, writable, env []string) ([]string, error) {
+	grants, err := sandboxLaunchReadGrants(argv, dir, env, true)
+	if err != nil {
+		return nil, err
+	}
+	boxed, err := sandboxArgvReadGrants(argv, dir, writable, grants, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(grants) > 0 && len(boxed) > len(argv) {
+		boxed[len(boxed)-len(argv)] = grants[0]
+	}
+	return boxed, nil
+}
+
 // sandboxArgvReadGrants applies the platform boundary with the launch's
 // explicit read grants.
 func sandboxArgvReadGrants(argv []string, dir string, writable, readable []string, readOnlyDir bool) ([]string, error) {

@@ -71,6 +71,7 @@ func TestLaunchGrants1023ManagedNpmPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("launch grants: %v", err)
 	}
+	identityGrants := grants
 	if !slices.Contains(grants, entry) {
 		t.Fatalf("entry file %q not granted: %v", entry, grants)
 	}
@@ -97,8 +98,9 @@ func TestLaunchGrants1023ManagedNpmPayload(t *testing.T) {
 	}
 
 	// The boundary construction grants the payload as a read subpath and
-	// never as a writable directory.
-	layout, err := sandboxPathsReadGrant([]string{entry}, work, []string{work}, grants, false)
+	// never as a writable directory — the identity launch's grants, not the
+	// ordinary entry's narrowed set re-derived below.
+	layout, err := sandboxPathsReadGrant([]string{entry}, work, []string{work}, identityGrants, false)
 	if err != nil {
 		t.Fatalf("sandbox layout: %v", err)
 	}

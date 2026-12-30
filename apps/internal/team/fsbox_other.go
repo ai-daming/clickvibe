@@ -36,7 +36,27 @@ func sandboxArgvCommandReadGrantReadOnly(_ context.Context, argv []string, dir s
 }
 
 func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {
-	if _, err := sandboxPathsReadOnly(argv, dir, writable, readOnlyDir); err != nil {
+	return sandboxArgvRead(argv, dir, writable, nil, readOnlyDir)
+}
+
+// SandboxArgvRead is the read-grant form of SandboxArgv. This platform has
+// no isolation boundary, so it always refuses, exactly like SandboxArgv: an
+// error means the boundary could not be established and the command must
+// not run.
+func SandboxArgvRead(argv []string, dir string, writable, readable []string) ([]string, error) {
+	return sandboxArgvRead(argv, dir, writable, readable, false)
+}
+
+// SandboxArgvReadLaunch is the native-launch grant form of SandboxArgvRead.
+// This platform has no isolation boundary, so it always refuses, exactly
+// like SandboxArgvRead: an error means the boundary could not be
+// established and the command must not run.
+func SandboxArgvReadLaunch(argv []string, dir string, writable, env []string) ([]string, error) {
+	return sandboxArgvRead(argv, dir, writable, nil, false)
+}
+
+func sandboxArgvRead(argv []string, dir string, writable, readable []string, readOnlyDir bool) ([]string, error) {
+	if _, err := sandboxPathsReadGrant(argv, dir, writable, readable, readOnlyDir); err != nil {
 		return nil, err
 	}
 	return nil, fmt.Errorf("sandbox unsupported on %s", runtime.GOOS)
