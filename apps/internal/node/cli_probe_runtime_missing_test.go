@@ -46,7 +46,6 @@ func TestClassifyRuntimeMissingWording(t *testing.T) {
 		{"bash wording", "", "bash: node: command not found\n", p.CLIReasonRuntimeMissing},
 		{"sh wording", "", "sh: node: command not found\n", p.CLIReasonRuntimeMissing},
 		{"dash wording", "", "sh: 1: node: not found\n", p.CLIReasonRuntimeMissing},
-		{"bare wording without launcher", "", "node: command not found\n", p.CLIReasonRuntimeMissing},
 		{"surrounding noise tolerated", "some banner\n", "env: node: No such file or directory\ntrailing\n", p.CLIReasonRuntimeMissing},
 		// Conservative: exit 127 alone proves nothing.
 		{"exit 127 unknown text", "", "something went wrong\n", p.CLIReasonSandboxRefused},
@@ -54,6 +53,19 @@ func TestClassifyRuntimeMissingWording(t *testing.T) {
 		// The boundary tool speaking for itself is never a runtime lookup.
 		{"bwrap diagnostic", "", "bwrap: Can't find source path /x: No such file or directory\n", p.CLIReasonSandboxRefused},
 		{"sandbox-exec diagnostic", "", "sandbox-exec: execvp failed\n", p.CLIReasonSandboxRefused},
+		// A boundary refusal anywhere in the capture wins over an
+		// interpreter-missing line elsewhere: the boundary speaking for
+		// itself is the conservative verdict.
+		{"boundary refusal beats env line", "", "env: node: No such file or directory\nbwrap: Can't find source path /x: No such file or directory\n", p.CLIReasonSandboxRefused},
+		{"boundary refusal beats shell line", "bwrap: execvp /x: No such file or directory\n", "sh: node: command not found\n", p.CLIReasonSandboxRefused},
+		// Foreign tools reporting the name are not shell lookups, and a
+		// sourceless or malformed line proves nothing.
+		{"bwrap reporting the name", "", "bwrap: node: not found\n", p.CLIReasonSandboxRefused},
+		{"sandbox-exec reporting the name", "", "sandbox-exec: node: command not found\n", p.CLIReasonSandboxRefused},
+		{"sourceless shell wording", "", "node: command not found\n", p.CLIReasonSandboxRefused},
+		{"env prefix with shell message", "", "env: node: command not found\n", p.CLIReasonSandboxRefused},
+		{"env missing colon", "", "env: node No such file or directory\n", p.CLIReasonSandboxRefused},
+		{"env missing quoted colon", "", "env: 'node' No such file or directory\n", p.CLIReasonSandboxRefused},
 		// A path-shaped token is an exec-start diagnostic, not an env lookup.
 		{"path-shaped token", "", "env: /opt/tools/node: No such file or directory\n", p.CLIReasonSandboxRefused},
 		{"path-shaped shell token", "", "sh: /opt/tools/node: command not found\n", p.CLIReasonSandboxRefused},
@@ -207,6 +219,42 @@ func TestProbeCLIRuntimeMissingUnknownExitConservative(t *testing.T) {
 			if o.State != p.ObservationUnavailable || o.Reason != p.CLIReasonSandboxRefused ||
 				o.Sandbox == nil || o.Sandbox.Reason != p.CLIReasonSandboxRefused {
 				t.Fatalf("claude = %+v, want unavailable/sandbox-refused on an unknown nonzero exit", o)
+			}
+		}
+	}
+}
+
+// A missing ABSOLUTE shebang interpreter (`#!/nonexistent/abs-runtime`) is
+// NOT provably distinct from a sandbox refusal on the real platforms: the
+// kernel's execve of the script fails ENOENT before any interpreter runs,
+// so the boundary tool execvp itself reports the failure (`bwrap: execvp
+// <path>: No such file or directory`, exit != 127) and no
+// interpreter-missing wording is ever produced. The probe must keep the
+// conservative sandbox-refused verdict — including the sandbox
+// sub-observation, which has no proof the boundary ever launched anything.
+// Verified on a real Linux bwrap host (see the commit message evidence).
+func TestProbeCLIAbsoluteShebangMissingStaysConservative(t *testing.T) {
+	if err := team.SandboxToolUsable(); err != nil {
+		t.Skip("platform isolation tool unavailable:", err)
+	}
+	if !sandboxBoundaryUsable() {
+		t.Skip("this host denies applying the isolation boundary")
+	}
+	dir := isolateCLIFixtureEnv(t)
+	if err := os.WriteFile(filepath.Join(dir, "pi"), []byte("#!/nonexistent/abs-runtime\nconsole.log('pi 1.2.3')\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	res := probeCLICapabilities(context.Background(), probeConfig(t, nil, nil))
+	validateResult(t, res)
+	for _, o := range res.tools {
+		if o.Name == p.CLIToolPi {
+			if o.State != p.ObservationUnavailable || o.Reason != p.CLIReasonSandboxRefused ||
+				o.Sandbox == nil || o.Sandbox.State != p.ObservationUnavailable || o.Sandbox.Reason != p.CLIReasonSandboxRefused {
+				t.Fatalf("pi = %+v, want unavailable/sandbox-refused with sandbox refused (absolute shebang missing is not provably distinct)", o)
+			}
+			if o.Version != "" {
+				t.Fatalf("a failed CLI must not report a version, got %q", o.Version)
 			}
 		}
 	}
