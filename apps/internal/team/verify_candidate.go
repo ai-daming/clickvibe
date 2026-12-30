@@ -16,7 +16,10 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // verifyAttemptBound bounds one sandbox verification attempt. The retry
@@ -87,20 +90,44 @@ func verifyCandidateAttempt(build isolatedCommand, bound time.Duration, ctx cont
 // stays evidence; git's own failures and a sandbox launch refusal are
 // permanent and keep their real cause without any transient marker. A
 // parent cancellation is judged upstream: readBounded checks it ahead of
-// every classification.
+// every classification, and its cancellation outranks any process error.
+//
+// The generic command wrapper also marks failures transient from stderr
+// wording ("timed out", "connection reset", ...). That text is not trusted
+// evidence for this verification gate: only process evidence above may
+// make it retryable. A text-marked failure keeps its rendered cause but is
+// returned without the transient marker so it cannot enter the retry or
+// auto-wait path.
 func classifySandboxVerifyError(err error, actx context.Context) error {
-	if actx.Err() != nil {
+	if errors.Is(actx.Err(), context.DeadlineExceeded) {
 		return &transientCommand{err: fmt.Errorf("candidate sandbox verify: %v", err)}
 	}
 	var ee *exec.ExitError
-	if errors.As(err, &ee) && ee.ExitCode() > 128 {
-		// The sandbox wrapper reports an inner command killed by a fatal
-		// signal as its own exit status 128+signal (143 for SIGTERM, 137
-		// for SIGKILL); a wrapper that dies to a signal itself reports -1.
-		// The read-only status and rev-parse reads only ever exit with
-		// git's own codes — 0, 1 and the fatal 128 — so an exit above 128
-		// is trusted transient evidence, and git's own status stays permanent.
+	if errors.As(err, &ee) && sandboxFatalSignalExit(ee) {
 		return &transientCommand{err: fmt.Errorf("candidate sandbox verify: %v", err)}
 	}
+	if protocol.IsTransient(err) {
+		return errors.New(err.Error())
+	}
 	return err
+}
+
+// sandboxFatalSignalExit reports whether a sandbox process tree died to a
+// fatal signal, judged from the wait status alone. The sandbox wrapper
+// itself killed by a signal — the OOM-killer or host-intervention case
+// that surfaces as `bwrap: signal: killed` — exits with no status at all
+// (Go reports the wait as signalled, exit code -1). A wrapper that
+// survives but whose inner command died to a fatal signal reports the
+// POSIX fatal-signal convention as its own exit status 128+signal (143
+// for SIGTERM, 137 for SIGKILL). The read-only status and rev-parse reads
+// only ever exit with git's own codes — 0, 1 and the fatal 128 — so both
+// shapes are trusted transient evidence, and git's own status stays
+// permanent.
+func sandboxFatalSignalExit(ee *exec.ExitError) bool {
+	if ee.ProcessState != nil {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return true
+		}
+	}
+	return ee.ExitCode() > 128
 }

@@ -16,6 +16,7 @@ package team
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,26 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// signalWrapperBoundary launches a real shell that kills itself with signal
+// on the selected attempts, through privateGit's production command wrapper
+// (newCommand, runDuplexCmd, classifyCommandFailure) and only replaces the
+// sandbox launch itself. The shell is the whole launched process, so Go's
+// wait status is signalled with exit code -1 — the shape `bwrap: signal:
+// killed` produces when the wrapper itself is killed by the host. Later
+// launches delegate to the real sandboxCommand unchanged. fails == 0 makes
+// every launch self-kill.
+func signalWrapperBoundary(signal string, fails int) (isolatedCommand, *int) {
+	n := 0
+	build := func(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
+		n++
+		if fails == 0 || n <= fails {
+			return trustedGitCommand(ctx, []string{"/bin/sh", "-c", signal}, dir)
+		}
+		return sandboxCommand(ctx, argv, dir, writable, env, duplex)
+	}
+	return build, &n
+}
 
 // sandboxStub builds a team sandbox boundary that counts every launch and
 // delegates to the real sandboxCommand, optionally rewriting the argv or
@@ -218,6 +239,37 @@ func TestVerifyCandidateGitExitIsPermanent(t *testing.T) {
 	}
 }
 
+// Git's own stderr may mention wording the generic command classifier treats
+// as transient ("timed out", "connection reset"). That text is not process
+// evidence: a real git failure exiting with its own code stays permanent,
+// keeps its cause, and never enters the retry or auto-wait path.
+func TestVerifyCandidateGitStderrTransientWordingIsPermanent(t *testing.T) {
+	repo, base := verifyRepo(t)
+	stub := func(n int, argv []string, dir string) ([]string, string, error) {
+		return []string{"/bin/sh", "-c", "echo 'fatal: unable to read object: timed out' >&2; exit 1"}, dir, nil
+	}
+	build, calls := stubBoundary(stub)
+	tm := fastRetryTeam(&memSink{repo: repo}, repo, t.TempDir(), "clickvibe/task", base)
+	tm.verifyBoundary = build
+	err := tm.verifyCandidate(context.Background(), repo, base)
+	if err == nil {
+		t.Fatal("git exiting nonzero must fail verification")
+	}
+	if protocol.IsTransient(err) {
+		t.Fatalf("stderr wording must not classify this gate transient: %T: %v", err, err)
+	}
+	var real *candidateChangedError
+	if errors.As(err, &real) {
+		t.Fatalf("a git failure is not a candidate fact: %v", err)
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("the real git stderr cause must be preserved: %v", err)
+	}
+	if *calls != 1 {
+		t.Fatalf("a permanent git failure is never retried = 1 attempt, got %d", *calls)
+	}
+}
+
 // A refused sandbox launch — no process, no exit status — is a permanent
 // failure of the phase, returned immediately with its real cause.
 func TestVerifyCandidateRefusedLaunchIsPermanent(t *testing.T) {
@@ -284,6 +336,143 @@ func TestVerifyCandidateRespondsToParentCancellation(t *testing.T) {
 	}
 }
 
+// A parent cancellation landing while the sandbox read is running cuts the
+// attempt at once, kills the hung process through its derived context, and
+// returns the parent's cancellation — not a fabricated transient verdict and
+// never a retry.
+func TestVerifyCandidateParentCancellationCutsRunningAttempt(t *testing.T) {
+	repo, base := verifyRepo(t)
+	started := make(chan struct{}, 1)
+	calls := 0
+	build := func(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
+		calls++
+		cmd, wait, err := sandboxCommand(ctx, []string{"/bin/sh", "-c", "sleep 30"}, dir, writable, env, duplex)
+		if err == nil {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+		}
+		return cmd, wait, err
+	}
+	tm := fastRetryTeam(&memSink{repo: repo}, repo, t.TempDir(), "clickvibe/task", base)
+	tm.verifyBoundary = build
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- tm.verifyCandidate(ctx, repo, base) }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sandbox attempt never started")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("a cancelled parent must return its cancellation, got %T: %v", err, err)
+		}
+		if protocol.IsTransient(err) {
+			t.Fatalf("a parent cancellation must not be reported transient: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancelled sandbox attempt did not stop promptly")
+	}
+	if calls != 1 {
+		t.Fatalf("a cancelled attempt must not retry = 1 attempt, got %d", calls)
+	}
+}
+
+// A wrapper process killed outright by a signal (exit code -1, the real
+// `bwrap: signal: killed` shape) is trusted transient evidence through the
+// production command wrapper: one real self-killing launch recovers inside
+// the bounded window and the check passes without any candidate change.
+func TestVerifyCandidateRecoversAfterWrapperSignalKill(t *testing.T) {
+	repo, base := verifyRepo(t)
+	build, calls := signalWrapperBoundary("kill -TERM $$", 1)
+	tm := fastRetryTeam(&memSink{repo: repo}, repo, t.TempDir(), "clickvibe/task", base)
+	tm.verifyBoundary = build
+	if err := tm.verifyCandidate(context.Background(), repo, base); err != nil {
+		t.Fatalf("one wrapper signal kill inside the window must recover in place: %v", err)
+	}
+	if *calls != 3 {
+		t.Fatalf("one retry after the first wrapper kill = 3 sandbox launches, got %d", *calls)
+	}
+}
+
+// A wrapper process that is killed by a signal on every attempt exhausts
+// the bounded window and returns a typed transient error carrying the real
+// `signal: killed` cause into the auto-wait path — never candidate-change
+// wording.
+func TestVerifyCandidateExhaustedWrapperSignalIsTypedTransient(t *testing.T) {
+	repo, base := verifyRepo(t)
+	build, calls := signalWrapperBoundary("kill -KILL $$", 0)
+	tm := fastRetryTeam(&memSink{repo: repo}, repo, t.TempDir(), "clickvibe/task", base)
+	tm.verifyBoundary = build
+	err := tm.verifyCandidate(context.Background(), repo, base)
+	if err == nil || !protocol.IsTransient(err) {
+		t.Fatalf("an exhausted SIGKILL wrapper window must return a typed transient error, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "signal: killed") {
+		t.Fatalf("the real wrapper signal cause must be preserved: %v", err)
+	}
+	if strings.Contains(err.Error(), "candidate changed") || strings.Contains(err.Error(), "dirty") {
+		t.Fatalf("a sandbox outage must never read as a candidate change: %v", err)
+	}
+	if attempts, _, _ := tm.readRetryPolicy(); *calls != attempts+1 {
+		t.Fatalf("bounded attempts = %d, got %d", attempts+1, *calls)
+	}
+}
+
+// classifySandboxVerifyError judges a wrapper death to a signal from the
+// real wait status: a genuine exec.ExitError from a self-killed child
+// process (exit code -1) is transient, while the POSIX 128+signal exit
+// status of an inner kill stays covered and git's own exit codes stay
+// permanent.
+func TestClassifySandboxVerifyErrorJudgesRealWaitStatuses(t *testing.T) {
+	actx := context.Background()
+	// A real self-killed process: the wait status is signalled, exit -1.
+	signalled := exec.Command("/bin/sh", "-c", "kill -TERM $$")
+	signalledErr := signalled.Run()
+	if signalledErr == nil {
+		t.Fatal("the self-killing shell must fail")
+	}
+	// The error shape production privateGit returns: the classified message
+	// keeps the raw process cause reachable underneath (keepCommandCause).
+	wrapped := keepCommandCause(fmt.Errorf("git: %s", privateGitCommandFailure("git", signalledErr, "")), signalledErr)
+	if err := classifySandboxVerifyError(wrapped, actx); err == nil || !protocol.IsTransient(err) {
+		t.Fatalf("a wrapper killed by a real signal must be transient, got %T: %v", err, err)
+	}
+	// An inner-command fatal signal reported by a surviving wrapper as
+	// exit status 128+signal stays transient (a real child shell dies to
+	// SIGKILL; the outer shell reports 137).
+	inner := exec.Command("/bin/sh", "-c", "/bin/sh -c 'kill -9 $$'")
+	innerErr := inner.Run()
+	if innerErr == nil {
+		t.Fatal("the inner kill must fail")
+	}
+	var innerExit *exec.ExitError
+	if !errors.As(innerErr, &innerExit) || innerExit.ExitCode() != 137 {
+		t.Fatalf("the surviving outer shell must report 137 for its killed child, got %T: %v", innerErr, innerErr)
+	}
+	wrappedInner := keepCommandCause(fmt.Errorf("git: %s", privateGitCommandFailure("git", innerErr, "")), innerErr)
+	if err := classifySandboxVerifyError(wrappedInner, actx); err == nil || !protocol.IsTransient(err) {
+		t.Fatalf("a 128+signal exit status must stay transient, got %T: %v", err, err)
+	}
+	// Git's own exit status 1 is permanent: never transient, never candidate.
+	perm := keepCommandCause(fmt.Errorf("git: %s", privateGitCommandFailure("git", fmt.Errorf("exit status 1"), "fatal: not a git repository")), fmt.Errorf("exit status 1"))
+	if err := classifySandboxVerifyError(perm, actx); err == nil || protocol.IsTransient(err) {
+		t.Fatalf("git's own exit status must stay permanent, got %T: %v", err, err)
+	}
+	// A nil-Sys / non-wait-status exit shape with an ordinary negative code
+	// other than a signalled wait never becomes transient.
+	fabricated := &exec.ExitError{}
+	wrappedFake := keepCommandCause(fmt.Errorf("git: %s", privateGitCommandFailure("git", fabricated, "")), fabricated)
+	if err := classifySandboxVerifyError(wrappedFake, actx); err == nil || protocol.IsTransient(err) {
+		t.Fatalf("an empty ExitError must never be transient, got %T: %v", err, err)
+	}
+}
+
 // finishApproval with a transient-then-recovered sandbox continues the
 // normal approval flow — the recovered check passes and the flow proceeds
 // past the candidate gate without any failure or auto-wait signal.
@@ -317,6 +506,80 @@ func TestFinishApprovalContinuesAfterRecoveredTransient(t *testing.T) {
 	}
 	if branch := strings.TrimSpace(privateGitTestRun(t, repo, "rev-parse", "refs/heads/clickvibe/task")); branch != cand {
 		t.Fatalf("the branch must be published at the candidate: %s != %s", branch, cand)
+	}
+}
+
+// finishApproval recovers from the production `bwrap: signal: killed`
+// shape: a wrapper process killed by a real signal (exit code -1) on its
+// first launch retries in place, then publishes normally without any
+// candidate-change failure or auto-wait signal.
+func TestFinishApprovalContinuesAfterWrapperSignalKill(t *testing.T) {
+	repo, base := verifyRepo(t)
+	privateGitTestRun(t, repo, "commit", "--allow-empty", "-qm", "the candidate")
+	cand := headSHA(t, repo)
+	sink := &memSink{repo: repo}
+	tm := fastRetryTeam(sink, repo, t.TempDir(), "clickvibe/task", base)
+	privateGitTestRun(t, repo, "update-ref", "refs/heads/clickvibe/task", cand)
+	tm.oldRef = cand
+	build, calls := signalWrapperBoundary("kill -TERM $$", 1)
+	tm.verifyBoundary = build
+
+	res, done, err := tm.finishApproval(context.Background(), repo, cand, protocol.Review{Message: "ok"}, true)
+	if err != nil {
+		t.Fatalf("a recovered wrapper signal kill must not fail the approval: %v", err)
+	}
+	if !done || res.Status != "ready" || res.Head != cand {
+		t.Fatalf("the approval must continue to publication, got done=%v res=%+v", done, res)
+	}
+	if *calls != 3 {
+		t.Fatalf("one retry after the first wrapper kill = 3 sandbox launches, got %d", *calls)
+	}
+	if tm.extWait != nil {
+		t.Fatal("a recovered transient must never fire the auto-wait signal")
+	}
+	if branch := strings.TrimSpace(privateGitTestRun(t, repo, "rev-parse", "refs/heads/clickvibe/task")); branch != cand {
+		t.Fatalf("the branch must be published at the candidate: %s != %s", branch, cand)
+	}
+}
+
+// finishApproval whose wrapper is killed by a signal on every bounded
+// attempt enters the existing project-state auto-wait with the real
+// `signal: killed` cause — never a candidate-change hard failure and never
+// a manual resume request.
+func TestFinishApprovalExhaustedWrapperSignalEntersAutoWait(t *testing.T) {
+	repo, base := verifyRepo(t)
+	build, calls := signalWrapperBoundary("kill -KILL $$", 0)
+	tm := fastRetryTeam(&memSink{repo: repo}, repo, t.TempDir(), "clickvibe/task", base)
+	tm.verifyBoundary = build
+
+	_, done, err := tm.finishApproval(context.Background(), repo, base, protocol.Review{Message: "ok"}, true)
+	if err == nil || !protocol.IsTransient(err) {
+		t.Fatalf("an exhausted wrapper signal window must unwind typed transient, got %v", err)
+	}
+	if done {
+		t.Fatal("the run must not publish through a failed verification")
+	}
+	if !strings.Contains(err.Error(), "signal: killed") {
+		t.Fatalf("the real wrapper signal cause must survive: %v", err)
+	}
+	if strings.Contains(err.Error(), "candidate changed") || strings.Contains(err.Error(), "dirty") {
+		t.Fatalf("the approval must not misreport a sandbox outage as a candidate change: %v", err)
+	}
+	if attempts, _, _ := tm.readRetryPolicy(); *calls != attempts+1 {
+		t.Fatalf("bounded attempts = %d, got %d", attempts+1, *calls)
+	}
+	if tm.extWait == nil || !tm.extWait.read {
+		t.Fatal("the auto-wait signal must be recorded as a project-state read, not a model-service failure")
+	}
+	res, stop, werr := tm.extWaitStop(context.Background())
+	if werr != nil || !stop {
+		t.Fatalf("the recorded signal must stop the run into the auto-wait: stop=%v err=%v", stop, werr)
+	}
+	if res.Status != "wait" || res.Wait == nil || res.Wait.Stage != protocol.WaitStageProjectStateRead {
+		t.Fatalf("the wait exit must carry the project-state read stage, got %+v", res)
+	}
+	if !strings.Contains(res.Summary, "signal: killed") || strings.Contains(res.Summary, "candidate changed") {
+		t.Fatalf("the wait summary must carry the real wrapper cause: %s", res.Summary)
 	}
 }
 
