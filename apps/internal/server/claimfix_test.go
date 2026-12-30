@@ -168,8 +168,8 @@ func TestQueueUnconfirmedMergeReleasesLaneAndReconciles(t *testing.T) {
 	}
 	d1, err = readDecision(ctx, pr, "1")
 	if err != nil || d1.Lane != nil || d1.Hold != "needs_input" || d1.Delivery == nil || d1.Delivery.Pending != "merge" ||
-		!strings.Contains(d1.Detail, "merge receipt unconfirmed") {
-		t.Fatalf("the candidate must wait for reconciliation outside the queue: %+v %v", d1, err)
+		!strings.Contains(d1.Detail, "merge not confirmed") || strings.Contains(d1.Detail, "merge receipt unconfirmed") {
+		t.Fatalf("the candidate must keep its displayed reason outside the queue: %+v %v", d1, err)
 	}
 	for range 2 {
 		if _, err := s.Claim(ctx); err != nil {

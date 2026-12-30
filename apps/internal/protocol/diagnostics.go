@@ -17,6 +17,14 @@ func Diagnostic(text string) string {
 	return msg
 }
 
+// DiagnosticLine applies Diagnostic's credential redaction and single-line
+// collapse without any length bound, so a caller that needs to keep both
+// the head and the tail of a long failure can bound it afterwards with
+// ExecutionDiagnosticSummary instead of losing one end to a fixed window.
+func DiagnosticLine(text string) string {
+	return strings.Join(strings.Fields(credentials.ReplaceAllString(text, "[redacted]")), " ")
+}
+
 // DiagnosticTail is the bounded failure summary that keeps the cause's
 // END: a long failure log — a model CLI's stderr, a CI job's console —
 // carries its real root cause at the very end, so a head truncation keeps

@@ -1,0 +1,160 @@
+/* #1087: IdentitySettings-only styles — the responsive three-pane editor
+   grid and the small chrome (tabs, list items, modal) that Tailwind tokens
+   do not cover. Everything else uses shared semantic Tailwind utilities. */
+
+.cv-id-grid {
+  grid-template-columns: 1fr;
+}
+
+@media (min-width: 768px) {
+  .cv-id-grid {
+    grid-template-columns: minmax(220px, 3fr) 5fr;
+  }
+  .cv-id-pane-preview {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (min-width: 1280px) {
+  .cv-id-grid {
+    grid-template-columns: 3fr 5fr 4fr;
+  }
+  .cv-id-pane-preview {
+    grid-column: auto;
+  }
+}
+
+.cv-id-preview-scroll {
+  max-height: 480px;
+}
+
+/* scope tabs */
+.cv-id-tab {
+  border: 1px solid var(--cv-line);
+  border-radius: 0.25rem;
+  padding: 0.25rem 0.6rem;
+  font-size: 0.75rem;
+  background: var(--cv-surface-raised);
+  color: var(--cv-ink);
+}
+.cv-id-tab:hover {
+  border-color: var(--cv-accent);
+}
+.cv-id-tab-active {
+  background: var(--cv-accent-soft);
+  border-color: var(--cv-accent);
+  color: var(--cv-accent);
+  font-weight: 600;
+}
+
+/* buttons */
+.cv-id-btn {
+  border: 1px solid var(--cv-line);
+  border-radius: 0.25rem;
+  padding: 0.2rem 0.5rem;
+  font-size: 0.75rem;
+  background: var(--cv-surface-raised);
+  color: var(--cv-ink);
+}
+.cv-id-btn:hover:not(:disabled) {
+  border-color: var(--cv-accent);
+}
+.cv-id-btn:disabled {
+  opacity: 0.55;
+}
+.cv-id-btn-primary {
+  background: var(--cv-accent);
+  border-color: var(--cv-accent);
+  color: #fff;
+  font-weight: 600;
+}
+.cv-id-btn-danger {
+  color: var(--cv-danger);
+  border-color: var(--cv-danger);
+}
+
+/* identity list items */
+.cv-id-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  border: 1px solid var(--cv-line);
+  border-radius: 0.25rem;
+  padding: 0.4rem 0.5rem;
+  font-size: 0.75rem;
+  text-align: left;
+  background: var(--cv-surface);
+}
+.cv-id-item:hover {
+  border-color: var(--cv-accent);
+}
+.cv-id-item-active {
+  border-color: var(--cv-accent);
+  box-shadow: 0 0 0 1px var(--cv-accent);
+}
+.cv-id-item-pending {
+  background: var(--cv-accent-soft);
+}
+.cv-id-pill {
+  border: 1px solid var(--cv-line);
+  border-radius: 9999px;
+  padding: 0 0.4rem;
+  font-size: 0.65rem;
+  color: var(--cv-ink-muted);
+  background: var(--cv-surface-raised);
+}
+.cv-id-pill-danger {
+  color: var(--cv-danger);
+  border-color: var(--cv-danger);
+}
+
+/* inputs */
+.cv-id-input {
+  width: 100%;
+  border: 1px solid var(--cv-line);
+  border-radius: 0.25rem;
+  padding: 0.3rem 0.45rem;
+  font-size: 0.75rem;
+  background: var(--cv-surface-raised);
+  color: var(--cv-ink);
+}
+.cv-id-snippet,
+.cv-id-tool {
+  border: 1px solid var(--cv-line);
+  border-radius: 0.25rem;
+  padding: 0.3rem 0.4rem;
+  background: var(--cv-surface-raised);
+}
+.cv-id-snippet-inherited {
+  opacity: 0.7;
+}
+.cv-id-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.7rem;
+  font-family: ui-monospace, monospace;
+}
+.cv-id-tool-on {
+  border-color: var(--cv-accent);
+  background: var(--cv-accent-soft);
+}
+
+/* create modal */
+.cv-id-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(0 0 0 / 0.4);
+  padding: 1rem;
+}
+.cv-id-modal-card {
+  width: 100%;
+  max-width: 26rem;
+  max-height: 90vh;
+  overflow-y: auto;
+}
