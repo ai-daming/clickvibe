@@ -49,6 +49,24 @@ type cancelHost struct {
 	// observed a dead context — it never may under a disconnected poll.
 	canceledMergeCtx, canceledLookupCtx atomic.Bool
 	mergeEntered                        chan struct{}
+	// blockLookup holds the faulted confirmation Lookup in flight until the
+	// test releases it or the caller's context cancels — the shutdown
+	// races the read itself.
+	blockLookup chan struct{}
+	// confirmFault arms the one-shot confirmation-Lookup fault; Merge sets
+	// it after the write landed.
+	confirmFault atomic.Bool
+	// confirmCanceledViaCtx records that the held confirmation read woke
+	// because the caller's context canceled — the real shutdown race.
+	confirmCanceledViaCtx atomic.Bool
+	// mergeAfterCancel: the merge write completes even under a canceled
+	// context — the write landed before the shutdown was noticed. The
+	// confirmation read then sees the dead context and fails, exactly at
+	// the real adapter's process boundary.
+	mergeAfterCancel bool
+	// gateMerge holds the landed merge write until the test releases it,
+	// so the shutdown reliably precedes the confirmation read.
+	gateMerge chan struct{}
 }
 
 func (h *cancelHost) getCancelMerge() string {
@@ -84,6 +102,21 @@ func (h *cancelHost) Merge(ctx context.Context, x p.PR) error {
 		default:
 		}
 	}
+	if h.mergeAfterCancel {
+		// The write landed before the caller's cancellation was noticed:
+		// no gate, the receipt is real even though the context died
+		// mid-write. The very next Lookup is the write's confirmation.
+		if h.gateMerge != nil {
+			<-h.gateMerge // the test holds the landed receipt until it says so
+		}
+		if err := h.fixture.Merge(context.Background(), x); err != nil {
+			return err
+		}
+		if h.blockLookup != nil {
+			h.confirmFault.Store(true)
+		}
+		return nil
+	}
 	if h.blockMerge != nil {
 		select {
 		case <-h.blockMerge:
@@ -106,7 +139,25 @@ func (h *cancelHost) Merge(ctx context.Context, x p.PR) error {
 
 func (h *cancelHost) Lookup(ctx context.Context, id, b string) (p.PR, error) {
 	h.noteCtx(&h.canceledLookupCtx, ctx.Err())
+	if ctx.Err() != nil {
+		// The real adapter (host/github run) surfaces the killed process as
+		// a typed cancellation: mirror that boundary here.
+		return p.PR{}, context.Canceled
+	}
 	if h.failLookupCanceled > 0 && h.lookups.Add(1) == int64(h.failLookupCanceled) {
+		return p.PR{}, context.Canceled
+	}
+	if h.confirmFault.CompareAndSwap(true, false) {
+		// The confirmation read of a landed write, held in flight until the
+		// test releases it or the caller's cancellation arrives — the
+		// shutdown races the read itself.
+		if h.blockLookup != nil {
+			select {
+			case <-h.blockLookup:
+			case <-ctx.Done():
+				h.confirmCanceledViaCtx.Store(true)
+			}
+		}
 		return p.PR{}, context.Canceled
 	}
 	return h.fixture.Lookup(ctx, id, b)
@@ -374,4 +425,133 @@ func TestMergeCancel1133PollDisconnectSurvivesMerge(t *testing.T) {
 		t.Fatal("the host boundary must never see a canceled context from a dead poll")
 	}
 	assertNoUncertainNotice(t, s, pr, "opaque")
+}
+
+// TestMergeCancel1133ShutdownCancelsConfirmationReadReadsBackLater drives
+// the in-flight cancellation the dead-context boundary really produces:
+// the merge write landed, then the server's own shutdown canceled the
+// post-write confirmation Lookup mid-flight. The record must keep a
+// durable retryable unconfirmed receipt — never a forged needs_input —
+// and the due reconciliation must complete the delivery by reading:
+// exactly one merge, exactly one close.
+func TestMergeCancel1133ShutdownCancelsConfirmationReadReadsBackLater(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	h := newCancelHost(f)
+	h.mergeAfterCancel = true
+	h.blockLookup = make(chan struct{})
+	s.hosts[pr.Name] = h
+	j, r := ready(t, s)
+	// The delivery runs under the Server lifecycle context, exactly as the
+	// HTTP claim handler derives it (#1133): the shutdown cancels it.
+	lifecycle, stop := context.WithCancel(context.Background())
+	defer stop()
+	s.SetLifecycle(lifecycle)
+	done := make(chan error, 1)
+	go func() { done <- s.Finish(lifecycle, j.Claim, r) }()
+	select {
+	case <-h.mergeEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the delivery never reached the merge gate")
+	}
+	stop() // the shutdown cancels the confirmation read mid-flight
+	if err := <-done; err != nil {
+		t.Fatalf("a canceled confirmation read must surface no delivery failure: %v", err)
+	}
+	if !h.confirmCanceledViaCtx.Load() {
+		t.Fatal("the shutdown never canceled the in-flight confirmation read")
+	}
+	d := readDecisionOr(t, context.Background(), pr, "opaque")
+	if d.Delivery == nil || d.Delivery.Uncertain || d.Delivery.UncertainNotice != "" {
+		t.Fatalf("a canceled confirmation read must never escalate to a manual hold: hold=%q delivery=%+v", d.Hold, d.Delivery)
+	}
+	if d.Hold == "needs_input" && d.Wait == nil {
+		t.Fatalf("the unconfirmed receipt must not rest as a bare manual hold: hold=%q delivery=%+v", d.Hold, d.Delivery)
+	}
+	if d.Wait == nil || d.Wait.Kind != "merge" || d.Wait.Rewrite {
+		t.Fatalf("the unconfirmed receipt must arm the merge read-only retry: hold=%q wait=%+v", d.Hold, d.Wait)
+	}
+	if m, _ := h.counts(); m != 1 {
+		t.Fatalf("the landed merge must never be sent twice: %+v", f)
+	}
+	// The reason and the unconfirmed write fact are recorded, and no
+	// manual-verification notice is manufactured for them.
+	es := deliveryAuditEvents(t, s, pr, "opaque")
+	if ev := findAudit(es, "merge/unconfirmed"); ev == nil {
+		t.Fatalf("the unconfirmed merge write must be audited: %+v", es)
+	}
+	assertNoUncertainNotice(t, s, pr, "opaque")
+	// The due pass reconciles by reading: the merge confirms, the close
+	// issues once, the delivery completes.
+	dueWait(t, pr, "opaque")
+	if _, err := s.Claim(claimCtx()); err != nil {
+		t.Fatal(err)
+	}
+	if m, c := h.counts(); m != 1 || c != 1 {
+		t.Fatalf("the read-back reconciliation must merge and close exactly once: %+v", f)
+	}
+	d = readDecisionOr(t, context.Background(), pr, "opaque")
+	if d.Hold != "closed" || d.Delivery == nil || !d.Delivery.PR.Merged {
+		t.Fatalf("the reconciliation must complete the delivery: hold=%q delivery=%+v", d.Hold, d.Delivery)
+	}
+	assertNoUncertainNotice(t, s, pr, "opaque")
+}
+
+// TestMergeCancel1133ShutdownBeforePostMergeStartsNoCloseWrite proves the
+// invariant that a shutdown arriving between the confirmed merge and the
+// post-merge chain starts no fresh remote work: the confirmed receipt is
+// persisted on a bounded live context, and the close waits for a later
+// read-only reconciliation — never a detached-context close write.
+func TestMergeCancel1133ShutdownBeforePostMergeStartsNoCloseWrite(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	h := newCancelHost(f)
+	s.hosts[pr.Name] = h
+	j, r := ready(t, s)
+	// The delivery runs under the Server lifecycle context, exactly as the
+	// HTTP claim handler derives it (#1133): the shutdown cancels it.
+	lifecycle, stop := context.WithCancel(context.Background())
+	defer stop()
+	s.SetLifecycle(lifecycle)
+	h.mergeAfterCancel = true
+	h.gateMerge = make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- s.Finish(lifecycle, j.Claim, r) }()
+	select {
+	case <-h.mergeEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the delivery never reached the merge gate")
+	}
+	// The shutdown lands while the confirmed receipt is the only thing in
+	// flight: the confirmation Lookup runs inside landLocked under a
+	// bounded live context, so the merge confirms despite the shutdown;
+	// the dead lifecycle then must stop the chain before afterMerge's
+	// close write.
+	stop()
+	close(h.gateMerge)
+	if err := <-done; err != nil {
+		t.Fatalf("the confirmed merge must surface no delivery failure: %v", err)
+	}
+	d := readDecisionOr(t, context.Background(), pr, "opaque")
+	if _, c := h.counts(); c != 0 {
+		t.Fatalf("a shutdown after the confirmed merge must not issue a close write: %+v", f)
+	}
+	if d.Delivery == nil || d.Delivery.Uncertain {
+		t.Fatalf("the persisted receipt must stay retryable: hold=%q delivery=%+v", d.Hold, d.Delivery)
+	}
+	if !d.Delivery.PR.Merged {
+		t.Fatalf("the confirmed merge fact must be persisted: %+v", d.Delivery)
+	}
+	assertNoUncertainNotice(t, s, pr, "opaque")
+	// The later reconciliation finishes the delivery by reading and then
+	// closes once — no work was lost, none was duplicated. No wait was
+	// armed: the pass reconciles the pending receipt directly.
+	if _, err := s.Claim(claimCtx()); err != nil {
+		t.Fatal(err)
+	}
+	if m, c := h.counts(); m != 1 || c != 1 {
+		t.Fatalf("the reconciliation must merge and close exactly once: %+v", f)
+	}
+	d = readDecisionOr(t, context.Background(), pr, "opaque")
+	if d.Hold != "closed" {
+		t.Fatalf("the reconciliation must complete the delivery: hold=%q delivery=%+v", d.Hold, d.Delivery)
+	}
 }
