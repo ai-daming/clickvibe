@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/consolepath"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -551,7 +552,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		}
 		desk.ServeHTTP(w, r)
 	})
-	return s.observe(mux, append([]string{secret, password}, extraSecrets...)...)
+	// Illegal console paths are rejected on the first response before this
+	// mux can clean and redirect them; /api, /feishu and /healthz keep their
+	// own dispatch (#1134).
+	return s.observe(consolepath.GuardPaths(mux), append([]string{secret, password}, extraSecrets...)...)
 }
 
 func (s *Server) artifactDir(project, issue string) string {
