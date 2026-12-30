@@ -16,6 +16,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,6 +35,24 @@ import (
 
 const compatToken = "compat-1090-secret"
 
+func compatExec(t *testing.T, args []string, env []string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Env = append(os.Environ(), env...)
+	// Stdout only: on a managed host the shim /usr/bin/git can emit xcrun
+	// cache warnings on stderr even when it succeeds, which must never enter
+	// a consumed SHA or path. On failure the stderr rides the ExitError.
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("git %v: %v\nstdout: %s\nstderr: %s", args, err, out, exitErr.Stderr)
+		}
+		t.Fatalf("git %v: %v\nstdout: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // compatRepo prepares one local git repo with a first commit on main.
 func compatRepo(t *testing.T) (repo, base string) {
 	t.Helper()
@@ -41,15 +60,10 @@ func compatRepo(t *testing.T) (repo, base string) {
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	env := []string{"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t"}
 	run := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
+		return compatExec(t, append([]string{"-C", repo}, args...), env)
 	}
 	run("init", "--template=", "-b", "main")
 	run("config", "user.email", "t@t")
@@ -65,11 +79,7 @@ func compatRepo(t *testing.T) (repo, base string) {
 // compatGit runs one git command in repo and returns trimmed stdout.
 func compatGit(t *testing.T, repo string, args ...string) string {
 	t.Helper()
-	out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
+	return compatExec(t, append([]string{"-C", repo}, args...), nil)
 }
 
 // compatScript records every model stdin to disk and answers one scripted
@@ -247,6 +257,7 @@ func (f *compatOldServer) serve(w http.ResponseWriter, r *http.Request) {
 // specialist guidance and the skill body, and the run reaches a ready
 // delivery against the old Server routes.
 func TestCompat1090NewRunnerOldServerLocalFallback(t *testing.T) {
+	useTeamSandboxStandin(t)
 	repo, base := compatRepo(t)
 	// The fixture scripts must live inside the run's sandbox-writable set:
 	// the team serves the inherited GOCACHE, so the fake-bin tree roots in

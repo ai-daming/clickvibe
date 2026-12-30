@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -49,7 +50,16 @@ func runGitOut(dir string, args ...string) (string, error) {
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t",
 		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t",
 		"GIT_TERMINAL_PROMPT=0")
-	out, err := cmd.CombinedOutput()
+	// Stdout only: on a managed host the shim /usr/bin/git can emit xcrun
+	// cache warnings on stderr even when it succeeds, which must never enter
+	// a consumed SHA or path. On failure the stderr is appended to the error
+	// so callers and assertions keep the cause.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil && stderr.Len() > 0 {
+		return string(out), fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
 	return string(out), err
 }
 
