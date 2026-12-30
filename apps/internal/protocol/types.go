@@ -68,6 +68,13 @@ type Specialist struct {
 	Model       []string `json:"model,omitempty"`  // argv; empty keeps the role's configured command
 	Skills      []string `json:"skills,omitempty"` // paths of trusted skill files; contents load at Team start
 	Tools       []string `json:"tools,omitempty"`  // team tool allowlist; empty keeps the role's set
+	// Role is the unified identity's declared permission scope, set only
+	// for definitions that come from a frozen identity snapshot (#1086).
+	// Empty keeps the legacy Runner-local behaviour: any definition may be
+	// staffed into any role (the role's own tool ceiling still applies).
+	// A declared role restricts staffing to that role only — a frozen
+	// reviewer identity can never run as a worker, and vice versa.
+	Role string `json:"role,omitempty"`
 }
 
 // reservedIDs name built-in participants. They are never valid identifiers
