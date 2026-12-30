@@ -434,6 +434,24 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
+	// A platform handoff whose due pass still finds its target platform
+	// offline (#1128) pauses once for a human instead of re-dispatching the
+	// original platform into the same cv_wait loop. The pause names the
+	// target and the reason; a resume re-enters through Claim, where an
+	// online target keeps its preference window and a still-offline target
+	// is rejected by the Team gate. Capability waits keep their own strict
+	// matching (#1064) and external or CI retries keep their own chains.
+	if w := d.Wait; w != nil && !gapLive && w.Stage == p.WaitStagePlatform &&
+		w.Capability == nil && w.Platform != "" && !slices.Contains(s.onlinePlatforms(), w.Platform) {
+		s.applyLeaseRunToDecision(&d, expiredKey, s.now())
+		if err := s.pauseWait(ctx, pr, i, &d, d.Wait); err != nil {
+			unlock()
+			return p.Job{}, err
+		}
+		*failures = errors.Join(*failures, s.dropLease(expiredKey))
+		unlock()
+		return p.Job{}, nil
+	}
 	if explicitWaitSpent(&d, s.now()) {
 		// Fold the expired lease's round into this pause transition so the
 		// pause save and the timing settle together.

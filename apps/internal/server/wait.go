@@ -625,6 +625,13 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	cause := w.Reason
 	if w.Capability != nil {
 		cause = s.capabilityWaitSummary(w)
+	} else if w.Stage == p.WaitStagePlatform && w.Platform != "" {
+		// A paused platform handoff (#1128) names the missing target and its
+		// real cause: it never renders as the external-fault "waited N
+		// times, verify the remote" template, because no remote write is
+		// what is blocked — a matching Runner is.
+		head = "平台交接未完成，已暂停等待人工处理：目标平台 " + w.Platform + " 离线或未在优先窗口内接手，原因："
+		tail = "。目标平台恢复在线后可通过恢复入口继续，或取消任务。"
 	}
 	d.Detail = composeWaitLine(w, head, cause, tail)
 	if hint := publishManualOpenHint(pr, s.hosts[pr.Name], d, w, i.ID); hint != "" {
