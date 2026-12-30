@@ -93,9 +93,14 @@ func TestVerifyCommandRealJavaConsumesManagedHome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify attempt environment: %v", err)
 	}
+	// The JDK is authorized through the same controlled PATH the attempt
+	// already scopes executable lookup with: its bin directory is the
+	// trusted tool directory, so the sandbox carries the verified JDK root
+	// and the exact launcher entry — no unrelated host tree.
+	toolPath := []string{filepath.Dir(java)}
 	home := filepath.Join(scratch, "home")
 
-	boxed, err := verifySandboxArgv([]string{java, "-XshowSettings:properties", "-version"}, work, []string{scratch}, env, nil)
+	boxed, err := verifySandboxArgv([]string{java, "-XshowSettings:properties", "-version"}, work, []string{scratch}, toolPath, nil)
 	if err != nil {
 		t.Fatalf("filesystem isolation unavailable: %v", err)
 	}

@@ -56,26 +56,25 @@ func (t *team) envDirs(id, tmp, art string) ([]string, error) {
 	return append(env, t.toolCacheEnv(tmp)...), nil
 }
 
-// writableArgv grants a Codex workspace-write sandbox access to the member's
-// writable paths via --add-dir entries inserted right after the exec
-// subcommand. Read-only sandboxes and non-Codex commands are returned
-// unchanged: an explicitly read-only role is never escalated.
-func writableArgv(argv, env []string) []string {
-	if !isCodexWorkspaceWrite(argv) {
-		return argv
+// boxHomeName reduces a home base name to a safe single path element: only
+// lowercase letters, digits, dot, dash and underscore survive, clipped to
+// 32 bytes, with a fixed fallback when nothing survives (member ids are
+// short simple names, so this is only a defensive bound).
+func boxHomeName(base string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(base) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 32 {
+			break
+		}
 	}
-	dirs := writableDirs(env)
-	i := slices.Index(argv, "exec")
-	if len(dirs) == 0 || i < 0 {
-		return argv
+	if b.Len() == 0 {
+		return "member"
 	}
-	out := append([]string{}, argv[:i+1]...)
-	for _, d := range dirs {
-		out = append(out, "--add-dir", d)
-	}
-	return append(out, argv[i+1:]...)
+	return b.String()
 }
-
 func isCodexWorkspaceWrite(argv []string) bool {
 	if !isCodexCLI(argv) {
 		return false
@@ -132,4 +131,23 @@ func writableDirs(env []string) []string {
 		}
 	}
 	return dirs
+}
+func writableArgv(argv, env []string) []string {
+	if !isCodexWorkspaceWrite(argv) {
+		return argv
+	}
+	i := slices.Index(argv, "exec")
+	var dirs []string
+	dirs = append(dirs, writableDirs(env)...)
+	for j := range dirs {
+		dirs[j] = boxHomePath(env, dirs[j])
+	}
+	if len(dirs) == 0 || i < 0 {
+		return argv
+	}
+	out := append([]string{}, argv[:i+1]...)
+	for _, d := range dirs {
+		out = append(out, "--add-dir", d)
+	}
+	return append(out, argv[i+1:]...)
 }

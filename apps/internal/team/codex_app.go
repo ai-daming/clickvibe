@@ -88,7 +88,7 @@ func mapCodexAppArgs(args []string) (*codexAppLaunch, bool) {
 // the send error, so the pre-turn protocol marker is re-attached here after
 // the duplex call has joined: only a failure confirmed before turn/start
 // was written, and not caused by our own cancellation, may fall back.
-func (s *toolSession) runCodexApp(launch *codexAppLaunch, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(int)) (string, string, error) {
+func (s *toolSession) runCodexApp(ctx context.Context, launch *codexAppLaunch, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(int)) (string, string, error) {
 	app := newCodexApp()
 	if s.native != nil && s.native.file != "" {
 		app.resume = s.native.id
@@ -99,7 +99,7 @@ func (s *toolSession) runCodexApp(launch *codexAppLaunch, rawArgv []string, dir,
 		driveErr = app.drive(ctx, w, s, dir, input, launch.model)
 		return driveErr
 	}
-	_, duplexErr := runModelIsolatedMode(s.ctx, launch.appArgv, rawArgv, dir, "", env, endpoint, parser, capture, notify, nil, send, s.readOnlyDir)
+	_, duplexErr := runModelIsolatedMode(ctx, launch.appArgv, rawArgv, dir, "", env, endpoint, parser, capture, notify, nil, send, s.readOnlyDir)
 	err := duplexErr
 	if err == nil {
 		err = driveErr

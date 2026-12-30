@@ -240,6 +240,9 @@ func SandboxExecutable(program string, env []string) (string, error) {
 // An error means the boundary could not be established and the command must
 // not run.
 func SandboxArgv(argv []string, dir string, writable []string) ([]string, error) {
+	if err := sandboxPreflight(); err != nil {
+		return nil, err
+	}
 	return sandboxArgv(argv, dir, writable)
 }
 

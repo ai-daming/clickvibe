@@ -12,14 +12,15 @@ import (
 
 const roleIsolationScript = `#!/bin/sh
 set -eu
-for d in "." "$TMPDIR" "$CV_ARTIFACT_DIR" "$GOCACHE" "$GOMODCACHE" "$npm_config_cache" "$PIP_CACHE_DIR" "$PLAYWRIGHT_BROWSERS_PATH"; do
+for d in "." "$HOME" "$TMPDIR" "$CV_ARTIFACT_DIR" "$GOCACHE" "$GOMODCACHE" "$npm_config_cache" "$PIP_CACHE_DIR" "$PLAYWRIGHT_BROWSERS_PATH"; do
   test -n "$d"
   mkdir -p "$d"
   printf x > "$d/.probe-$$"
   rm -f "$d/.probe-$$"
 done
 for d do
-  test -r "$d/marker"
+  if test -r "$d/marker" 2>/dev/null; then echo "read $d/marker"; exit 1; fi
+  if test -d "$d" && test -r "$d" && ls "$d" 2>/dev/null | grep -qx 'marker'; then echo "listed $d/marker"; exit 1; fi
   if touch "$d/restricted" 2>/dev/null; then echo "wrote $d/restricted"; exit 1; fi
 done
 echo ok
@@ -93,10 +94,11 @@ func testRoleFilesystemIsolation(t *testing.T, cachePath string) {
 	for _, d := range marked {
 		must(os.WriteFile(filepath.Join(d, "marker"), []byte("marker\n"), 0o644))
 	}
-	script := filepath.Join(t.TempDir(), "model")
-	must(os.WriteFile(script, []byte(roleIsolationScript), 0o755))
-	tm.models.ShellFallback = append(tm.models.ShellFallback, script)
 	for _, m := range members {
+		// Each role's probe script lives inside its own writable worktree:
+		// an unrelated host script path is no longer readable.
+		script := filepath.Join(m.wt, "role-probe")
+		must(os.WriteFile(script, []byte(roleIsolationScript), 0o755))
 		ro := []string{repo, unrelated}
 		for _, peer := range members {
 			if peer != m {
@@ -104,6 +106,7 @@ func testRoleFilesystemIsolation(t *testing.T, cachePath string) {
 			}
 		}
 		m.argv = append([]string{script}, ro...)
+		tm.models.ShellFallback = append(tm.models.ShellFallback, script)
 	}
 	for _, m := range members {
 		t.Run(m.role+"/model", func(t *testing.T) {
@@ -118,7 +121,7 @@ func testRoleFilesystemIsolation(t *testing.T, cachePath string) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			tm.drain(m.id) // Consume the note queued by the model turn.
-			cmd := "/bin/sh " + roleIsolationQuote(script)
+			cmd := "/bin/sh " + roleIsolationQuote(m.argv[0])
 			for _, d := range m.argv[1:] {
 				cmd += " " + roleIsolationQuote(d)
 			}
