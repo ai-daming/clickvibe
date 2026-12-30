@@ -23,12 +23,6 @@ type sendRecord struct {
 	Status      string       `json:"status"`
 	ConvID      string       `json:"conv_id"`
 	Attachments []Attachment `json:"attachments,omitempty"`
-	// Round is the request id the desk write carries (the key for web
-	// development sends, the note- digest for controlled relays). Stored so
-	// a recovery entry that no longer holds the original event identity can
-	// still reconcile under the same id. Issue is the relay's target issue.
-	Round string `json:"round,omitempty"`
-	Issue string `json:"issue,omitempty"`
 }
 
 // The scoped key is also the host comment marker. Only strings and
@@ -86,7 +80,7 @@ func (e *Engine) verifySend(ctx context.Context, project, issue, round, text str
 // the in-memory record back so memory and disk never disagree. The
 // attachment list is cloned as it is — registered uploads and external
 // references alike — so a later reconciliation can reuse every half.
-func (e *Engine) armPendingSend(key, fp, convID string, atts []Attachment, round, issue string) error {
+func (e *Engine) armPendingSend(key, fp, convID string, atts []Attachment) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if rec, ok := e.st.st.Sends[key]; ok {
@@ -95,7 +89,7 @@ func (e *Engine) armPendingSend(key, fp, convID string, atts []Attachment, round
 		}
 		return nil
 	}
-	rec := sendRecord{Fingerprint: fp, Status: sendPending, ConvID: convID, Attachments: slices.Clone(atts), Round: round, Issue: issue}
+	rec := sendRecord{Fingerprint: fp, Status: sendPending, ConvID: convID, Attachments: slices.Clone(atts)}
 	e.st.st.Sends[key] = rec
 	if err := e.st.save(); err != nil {
 		delete(e.st.st.Sends, key)
