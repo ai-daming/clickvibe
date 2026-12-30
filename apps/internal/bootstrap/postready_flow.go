@@ -124,14 +124,14 @@ func (f *Flow) runPostReady(ctx context.Context, fctx *Context, results []CheckR
 	}
 	importRes := f.PostReady.ImportEntry(ctx, pctx, t, repository)
 	f.recordPostReady("import", importRes)
-	writePostReadyReport(t.Out, f.PostReadyResults)
 	if ctx.Err() != nil || t.wasCancelled() {
+		writePostReadyReport(t.Out, f.PostReadyResults)
 		return ErrCancelled
 	}
 	if importRes.Status != StatusReady || importRes.Project == "" {
+		writePostReadyReport(t.Out, f.PostReadyResults)
 		return nil
 	}
-
 	if f.PostReady.LaunchEntry == nil {
 		f.recordPostReady("launch", StepResult{
 			Status:       StatusNotImplemented,
@@ -141,6 +141,8 @@ func (f *Flow) runPostReady(ctx context.Context, fctx *Context, results []CheckR
 		writePostReadyReport(t.Out, f.PostReadyResults)
 		return nil
 	}
+	// Print the single combined report only after the launch outcome is
+	// known, so the import result is never repeated in the customer output.
 	launchRes := f.PostReady.LaunchEntry(ctx, pctx, t, importRes.Project)
 	f.recordPostReady("launch", launchRes)
 	writePostReadyReport(t.Out, f.PostReadyResults)
