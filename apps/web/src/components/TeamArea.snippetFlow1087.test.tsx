@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import TeamArea from './TeamArea'
@@ -103,8 +103,9 @@ describe('TeamArea snippet edit ↔ identity preview integration (#1087)', () =>
     const user = userEvent.setup()
     render(<TeamArea />)
 
-    // Identity tab ready: select the 写手 identity and confirm the stored
-    // preview carries the mounted snippet's original body.
+    // Identity tab ready: select the 写手 identity and confirm the preview
+    // composes the mounted snippet's original body from the snippet library
+    // (the stored preview fixture itself carries no snippet segment).
     await waitFor(() => expect(screen.getByRole('button', { name: /写手/ })).toBeEnabled())
     await user.click(screen.getByRole('button', { name: /写手/ }))
     const snippetSeg = await waitFor(() => screen.getByTestId('preview-segment-snippet'))
@@ -162,7 +163,8 @@ describe('TeamArea snippet edit ↔ identity preview integration (#1087)', () =>
     await user.click(within(dialog).getByRole('button', { name: '保存片段' }))
 
     // Failure keeps the snippet editor open with the user's input and a
-    // readable error; the identity preview still shows the stored body.
+    // readable error; the identity preview still shows the old body
+    // composed from the snippet library.
     expect(within(dialog).getByRole('alert')).toHaveTextContent('保存失败：片段被并发修改，请刷新后重试')
     expect(bodyBox).toHaveValue('新规范正文：测试必须并行执行。')
     await user.click(subTabs().getByRole('tab', { name: '成员身份与提示词' }))
