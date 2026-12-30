@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
+	"github.com/ai-daming/clickvibe/apps/internal/consolepath"
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
@@ -114,7 +115,10 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	mux.Handle("/feishu", api)
 	mux.Handle("/feishu/", api)
 	mux.HandleFunc("/", h.app.serve)
-	h.Handler = limitBody(mux)
+	// Illegal console paths are rejected on the first response before the
+	// mux can clean and redirect them; /api, /feishu and /healthz keep their
+	// own dispatch.
+	h.Handler = limitBody(consolepath.GuardPaths(mux))
 	return h, nil
 }
 
