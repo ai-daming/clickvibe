@@ -93,7 +93,24 @@ type Client struct {
 	// cliProbe holds the latest completed #1079 AI CLI / custom path probe
 	// pass, published by its own goroutine; the heartbeat reads it
 	// atomically, so a slow pass never delays a beat.
-	cliProbe                atomic.Pointer[cliProbeResult]
+	cliProbe atomic.Pointer[cliProbeResult]
+	// pathsCfg holds the Server's current pushed-path configuration
+	// (#1082), the authoritative downlink this Runner probes and reports
+	// against; pathsProbe holds the latest completed probe pass for it.
+	// Both publish atomically, so a slow remote probe never delays a beat,
+	// and a pass that outlives its revision is discarded instead of
+	// overwriting a newer configuration.
+	pathsCfg   atomic.Pointer[p.ExpectedPathConfig]
+	pathsProbe atomic.Pointer[pathsProbeResult]
+	// pathsRouteUnsupported marks an older Server's definitive refusal of
+	// the heartbeat-paths route (#1082); after the same short backoff the
+	// route is retried, so a Server upgraded mid-lifecycle starts
+	// receiving the path-push fields again without a Runner restart.
+	pathsRouteUnsupported atomic.Bool
+	pathsRouteRetryAt     atomic.Int64
+	// beatNow coalesces at most one prompt-beat request; a completed
+	// probe asks for an immediate report instead of waiting the interval.
+	beatNow                 chan struct{}
 	server, token, key, dir string
 	http                    *http.Client
 	git                     *claimGit
@@ -119,7 +136,7 @@ func NewClient(url, token, claim, dir string) *Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	// Each POST dials a fresh connection so a stale idle socket cannot lose a write during shutdown.
 	tr.DisableKeepAlives = true
-	return &Client{server: strings.TrimSuffix(url, "/"), token: token, key: claim, dir: dir, bgLog: slog.Default(), http: &http.Client{
+	return &Client{server: strings.TrimSuffix(url, "/"), token: token, key: claim, dir: dir, beatNow: make(chan struct{}, 1), bgLog: slog.Default(), http: &http.Client{
 		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}

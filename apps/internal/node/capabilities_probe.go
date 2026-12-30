@@ -73,6 +73,12 @@ func (c *Client) probeBaseCapabilities(ctx context.Context) *p.RunnerCapabilitie
 		caps.ModelCatalog = r.models
 		caps.CustomPaths = r.paths
 	}
+	// #1082: the completed remote pass of the current pushed revision also
+	// feeds the CLI blocks — a remote-only CLI (anything the local pass did
+	// not observe available) updates CLITools and ModelCatalog with its
+	// full availability/auth/model state, while the local CustomPaths and
+	// the remote RemotePaths lists keep their own independent indexes.
+	c.mergeRemoteCLIState(caps)
 	return caps
 }
 
