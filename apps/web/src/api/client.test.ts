@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, apiGet, apiPost, apiTalk } from './client'
+import { ApiError, apiGet, apiPost, apiPut, apiTalk } from './client'
 
 // The API client contract from #626: no-store requests, readable redacted
 // errors on 401/500/network/timeout/non-JSON, never an uncaught exception.
@@ -248,6 +248,254 @@ describe('apiGet', () => {
     const err = await expectApiError(apiPost('/api/issues/body', {}))
     expect(err.status).toBe(409)
     expect(err.phase).toBeUndefined()
+  })
+})
+
+describe('422 capability-gate diagnostics', () => {
+  it('parses only the documented error/runners fields from a 422 JSON body', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        raw(
+          JSON.stringify({
+            error: '项目 demo 没有满足全部必需身份模型的在线 Runner（worker→codex/missing）',
+            runners: [
+              {
+                runner: 'runner-a',
+                state: 'unavailable',
+                reason: '身份 worker：缺少模型 missing',
+                secret: 'must not leak',
+              },
+            ],
+            extra: 'must not leak either',
+          }),
+          422,
+        ),
+      ),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', { model: { cli: 'codex', model: 'missing' } }, true))
+    expect(err.status).toBe(422)
+    expect(err.message).toBe('请求失败（422）')
+    expect(err.capability).toEqual({
+      error: '项目 demo 没有满足全部必需身份模型的在线 Runner（worker→codex/missing）',
+      runners: [{ runner: 'runner-a', state: 'unavailable', reason: '身份 worker：缺少模型 missing' }],
+    })
+    expect(JSON.stringify(err.capability)).not.toContain('must not leak')
+  })
+
+  it('accepts a null runners list and normalizes diagnostics to bounded single-line text', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        raw(
+          JSON.stringify({
+            error: '全局兜底模型没有可满足它的在线 Runner\n第二行 ' + 'x'.repeat(1500),
+            runners: null,
+          }),
+          422,
+        ),
+      ),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', { model: { cli: 'codex' } }, true))
+    expect(err.capability?.runners).toEqual([])
+    expect(err.capability?.error).not.toContain('\n')
+    expect(err.capability?.error.length).toBeLessThanOrEqual(1000)
+  })
+
+  it('falls back to the local 422 wording when the body is malformed or not JSON', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => raw('{broken', 422)),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+    expect(err.status).toBe(422)
+    expect(err.message).toBe('请求失败（422）')
+    expect(err.capability).toBeUndefined()
+
+    let cancelled = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'text/plain' }),
+        body: {
+          cancel: () => {
+            cancelled = true
+            return Promise.resolve()
+          },
+        },
+      }) as unknown as Response),
+    )
+    const err2 = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+    expect(err2.capability).toBeUndefined()
+    expect(err2.message).toBe('请求失败（422）')
+    expect(cancelled).toBe(true)
+  })
+
+  it('bounds a real streaming 422 body: crossing the limit across chunks cancels without waiting for the rest', async () => {
+    // A genuine ReadableStream: the limit is crossed across two chunks, and
+    // the stream never completes afterwards. The ApiError must still settle
+    // (proving the read did not await further chunks) and the stream must
+    // have been cancelled.
+    let cancelled = false
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"error":"' + 'x'.repeat(40 * 1024)))
+        controller.enqueue(encoder.encode('x'.repeat(40 * 1024)))
+        // Total > 64 KiB now; nothing more is ever enqueued or closed.
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        body: stream,
+      }) as unknown as Response),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+    expect(err.status).toBe(422)
+    expect(err.capability).toBeUndefined()
+    expect(err.message).toBe('请求失败（422）')
+    expect(cancelled).toBe(true)
+  })
+
+  it('assembles a valid streaming 422 body that arrives across chunks', async () => {
+    const encoder = new TextEncoder()
+    const chunks = [
+      encoder.encode('{"error":"gate refused","run'),
+      encoder.encode('ners":[{"runner":"r","state":"unavaila'),
+      encoder.encode('ble","reason":"missing"}]}'),
+    ]
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const c of chunks) controller.enqueue(c)
+        controller.close()
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        body: stream,
+      }) as unknown as Response),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+    expect(err.capability).toEqual({
+      error: 'gate refused',
+      runners: [{ runner: 'r', state: 'unavailable', reason: 'missing' }],
+    })
+  })
+
+  it('rejects payloads that do not match the strict {error, runners} shape', async () => {
+    const shapes: unknown[] = [
+      { error: 'refused', runners: 'runner-a' }, // runners must be null or an array
+      { error: 'refused' }, // runners field missing
+      { runners: null }, // error missing
+      { error: '', runners: null }, // empty error
+      { message: 'refused', runners: null }, // legacy field name
+    ]
+    for (const body of shapes) {
+      let cancelled = false
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({
+          ok: false,
+          status: 422,
+          headers: new Headers({ 'Content-Type': 'application/json' }),
+          json: () => Promise.resolve(body),
+          body: {
+            cancel: () => {
+              cancelled = true
+              return Promise.resolve()
+            },
+          },
+        }) as unknown as Response),
+      )
+      const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+      expect(err.capability, JSON.stringify(body)).toBeUndefined()
+      // An unrecognized 422 still cancels its body immediately.
+      expect(cancelled as boolean).toBe(true)
+    }
+  })
+
+  it('never reads the body of a 422 from a non-capability endpoint', async () => {
+    let readJson = false
+    let cancelled = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        json: () => {
+          readJson = true
+          return Promise.resolve({ error: 'diagnostic', runners: null })
+        },
+        body: {
+          cancel: () => {
+            cancelled = true
+            return Promise.resolve()
+          },
+        },
+      }) as unknown as Response),
+    )
+    // Same status, but the caller did not opt in (e.g. a snippet write or
+    // an older route): the generic immediate-cancel contract holds.
+    const err = await expectApiError(apiPut('/api/snippets/s1', {}))
+    expect(err.status).toBe(422)
+    expect(err.capability).toBeUndefined()
+    expect(readJson).toBe(false)
+    expect(cancelled).toBe(true)
+  })
+
+  it('survives a 422 whose streaming body never completes or rejects', async () => {
+    // A real stream that never enqueues or closes: the bounded read stays
+    // pending (the request timeout remains the only bound on it) instead of
+    // crashing, and a stream that rejects falls back to the local 422
+    // wording.
+    const hang = new ReadableStream<Uint8Array>({ start() {} })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        body: hang,
+      }) as unknown as Response),
+    )
+    const pending = expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+    let settled = false
+    pending.then(() => { settled = true }, () => { settled = true })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(settled).toBe(false)
+
+    // A rejecting body read: falls back to the local 422 wording.
+    const broken = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new Error('stream aborted'))
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        body: broken,
+      }) as unknown as Response),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+    expect(err.status).toBe(422)
+    expect(err.capability).toBeUndefined()
   })
 })
 
