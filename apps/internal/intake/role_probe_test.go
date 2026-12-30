@@ -54,10 +54,13 @@ func intakeRoleFixture(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("scripted CLI fake requires a POSIX shell")
 	}
-	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("PI_CODING_AGENT_DIR", "")
+	// The home stays in the test-main root, outside the pinned temp root:
+	// the fsbox grant covers the temp root, and a home inside a grant is
+	// refused by design (same convention as the other sandboxed fixtures).
+	t.Setenv("HOME", ambientHome(t))
 	t.Setenv("CV_SERVER_TOKEN", "intake-role-server-secret")
 	t.Setenv("CV_ADMIN_PASSWORD", "intake-role-admin-secret")
 	t.Setenv("CV_INTAKE_TOKEN", "intake-role-intake-secret")
