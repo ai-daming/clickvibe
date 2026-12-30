@@ -452,7 +452,7 @@ func computedWait(d *decision, kind string, failure p.WaitFailure, proof writePr
 	if isLegacyRunnerWait(w) {
 		reason = fitLegacyWaitDiagnostic(reason, waitBudget)
 	} else {
-		reason = p.DiagnosticTail(claimKeyPattern.ReplaceAllString(reason, "[redacted]"))
+		reason = p.DiagnosticTail(redactClaimKeys(reason))
 	}
 	w.Reason = reason
 	w.HandoffLimited = false
@@ -560,7 +560,7 @@ func isLegacyRunnerWait(w *extWait) bool {
 // progress after it. Reserve space for the available stage before taking
 // the redacted tail, both when saving and when fitting a display line.
 func fitLegacyWaitDiagnostic(reason string, budget int) string {
-	reason = claimKeyPattern.ReplaceAllString(legacyWaitDiagnostic(reason), "[redacted]")
+	reason = redactClaimKeys(legacyWaitDiagnostic(reason))
 	for _, stage := range []string{"模型服务暂时不可用", "项目外部状态读取暂时失败"} {
 		if body, ok := strings.CutPrefix(reason, stage); ok {
 			prefix := stage + "："

@@ -181,7 +181,7 @@ func (s *Server) readStorageHistory(now time.Time) (*storageHistoryView, bool) {
 }
 
 func storageSafeFact(value string) string {
-	return clipRunes(p.Diagnostic(claimKeyPattern.ReplaceAllString(value, "[redacted]")), 160)
+	return clipRunes(p.Diagnostic(redactClaimKeys(value)), 160)
 }
 
 func (s *Server) storageFactScope(project, issue string) storageScopeRef {

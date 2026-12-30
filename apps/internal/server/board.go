@@ -348,7 +348,7 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 // claim's binding under the lease lock. The first registered role is
 // canonical and the binding only grows.
 func rememberMember(l *lease, agent, role string) bool {
-	if agent == "" || agent == "[redacted]" || !snapshotWord.MatchString(agent) || claimKeyPattern.MatchString(agent) || p.Diagnostic(agent) != agent {
+	if agent == "" || agent == "[redacted]" || !snapshotWord.MatchString(agent) || containsClaimKey(agent) || p.Diagnostic(agent) != agent {
 		return false
 	}
 	if role != "lead" && role != "worker" && role != "reviewer" {
