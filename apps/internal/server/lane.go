@@ -289,13 +289,35 @@ type receiptEntry struct {
 	d  decision
 }
 
+// deliverySettled reports whether a decision carries nothing the receipt
+// pass still owes, so a scan or a reloaded eligibility check may skip it.
+// Anything pending, an owed completion notice, an owed approval notice or
+// the #1106 TerminalReceipt marker keeps the record in. A closed record
+// carrying only the pre-#1106 approval-message residue — its approval
+// notice and completion notice already settled and nothing pending — also
+// stays in: the terminal pass in resolvePending converges that residue
+// silently, with zero emits and zero remote reads, and a single scan
+// settles it for good. A nonterminal record with only the residue is
+// settled here: converging it would mean a remote read, and the recovery
+// that legitimately drives it re-reads the field itself.
+func deliverySettled(d *decision) bool {
+	x := d.Delivery
+	if x.Pending != "" || d.FinishNotice != "" || d.ApprovalNotice != "" || x.TerminalReceipt {
+		return false
+	}
+	if x.ApprovalMessage != "" {
+		return d.Hold != "closed"
+	}
+	return true
+}
+
 // receiptEntries includes off-list receipts. The caller uses the same
 // decision snapshot as claim selection and excludes already resolved IDs.
 func receiptEntries(records map[string]decision) []receiptEntry {
 	var entries []receiptEntry
 	for _, d := range records {
 		x := d.Delivery
-		if x == nil || x.Issue == "" || (x.Pending == "" && d.FinishNotice == "" && d.ApprovalNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" || preMergeHold(&d) {
+		if x == nil || x.Issue == "" || deliverySettled(&d) || d.Hold == "paused" || d.Hold == "cancelled" || preMergeHold(&d) {
 			// A pre-merge breakpoint (#688) is excluded too: the claim pass's
 			// receipt scan must never Get or arm a wait over a human-held
 			// breakpoint — a transient lookup failure there would convert the
