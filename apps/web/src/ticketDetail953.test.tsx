@@ -73,6 +73,38 @@ describe('TicketDetail', () => {
     })
   }
 
+  it('shows local times and explains failed saves while keeping technical records quotable', async () => {
+    const time = '2026-12-28T10:23:09.077838232Z'
+    const local = new Date(time)
+    const stamp = [local.getHours(), local.getMinutes()].map(n => String(n).padStart(2, '0')).join(':')
+    const records = [
+      event({ id: 'file', time, kind: 'original', summary: 'originals/453c8b9a' }),
+      event({ id: 'log', time, kind: 'journal', summary: '{"kind":"lifecycle"}' }),
+      event({ id: 'save', time, kind: 'note', agent: 'team', summary:
+        'development progress save failed for candidate 7cce24ba7a: upload: progress save: progress: Worker 3 start is not an ancestor of Worker 3 head' }),
+      event({ id: 'done', time, kind: 'note', summary: 'worker editor-certificates done: 完成证书验证' }),
+    ]
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => path.startsWith('/api/logs?')
+      ? jsonResponse({ events: records })
+      : jsonResponse({ item, messages: [{ at: '2026-12-28T18:23:09+08:00', role: 'server', text: '已安排补测' }] })))
+    const onAsk = vi.fn()
+    render(<TicketDetail project="demo" issue="42" conversationId="c1" onClose={vi.fn()} onAsk={onAsk} />)
+    expect(await screen.findByTestId('ticket-detail-comments')).toHaveTextContent('2026-12-28 ' + stamp)
+    const batch = screen.getByTestId('ticket-detail-batch')
+    expect(batch).toHaveTextContent('2026-12-28 ' + stamp)
+    expect(screen.getByText(/未能保存开发进度.*开工时的版本/)).toBeVisible()
+    expect(screen.getByText('完成证书验证')).toBeVisible()
+    expect(screen.getByText(records[2].summary!)).not.toBeVisible()
+    expect(screen.getByText(records[0].summary!)).not.toBeVisible()
+    expect(screen.getByText(records[1].summary!)).not.toBeVisible()
+    const user = userEvent.setup()
+    await user.click(screen.getByText(/技术记录.*2 条/))
+    expect(screen.getByText(records[1].summary!)).toBeVisible()
+    await user.click(screen.getByTestId('ticket-quote-event-log'))
+    await user.click(screen.getByTestId('ticket-quote-ask-original'))
+    expect(onAsk).toHaveBeenCalledWith({ ref: { issue_id: '42', event_id: 'log' }, label: '执行日志' }, 'original')
+  })
+
   it('shows goal, status, team question, comments and journaled event groups, and quotes a record', async () => {
     vi.stubGlobal('fetch', vi.fn(async (path: string) => {
       if (path.startsWith('/api/issues/discussion?')) return jsonResponse({ project: 'demo', issue_id: '42', item, messages: discussion.messages })
@@ -87,14 +119,16 @@ describe('TicketDetail', () => {
     expect(screen.getByTestId('ticket-detail-question')).toHaveTextContent('需要确认登录方式')
     expect(screen.getByTestId('ticket-detail-team-questions')).toHaveTextContent('哪种登录方式？')
     const batch = screen.getByTestId('ticket-detail-batch')
-    expect(batch).toHaveTextContent('开工批次 1 · s1')
+    expect(batch).toHaveTextContent('开工批次 1')
+    expect(batch.querySelector('summary')).toHaveAttribute('title', 's1')
+    expect(batch.querySelector('summary')).not.toHaveTextContent('s1')
     expect(batch).toHaveTextContent('写完表单')
 
     // Quote the journaled event and hand it back to the original conversation.
     await userEvent.setup().click(screen.getByTestId('ticket-quote-event-e1'))
-    expect(screen.getByTestId('ticket-detail-quote')).toHaveTextContent('事件 progress')
+    expect(screen.getByTestId('ticket-detail-quote')).toHaveTextContent('工作进展')
     fireEvent.click(screen.getByTestId('ticket-quote-ask-original'))
-    expect(onAsk).toHaveBeenCalledWith({ ref: { issue_id: '42', event_id: 'e1' }, label: '事件 progress' }, 'original')
+    expect(onAsk).toHaveBeenCalledWith({ ref: { issue_id: '42', event_id: 'e1' }, label: '工作进展' }, 'original')
     expect(onClose).not.toHaveBeenCalled()
   })
 
@@ -192,7 +226,7 @@ describe('Workspace ticket detail round trip', () => {
     // Back in the original conversation: the composer shows the removable
     // chip and the typed draft survived the detail round trip.
     await waitFor(() => expect(screen.getByTestId('composer-quote')).toBeInTheDocument())
-    expect(screen.getByTestId('composer-quote')).toHaveTextContent('事件 progress')
+    expect(screen.getByTestId('composer-quote')).toHaveTextContent('工作进展')
     expect((screen.getByLabelText('需求讨论输入框') as HTMLTextAreaElement).value).toBe('请继续这个事件')
 
     // Removing the chip clears it in both the composer and the workspace.
@@ -218,7 +252,7 @@ describe('Workspace ticket detail round trip', () => {
 
     // The new-conversation start page shows the chip and sends `record`.
     const chip = await screen.findByTestId('start-quote')
-    expect(chip).toHaveTextContent('demo #42 · 事件 progress')
+    expect(chip).toHaveTextContent('demo #42 · 工作进展')
     await user.type(screen.getByLabelText('需求描述'), '就这个事件继续问')
     await user.click(screen.getByRole('button', { name: '发送需求，开始讨论' }))
     await waitFor(() => {

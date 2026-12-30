@@ -14,7 +14,15 @@ import (
 // today: the Runner locates configured tools by absolute path and installs
 // nothing of its own, so there is no managed bin directory to authorize.
 func procControlledPath() []string {
-	return procenv.ControlledPath("", nil, filepath.SplitList(os.Getenv("PATH")))
+	return procControlledPathWith(nil)
+}
+
+// procControlledPathWith prepends extra verified service directories (for
+// example the initialization entry's verified model CLI and runtime bin
+// directories) to the controlled host PATH. The ambient PATH is never
+// mutated; each caller receives its own composed environment.
+func procControlledPathWith(extra []string) []string {
+	return procenv.ControlledPath("", extra, filepath.SplitList(os.Getenv("PATH")))
 }
 
 // procBaseEnv is the allowlisted base environment shared by the Team's
@@ -29,4 +37,12 @@ func procControlledPath() []string {
 // existing scrubEnv boundary instead.
 func procBaseEnv() []string {
 	return procenv.BaseEnv(os.Environ(), procControlledPath())
+}
+
+// procBaseEnvWith is procBaseEnv with verified service directories prepended
+// to the controlled PATH, used by the one-shot init role probe so it runs in
+// the same service execution environment the startup command gives the
+// service.
+func procBaseEnvWith(extraPath []string) []string {
+	return procenv.BaseEnv(os.Environ(), procControlledPathWith(extraPath))
 }

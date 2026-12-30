@@ -138,6 +138,12 @@ export interface OpsViewProps {
   onLocate?: (target: OpsLocateTarget) => void
   /** Incoming locate for this subview; the shell keys remounts on it. */
   initialLocate?: LogLocate | UsageLocate | null
+  /**
+   * Issue #1084: request a top-bar entry switch (Runner 与 Team → 系统与管理
+   * shortcut). Optional: direct component use in tests omits it and the
+   * shortcut is not rendered.
+   */
+  onEntryRequest?: (entry: OpsEntry) => void
   /** Shell→logs only: open the inline replay for this project+issue. */
   initialCollab?: { project: string; issue: string } | null
 }
@@ -145,6 +151,6 @@ export interface OpsViewProps {
 /** Runtime pages share the full snapshot. The system project filter is
  * separate from the project and issue passed to the workspace jump.
  */
-export interface RuntimeViewProps extends Pick<OpsViewProps, 'project' | 'onOpenIssue' | 'onLocate'> {
+export interface RuntimeViewProps extends Pick<OpsViewProps, 'project' | 'onOpenIssue' | 'onLocate' | 'onEntryRequest'> {
   status: RuntimeStatus
 }

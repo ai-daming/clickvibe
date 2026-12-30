@@ -45,6 +45,14 @@ func runModelIsolated(ctx context.Context, argv, rawArgv []string, dir, input st
 }
 
 func runModelIsolatedMode(ctx context.Context, argv, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error, readOnlyDir bool) (string, error) {
+	return runModelIsolatedModeWithBase(ctx, procBaseEnv(), argv, rawArgv, dir, input, env, endpoint, stdoutW, capture, notify, onOutput, send, readOnlyDir)
+}
+
+// runModelIsolatedModeWithBase is the same production isolated model launch
+// with an explicit allowlisted base environment, so the init role probe can
+// prepend the verified service PATH directories without duplicating the
+// sandbox, private-state or launch rules.
+func runModelIsolatedModeWithBase(ctx context.Context, baseEnv []string, argv, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error, readOnlyDir bool) (string, error) {
 	writable := writableDirs(env)
 	scratch, err := claudeScratch(rawArgv)
 	if err != nil {
@@ -57,7 +65,9 @@ func runModelIsolatedMode(ctx context.Context, argv, rawArgv []string, dir, inpu
 	}
 	dctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd, waitStarted, err := sandboxCommandReadOnly(dctx, argv, dir, writable, append(append(procBaseEnv(), endpoint...), env...), send != nil, readOnlyDir, true)
+	fullEnv := append(append([]string(nil), baseEnv...), endpoint...)
+	fullEnv = append(fullEnv, env...)
+	cmd, waitStarted, err := sandboxCommandReadOnly(dctx, argv, dir, writable, fullEnv, send != nil, readOnlyDir, true)
 	if err != nil {
 		return "", err
 	}

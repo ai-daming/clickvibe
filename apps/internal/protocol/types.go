@@ -279,6 +279,21 @@ const (
 	ClaimWork  = "claim/work"
 )
 
+// ExecVerifyPath is the read-only execution-surface verification probe
+// (#1026): a GET under /api/v1/exec/ answered with the execution token only.
+// It authorizes no claim, registration or write; the answer carries counts
+// so a joining Runner can confirm reachability, identity and authorization
+// scope without side effects.
+const ExecVerifyPath = "verify"
+
+// VerifyAccess is the bounded, secret-free answer of ExecVerifyPath. Issues
+// is nil when the Server cannot count them right now, so a missing count
+// stays unknown instead of reading as zero.
+type VerifyAccess struct {
+	Projects int  `json:"projects"`
+	Issues   *int `json:"issues"`
+}
+
 type Job struct {
 	NativeCheck string   `json:"native_check,omitempty"` // Previous Team request, never verification or permission.
 	Platforms   []string `json:"platforms,omitempty"`    // Observed execution platforms, never proof of access.

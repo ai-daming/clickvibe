@@ -17,7 +17,11 @@ import (
 // the gate needs an explicit yes, and this input is all blanks.
 func TestRunWithDefaultHooksExecutesRealChecks(t *testing.T) {
 	dir := t.TempDir()
-	input := "\n\n\n\n\n\n\n\n"
+	// Blank answers through the choices, then the default authorization
+	// collection (role defaults, blank first repository) or the prepare gate
+	// when components are not ready; either outcome stays needs-action or
+	// ready without starting a service or a billable call.
+	input := "\n\n\n\n\n\n\n\n\n"
 	code, out, errOut := runIn(t, dir, input, bootstrap.EntryHooks())
 	if code != ExitReady && code != ExitNeedsAction {
 		t.Fatalf("code = %d (want %d or %d). err=%q\n%s", code, ExitReady, ExitNeedsAction, errOut, out)
@@ -62,11 +66,12 @@ func TestRunNeedsActionWhenStartupPathDirUnrepresentable(t *testing.T) {
 			},
 		}
 	}
-	// Blank answers through the choice steps and a blank at the prepare
-	// gate: everything is ready, so the only outcome is the withheld
-	// startup commands and the needs-action exit.
+	// Explicit component-only path: with no authorization hooks configured
+	// the component report and startup-command withholding are isolated, so
+	// this #1023 PATH test fails only for the unrepresentable directory and
+	// is not masked by unrelated new-flow input.
 	input := "\n\n\n\n\n\n\n\n"
-	code, out, errOut := runIn(t, dir, input, hooks)
+	code, out, errOut := runAuthIn(t, dir, input, hooks, bootstrap.Authorization{})
 	if code != ExitNeedsAction {
 		t.Fatalf("code = %d, want %d. err=%q\n%s", code, ExitNeedsAction, errOut, out)
 	}

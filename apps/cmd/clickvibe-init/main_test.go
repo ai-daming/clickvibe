@@ -3,13 +3,38 @@ package main
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/bootstrap"
 )
+
+// localGitRepo creates one real local Git repository with a seed commit and
+// returns its path and the directory holding the real git executable.
+func localGitRepo(t *testing.T) (string, string) {
+	t.Helper()
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git unavailable in this environment")
+	}
+	dir := filepath.Join(t.TempDir(), "repo")
+	steps := [][]string{
+		{"init", "-b", "main", dir},
+		{"-C", dir, "config", "user.name", "Init Test"},
+		{"-C", dir, "config", "user.email", "init@example.invalid"},
+		{"-C", dir, "commit", "--allow-empty", "-m", "seed"},
+	}
+	for _, args := range steps {
+		if out, err := exec.Command(gitPath, args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	return dir, filepath.Dir(gitPath)
+}
 
 func runIn(t *testing.T, dir, input string, hooks bootstrap.Hooks, args ...string) (int, string, string) {
 	t.Helper()
@@ -87,6 +112,7 @@ func TestNoArgsNewInstallFromArtifactDirAndRerun(t *testing.T) {
 
 func TestExitCodesForReadyNeedsActionAndInterrupt(t *testing.T) {
 	root := t.TempDir()
+	repo, gitDir := localGitRepo(t)
 	if err := bootstrap.SaveChoices(root, bootstrap.Choices{Mode: bootstrap.ModeNew, Services: bootstrap.ServiceSet{Server: true}, Hosting: bootstrap.HostingLocal}); err != nil {
 		t.Fatal(err)
 	}
@@ -101,11 +127,18 @@ func TestExitCodesForReadyNeedsActionAndInterrupt(t *testing.T) {
 			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "ok"}
 		}},
 		bootstrap.CompGit: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
-			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "git"}
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "git", Resolved: gitDir}
 		}},
 	}
-	if code, out, _ := runIn(t, root, "\n\n", ready); code != ExitReady {
-		t.Fatalf("ready code = %d\n%s", code, out)
+	// Default entry + default authorization: the first repository is verified
+	// with the real Git, the zero-project server.json is prepared with its
+	// import prerequisite, and the Server start command is withheld.
+	readyCode, readyOut, _ := runIn(t, root, "\n\n"+repo+"\n\n", ready)
+	if readyCode != ExitReady {
+		t.Fatalf("ready code = %d\n%s", readyCode, readyOut)
+	}
+	if !strings.Contains(readyOut, "import the first repository") || strings.Contains(readyOut, "exec ./bin/clickvibe-server") {
+		t.Fatalf("zero-project server readiness/startup command wrong:\n%s", readyOut)
 	}
 
 	needs := bootstrap.Hooks{
@@ -132,6 +165,47 @@ func TestExitCodesForReadyNeedsActionAndInterrupt(t *testing.T) {
 	}
 	if _, state, err := bootstrap.LoadChoices(root); state != bootstrap.RecordPresent || err != nil {
 		t.Fatalf("interrupted run lost the choices: state=%s err=%v", state, err)
+	}
+}
+
+// An in-process run of the default entry (run + component hooks) accepts
+// the first repository through a symlinked path alias — a symlinked final
+// component and a symlinked intermediate ancestor with the real repository
+// directory behind it: the ready proof and the repo-local commit identity
+// must recognize the physical repository root.
+func TestDefaultEntryAcceptsSymlinkedRepoAlias(t *testing.T) {
+	root := t.TempDir()
+	repo, gitDir := localGitRepo(t)
+	// Intermediate component: an ancestor is the symlink; the repository
+	// directory behind it is a real directory.
+	via := filepath.Join(filepath.Dir(repo), "via")
+	if err := os.Symlink(filepath.Dir(repo), via); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on this Windows account: %v", err)
+		}
+		t.Fatalf("fixture symlink failed: %v", err)
+	}
+	mid := filepath.Join(via, "repo")
+	if err := bootstrap.SaveChoices(root, bootstrap.Choices{Mode: bootstrap.ModeNew, Services: bootstrap.ServiceSet{Server: true}, Hosting: bootstrap.HostingLocal}); err != nil {
+		t.Fatal(err)
+	}
+	hooks := bootstrap.Hooks{
+		bootstrap.CompPlatform: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "test"}
+		}},
+		bootstrap.CompRoot: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: root}
+		}},
+		bootstrap.CompSpace: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "ok"}
+		}},
+		bootstrap.CompGit: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "git", Resolved: gitDir}
+		}},
+	}
+	code, out, _ := runIn(t, root, "\n\n"+mid+"\n\n", hooks)
+	if code != ExitReady {
+		t.Fatalf("ready code = %d for the symlinked alias\n%s", code, out)
 	}
 }
 
@@ -189,15 +263,25 @@ func TestSignalDuringChecksIsInterruptedNotNeedsAction(t *testing.T) {
 		t.Fatalf("interrupted run lost the choices: state=%s err=%v", state, err)
 	}
 	// Re-run without a signal completes normally and stays ready.
-	code, _, _ = runIn(t, root, "\n\n", allReadyHooks())
+	repo, _ := localGitRepo(t)
+	code, _, _ = runIn(t, root, "\n\n"+repo+"\n\n", allReadyHooks())
 	if code != ExitReady {
 		t.Fatalf("re-run code = %d, want %d", code, ExitReady)
 	}
 }
 
 func allReadyHooks() bootstrap.Hooks {
+	gitPath, err := exec.LookPath("git")
+	gitDir := ""
+	if err == nil {
+		gitDir = filepath.Dir(gitPath)
+	}
 	ready := func(_ context.Context, req bootstrap.Request) bootstrap.CheckResult {
-		return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: string(req.Component)}
+		res := bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: string(req.Component)}
+		if req.Component == bootstrap.CompGit {
+			res.Resolved = gitDir
+		}
+		return res
 	}
 	h := bootstrap.Hooks{}
 	for _, comp := range bootstrap.OrderedComponents {
@@ -241,7 +325,11 @@ func TestRealDefaultsCalledWithResolvedPaths(t *testing.T) {
 	// an explicit yes: the final answer is "y", since a blank must never
 	// authorize the installation.
 	input := "\n\n\n\n\n\n\ny\n"
-	code, out, errOut := runIn(t, root, input, hooks)
+	// Component-phase behavior only: the default authorization phase is
+	// exercised by TestDefaultEntryAuthorizationPreparedPath and the
+	// integration default-entry tests, so this test isolates the #1023 hook
+	// wiring it was written to verify.
+	code, out, errOut := runAuthIn(t, root, input, hooks, bootstrap.Authorization{})
 	if code != ExitReady {
 		t.Fatalf("code = %d, want %d. err=%q\n%s", code, ExitReady, errOut, out)
 	}
@@ -318,7 +406,10 @@ func TestReadyEntryPrintsStartupCommandsForSelectedServices(t *testing.T) {
 	for _, comp := range bootstrap.OrderedComponents {
 		hooks[comp] = ready(comp)
 	}
-	code, out, errOut := runIn(t, root, "\n\n", hooks)
+	// This test isolates #1023 component-only startup rendering; the default
+	// authorization phase is covered by the default-entry tests and the
+	// integration suite.
+	code, out, errOut := runAuthIn(t, root, "\n\n", hooks, bootstrap.Authorization{})
 	if code != ExitReady {
 		t.Fatalf("code = %d, want %d. err=%q\n%s", code, ExitReady, errOut, out)
 	}

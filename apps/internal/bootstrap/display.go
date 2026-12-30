@@ -12,6 +12,14 @@ import (
 // recovery statement that names the missing permission, system component or
 // external resource and the re-run entry. It returns the derived state.
 func WriteReport(w io.Writer, root string, results []CheckResult) RecoveryState {
+	return writeReport(w, root, results, false)
+}
+
+// writeReport renders the same component report. When authPending is true the
+// ready closing states that the component checks passed and authorization is
+// checked next, so a later authorization failure or interruption never
+// advertises overall readiness.
+func writeReport(w io.Writer, root string, results []CheckResult, authPending bool) RecoveryState {
 	for _, r := range results {
 		fmt.Fprintf(w, "  %-14s %-13s %s\n", r.Component, r.Status, r.Detail)
 		if r.RecoveryHint != "" {
@@ -25,7 +33,11 @@ func WriteReport(w io.Writer, root string, results []CheckResult) RecoveryState 
 	fmt.Fprintln(w)
 	switch state {
 	case RecoveryReady:
-		fmt.Fprintf(w, "All required components are ready under %s.\n", root)
+		if authPending {
+			fmt.Fprintf(w, "Required component checks passed under %s; service authorization is checked next.\n", root)
+		} else {
+			fmt.Fprintf(w, "All required components are ready under %s.\n", root)
+		}
 	case RecoveryNeedsAction:
 		fmt.Fprintf(w, "Some components need action (see → action above). Fix what is named, then re-run clickvibe-init from %s to resume.\n", root)
 	default:
