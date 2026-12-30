@@ -3,6 +3,7 @@
 // server) and failures surface as a redacted, readable ApiError instead of
 // an uncaught exception: no stack traces, no tokens, no server internals.
 
+import { parseCapabilityFailure, type CapabilityFailure } from './capabilityFailure'
 import type { ModelCapabilityIssueView } from './types'
 
 export class ApiError extends Error {
@@ -16,10 +17,16 @@ export class ApiError extends Error {
   // causes). Default reads still never touch an error body.
   readonly detail?: string
   readonly runnerIssues?: ModelCapabilityIssueView[]
+  // The structured #1082 capability-gate refusal attached only to a 422
+  // JSON response matching the documented {error, runners} contract. The
+  // UI displays these bounded fields explicitly; other error bodies are
+  // still cancelled without being read.
+  readonly capability?: CapabilityFailure
   constructor(
     status: number,
     message: string,
     phase?: string,
+    capability?: CapabilityFailure,
     detail?: string,
     runnerIssues?: ModelCapabilityIssueView[],
   ) {
@@ -27,6 +34,7 @@ export class ApiError extends Error {
     this.name = 'ApiError'
     this.status = status
     this.phase = phase
+    this.capability = capability
     this.detail = detail
     this.runnerIssues = runnerIssues
   }
@@ -140,6 +148,58 @@ async function apiFetch<T>(
   }
 }
 
+// The 422 capability body is documented as a tiny {error, runners} object;
+// the read is byte-bounded so a broken or oversized stream can neither grow
+// the read without end nor hold the error classification hostage: once the
+// limit is crossed the stream is cancelled and the local 422 wording wins.
+const CAPABILITY_BODY_LIMIT = 64 * 1024
+
+// Reads one opted-in management error body ({error, runners} contract or a
+// plain invalid-path {error} cause) with the same byte bound. Returns the
+// parsed object, or undefined when the body is not JSON, oversized, broken
+// or not an object: the caller then falls back to the local status wording
+// and never surfaces raw server text.
+async function readBoundedErrorObject(res: Response): Promise<Record<string, unknown> | undefined> {
+  const ct = res.headers.get('Content-Type') ?? ''
+  if (!ct.includes('json')) return undefined
+  const body = res.body
+  if (!body || typeof body.getReader !== 'function') {
+    try {
+      const parsed: unknown = await res.json()
+      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const reader = body.getReader()
+  try {
+    const decoder = new TextDecoder()
+    let total = 0
+    let text = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > CAPABILITY_BODY_LIMIT) {
+        // Over limit: stop consuming immediately and cancel the rest of
+        // the stream without waiting for further chunks or completion.
+        void reader.cancel().catch(() => {})
+        return undefined
+      }
+      text += decoder.decode(value, { stream: true })
+    }
+    text += decoder.decode()
+    const parsed: unknown = JSON.parse(text)
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
 async function readJson<T>(res: Response): Promise<T> {
   const ct = res.headers.get('Content-Type') ?? ''
   if (!ct.includes('json')) {
@@ -171,36 +231,6 @@ export function discussionQuery(project: string, issue: string): string {
   return `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`
 }
 
-export function apiGetNDJSON(path: string): Promise<Blob> {
-  return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
-    const type = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
-    if (type !== 'application/x-ndjson') {
-      void res.body?.cancel().catch(() => {})
-      throw new ApiError(res.status, '服务返回了无法下载的数据格式')
-    }
-    try {
-      return await res.blob()
-    } catch (err) {
-      if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-        throw timeoutError()
-      }
-      throw networkError()
-    }
-  })
-}
-
-export async function apiPost<T>(
-  path: string,
-  body?: unknown,
-  { timeoutMs, ...init }: RequestInit & { timeoutMs?: number } = {},
-): Promise<T> {
-  // The browser supplies the multipart boundary for FormData.
-  const data = body instanceof FormData
-    ? { body }
-    : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }
-  return apiFetch<T>(path, { method: 'POST', ...data, ...init }, timeoutMs)
-}
-
 // Issue #1082: management writes opt into the server's structured failure
 // contract (422 capability diagnostics / invalid-path cause). The body read
 // is bounded and validates only the known fields; an oversized or malformed
@@ -217,24 +247,14 @@ async function readManagementError(
   status: number,
   phase?: string,
 ): Promise<ApiError | null> {
-  const ct = res.headers.get('Content-Type') ?? ''
-  if (!ct.includes('json')) return null
-  let timer: ReturnType<typeof setTimeout> | null = null
-  const parsed = await Promise.race([
-    res.json().catch(() => null),
-    new Promise<null>((resolve) => {
-      timer = setTimeout(() => {
-        void res.body?.cancel().catch(() => {})
-        resolve(null)
-      }, 3000)
-    }),
-  ]).finally(() => {
-    if (timer !== null) clearTimeout(timer)
-  })
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
-  const raw = parsed as Record<string, unknown>
-  const detail =
-    typeof raw.error === 'string' ? boundedDetail(raw.error) : undefined
+  const raw = await readBoundedErrorObject(res)
+  if (!raw) return null
+  // Strict #1082 capability contract, surfaced to the team-config UI.
+  const capability = parseCapabilityFailure(raw)
+  // Lenient bounded detail / per-Runner issues for the management UI: a
+  // plain {error} cause (invalid path) has no runners field and is still
+  // surfaced through `detail`.
+  const detail = typeof raw.error === 'string' ? boundedDetail(raw.error) : undefined
   let runnerIssues: ModelCapabilityIssueView[] | undefined
   if (Array.isArray(raw.runners)) {
     const issues: ModelCapabilityIssueView[] = []
@@ -256,14 +276,15 @@ async function readManagementError(
     }
     if (issues.length) runnerIssues = issues
   }
-  if (!detail && !runnerIssues) return null
-  return new ApiError(status, friendly(status), phase, detail, runnerIssues)
+  if (!detail && !runnerIssues && !capability) return null
+  return new ApiError(status, friendly(status), phase, capability, detail, runnerIssues)
 }
 
 function apiManagementWrite<T>(
   method: 'PUT' | 'DELETE',
   path: string,
   body?: unknown,
+  capability422 = false,
 ): Promise<T> {
   return apiFetch<T>(
     path,
@@ -274,17 +295,47 @@ function apiManagementWrite<T>(
     },
     TIMEOUT_MS,
     readJson<T>,
-    readManagementError,
+    capability422 ? readManagementError : undefined,
   )
 }
 
-export function apiPut<T>(path: string, body?: unknown): Promise<T> {
-  return apiManagementWrite<T>('PUT', path, body)
+export function apiPut<T>(path: string, body?: unknown, capability422 = false): Promise<T> {
+  return apiManagementWrite<T>('PUT', path, body, capability422)
 }
 
-export function apiDelete<T>(path: string): Promise<T> {
-  return apiManagementWrite<T>('DELETE', path)
+export function apiDelete<T>(path: string, capability422 = false): Promise<T> {
+  return apiManagementWrite<T>('DELETE', path, undefined, capability422)
 }
+
+export function apiGetNDJSON(path: string): Promise<Blob> {  return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
+    const type = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+    if (type !== 'application/x-ndjson') {
+      void res.body?.cancel().catch(() => {})
+      throw new ApiError(res.status, '服务返回了无法下载的数据格式')
+    }
+    try {
+      return await res.blob()
+    } catch (err) {
+      if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        throw timeoutError()
+      }
+      throw networkError()
+    }
+  })
+}
+
+export async function apiPost<T>(
+  path: string,
+  body?: unknown,
+  { timeoutMs, capability422, ...init }: RequestInit & { timeoutMs?: number; capability422?: boolean } = {},
+): Promise<T> {
+  // The browser supplies the multipart boundary for FormData.
+  const data = body instanceof FormData
+    ? { body }
+    : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }
+  return apiFetch<T>(path, { method: 'POST', ...data, ...init }, timeoutMs, undefined, capability422 ? readManagementError : undefined)
+}
+
 
 // The server reads uploads for up to 60s before starting the round.
 // Keep the normal network allowance for the response. Older servers do

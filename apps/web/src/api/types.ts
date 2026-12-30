@@ -878,7 +878,9 @@ export interface PathObservationView {
 // with its heartbeat (mirrors protocol.RunnerCapabilities). A missing
 // model_logins list means no login state was reported; an explicit empty
 // list means a successful observation with zero logins. Neither the
-// platform nor Intake is inferred from a missing field.
+// platform nor Intake is inferred from a missing field. The #1079
+// cli_tools / model_catalog lists follow the same rule: absent reads as
+// not reported, never as unavailable.
 export interface RunnerCapabilitiesView {
   platform?: { goos: string; goarch: string }
   model_logins?: ModelLoginCapabilityView[]

@@ -324,6 +324,7 @@ export default function useRunnerManagement() {
         const raw = await apiPut<unknown>(
           `/api/runners/paths/${encodeURIComponent(runnerId)}`,
           { paths: inputs },
+          true,
         )
         if (!mounted.current) return false
         const result = normalizeRunnerPathWriteResult(raw)
@@ -473,8 +474,8 @@ export default function useRunnerManagement() {
         : '/api/models/config/global'
       try {
         const raw = clear
-          ? await apiDelete<unknown>(target)
-          : await apiPut<unknown>(target, { model })
+          ? await apiDelete<unknown>(target, true)
+          : await apiPut<unknown>(target, { model }, true)
         if (!mounted.current) return false
         const result = normalizeModelsConfigResult(raw)
         if (!result || !result.ok) {

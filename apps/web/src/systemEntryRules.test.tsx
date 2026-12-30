@@ -185,6 +185,11 @@ describe('系统与管理 → 项目管理与规则 (top-level system navigation
     expect(within(area).getByTestId('ops-project-fallback-link')).toHaveTextContent('Runner 探针与路径配置')
     // The link requests the dedicated Runner management subview.
     expect(within(area).getByTestId('ops-project-model')).toHaveTextContent('先选 CLI → 再选模型')
+    // The project fallback editor itself lives in 团队与规范: the readout
+    // points there with the selected project instead of a project-scoped
+    // navigation contract.
+    expect(within(area).getByTestId('ops-project-model-edit-hint')).toHaveTextContent('团队与规范')
+    expect(within(area).getByTestId('ops-project-model-edit-hint')).toHaveTextContent('demo')
   })
 
   it('keeps effective rules and explains local failures when model/items reads fail', async () => {

@@ -40,7 +40,7 @@ describe('management write client #1082', () => {
       ok: true,
       matched_runners: ['r1'],
     })
-    await expect(apiDelete('/api/models/config/global')).resolves.toBeTruthy()
+    await expect(apiDelete('/api/models/config/global', true)).resolves.toBeTruthy()
     expect(calls[0].path).toBe('/api/models/config/global')
     expect(calls[0].init?.method).toBe('PUT')
     expect(calls[0].init?.cache).toBe('no-store')
@@ -66,7 +66,7 @@ describe('management write client #1082', () => {
         ),
       ),
     )
-    const err = await catchApiError(apiPut('/api/models/config/global', { model: {} }))
+    const err = await catchApiError(apiPut('/api/models/config/global', { model: {} }, true))
     expect(err.status).toBe(422)
     expect(err.message).toBe('请求失败（422）')
     expect(err.detail).toBe('全局兜底模型没有可满足它的在线 Runner')
@@ -78,14 +78,14 @@ describe('management write client #1082', () => {
   it('surfaces an invalid-path 422 detail on DELETE/PUT while bounding output and keeping the tail cause', async () => {
     const long = '前缀'.repeat(300) + '尾部原因 invalid path: path-invalid'
     vi.stubGlobal('fetch', vi.fn(async () => json({ error: long }, 422)))
-    const err = await catchApiError(apiDelete('/api/runners/paths/r1'))
+    const err = await catchApiError(apiDelete('/api/runners/paths/r1', true))
     expect(err.detail?.length).toBeLessThanOrEqual(1000)
     expect(err.detail).toContain('尾部原因 invalid path: path-invalid')
   })
 
   it('falls back to local wording when the error body is malformed or lacks valid fields', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":', { status: 422, headers: { 'Content-Type': 'application/json' } })))
-    const malformed = await catchApiError(apiPut('/api/models/config/global', {}))
+    const malformed = await catchApiError(apiPut('/api/models/config/global', {}, true))
     expect(malformed.status).toBe(422)
     expect(malformed.detail).toBeUndefined()
     expect(malformed.message).toBe('请求失败（422）')
@@ -94,7 +94,7 @@ describe('management write client #1082', () => {
       'fetch',
       vi.fn(async () => json({ error: 42, runners: [{ runner: 'r1', state: 1, reason: null }] }, 422)),
     )
-    const invalid = await catchApiError(apiPut('/api/models/config/global', {}))
+    const invalid = await catchApiError(apiPut('/api/models/config/global', {}, true))
     expect(invalid.detail).toBeUndefined()
     expect(invalid.runnerIssues).toBeUndefined()
     expect(invalid.message).toBe('请求失败（422）')

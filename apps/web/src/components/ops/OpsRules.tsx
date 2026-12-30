@@ -302,7 +302,7 @@ export default function OpsRules({ projects, project, onProjectChange, onSubview
                   onClick={() => onSubviewChange('runner-config')}
                   className="cursor-pointer rounded-lg border border-line px-3 py-1 text-xs hover:bg-surface"
                 >
-                  前往兜底模型入口（Runner 探针与路径配置）→
+                  前往全局兜底模型入口（Runner 探针与路径配置）→
                 </button>
               )}
             </div>
@@ -330,6 +330,9 @@ export default function OpsRules({ projects, project, onProjectChange, onSubview
                 全局兜底：{formatModelPreference(modelsForProject.view.global)}
               </p>
             )}
+            <p data-testid="ops-project-model-edit-hint" className="break-words leading-5 text-inkMuted">
+              项目兜底模型在「团队与规范」的项目编辑中调整（当前项目：{project}）。
+            </p>
             <p className="break-words leading-5 text-inkMuted">
               全局与 Runner 默认模型在「Runner 探针与路径配置」中按「先选 CLI → 再选模型」管理，保存时由 Server 做能力校验。
             </p>
