@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/node"
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/servercfg"
 )
 
 // TestHelperLaunchService is the re-exec'd test binary used as the fake
@@ -690,5 +692,99 @@ func TestLaunchEntryIntakeRecognizedThroughHealthShapeWithLimit(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Join(h.root, "logs")); len(entries) != 0 {
 		t.Fatalf("a second intake was started on an occupied address: %v", entries)
+	}
+}
+
+// TestCreationHandoffPerHost verifies the no-eligible-work creation handoff
+// names only supported entries: the console requirements discussion with a
+// ready Intake, otherwise the project host's native creation entry with the
+// project's required label, and never the retired direct Web creation
+// entrance.
+func TestCreationHandoffPerHost(t *testing.T) {
+	cfg := &servercfg.Config{Projects: []protocol.Project{
+		{Name: "gh", Kind: "github", Repo: "acme/widgets", RequiredLabel: "clickvibe"},
+		{Name: "gh-nolabel", Kind: "github", Repo: "acme/plain"},
+		{Name: "loc", Kind: "local", Path: "/repo", RequiredLabel: "clickvibe"},
+	}}
+	cases := []struct {
+		name       string
+		cfg        *servercfg.Config
+		project    string
+		withIntake bool
+		want       []string
+		not        []string
+	}{
+		{"intake precedes the host", cfg, "gh", true,
+			[]string{"需求会话", "project gh"}, []string{"issues/new"}},
+		{"github link and label", cfg, "gh", false,
+			[]string{"https://github.com/acme/widgets/issues/new", "required label clickvibe"}, nil},
+		{"github link without label", cfg, "gh-nolabel", false,
+			[]string{"https://github.com/acme/plain/issues/new"}, []string{"required label"}},
+		{"local gitsocial command and label", cfg, "loc", false,
+			[]string{"gitsocial pm issue create", "-l clickvibe"}, nil},
+		{"unknown host states the gap", cfg, "ghost", false,
+			[]string{"no supported creation entry"}, nil},
+	}
+	for _, tc := range cases {
+		got := creationHandoff(tc.cfg, tc.project, tc.withIntake)
+		for _, w := range tc.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: %q missing %q", tc.name, got, w)
+			}
+		}
+		for _, n := range tc.not {
+			if strings.Contains(got, n) {
+				t.Errorf("%s: %q must not contain %q", tc.name, got, n)
+			}
+		}
+	}
+	if strings.Contains(creationHandoff(nil, "demo", false), "issues/new") {
+		t.Errorf("nil config must not name a host entry")
+	}
+	// The retired entrance is never reported as usable.
+	for _, pr := range cfg.Projects {
+		got := creationHandoff(cfg, pr.Name, false)
+		if strings.Contains(got, "issue-creation entrance") {
+			t.Errorf("project %s: retired console creation entrance reported: %q", pr.Name, got)
+		}
+	}
+}
+
+// TestProjectAvailableCountAuthenticates proves the count probe presents the
+// verified console-login Basic pair when the console login gate answers 401:
+// the handoff must not downgrade the eligible count to "unknown" solely
+// because console login is enabled.
+func TestProjectAvailableCountAuthenticates(t *testing.T) {
+	var sawAuth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/status" {
+			http.NotFound(w, r)
+			return
+		}
+		sawAuth = append(sawAuth, r.Header.Get("Authorization"))
+		if r.Header.Get("Authorization") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		avail := 3
+		_ = json.NewEncoder(w).Encode(launchStatusView{ProjectTasks: &[]struct {
+			Project        string  `json:"project"`
+			Running        int     `json:"running"`
+			Available      *int    `json:"available,omitempty"`
+			AvailableError *string `json:"available_error,omitempty"`
+		}{{Project: "demo", Available: &avail}}})
+	}))
+	defer srv.Close()
+
+	cred := makeLaunchStatusCredential(&servercfg.Config{ConsoleLogin: true, Admin: "ops"}, "pw")
+	n, err := projectAvailableCount(context.Background(), srv.URL, "demo", cred)
+	if err != nil {
+		t.Fatalf("projectAvailableCount: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("available = %d, want 3", n)
+	}
+	if len(sawAuth) != 2 || sawAuth[0] != "" || sawAuth[1] == "" {
+		t.Fatalf("auth sequence = %v, want one unauthenticated 401 then one Basic retry", sawAuth)
 	}
 }

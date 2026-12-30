@@ -169,18 +169,19 @@ func launchEntry(ctx context.Context, pctx *PostReadyContext, term *Terminal, pr
 			return *res
 		}
 	}
+	statusAdmin := makeLaunchStatusCredential(serverCfg, adminPW)
 	var runnerLine string
 	if c.Choices.Services.Runner {
 		var res *StepResult
 		runnerLine, res = ensureRunner(ctx, launchRunnerSpec{program: programs["clickvibe-runner"],
 			cfgPath: pctx.RunnerConfigPath(), root: c.Root, token: token,
-			statusAdmin: makeLaunchStatusCredential(serverCfg, adminPW)})
+			statusAdmin: statusAdmin})
 		if res != nil {
 			return *res
 		}
 	}
 
-	return launchHandoff(ctx, term, c, join, serverURL, project, runnerLine, intakeLine)
+	return launchHandoff(ctx, term, c, join, serverURL, project, runnerLine, intakeLine, serverCfg, statusAdmin)
 }
 
 // launchProgramNames are the prebuilt programs the launch can start.
@@ -242,8 +243,7 @@ func loadServerLaunchConfig(path string) (*servercfg.Config, *StepResult) {
 // browser best-effort, and prints the fallback URL, the service lines and
 // the explicit session limits. Everything printed is derived from verified
 // configuration facts and carries no credential.
-func launchHandoff(ctx context.Context, term *Terminal, c *Context, join bool, serverURL, project, runnerLine, intakeLine string) StepResult {
-	console := serverURL
+func launchHandoff(ctx context.Context, term *Terminal, c *Context, join bool, serverURL, project, runnerLine, intakeLine string, serverCfg *servercfg.Config, statusAdmin launchStatusCredential) StepResult {	console := serverURL
 	if !join && project != "" {
 		console = serverURL + "/?project=" + url.QueryEscape(project)
 	}
@@ -270,14 +270,14 @@ func launchHandoff(ctx context.Context, term *Terminal, c *Context, join bool, s
 		openBrowserBestEffort(ctx, console)
 	}
 
-	// Authoritative eligibility facts for the creation entrance: reuse the
+	// Authoritative eligibility facts for the creation handoff: reuse the
 	// console's own per-project task summary instead of a second source.
 	creationNote := ""
 	if !join {
-		if avail, err := projectAvailableCount(ctx, serverURL, project); err != nil {
-			creationNote = "\n  eligible issues: unknown (" + err.Error() + "); the console shows the authoritative state and its issue-creation entrance"
+		if avail, err := projectAvailableCount(ctx, serverURL, project, statusAdmin); err != nil {
+			creationNote = "\n  eligible issues: unknown (" + err.Error() + "); the console shows the authoritative state"
 		} else if avail == 0 {
-			creationNote = "\n  no eligible issues yet: create the first (trial) issue through the console's issue-creation entrance"
+			creationNote = "\n  no eligible issues yet: " + creationHandoff(serverCfg, project, c.Choices.Services.Intake)
 		} else {
 			creationNote = fmt.Sprintf("\n  eligible issues waiting: %d", avail)
 		}

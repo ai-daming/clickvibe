@@ -264,11 +264,11 @@ func launchHTTPGet(ctx context.Context, url, authorization string) ([]byte, erro
 }
 
 // projectAvailableCount returns the imported project's eligible-issue count
-// from the authoritative per-project task summary. An error is the bounded
-// diagnostic the console itself records; an absent summary row is treated
-// as unknown, never as zero.
-func projectAvailableCount(ctx context.Context, serverURL, project string) (int, error) {
-	cred := makeLaunchStatusCredential(nil, "")
+// from the authoritative per-project task summary, authenticating with the
+// console-login credential when console login is enabled. An error is the
+// bounded diagnostic the console itself records; an absent summary row is
+// treated as unknown, never as zero.
+func projectAvailableCount(ctx context.Context, serverURL, project string, cred launchStatusCredential) (int, error) {
 	view, err := fetchLaunchStatus(ctx, serverURL, cred)
 	if err != nil {
 		return 0, err
@@ -289,4 +289,40 @@ func projectAvailableCount(ctx context.Context, serverURL, project string) (int,
 		return *t.Available, nil
 	}
 	return 0, errors.New("the imported project has no summary row")
+}
+
+// creationHandoff states the supported customer entry that creates the
+// project's first issue when none is eligible yet. The direct Web creation
+// entrance is retired: creation happens either through a requirements
+// discussion with the Intake (the console's 需求会话), or natively at the
+// project's host. Only verified configuration facts are used, so no entry
+// is ever claimed for a project whose host is unknown.
+func creationHandoff(cfg *servercfg.Config, project string, withIntake bool) string {
+	if withIntake {
+		return "start a requirements discussion (需求会话) for project " + project + " in the console and confirm the draft to create the first issue"
+	}
+	if cfg == nil {
+		return "no supported creation entry is known for this project's host; open the console to inspect the project"
+	}
+	for _, pr := range cfg.Projects {
+		if pr.Name != project {
+			continue
+		}
+		switch pr.Kind {
+		case "github":
+			note := "create the first issue on GitHub: https://github.com/" + pr.Repo + "/issues/new"
+			if pr.RequiredLabel != "" {
+				note += " and add the required label " + pr.RequiredLabel
+			}
+			return note
+		case "local":
+			note := "create the first issue natively in the project repository: gitsocial pm issue create \"<title>\""
+			if pr.RequiredLabel != "" {
+				note += " -l " + pr.RequiredLabel
+			}
+			return note
+		}
+		break
+	}
+	return "no supported creation entry is known for this project's host; open the console to inspect the project"
 }
