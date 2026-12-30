@@ -33,6 +33,13 @@ func identityEnv(t *testing.T, login bool) (*Server, http.Handler, string) {
 	if login {
 		s.EnableConsoleLogin()
 	}
+	// #1082: model-carrying identity writes run the config-time capability
+	// gate, so a fully capable Runner is online in this environment.
+	addCapableRunner(t, s, "aaaaaaaaaaaaaaaa", map[string][]string{
+		p.IdentityCLIPi:     {"glm-5.3"},
+		p.IdentityCLICodex:  {"gpt-x", "gpt-5"},
+		p.IdentityCLIClaude: {"claude-x"},
+	})
 	t.Cleanup(func() {
 		s.indexMu.Lock()
 		defer s.indexMu.Unlock()

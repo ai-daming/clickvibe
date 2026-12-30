@@ -472,6 +472,14 @@ func dedupeIdentityIDs(ids []string) []string {
 type ProjectIdentities struct {
 	Overlays map[string]IdentityOverlay `json:"overlays,omitempty"`
 	Local    []TeamIdentity             `json:"local,omitempty"`
+	// Default is the project-level fallback model preference (§4.2):
+	// `项目内具体身份 > 项目兜底 > Runner 级默认 > 全局兜底`. A nil pointer
+	// means the layer sets nothing and every identity inherits downward; a
+	// non-nil one folds per field under each identity's own preference and
+	// over the Runner default and global fallback. Well-formedness is the
+	// IdentityModel.Normalize contract; whether a Runner actually offers the
+	// resolved CLI/model stays capability matching (§4.3) at the Server.
+	Default *IdentityModel `json:"default,omitempty"`
 }
 
 // Preview segment kinds, in the fixed order the preview API emits them.
