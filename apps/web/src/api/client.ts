@@ -140,8 +140,22 @@ export function discussionQuery(project: string, issue: string): string {
   return `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`
 }
 
-export function apiGetNDJSON(path: string): Promise<Blob> {
-  return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
+// Generic JSON write helpers for the management APIs (#1087): PUT replaces
+// a resource, DELETE removes one. They reuse apiFetch so the ApiError
+// contract (status, phase, friendly wording) stays identical everywhere.
+export async function apiPut<T>(path: string, body: unknown): Promise<T> {
+  return apiFetch<T>(path, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  })
+}
+
+export async function apiDelete<T>(path: string): Promise<T> {
+  return apiFetch<T>(path, { method: 'DELETE' })
+}
+
+export function apiGetNDJSON(path: string): Promise<Blob> {  return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
     const type = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
     if (type !== 'application/x-ndjson') {
       void res.body?.cancel().catch(() => {})
