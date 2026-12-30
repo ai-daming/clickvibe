@@ -700,7 +700,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                 <IdentityModelFields
                   value={draft.model ?? null}
                   onChange={(v: IdentityModel | null) =>
-                    updateDraft((d) => ({ model: v ? { cli: v.cli, model: v.model } : null }))
+                    updateDraft({ model: v ? { cli: v.cli, model: v.model } : null })
                   }
                 />
               </div>
