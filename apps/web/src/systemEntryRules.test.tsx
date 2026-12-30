@@ -355,7 +355,7 @@ describe('issue-context rules navigation keeps its workbench flow', () => {
     await user.click(within(config).getByTestId('config-return-issue'))
     await waitFor(() => expect(screen.queryByTestId('project-config')).toBeNull())
     expect(await screen.findByTestId('open-project-rules')).toBeInTheDocument()
-    expect(window.location.search).toContain('project=demo')
-    expect(window.location.search).toContain('issue=42')
+    // #1135: the return is a navigation to the entry issue's own path.
+    expect(window.location.pathname).toBe('/projects/demo/chats/c1')
   })
 })

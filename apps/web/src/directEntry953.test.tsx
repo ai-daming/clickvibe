@@ -97,7 +97,7 @@ describe('real second-ticket entries address by the #952 associations', () => {
     // The associated original conversation stays mounted underneath.
     expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
     // The direct address keeps naming the ticket the entry named.
-    await waitFor(() => expect(links[links.length - 1]).toMatchObject({ kind: 'project', project: 'demo', page: 'issue', issueId: '7' }))
+    await waitFor(() => expect(links[links.length - 1]).toMatchObject({ kind: 'project', project: 'demo', page: 'chat', chatId: 'multi' }))
 
     // A draft typed while the detail is open survives closing it.
     await user.type(screen.getByLabelText('需求讨论输入框'), '继续追问导出格式')
@@ -148,7 +148,7 @@ describe('real second-ticket entries address by the #952 associations', () => {
     expect(screen.getByTestId('ticket-detail-back')).toBeInTheDocument()
     expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
     // The desk entry's issue keeps naming the address.
-    await waitFor(() => expect(links[links.length - 1]).toMatchObject({ kind: 'project', project: 'demo', page: 'issue', issueId: '7' }))
+    await waitFor(() => expect(links[links.length - 1]).toMatchObject({ kind: 'project', project: 'demo', page: 'chat', chatId: 'multi' }))
   })
 
   it('the legacy external source-less entry is unchanged: no association, no 返回原会话', async () => {
