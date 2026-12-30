@@ -1284,6 +1284,20 @@ func TestJournalNativeSourcesKeptUnknownMetadataSafety(t *testing.T) {
 			t.Fatalf("an identified but unreadable source stays by name: kept=%v keepAll=%v", kept, keepAll)
 		}
 	})
+	t.Run("outside source does not pin a same-named generation", func(t *testing.T) {
+		// A source outside the claim that merely shares a top-level entry's
+		// basename cannot be that entry: it names no claim scratch at all.
+		dir, _ := build(t)
+		outside := filepath.Join(t.TempDir(), "cli-gen", "state")
+		if err := os.MkdirAll(outside, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeMeta(t, dir, `{"cli":"codex","native_source":"`+outside+`"}`)
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || len(kept) != 0 {
+			t.Fatalf("an outside source pins no claim entry: kept=%v keepAll=%v", kept, keepAll)
+		}
+	})
 	t.Run("mixed generations release the unnamed one", func(t *testing.T) {
 		// Two cli-* scratch generations; the only unarchived spool's meta
 		// positively identifies exactly one. That generation stays, the
@@ -1299,6 +1313,121 @@ func TestJournalNativeSourcesKeptUnknownMetadataSafety(t *testing.T) {
 			t.Fatalf("the identified generation stays and the unrelated one releases: kept=%v keepAll=%v", kept, keepAll)
 		}
 	})
+}
+
+// TestSweepUnknownMetaKeepsCliReleasesScratch exercises the unknown-
+// metadata blanket keep through an actual sweep: a corrupt spool meta may
+// name any generation, so every cli-* stays — but tmp/, wt/ and home/
+// serve the archive in no case and must release even then.
+func TestSweepUnknownMetaKeepsCliReleasesScratch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads through permission bits")
+	}
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("73", 24), 2*time.Hour)
+	pending := filepath.Join(dir, "pending-00000000000000000013.json")
+	if err := os.WriteFile(pending, []byte(`{"id":"n13","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spool := filepath.Join(dir, p.JournalRoot, "launch-z")
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalOpenName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalMetaName), []byte(`{"cli":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cliDir := filepath.Join(dir, "cli-named")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	heavy := []string{"tmp/cache", "wt/repo/.git", "home/lead/.claude"}
+	for _, sub := range heavy {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	sweepRuntime(c, time.Now(), func(n string) { notes = append(notes, n) })
+
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("pending evidence must keep the claim: %v", err)
+	}
+	if _, err := os.Stat(cliDir); err != nil {
+		t.Fatalf("unknown metadata keeps every cli generation: %v", err)
+	}
+	for _, sub := range heavy {
+		if _, err := os.Stat(filepath.Join(dir, sub)); !os.IsNotExist(err) {
+			t.Fatalf("unknown metadata never pins %s: %v", sub, err)
+		}
+	}
+	kept := false
+	for _, n := range notes {
+		if strings.Contains(n, "kept cli scratch") {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatalf("the kept cli scratch must be queryable: %v", notes)
+	}
+	for _, n := range notes {
+		if strings.Contains(n, "cli-named") {
+			t.Fatalf("the keep note must not carry the raw cli basename: %v", notes)
+		}
+	}
+}
+
+// TestSweepOutsideSourceReleasesSameNamedCli exercises the outside-source
+// fallback through an actual sweep: a spool meta naming an existing path
+// outside the claim that merely shares a claim entry's basename must not
+// pin that entry — it releases with the rest of the scratch, and the
+// outside source itself is never touched.
+func TestSweepOutsideSourceReleasesSameNamedCli(t *testing.T) {
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("74", 24), 2*time.Hour)
+	pending := filepath.Join(dir, "pending-00000000000000000014.json")
+	if err := os.WriteFile(pending, []byte(`{"id":"n14","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "cli-twin", "state")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "rollout.jsonl"), []byte("outside facts"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spool := filepath.Join(dir, p.JournalRoot, "launch-out")
+	if err := os.MkdirAll(spool, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalOpenName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spool, p.JournalMetaName), []byte(`{"cli":"codex","native_source":"`+outside+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	twin := filepath.Join(dir, "cli-twin")
+	if err := os.MkdirAll(twin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	sweepRuntime(c, time.Now(), func(n string) { notes = append(notes, n) })
+
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("pending evidence must keep the claim: %v", err)
+	}
+	if _, err := os.Stat(twin); !os.IsNotExist(err) {
+		t.Fatalf("an outside source must not pin the same-named claim entry: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "rollout.jsonl")); err != nil {
+		t.Fatalf("the sweep must never touch a source outside the claim: %v", err)
+	}
 }
 
 // pendings counts the pending event files a claim directory holds.

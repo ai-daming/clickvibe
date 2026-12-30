@@ -492,7 +492,9 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 		// unrelated ones. Only proven absence releases: when the journal
 		// listing was unreadable, or a spool's meta is corrupt or
 		// unreadable — unknown metadata may name any generation — every
-		// cli-* stays.
+		// cli-* stays. That blanket keep covers cli-* entries only: it
+		// never pins tmp/, wt/ or home/, which serve the archive in no
+		// case and release regardless.
 		keepScratch, keepAll := journalNativeSourcesKept(dir)
 		if journalUnreadable {
 			keepAll = true
@@ -501,8 +503,8 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 			if !de.IsDir() || !executionScratchEntry(de.Name()) {
 				continue
 			}
-			if keepAll || keepScratch[de.Name()] {
-				note(fmt.Sprintf("kept cli scratch %s of %s: an unarchived journal still records its native session source", de.Name(), label))
+			if keepScratch[de.Name()] || (keepAll && strings.HasPrefix(de.Name(), "cli-")) {
+				note(sweepNote(dir, label, "kept cli scratch generation: an unarchived journal still records its native session source"))
 				continue
 			}
 			root := filepath.Join(dir, de.Name())
@@ -1042,8 +1044,8 @@ func journalNativeSourcesKept(dir string) (kept map[string]bool, keepAll bool) {
 // recorded native session source living inside the claim directory — its
 // first path component, resolver-backed so a symlinked runtime root still
 // matches — so only that cli-* generation is pinned. A source outside the
-// claim is named by its basename; there is no unrelated claim entry to
-// mistake for it.
+// claim directory pins nothing: no claim entry, however similar its name,
+// can be the recorded source.
 func nativeGenerationIn(dir, source string) (string, bool) {
 	source = filepath.Clean(source)
 	bases := []string{dir}
@@ -1064,5 +1066,5 @@ func nativeGenerationIn(dir, source string) (string, bool) {
 		}
 		return "", false // inside the claim, not a cli-* generation
 	}
-	return filepath.Base(source), true
+	return "", false // outside the claim: it names no claim entry
 }
