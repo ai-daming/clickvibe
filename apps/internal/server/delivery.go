@@ -1821,11 +1821,13 @@ func (s *Server) finishNotice(ctx context.Context, pr p.Project, i p.Issue, d *d
 		return nil
 	}
 	s.finishPending[key] = true
+	s.notifyBackgroundChanged()
 	s.finishMu.Unlock()
 	unmark := func() {
 		s.finishMu.Lock()
 		delete(s.finishPending, key)
 		s.finishMu.Unlock()
+		s.notifyBackgroundChanged()
 	}
 
 	it := s.item(pr.Name, i, *d)

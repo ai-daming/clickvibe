@@ -236,6 +236,14 @@ type Server struct {
 	progressSinks   []func(string, string, p.ProgressSummary, bool)
 	pendingProgress map[[2]string]*progressWake
 	decisionSinks   []func(project, issue string) // committed-decision wakes (#958)
+	// Background notification/progress settlement counts for WaitBackground.
+	// notifyPending and decisionPending are guarded by notifyMu; finish
+	// notices and terminal receipts are guarded by finishMu. idleMu guards
+	// only the wake channel used to block without polling.
+	notifyPending   int
+	decisionPending int
+	idleMu          sync.Mutex
+	idleCh          chan struct{}
 
 	// #644 segment tiering: destination, explicit release enablement and
 	// the last operation record. tierMu guards the catalog, destination
