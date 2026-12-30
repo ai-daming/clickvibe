@@ -14,6 +14,7 @@ import (
 func TestWebDiscussionConvNoExecutionNotices(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(t, "")
+	cfg.Feishu = FeishuConfig{} // 清空飞书凭据，确保 notifyDesk 的唯一订阅槽不被飞书注册抢占
 	cfg.DataDir = dir
 	d := &notifyDesk{mockDesk: newMockDesk()}
 	h, err := New(d, cfg)
