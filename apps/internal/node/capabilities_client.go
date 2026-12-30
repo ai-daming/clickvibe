@@ -36,6 +36,10 @@ const capsRouteRetryBackoff = 2 * time.Minute
 // before any failure is returned, so a configuration received on a beat
 // is never lost to that beat's own transport noise.
 func (c *Client) sendHeartbeat(ctx context.Context, snap p.RunnerSnapshot) error {
+	// #1132: the transport degrades the runtime-missing reason for as long
+	// as this Server has not proven the extended vocabulary; the proof is
+	// refreshed from each definitive heartbeat-paths answer below.
+	snap = c.cliReasonsSnapshot(snap)
 	if c.pathsRouteUnsupported.Load() && time.Now().UnixNano() >= c.pathsRouteRetryAt.Load() {
 		// Backoff elapsed: optimistically return to the paths route. A
 		// still-old Server answers with the same definitive 404 and the
@@ -51,7 +55,19 @@ func (c *Client) sendHeartbeat(ctx context.Context, snap p.RunnerSnapshot) error
 			// storing anything, so repeating the beat on the capabilities
 			// route is a bounded, definite rewrite — the only kind there is.
 			c.pathsRouteRetryArms()
+			// The definitive answer carries no reason-support marker: the
+			// proof is withdrawn and the degradation decision stays.
+			c.cliReasonsProof(nil, true)
 		} else {
+			// Only a definitive answer — success, or a 4xx refusal where the
+			// Server answered and kept nothing — moves the support proof; a
+			// transport-level unknown outcome (5xx, timeout, network error)
+			// never does.
+			definitive := err == nil
+			if failure, ok := err.(*serverFailure); ok && failure.WriteRejected() {
+				definitive = true
+			}
+			c.cliReasonsProof(&down, definitive)
 			return err
 		}
 	}

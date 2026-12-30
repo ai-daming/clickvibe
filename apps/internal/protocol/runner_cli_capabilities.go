@@ -95,6 +95,14 @@ const (
 	// CLIReasonPathInvalid: a declared custom path is missing, not a
 	// directory/binary, or not usable.
 	CLIReasonPathInvalid = "path-invalid"
+	// CLIReasonRuntimeMissing: the CLI binary itself was found and the
+	// sandbox did launch it, but the self-check failed because a runtime
+	// dependency (interpreter or shared runtime, e.g. `node`) is missing
+	// from the probe's environment — distinct from CLIReasonNotFound (the
+	// CLI binary itself is absent) and from CLIReasonSandboxRefused (the
+	// sandbox refused the launch). Still an `unavailable` reason: a CLI
+	// missing its runtime is never reported available (#1132).
+	CLIReasonRuntimeMissing = "runtime-missing"
 )
 
 // validCLIToolName reports whether s is a trusted AI CLI identifier.
@@ -116,7 +124,7 @@ func ValidAuthState(s string) bool {
 // `unavailable` observation may carry.
 func ValidCLIUnavailableReason(r string) bool {
 	switch r {
-	case CLIReasonNotFound, CLIReasonSandboxRefused, CLIReasonTimeout, CLIReasonConfigInvalid, CLIReasonPathInvalid:
+	case CLIReasonNotFound, CLIReasonSandboxRefused, CLIReasonTimeout, CLIReasonConfigInvalid, CLIReasonPathInvalid, CLIReasonRuntimeMissing:
 		return true
 	}
 	return false
@@ -432,6 +440,74 @@ type pathObservationKey struct {
 	index int
 }
 
+// DegradeRuntimeMissingReason maps one unavailable reason onto the
+// vocabulary a Server without the #1132 marker understands: runtime-missing
+// degrades to the conservative sandbox-refused (the only sandbox-side
+// unavailable reason pre-#1132 Servers accept), every other value is kept
+// byte-for-byte. The mapping never invents or leaks text.
+func DegradeRuntimeMissingReason(reason string) string {
+	if reason == CLIReasonRuntimeMissing {
+		return CLIReasonSandboxRefused
+	}
+	return reason
+}
+
+// DegradeRuntimeMissingCapabilities returns the capability block as it
+// must travel to a Server whose support for runtime-missing is unproven:
+// every runtime-missing unavailable reason — CLI tools, their sandbox
+// sub-observations and the custom path observations — becomes
+// sandbox-refused; everything else is preserved exactly. The result never
+// aliases the input's slices and the input is never modified, so the
+// Runner's published probe result stays byte-for-byte intact. nil stays
+// nil; a block without runtime-missing is returned as-is (no copy).
+func DegradeRuntimeMissingCapabilities(caps *RunnerCapabilities) *RunnerCapabilities {
+	if caps == nil {
+		return nil
+	}
+	need := false
+	for _, o := range caps.CLITools {
+		if o.Reason == CLIReasonRuntimeMissing ||
+			(o.Sandbox != nil && o.Sandbox.Reason == CLIReasonRuntimeMissing) {
+			need = true
+			break
+		}
+	}
+	if !need {
+		for _, o := range caps.CustomPaths {
+			if o.Reason == CLIReasonRuntimeMissing {
+				need = true
+				break
+			}
+		}
+	}
+	if !need {
+		return caps
+	}
+	out := *caps
+	if len(caps.CLITools) > 0 {
+		tools := make([]CLIToolObservation, len(caps.CLITools))
+		for i, o := range caps.CLITools {
+			o.Reason = DegradeRuntimeMissingReason(o.Reason)
+			if o.Sandbox != nil {
+				sb := *o.Sandbox
+				sb.Reason = DegradeRuntimeMissingReason(sb.Reason)
+				o.Sandbox = &sb
+			}
+			tools[i] = o
+		}
+		out.CLITools = tools
+	}
+	if len(caps.CustomPaths) > 0 {
+		paths := make([]PathObservation, len(caps.CustomPaths))
+		for i, o := range caps.CustomPaths {
+			o.Reason = DegradeRuntimeMissingReason(o.Reason)
+			paths[i] = o
+		}
+		out.CustomPaths = paths
+	}
+	return &out
+}
+
 // CLIProbeReasons lists every fixed diagnostic reason the CLI probe may
 // emit, unknown reasons first, then unavailable reasons. Used by tests and
 // by later waves' renderer; it is an exhaustive enumeration, not a parser.
@@ -439,5 +515,6 @@ func CLIProbeReasons() []string {
 	return []string{
 		CapabilityReasonProbeFailed, CapabilityReasonProbeUnsupported,
 		CLIReasonNotFound, CLIReasonSandboxRefused, CLIReasonTimeout, CLIReasonConfigInvalid, CLIReasonPathInvalid,
+		CLIReasonRuntimeMissing,
 	}
 }
