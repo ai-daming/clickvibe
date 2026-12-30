@@ -459,7 +459,7 @@ func TestPlanCLIPathsResolvesExecutables(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{CLIPaths: []string{dir, dyDir, badFile}}
-	plans := planCLIPaths(cfg, t.TempDir())
+	plans := planCLIDecls(cfg.declaredProbePaths(p.PathKindCLI), t.TempDir())
 	if len(plans) != 3 {
 		t.Fatalf("plans = %+v, want three", plans)
 	}
@@ -543,7 +543,7 @@ echo "javac 21.0.1"`)
 	// An unsupported entry is never reported.
 	scriptFixture(t, filepath.Join(dir, "my-tool"), `echo "my-tool 1.0"`)
 
-	res := probeToolchainPaths(context.Background(), probeConfig(t, []string{dir}, nil), t.TempDir())
+	res := probeToolchainDecls(context.Background(), probeConfig(t, []string{dir}, nil).declaredProbePaths(p.PathKindToolchain), t.TempDir())
 	if len(res) != 1 {
 		t.Fatalf("toolchain observations = %+v, want one", res)
 	}
@@ -574,7 +574,7 @@ func TestToolchainPathToolEdgeCases(t *testing.T) {
 	scriptFixture(t, filepath.Join(dir, "git"), `echo "/usr/bin/git"`)
 	// A tool that refuses its version argv: name only.
 	scriptFixture(t, filepath.Join(dir, "make"), `exit 3`)
-	res := probeToolchainPaths(context.Background(), probeConfig(t, []string{dir}, nil), t.TempDir())
+	res := probeToolchainDecls(context.Background(), probeConfig(t, []string{dir}, nil).declaredProbePaths(p.PathKindToolchain), t.TempDir())
 	if len(res) != 1 || res[0].State != p.ObservationAvailable || len(res[0].Tools) != 2 {
 		t.Fatalf("toolchain = %+v, want available with git and make", res)
 	}
@@ -595,7 +595,7 @@ func TestToolchainPathTimeout(t *testing.T) {
 	scriptFixture(t, filepath.Join(dir, "go"), `sleep 30`)
 	scriptFixture(t, filepath.Join(dir, "git"), `echo "git version 2.40"`)
 	start := time.Now()
-	res := probeToolchainPaths(context.Background(), probeConfig(t, []string{dir}, nil), t.TempDir())
+	res := probeToolchainDecls(context.Background(), probeConfig(t, []string{dir}, nil).declaredProbePaths(p.PathKindToolchain), t.TempDir())
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("the toolchain probe waited %v for a hung tool", elapsed)
 	}
@@ -625,7 +625,7 @@ func TestProbeCLIPathDirectoryResolvesToExecutable(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	t.Setenv("CODEX_HOME", t.TempDir())
 	cfg := probeConfig(t, nil, []string{cliDir})
-	plans := planCLIPaths(cfg, t.TempDir())
+	plans := planCLIDecls(cfg.declaredProbePaths(p.PathKindCLI), t.TempDir())
 	if len(plans) != 1 || len(plans[0].execs) != 1 || plans[0].execs[0].exe != filepath.Join(cliDir, "pi") {
 		t.Fatalf("plan = %+v, want the executable inside the declared directory, not the directory", plans)
 	}

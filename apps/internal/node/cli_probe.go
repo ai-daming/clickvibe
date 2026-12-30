@@ -148,8 +148,8 @@ func cliProbeLoop(ctx context.Context, c *Client, cfg Config) {
 // observations from those same results, then run the metadata hook.
 func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 	home, _ := os.UserHomeDir()
-	toolchainObs := probeToolchainPaths(ctx, cfg, home)
-	plans := planCLIPaths(cfg, home)
+	toolchainObs := probeToolchainDecls(ctx, cfg.declaredProbePaths(p.PathKindToolchain), home)
+	plans := planCLIDecls(cfg.declaredProbePaths(p.PathKindCLI), home)
 
 	// Distinct executable paths to self-check: every declaration's resolved
 	// CLI executable plus, for a CLI with no custom declaration, the PATH
@@ -258,6 +258,22 @@ func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 		}
 	}
 	return res
+}
+
+// probeCLIDecls probes one list of declared cli_paths in declaration order:
+// each declaration resolves to the concrete executables it names, every
+// distinct executable is self-checked once in the sandbox, and the declared
+// path itself never travels. It backs both the local configuration pass and
+// the #1082 Server-pushed remote pass.
+func probeCLIDecls(ctx context.Context, decls []string, home string) []p.PathObservation {
+	plans := planCLIDecls(decls, home)
+	execs := map[string]bool{}
+	for _, pl := range plans {
+		for _, c := range pl.execs {
+			execs[c.exe] = true
+		}
+	}
+	return cliPathObservations(plans, probeExecutables(ctx, execs))
 }
 
 // cliPathObservations turns the planned cli_paths declarations and the
@@ -553,9 +569,9 @@ type cliPathPlan struct {
 // resolves into the concrete executable path(s) it names, and every plan
 // reports by kind and zero-based index. The declared path itself never
 // travels.
-func planCLIPaths(cfg Config, home string) []cliPathPlan {
+func planCLIDecls(decls []string, home string) []cliPathPlan {
 	var out []cliPathPlan
-	for i, decl := range cfg.declaredProbePaths(p.PathKindCLI) {
+	for i, decl := range decls {
 		pl := cliPathPlan{obs: p.PathObservation{Kind: p.PathKindCLI, Index: i}}
 		invalid := func() cliPathPlan {
 			pl.obs.State, pl.obs.Reason = p.ObservationUnavailable, p.CLIReasonPathInvalid
@@ -652,9 +668,9 @@ func cliExecutablesInDir(dir string) []cliExecutable {
 //
 // A tool version run that hits the probe bound makes the declaration report
 // unavailable/timeout: the path cannot be concluded within the bound.
-func probeToolchainPaths(ctx context.Context, cfg Config, home string) []p.PathObservation {
+func probeToolchainDecls(ctx context.Context, decls []string, home string) []p.PathObservation {
 	var out []p.PathObservation
-	for i, decl := range cfg.declaredProbePaths(p.PathKindToolchain) {
+	for i, decl := range decls {
 		obs := p.PathObservation{Kind: p.PathKindToolchain, Index: i}
 		resolved, err := ResolveDeclaredPath(decl, home)
 		if err != nil {
