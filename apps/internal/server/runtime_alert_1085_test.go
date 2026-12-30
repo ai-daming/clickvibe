@@ -482,6 +482,88 @@ func TestRuntimeAlertCrashJournalResume1085(t *testing.T) {
 	}
 }
 
+// TestRuntimeAlertCrashReplayKeepsEarliestAttempt1085: repeated interrupted
+// replays of an in-flight attempt keep the earliest journaled instant. The
+// last replay may be recent, but the safety proof runs against the first
+// possible write — once that is outside the provider's uuid dedup window
+// the episode stops instead of sliding the deadline forward with every
+// replay. A future or inconsistent timestamp is unverifiable and stops the
+// episode too.
+func TestRuntimeAlertCrashReplayKeepsEarliestAttempt1085(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, _ := modelEnv(t)
+	clock := newClock()
+	s.now = clock.Now
+	const goodID = "1111111111111111"
+	const badID = "2222222222222222"
+	fact := runtimeAlertBlockedEnv(t, s, goodID, badID)
+
+	rec := &runtimeAlertRecorder{}
+	rec.register(s)
+
+	// The first possible write: an in-flight attempt journaled at T0 with
+	// no outcome.
+	firstWrite := clock.Now()
+	st := runtimeAlertState{
+		Signature: fact.Signature, RequestID: "ep-replay",
+		Attempts: 1, AttemptedAt: firstWrite.UTC().Format(time.RFC3339Nano),
+	}
+	if err := s.writeRuntimeAlertState("demo", st); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two interrupted replays inside the window: a cancelled context stops
+	// the round right after the pre-send journal, so the outcome stays
+	// empty and the episode stays in flight. The serving Runner's heartbeat
+	// is refreshed so the mismatch fact — and its stable signature — stay
+	// unchanged across the simulated clock steps.
+	for i, step := range []time.Duration{runtimeAlertUUIDWindow / 2, runtimeAlertUUIDWindow / 2} {
+		clock.Add(step)
+		runtimeOnlineRunner(t, s, badID)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		s.runtimeAlertRound(ctx)
+		if got := s.readRuntimeAlertState("demo"); got.Unresolved || got.Outcome != "" {
+			t.Fatalf("replay %d inside the window must resume in flight, got %+v", i+1, got)
+		}
+		if got := s.readRuntimeAlertState("demo").AttemptedAt; got != st.AttemptedAt {
+			t.Fatalf("replay %d must keep the earliest journaled instant %s, got %s", i+1, st.AttemptedAt, got)
+		}
+	}
+
+	// The last replay was moments ago, but the first possible write is now
+	// outside the original window: the episode stops durably, no send.
+	clock.Add(runtimeAlertUUIDWindow / 5)
+	runtimeOnlineRunner(t, s, badID)
+	s.runtimeAlertRound(context.Background())
+	if len(rec.projects) != 0 {
+		t.Fatalf("replays must never send while the safety proof is unresolved: %v", rec.calls())
+	}
+	if got := s.readRuntimeAlertState("demo"); !got.Unresolved {
+		t.Fatalf("a first write outside the original window must stop the episode, got %+v", got)
+	}
+
+	// A future journaled instant cannot anchor the dedup proof: unverifiable.
+	s3, _, _, _, _ := modelEnv(t)
+	runtimeAlertBlockedEnv(t, s3, goodID, badID)
+	rec3 := &runtimeAlertRecorder{}
+	rec3.register(s3)
+	future := runtimeAlertState{
+		Signature: fact.Signature, RequestID: "ep-future",
+		Attempts: 1, AttemptedAt: s3.now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
+	}
+	if err := s3.writeRuntimeAlertState("demo", future); err != nil {
+		t.Fatal(err)
+	}
+	s3.runtimeAlertRound(context.Background())
+	if len(rec3.projects) != 0 {
+		t.Fatalf("a future timestamp must never be treated as provably safe: %v", rec3.calls())
+	}
+	if got := s3.readRuntimeAlertState("demo"); !got.Unresolved {
+		t.Fatalf("a future timestamp must stop the episode as unverifiable, got %+v", got)
+	}
+}
+
 // TestRuntimeAlertCancelledRoundPersistsUnknown1085: a round cancelled
 // mid-send whose result is uncertain durably stops the episode even though
 // the round never reached its outcome switch — a restart must not blindly

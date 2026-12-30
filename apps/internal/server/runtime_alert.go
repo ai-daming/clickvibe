@@ -154,8 +154,11 @@ func (s *Server) emitRuntimeAlert(ctx context.Context, fact RuntimeCapabilityFac
 		// channel keys the same dedup uuid and reconciles the provider's
 		// history — so resume this episode; beyond it a repeat can no longer
 		// be proven safe, so stop the episode loudly instead of repeating.
+		// A future or inconsistent timestamp is unverifiable by the same
+		// proof and stops the episode too.
+		now := s.now()
 		t, perr := time.Parse(time.RFC3339Nano, st.AttemptedAt)
-		if perr != nil || s.now().Sub(t) > runtimeAlertUUIDWindow {
+		if perr != nil || t.After(now) || now.Sub(t) > runtimeAlertUUIDWindow {
 			st.Unresolved = true
 			if err := s.writeRuntimeAlertState(fact.Project, st); err != nil {
 				slog.Error("persist runtime alert state", "project", fact.Project, "err", Safe(err))
@@ -187,7 +190,14 @@ func (s *Server) emitRuntimeAlert(ctx context.Context, fact RuntimeCapabilityFac
 	// recorded in-flight instant decides whether that resume is still
 	// provably safe against the provider's uuid dedup window.
 	st.Attempts++
-	st.AttemptedAt = s.now().UTC().Format(time.RFC3339Nano)
+	if st.AttemptedAt == "" || st.Outcome != "" {
+		// A fresh episode (no journaled instant yet) or a settled outcome
+		// starts a new attempt, so a new in-flight instant is journaled. An
+		// in-flight attempt with no recorded outcome keeps its earliest
+		// instant: an interrupted replay must not slide the provider dedup
+		// deadline and extend the uuid safety window.
+		st.AttemptedAt = s.now().UTC().Format(time.RFC3339Nano)
+	}
 	st.Outcome = ""
 	if err := s.writeRuntimeAlertState(fact.Project, st); err != nil {
 		slog.Error("persist runtime alert episode", "project", fact.Project, "err", Safe(err))
