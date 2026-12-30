@@ -322,7 +322,7 @@ type Request struct {
 	// confirmed-delivered ledger entry carrying the structured issue id (an
 	// issue-bound card, or an assistant reply sent as that issue's system
 	// receipt), never by chat text. It is the structured trust basis for
-	// a shared round's association section and controlled relay targets;
+	// a shared round's association section;
 	// an issue a member merely mentions in chat — or one privately
 	// associated but never carded into the topic — never appears here.
 	SharedIssues []string `json:"shared_issues,omitempty"`
@@ -397,7 +397,7 @@ type Response struct {
 	Question string
 	// ModelReply reports that Question is the complete raw output of this
 	// round's model invocation, returned verbatim with no system
-	// replacement (guard message, scope refusal, relay clarification, stale
+	// replacement (guard message, scope refusal, stale
 	// or gap notice, draft receipt, etc.). It is the native shared-session
 	// output provenance (#999): only a round carrying this explicit marker
 	// may prove that confirming the delivered reply disclosed the model
@@ -432,23 +432,6 @@ type Response struct {
 	// incapable callers, whose single-item Draft/Confirm behaviour is
 	// unchanged. Never a creation receipt.
 	Scope *ScopeOutcome `json:"scope_outcome,omitempty"`
-	// Note is the round's controlled handoff request (#999). Nonempty only
-	// when the user explicitly asked to relay specified content to one
-	// associated issue; the Connector performs the single guarded comment
-	// write and reports its verified result.
-	Note *RelayNote `json:"note,omitempty"`
-}
-
-// RelayNote is one controlled natural-language handoff (#999): the user
-// explicitly asked to relay specified content to the team, the target issue
-// is one of the round's own associations and both target and content were
-// clear, so Intake recorded exactly that content for the Connector to write
-// as one desk comment. It carries no identity, credential or draft: the
-// Connector re-verifies the association and the content bounds at write
-// time, and ordinary questions never produce one.
-type RelayNote struct {
-	Issue string `json:"issue"`
-	Text  string `json:"text"`
 }
 
 func ValidURL(raw string) bool {
