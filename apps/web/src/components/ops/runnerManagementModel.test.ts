@@ -11,6 +11,8 @@ import {
   normalizeModelsConfig,
   normalizeRunnerPathConfig,
   normalizeRunnerPathWriteResult,
+  observationText,
+  reasonName,
   unknownOnlineCapabilityCount,
 } from './runnerManagementModel'
 import type { RuntimeRunner } from './runtimeModel'
@@ -181,6 +183,24 @@ describe('normalizeRunnerCapabilities #1132 runtime-missing', () => {
       state: 'unavailable',
       reason: 'CLI codex 不可用（缺少运行依赖）',
     })
+  })
+})
+
+describe('reasonName #1132 prototype-key guard', () => {
+  it('degrades non-own keys (prototype members) to the fixed fallback text', () => {
+    for (const reason of ['toString', 'constructor', '__proto__', 'hasOwnProperty']) {
+      expect(reasonName(reason)).toBe('原因未记录')
+      expect(observationText({ state: 'unavailable', reason })).toBe(
+        `不可用（原因未记录）`,
+      )
+    }
+  })
+
+  it('still maps every own allow-list key', () => {
+    expect(reasonName('runtime-missing')).toBe('缺少运行依赖')
+    expect(reasonName('not-found')).toBe('未找到可执行文件')
+    expect(reasonName(undefined)).toBe('原因未记录')
+    expect(reasonName('')).toBe('原因未记录')
   })
 })
 
