@@ -9,6 +9,7 @@ package server
 import (
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -216,12 +217,110 @@ func TestFreezeSnapshotProjectOverrideAndLocal1086(t *testing.T) {
 	}
 }
 
+// TestFreezeSnapshotLeaseReplayAndTakeover1086 pins the Team-continuation
+// boundary (#1086, docs/design/standalone-team.md): a live lease is the
+// same Team — every replay of the claim returns the stored Job, so the
+// frozen snapshot and its digest survive any background identity edit —
+// while a claim after the lease expired is a new Team (a new claim token
+// and a fresh freeze at the new dispatch time).
+func TestFreezeSnapshotLeaseReplayAndTakeover1086(t *testing.T) {
+	s := freezeFixture(t)
+	ctx := t.Context()
+	j, _ := ready(t, s)
+	frozen := *j.IdentitySnapshot
+
+	// Background edits after the claim: the in-flight Team's basis must not
+	// move. A live-lease replay (the heartbeat path) hands back the stored
+	// job, frozen snapshot and digest unchanged.
+	if _, err := s.UpdateGlobalIdentity("worker", p.TeamIdentity{
+		ID: "worker", Name: "Worker", Role: p.IdentityRoleWorker, Prompt: "REWRITTEN worker discipline.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := s.current(j.Claim, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed.IdentitySnapshot == nil || replayed.IdentitySnapshot.Version != frozen.Version {
+		t.Fatalf("live-lease replay drifted: frozen %q replayed %v", frozen.Version, replayed.IdentitySnapshot)
+	}
+	// Renewing the same live lease is the same story.
+	if _, err := s.current(j.Claim, true); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := s.current(j.Claim, false); err != nil || again.IdentitySnapshot.Version != frozen.Version {
+		t.Fatalf("renewed replay drifted: %v %v", again.IdentitySnapshot, err)
+	}
+
+	// A Runner loss expires the lease; the takeover claim opens a new Team:
+	// new claim token, and the snapshot re-frozen at the new dispatch time —
+	// the edit now shows, with a different digest sealing it.
+	s.leases.Lock()
+	s.active[j.Claim].Until = s.now().Add(-time.Minute)
+	s.leases.Unlock()
+	next, err := s.Claim(ctx)
+	if err != nil || next.Claim == "" {
+		t.Fatalf("takeover claim: %v %+v", err, next)
+	}
+	if next.Claim == j.Claim {
+		t.Fatal("takeover reused the old claim token")
+	}
+	if next.IdentitySnapshot == nil {
+		t.Fatal("takeover carried no IdentitySnapshot")
+	}
+	if next.IdentitySnapshot.Version == frozen.Version {
+		t.Fatal("takeover replayed the expired Team's frozen snapshot")
+	}
+	var workerPrompt string
+	for _, id := range next.IdentitySnapshot.Identities {
+		if id.ID == "worker" {
+			workerPrompt = id.Prompt
+		}
+	}
+	if !strings.Contains(workerPrompt, "REWRITTEN worker discipline") {
+		t.Fatalf("takeover did not re-freeze the edited catalog:\n%s", workerPrompt)
+	}
+	if err := next.IdentitySnapshot.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func frozenIDs(snap p.IdentitySnapshot) []string {
 	var out []string
 	for _, id := range snap.Identities {
 		out = append(out, id.ID)
 	}
 	return out
+}
+
+// TestFreezeRejectsPartialModelPreference1086 pins the compatibility
+// boundary for preexisting partial IdentityModel preferences: the catalog
+// legitimately stores CLI-only or model-only preferences (empty fields
+// inherit down the §4.2 layers), but a frozen model must be concrete —
+// once frozen it would leave the Team guessing — so the claim fails loudly
+// with a bounded cause (§4.3, never a silent fallback).
+func TestFreezeRejectsPartialModelPreference1086(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		m    p.IdentityModel
+	}{
+		{"cli-only", p.IdentityModel{CLI: p.IdentityCLIPi}},
+		{"model-only", p.IdentityModel{Model: "glm-5.3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _, _ := setup(t, false)
+			// The catalog accepts the partial preference at write time.
+			if _, err := s.UpdateGlobalIdentity("worker", p.TeamIdentity{
+				ID: "worker", Name: "Worker", Role: p.IdentityRoleWorker, Model: &tc.m,
+			}); err != nil {
+				t.Fatalf("catalog must accept a partial preference: %v", err)
+			}
+			_, err := s.freezeIdentitySnapshot("demo")
+			if err == nil || !strings.Contains(err.Error(), "frozen model must be concrete") {
+				t.Fatalf("freeze error %v, want the bounded concrete-model cause", err)
+			}
+		})
+	}
 }
 
 func TestFreezeRejectsDisabledBaseIdentity1086(t *testing.T) {
