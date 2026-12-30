@@ -183,6 +183,17 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project, resolved map[st
 	if !expiredOnly {
 		failures = errors.Join(failures, s.reconcileReceipts(ctx, pr, records, resolved))
 	}
+	// The runtime model-capability gate (#1085 §4.3.2): when the exact
+	// authenticated requester cannot serve this project's current resolved
+	// model requirements, no candidate of this project may dispatch to it.
+	// The refusal skips only selection — receipts and recovery above still
+	// ran — and is not a failure: no wait, no backoff, no lease; the next
+	// claim request re-judges against the then-current fleet. Checked once
+	// per pass here and revalidated near admission in dispatchCandidate,
+	// after prepare's slow remote reads.
+	if s.claimCapabilityGate(ctx, pr.Name) != nil {
+		return p.Job{}, failures
+	}
 	job, listErr := s.selectClaim(ctx, pr, records, resolved, &failures, parked, expiredOnly)
 	failures = errors.Join(failures, listErr)
 	return job, failures
@@ -478,6 +489,16 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	}
 	rev := d.revision
 	if job.Claim == "" {
+		unlock()
+		return p.Job{}, nil
+	}
+	// Revalidate the model-capability gate (#1085 §4.3.2) near admission,
+	// after prepare's slow host and progress reads: a Runner that went
+	// offline, lost its auth or dropped a model while this candidate was
+	// being prepared never receives the lease. Nothing was admitted yet, so
+	// dropping here creates no lease and arms no retry — the candidate stays
+	// claimable in place for the next request.
+	if s.claimCapabilityGate(ctx, pr.Name) != nil {
 		unlock()
 		return p.Job{}, nil
 	}
