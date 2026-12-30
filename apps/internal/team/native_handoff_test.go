@@ -240,7 +240,7 @@ func TestEnvironmentRecheckUnknownAndCachedPositive(t *testing.T) {
 	j.Platforms = []string{runtime.GOOS + "/" + runtime.GOARCH}
 	j.PriorPR.ID = "39"
 	sink := &failingInventorySink{memSink: &memSink{repo: repo}}
-	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 2 ]; then grep -q 'is unknown' "$d.in-2.md" || exit 75; grep -q 'does not include' "$d.in-2.md" && exit 75; fi`, []string{
+	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 2 ]; then grep -q 'Platform availability for `+target+` is unknown' "$d.in-2.md" || exit 75; if grep -q 'does not include' "$d.in-2.md"; then exit 75; fi; fi`, []string{
 		`{"name":"cv_wait","arguments":{"platform":"` + target + `","summary":"requires authorized desktop"}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"availability could not be confirmed; how should the untested items be handled?"}}`})
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -258,7 +258,10 @@ func TestEnvironmentRecheckUnknownAndCachedPositive(t *testing.T) {
 	j2.Platforms = []string{target}
 	j2.PriorPR.ID = "39"
 	sink2 := &failingInventorySink{memSink: &memSink{repo: repo}}
-	lead2 := fakeModelIn(t, bin, "lead", "", []string{
+	// A distinct model name keeps the invocation counter separate: reusing
+	// "lead" would resume at turn 3 of the first script and never emit the
+	// cv_wait call.
+	lead2 := fakeModelIn(t, bin, "lead-cached", "", []string{
 		`{"name":"cv_wait","arguments":{"platform":"` + target + `","summary":"native model login"}}`})
 	got2, err := Run(t.Context(), j2, p.Models{Lead: lead2, TimeoutSeconds: 15}, dir, sink2)
 	if err != nil || got2.Status != "wait" || got2.Wait == nil || got2.Wait.Platform != target || sink2.reads != 0 || sink2.hasEvent("asked", "") {
@@ -267,7 +270,10 @@ func TestEnvironmentRecheckUnknownAndCachedPositive(t *testing.T) {
 }
 
 func TestEnvironmentRecheckRetainsHumanDecision(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	// teamBehaviorFixture yields the existing sandbox stand-in when nested
+	// sandbox-exec is denied; parallelFixture alone would make the scripted
+	// model fail with "sandbox_apply: Operation not permitted".
+	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/permission"
