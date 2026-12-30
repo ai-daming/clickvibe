@@ -64,8 +64,8 @@ func TestNativeWaitRejectsMissingAndUnknownInventory(t *testing.T) {
 	tm.base = tm.pvHead
 	op := operation{Platform: target, Summary: "test login " + tm.job.Claim}
 	// Confirmed missing: a successful live refresh that excludes the target.
-	known := []string{runtime.GOOS + "/" + runtime.GOARCH}
-	got, note := tm.nativeWait(t.Context(), op, known, true)
+	live := []string{runtime.GOOS + "/" + runtime.GOARCH}
+	got, note := tm.nativeWait(t.Context(), op, nil, live, true)
 	if got.Status != "" || got.Wait != nil {
 		t.Fatalf("missing target must be rejected, got %+v", got)
 	}
@@ -82,13 +82,17 @@ func TestNativeWaitRejectsMissingAndUnknownInventory(t *testing.T) {
 	if strings.Contains(note, "is unknown") {
 		t.Errorf("missing-target note must not claim unknown availability: %s", note)
 	}
-	// Unknown inventory: the live query never ran or failed.
-	got, note = tm.nativeWait(t.Context(), op, nil, false)
+	// Unknown inventory: the live query never ran or failed, and the cached
+	// inventory does not include the target either.
+	got, note = tm.nativeWait(t.Context(), op, nil, nil, false)
 	if got.Status != "" || got.Wait != nil {
 		t.Fatalf("unknown inventory must be rejected, got %+v", got)
 	}
 	if !strings.Contains(note, "is unknown") || strings.Contains(note, "does not include "+target) {
 		t.Errorf("unknown-inventory note conflates absence with unknown availability: %s", note)
+	}
+	if strings.Contains(note, "the next cv_wait") {
+		t.Errorf("unknown-inventory note must not promise another query: %s", note)
 	}
 }
 
@@ -103,7 +107,7 @@ func TestNativeHandoffPreservesWork(t *testing.T) {
 	op := operation{Platform: target, Summary: "test login " + tm.job.Claim}
 	check := func(want bool) {
 		t.Helper()
-		got, note := tm.nativeWait(t.Context(), op, tm.job.Platforms, false)
+		got, note := tm.nativeWait(t.Context(), op, tm.job.Platforms, nil, false)
 		if strings.Contains(got.Summary, tm.job.Claim) {
 			t.Fatal("claim in handoff")
 		}
@@ -164,6 +168,61 @@ func TestEnvironmentRecheckNoMatchingRunner(t *testing.T) {
 	}
 	if got.Status != "" || got.Wait != nil {
 		t.Fatalf("rejected handoff must not deliver a wait: %+v", got)
+	}
+}
+
+// failingInventorySink reports a live discovery failure: the refresh
+// outcome is unknown, not absence.
+type failingInventorySink struct {
+	*memSink
+	reads int
+}
+
+func (s *failingInventorySink) RunnerPlatforms(context.Context) ([]string, error) {
+	s.reads++
+	return nil, context.DeadlineExceeded
+}
+
+// Through the production Run entry: a failed live refresh rejects the
+// platform handoff as unknown availability (never as absence), while a
+// cached positive inventory releases the handoff without any discovery
+// query at all, because the Server rechecks the platform at settlement.
+func TestEnvironmentRecheckUnknownAndCachedPositive(t *testing.T) {
+	repo, bin, dir := teamBehaviorFixture(t)
+	target := "linux/amd64"
+	if runtime.GOOS == "linux" {
+		target = "darwin/arm64"
+	}
+	// Failed discovery: the note says availability is unknown.
+	j := baseJob(repo)
+	j.Base = headSHA(t, repo)
+	j.Branch = "clickvibe/unknown"
+	j.Platforms = []string{runtime.GOOS + "/" + runtime.GOARCH}
+	j.PriorPR.ID = "39"
+	sink := &failingInventorySink{memSink: &memSink{repo: repo}}
+	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 2 ]; then grep -q 'is unknown' "$d.in-2.md" || exit 75; grep -q 'does not include' "$d.in-2.md" && exit 75; fi`, []string{
+		`{"name":"cv_wait","arguments":{"platform":"` + target + `","summary":"requires authorized desktop"}}`,
+		`{"name":"cv_needs_input","arguments":{"summary":"availability could not be confirmed; how should the untested items be handled?"}}`})
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	got, err := Run(ctx, j, p.Models{Lead: lead, TimeoutSeconds: 15}, dir, sink)
+	assertAsked(t, sink.memSink, got, err, "availability could not be confirmed; how should the untested items be handled?")
+	if sink.reads != 1 || got.Status != "" || got.Wait != nil {
+		t.Fatalf("failed discovery: reads %d, result %+v %v", sink.reads, got, err)
+	}
+
+	// Cached positive inventory: no query runs and the handoff releases.
+	j2 := baseJob(repo)
+	j2.Base = headSHA(t, repo)
+	j2.Branch = "clickvibe/cached"
+	j2.Platforms = []string{target}
+	j2.PriorPR.ID = "39"
+	sink2 := &failingInventorySink{memSink: &memSink{repo: repo}}
+	lead2 := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_wait","arguments":{"platform":"` + target + `","summary":"native model login"}}`})
+	got2, err := Run(t.Context(), j2, p.Models{Lead: lead2, TimeoutSeconds: 15}, dir, sink2)
+	if err != nil || got2.Status != "wait" || got2.Wait == nil || got2.Wait.Platform != target || sink2.reads != 0 || sink2.hasEvent("asked", "") {
+		t.Fatalf("cached positive: result %+v %v reads %d", got2, err, sink2.reads)
 	}
 }
 
