@@ -929,7 +929,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// fsbox boundary assembled from the explicit grants above; an isolation
 	// failure never falls back to an unprotected launch.
 	cmdArgs := launchArgs
-	if m.requireEvidence {
+	// The read-only init model probe (#1026) is a real configured model
+	// launch: on Linux it is wrapped in the same fsbox boundary as the
+	// production authorized entry, even though it archives no call evidence
+	// and is not gated on requireEvidence. An isolation failure never falls
+	// back to an unprotected launch: the probe fails closed with the fsbox
+	// diagnostic, exactly like production.
+	if m.requireEvidence || m.restrictReadOnly {
 		sandboxArgs, serr := sb.argv(launchArgs, env)
 		if serr != nil {
 			return fail("error", causef("model", m.secrets,
