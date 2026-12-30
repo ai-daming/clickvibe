@@ -105,6 +105,7 @@ func bindSpecialist(models protocol.Models, id string, loaded map[string][]skill
 		def: protocol.Specialist{
 			ID: def.ID, Name: def.Name, Description: def.Description, Prompt: def.Prompt,
 			Model: slices.Clone(def.Model), Skills: slices.Clone(def.Skills), Tools: slices.Clone(def.Tools),
+			Role: def.Role,
 		},
 		skills: loaded[id],
 	}
@@ -191,6 +192,9 @@ func (t *team) bindWorkerSpecialist(id string) (specialist, []string, error) {
 	}
 	sp, err := bindSpecialist(t.models, id, t.skills)
 	if err == nil {
+		err = checkDeclaredRole("worker", &sp)
+	}
+	if err == nil {
 		err = checkRoleTools("worker", &sp)
 	}
 	var argv []string
@@ -207,9 +211,10 @@ func (t *team) bindWorkerSpecialist(id string) (specialist, []string, error) {
 }
 
 // specialistList renders the definitions the Lead may staff new members
-// with: one line per definition, ID first. Only the ID, display name and
-// description are shown — commands, skill paths and other private
-// configuration never reach a prompt or a log.
+// with: one line per definition, ID first, with the declared role a frozen
+// identity carries (its staffing scope, #1086). Only the ID, display name,
+// declared role and description are shown — commands, skill paths and other
+// private configuration never reach a prompt or a log.
 func specialistList(models protocol.Models) []string {
 	lines := make([]string, 0, len(models.Specialists))
 	for _, s := range models.Specialists {
@@ -218,12 +223,32 @@ func specialistList(models protocol.Models) []string {
 			name = s.ID
 		}
 		line := fmt.Sprintf("%s (%s)", s.ID, name)
+		if s.Role != "" {
+			line += " [" + s.Role + "]"
+		}
 		if s.Description != "" {
 			line += " — " + s.Description
 		}
 		lines = append(lines, line)
 	}
 	return lines
+}
+
+// checkDeclaredRole enforces a frozen identity's declared permission scope
+// at staffing time (#1086): snapshotModels keys every definition by its
+// unified ID but keeps the identity's declared role, and the Lead may only
+// staff a definition into that role. Without this check the role bindings
+// would be a formality — the Lead could staff a frozen reviewer identity as
+// a worker, or a frozen worker identity as a reviewer, crossing the
+// Server-frozen staffing boundary while each role's tool ceiling still
+// held. The hard-coded ceilings stay in checkRoleTools; this check only
+// binds the declared scope. A definition without a declared role (the
+// legacy Runner-local path) is unrestricted here, unchanged.
+func checkDeclaredRole(role string, sp *specialist) error {
+	if sp.def.Role == "" || sp.def.Role == role {
+		return nil
+	}
+	return fmt.Errorf("specialist %q declares the %s role; a %s member cannot run it", sp.def.ID, sp.def.Role, role)
 }
 
 // checkRoleTools validates one definition's optional tool allowlist against
@@ -313,12 +338,19 @@ func (s *specialist) section() string {
 // version — so the record attributes each round, including reply-only
 // turns, to the exact guidance and model in force without reading the
 // wording. Model commands and other private configuration never appear in
-// the log.
+// the log. With a Server-frozen identity snapshot (#1086) the recorded
+// Member.Version is the full snapshot digest, so the Server owns unified
+// Board/log attribution against the exact frozen set; the 16-hex guidance
+// hash stays in the rendered text as the guidance-content fact.
 func (t *team) logIdentity(ctx context.Context, m *member) error {
 	inst := &protocol.MemberInstance{Specialist: "builtin", Version: defaultVersion(m.role, m.argv)}
 	guidance := fmt.Sprintf("built-in %s guidance version %s", m.role, inst.Version)
 	if m.prof != nil {
-		inst = &protocol.MemberInstance{Specialist: m.prof.def.ID, Name: m.prof.def.Name, Version: m.prof.version}
+		version := m.prof.version
+		if t.identityVersion != "" {
+			version = t.identityVersion
+		}
+		inst = &protocol.MemberInstance{Specialist: m.prof.def.ID, Name: m.prof.def.Name, Version: version}
 		guidance = fmt.Sprintf("specialist %s version %s", m.prof.def.ID, m.prof.version)
 	}
 	return t.logMemberEvent(ctx, m, protocol.Event{Kind: "profile", Text: guidance, Member: inst})
