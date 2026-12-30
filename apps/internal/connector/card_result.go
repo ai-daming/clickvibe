@@ -139,54 +139,95 @@ func (h *feishuHub) approvalResult(b cardBind, it protocol.Item, actErr, readErr
 // after a definite failure, auditUnconfirmed when the outcome is unknown
 // (the fallback topic notice carries the result instead). The outcome lets
 // the caller sync downstream state — for #954 the quoted card's issue
-// attribution — to the confirmed display result only.
+// attribution — to the confirmed display result only. Ordinary callback and
+// deferred-card paths keep this best-effort contract unchanged; the durable
+// terminal-receipt barrier lives only in updateTerminalReceiptCard (#1106).
 func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardResult) string {
-	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
-	defer cancel()
-	card := result.card()
-	version := cardVersion(card)
+	base, actionReq := h.cardPatchAuditBase(b, msgID, eventID, result)
+	outcome := h.patchCardOnce(base, b, msgID, result)
+	if outcome == auditConfirmed {
+		return outcome
+	}
+	h.cardFallbackNotice(base, b, eventID, result, outcome, actionReq)
+	return outcome
+}
+
+// updateTerminalReceiptCard delivers the closed-and-merged Server approval
+// receipt (#1106) with one durable attempt claim spanning both the in-place
+// patch and its fallback topic notice. Only this terminal path uses the
+// barrier: ordinary Feishu callbacks (including start-issue displays that
+// consume auditConfirmed), #783 approval notices and #624 completion notices
+// keep their existing semantics.
+//
+// The claim is the existing outbound event record under
+// "cardreceipt/<eventID>" (eventID is the stable "finish-<receipt id>"); no
+// new state structure or decision field is added. Its existence suppresses
+// every replay — a repeated receipt, a connector restart, or a replay past
+// the Feishu uuid dedup window — without a second write on the confirmed
+// hot path. The record shares the durable outbound table's retention: it is
+// saved atomically with state and can only be evicted by the existing
+// maxEventRecords/eventKeepAfter (5000 records / 25h) pruning under table
+// pressure, the same replay window as #783/#624 outbound claims.
+//
+// If the claim cannot be persisted, this terminal path fails closed before
+// any provider I/O and records a bounded, redacted phase/reason; a later
+// replay can acquire the claim once persistence recovers. If the patch or
+// fallback notice ends with an unknown outcome the claim stays (never retry
+// an operation that may have reached the provider); only when both the
+// patch and the fallback notice were definitely rejected is the claim
+// released for a later replay to retry the still-missing result.
+func (h *feishuHub) updateTerminalReceiptCard(b cardBind, msgID, eventID string, result cardResult) string {
+	base, actionReq := h.cardPatchAuditBase(b, msgID, eventID, result)
+	claimKey := "cardreceipt/" + eventID
+	_, res, claimErr := h.claimOutboundStatus(claimKey)
+	if res == claimExists {
+		h.audit(auditFact{Project: base.Project, Issue: b.Issue, Entry: auditEntryCardPatch,
+			RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: base.Version,
+			Outcome: auditDedup, Reason: "terminal_receipt_already_attempted"})
+		return auditUnconfirmed
+	}
+	if res == claimFailed {
+		reason := "claim_not_persisted"
+		if claimErr != nil {
+			reason = errMessage(claimErr, h.secrets)
+		}
+		h.logf("intake: terminal receipt claim: phase=claim reason=%s", reason)
+		h.audit(auditFact{Project: base.Project, Issue: b.Issue, Entry: auditEntryCardPatch,
+			RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: base.Version,
+			Outcome: auditFailed, Reason: reason,
+			Effect: "phase=claim; terminal receipt not attempted action=" + actionReq})
+		return auditFailed
+	}
+	outcome := h.patchCardOnce(base, b, msgID, result)
+	if outcome == auditConfirmed {
+		return outcome
+	}
+	fbOutcome := h.cardFallbackNotice(base, b, eventID, result, outcome, actionReq)
+	if outcome == auditFailed && fbOutcome == auditFailed {
+		h.releaseOutbound(claimKey)
+	}
+	return outcome
+}
+
+// cardPatchAuditBase builds the shared audit base for one card patch.
+func (h *feishuHub) cardPatchAuditBase(b cardBind, msgID, eventID string, result cardResult) (auditFact, string) {
+	version := cardVersion(result.card())
 	project := b.Project
 	if project == "" && b.Issue != "" {
 		project = h.cfg.Project
 	}
 	actionReq := cardRequestID(b, eventID, msgID)
-	// #1106: the patch intent is claimed on the durable outbound table under
-	// the producer's event identity (the server's "finish-<receipt id>" or
-	// the provider callback event id) before the POST. A replay of the same
-	// receipt — a repeated state callback, a restarted server re-announcing
-	// an owed terminal receipt or an unconfirmed patch outcome — re-reads
-	// the same claim and never patches or falls back again; the key carries
-	// the event identity, not only the card id, so the click's own result
-	// patch and the later server terminal receipt of the same card stay
-	// distinct legitimate patches.
-	patchKey := "cardpatch/" + eventID
-	_, res, claimErr := h.claimOutboundStatus(patchKey)
-	if res == claimExists {
-		h.audit(auditFact{Project: project, Issue: b.Issue, Entry: auditEntryCardPatch,
-			RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: version,
-			Outcome: auditDedup, Reason: "card_patch_already_attempted"})
-		return auditUnconfirmed
-	}
-	if res == claimFailed {
-		// The claim could not be persisted, so a replay of the same event
-		// cannot be recognized: the patch falls back to the previous
-		// best-effort behavior (a re-patch renders the same content), while
-		// the bounded audit record keeps the lost dedup protection
-		// diagnosable.
-		reason := "claim_not_persisted"
-		if claimErr != nil {
-			reason = errMessage(claimErr, h.secrets)
-			h.logf("intake: %s", reason)
-		}
-		h.audit(auditFact{Project: project, Issue: b.Issue, Entry: auditEntryCardPatch,
-			RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: version,
-			Outcome: auditFailed, Reason: reason})
-	}
-	base := auditFact{Project: project, Issue: b.Issue, Entry: auditEntryCardPatch,
+	return auditFact{Project: project, Issue: b.Issue, Entry: auditEntryCardPatch,
 		RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: version,
-		Outcome: auditConfirmed, Effect: "card patched in place"}
-	att := h.beginAttempt(auditAttemptMeta{Kind: "card_patch", Target: msgID, RequestID: actionReq}, base)
-	if err := h.cli.patchCard(ctx, msgID, card); err != nil {
+		Outcome: auditConfirmed, Effect: "card patched in place"}, actionReq
+}
+
+// patchCardOnce performs one provider PATCH and reports its outcome class.
+func (h *feishuHub) patchCardOnce(base auditFact, b cardBind, msgID string, result cardResult) string {
+	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
+	defer cancel()
+	att := h.beginAttempt(auditAttemptMeta{Kind: "card_patch", Target: msgID, RequestID: base.RequestID}, base)
+	if err := h.cli.patchCard(ctx, msgID, result.card()); err != nil {
 		outcome := auditFailed
 		if fsOutcomeUnknown(err) {
 			outcome = auditUnconfirmed
@@ -195,49 +236,16 @@ func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardRes
 		f.Outcome, f.Reason, f.Effect = outcome, errMessage(err, h.secrets), "card patch failed; fallback notice"
 		h.finishAttempt(att, f)
 		h.logf("intake: card update: %s", errMessage(err, h.secrets))
-		return h.cardFallbackNotice(base, patchKey, b, eventID, result, outcome, actionReq)
+		return outcome
 	}
-	// The claim itself is the durable dedup marker: an existing claim
-	// suppresses any replay of the same event identity, so the confirmed
-	// outcome needs no second persisted write on the hot card path.
 	h.finishAttempt(att, base)
 	return auditConfirmed
 }
 
 // cardFallbackNotice reports one card result as a topic notice after the
-// in-place patch failed or ended unknown (#1106). The fallback intent is
-// claimed on the durable outbound table under the same event identity, so
-// a replay — in the same process, after a restart, or after the Feishu
-// uuid dedup window has expired — neither resends the notice nor patches
-// again; existence of the claim is the suppression, so the delivered
-// outcome needs no second persisted write. A definite non-send of the
-// notice releases both claims, so a later replay may retry the still-
-// missing result. The bounded, redacted audit trail keeps the patch
-// outcome, the fallback attempt and every suppression diagnosable.
-func (h *feishuHub) cardFallbackNotice(base auditFact, patchKey string, b cardBind, eventID string, result cardResult, patchOutcome, actionReq string) string {
-	fbKey := "cardres/" + eventID
-	_, res, claimErr := h.claimOutboundStatus(fbKey)
-	if res == claimExists {
-		h.audit(auditFact{Project: base.Project, Issue: base.Issue, Entry: auditEntryCardNotice,
-			RequestID: "cardres-" + eventID, Candidate: base.Candidate, Version: base.Version,
-			Outcome: auditDedup, Reason: "fallback_already_attempted",
-			Effect: "fallback for card patch " + patchOutcome + " action=" + actionReq})
-		return patchOutcome
-	}
-	if res == claimFailed {
-		// The fallback claim could not be persisted; the notice keeps the
-		// previous best-effort behavior (the provider uuid still dedupes
-		// inside its validity window) and the bounded audit names the gap.
-		reason := "claim_not_persisted"
-		if claimErr != nil {
-			reason = errMessage(claimErr, h.secrets)
-			h.logf("intake: %s", reason)
-		}
-		h.audit(auditFact{Project: base.Project, Issue: base.Issue, Entry: auditEntryCardNotice,
-			RequestID: "cardres-" + eventID, Candidate: base.Candidate, Version: base.Version,
-			Outcome: auditFailed, Reason: reason,
-			Effect: "fallback for card patch " + patchOutcome + " action=" + actionReq})
-	}
+// in-place patch failed or ended unknown and returns the notice's outcome
+// class. The patch and fallback outcomes stay separate in the audit trail.
+func (h *feishuHub) cardFallbackNotice(base auditFact, b cardBind, eventID string, result cardResult, patchOutcome, actionReq string) string {
 	text := result.title + "。" + result.body
 	if result.link != "" {
 		text += "\n" + result.link
@@ -248,22 +256,13 @@ func (h *feishuHub) cardFallbackNotice(base auditFact, patchKey string, b cardBi
 	natt := h.beginAttempt(auditAttemptMeta{Kind: "card_notice", Target: b.Root, RequestID: "cardres-" + eventID}, nf)
 	noticeID, sendErr := h.cardNotice(b.Root, eventID, text)
 	nf.MessageID = noticeID
-	switch {
-	case sendErr == nil:
-		h.finishAttempt(natt, nf)
-	case fsOutcomeUnknown(sendErr):
-		// The notice may have landed: both claims stay, so a replay of the
-		// same receipt never resends either leg.
-		nf.Outcome, nf.Reason = auditUnconfirmed, errMessage(sendErr, h.secrets)
-		h.finishAttempt(natt, nf)
-	default:
-		// Both the patch and the notice definitely never reached the
-		// provider, so a later replay of the same receipt may retry exactly
-		// this missing result.
-		nf.Outcome, nf.Reason = auditFailed, errMessage(sendErr, h.secrets)
-		h.finishAttempt(natt, nf)
-		h.releaseOutbound(patchKey)
-		h.releaseOutbound(fbKey)
+	if sendErr != nil {
+		nf.Outcome = auditFailed
+		if fsOutcomeUnknown(sendErr) {
+			nf.Outcome = auditUnconfirmed
+		}
+		nf.Reason = errMessage(sendErr, h.secrets)
 	}
-	return patchOutcome
+	h.finishAttempt(natt, nf)
+	return nf.Outcome
 }

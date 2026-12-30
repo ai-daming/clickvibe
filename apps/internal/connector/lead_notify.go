@@ -214,7 +214,14 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 			// The server withdrew the candidate for another pass by Lead.
 			result = cardResult{title: "#" + issue + " 已退回开发", body: protocol.Diagnostic(it.Detail), color: "orange"}
 		}
-		h.updateCard(b, c.ID, "finish-"+c.ID, result)
+		// #1106: only the actual closed-and-merged terminal receipt takes the
+		// durable attempt barrier. Other deferred outcomes keep the ordinary
+		// best-effort card update semantics.
+		if it.Status == "closed" && it.Issue.Closed && it.PR.Merged && it.PR.Head != "" {
+			h.updateTerminalReceiptCard(b, c.ID, "finish-"+c.ID, result)
+		} else {
+			h.updateCard(b, c.ID, "finish-"+c.ID, result)
+		}
 		return
 	}
 
@@ -596,8 +603,8 @@ func (h *feishuHub) claimOutboundStatus(key string) (string, outboundClaim, erro
 // settleOutbound records the outcome class of an attempted notice part
 // whose claim stays: only "unknown" is written, so a later replay of the
 // same notice knows the part may have landed and must never resend it.
-// (Card patch and fallback claims #1106 rely on the claim's existence
-// alone and record no outcome class.)
+// (The terminal receipt attempt claim #1106 relies on the claim's existence
+// alone and records no outcome class.)
 func (h *feishuHub) settleOutbound(key, status string) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
