@@ -18,6 +18,7 @@ import {
   normalizeRunnerPathWriteResult,
   onlineRunners,
   unknownOnlineCapabilityCount,
+  hasRedactedEntry,
   type Feedback,
   type RunnerPathUiState,
 } from './runnerManagementModel'
@@ -74,6 +75,7 @@ export default function useRunnerManagement() {
   const statusGen = useRef(0)
   const modelsGen = useRef(0)
   const pathGen = useRef<Record<string, number>>({})
+  const pathWriteSeq = useRef<Record<string, number>>({})
   const runnersRef = useRef<RuntimeRunner[] | null>(null)
   const modelsRef = useRef<typeof models>(null)
   const pathsRef = useRef<Record<string, RunnerPathUiState>>({})
@@ -129,6 +131,11 @@ export default function useRunnerManagement() {
         ids.map(async (id) => {
           const mine = (pathGen.current[id] ?? 0) + 1
           pathGen.current[id] = mine
+          // A read that starts after the most recent completed write is
+          // authoritative; one that overlaps a write (the write finished while
+          // this read was in flight) is older evidence and must not clobber
+          // the write's saved result at the same or lower revision.
+          const writeSeqAtStart = pathWriteSeq.current[id] ?? 0
           updatePath(id, (prev) => ({ ...prev, loading: true }))
           try {
             const raw = await apiGet<unknown>(`/api/runners/paths/${encodeURIComponent(id)}`)
@@ -140,16 +147,26 @@ export default function useRunnerManagement() {
             updatePath(id, (prev) => {
               const loadedAt = new Date().toLocaleTimeString()
               // A GET started before a concurrent PUT can resolve afterwards;
-              // never let a lower revision or a report-less same revision
-              // overwrite a newer/current saved result.
+              // never let a lower revision overwrite a newer saved result.
               if (prev.config && prev.config.revision > parsed.revision) {
                 return { ...prev, loading: false, error: null, stale: false, loadedAt }
               }
+              const writtenDuringRead = (pathWriteSeq.current[id] ?? 0) !== writeSeqAtStart
+              if (writtenDuringRead && prev.config && prev.config.revision >= parsed.revision) {
+                return { ...prev, loading: false, error: null, stale: false, loadedAt }
+              }
+              // Same revision, previously confirmed current, and the fresh read
+              // explicitly reports current=false (e.g. after a restart/offline
+              // window): the later authoritative read wins — history is kept
+              // but the result is no longer presented as current. A read that
+              // merely lacks the report (or overlaps an in-flight write) is
+              // not evidence that the confirmed result stopped being current.
               if (
                 prev.config &&
                 prev.config.revision === parsed.revision &&
                 Boolean(prev.config.last_report?.current) &&
-                !parsed.last_report?.current
+                !parsed.last_report?.current &&
+                !(parsed.last_report && !writtenDuringRead)
               ) {
                 return { ...prev, loading: false, error: null, stale: false, loadedAt }
               }
@@ -236,6 +253,18 @@ export default function useRunnerManagement() {
       if (busyPaths.current.has(runnerId)) return false
       const previous = pathsRef.current[runnerId]?.config
       if (!previous) return false
+      // Full-replacement guard: a `[redacted]` placeholder (returned by the
+      // Server when a stored path must be withheld, or typed in manually) is
+      // never a real path. Sending it back would overwrite the genuine stored
+      // value, so the operation is refused locally with a clear diagnostic.
+      if (hasRedactedEntry(inputs)) {
+        updatePath(runnerId, (prev) => ({
+          ...prev,
+          writeError:
+            '保存未执行：完整替换列表中包含已脱敏占位路径 [redacted]（其真实值被服务端隐藏或输入无效）。为避免用占位符覆盖真实路径，本次操作已拒绝；请刷新读取配置，仅调整不含 [redacted] 的条目后再保存。',
+        }))
+        return false
+      }
       busyPaths.current.add(runnerId)
       updatePath(runnerId, (prev) => ({ ...prev, saving: true, writeError: null }))
       try {
@@ -254,6 +283,7 @@ export default function useRunnerManagement() {
           }))
           return false
         }
+        pathWriteSeq.current[runnerId] = (pathWriteSeq.current[runnerId] ?? 0) + 1
         const entries = buildPathEntries(inputs)
         const base = {
           runner_id: runnerId,

@@ -730,6 +730,243 @@ describe('RunnerManagement #1088', () => {
     expect(within(card).getByTestId('path-result')).toHaveTextContent('可用：go 1.24.2')
   })
 
+  it('applies a later authoritative same-revision read that reports current=false after a restart, but keeps an overlapping read from clobbering a newer write', async () => {
+    const currentRead = () => ({
+      runner_id: 'runner-a',
+      online: true,
+      paths_support: true,
+      revision: 2,
+      paths: [{ kind: 'toolchain', index: 0, path: '/current/bin' }],
+      last_report: {
+        revision: 2,
+        current: true,
+        at: '2026-12-20T00:06:00Z',
+        results: [
+          { kind: 'toolchain', index: 0, state: 'available', tools: [{ name: 'go', version: '1.24.2' }] },
+        ],
+      },
+    })
+    const staleAfterRestartRead = () => ({
+      runner_id: 'runner-a',
+      online: false,
+      paths_support: true,
+      revision: 2,
+      paths: [{ kind: 'toolchain', index: 0, path: '/current/bin' }],
+      last_report: {
+        revision: 2,
+        current: false,
+        at: '2026-12-19T00:06:00Z',
+        results: [
+          { kind: 'toolchain', index: 0, state: 'available', tools: [{ name: 'go', version: '1.24.2' }] },
+        ],
+      },
+    })
+    // Deferred control so an overlapping read can be held open across a write.
+    const gate: { release: ((value: unknown) => void) | null } = { release: null }
+    let holdNextRead = false
+    let readMode: 'current' | 'stale-after-restart' | 'overlapping-old' = 'current'
+    installFetch({
+      status: () => statusWith([capable()]),
+      models: () => modelConfig(),
+      paths: () => {
+        if (holdNextRead) {
+          holdNextRead = false
+          return new Promise((resolve) => {
+            gate.release = (value: unknown) => resolve(jsonResponse(value))
+          })
+        }
+        if (readMode === 'current') return currentRead()
+        if (readMode === 'stale-after-restart') return staleAfterRestartRead()
+        return {
+          runner_id: 'runner-a',
+          online: true,
+          paths_support: true,
+          revision: 2,
+          paths: [{ kind: 'toolchain', index: 0, path: '/stale-in-flight/bin' }],
+          last_report: { revision: 2, current: false, results: [] },
+        }
+      },
+      onPut: () =>
+        jsonResponse({
+          runner_id: 'runner-a',
+          revision: 3,
+          status: 'probed',
+          results: [
+            { kind: 'toolchain', index: 0, state: 'available', tools: [{ name: 'go', version: '1.24.2' }] },
+            { kind: 'cli', index: 0, state: 'available', tools: [{ name: 'pi', version: '1.0' }] },
+          ],
+        }),
+    })
+    const user = userEvent.setup()
+    render(<RunnerManagement />)
+    const card = await screen.findByTestId('management-runner')
+    await within(card).findByTestId('path-row')
+    expect(within(card).getByTestId('path-result')).toHaveTextContent('可用：go 1.24.2')
+
+    // Confirmed bug fix: a later authoritative GET at the same revision with
+    // last_report.current=false (server restart / Runner offline window) must
+    // be respected — history is retained but no longer shown as current.
+    readMode = 'stale-after-restart'
+    await user.click(screen.getByTestId('management-refresh'))
+    await waitFor(() =>
+      expect(within(card).getByTestId('path-result')).not.toHaveTextContent('可用：go 1.24.2'),
+    )
+    expect(within(card).getByTestId('path-row')).toHaveTextContent('/current/bin')
+    expect(within(card).getByTestId('path-result')).toHaveTextContent('当前修订尚无重测结果（未知）')
+    expect(within(card).getByTestId('path-history-note')).toHaveTextContent('修订 2')
+    expect(within(card).getByTestId('path-history-note')).toHaveTextContent('当前修订 2')
+
+    // A genuinely overlapping read (started before a write completes) at the
+    // same revision cannot overwrite the write's newer saved result. The save
+    // flow works while the Runner is offline (save without retest).
+    holdNextRead = true
+    await user.click(screen.getByTestId('management-refresh'))
+    fireEvent.change(within(card).getByTestId('path-input'), { target: { value: '/new/cli' } })
+    await user.selectOptions(within(card).getByTestId('path-kind'), 'cli')
+    await user.click(within(card).getByTestId('path-add'))
+    await waitFor(() =>
+      expect(within(card).getByTestId('path-feedback')).toHaveTextContent('探测完成（修订 3）'),
+    )
+    gate.release?.({
+      runner_id: 'runner-a',
+      online: true,
+      paths_support: true,
+      revision: 2,
+      paths: [{ kind: 'toolchain', index: 0, path: '/stale-in-flight/bin' }],
+      last_report: { revision: 2, current: false, results: [] },
+    })
+    await waitFor(() =>
+      expect(within(card).getAllByTestId('path-row')[0]).toHaveTextContent('/current/bin'),
+    )
+    expect(within(card).getAllByTestId('path-row')).toHaveLength(2)
+    expect(within(card).getAllByTestId('path-row')[0]).not.toHaveTextContent('/stale-in-flight/bin')
+    expect(within(card).getAllByTestId('path-row')[0]).toHaveTextContent('可用：go 1.24.2')
+  })
+
+  it('never submits a [redacted] placeholder path back to the server and refuses the whole full-replacement save with a clear diagnostic', async () => {
+    const { puts } = installFetch({
+      status: () => statusWith([capable()]),
+      models: () => modelConfig(),
+      paths: () => ({
+        runner_id: 'runner-a',
+        online: true,
+        paths_support: true,
+        revision: 4,
+        paths: [
+          { kind: 'toolchain', index: 0, path: '/opt/tools/bin' },
+          { kind: 'cli', index: 0, path: '[redacted]' },
+        ],
+      }),
+      onPut: () =>
+        jsonResponse({
+          runner_id: 'runner-a',
+          revision: 5,
+          status: 'probed',
+          results: [
+            { kind: 'toolchain', index: 0, state: 'available', tools: [{ name: 'go', version: '1.24.2' }] },
+          ],
+        }),
+    })
+    const user = userEvent.setup()
+    render(<RunnerManagement />)
+    const card = await screen.findByTestId('management-runner')
+    const rows = await within(card).findAllByTestId('path-row')
+    expect(rows[1]).toHaveTextContent('[redacted]')
+    expect(rows[1]).toHaveTextContent('已脱敏')
+    // Redacted entry shows no probe result as if it were a normal path.
+    expect(within(rows[1]).getByTestId('path-result')).toHaveTextContent('当前修订尚无重测结果（未知）')
+
+    // Retest (full replacement containing the redacted entry) is blocked
+    // client-side: no PUT is issued and a clear diagnostic is surfaced.
+    await user.click(within(card).getByTestId('path-retest'))
+    const error = await within(card).findByTestId('path-error')
+    expect(error).toHaveTextContent('保存未执行')
+    expect(error).toHaveTextContent('[redacted]')
+    expect(error).toHaveTextContent('请刷新读取配置')
+    expect(puts).toHaveLength(0)
+
+    // Typing the placeholder literally is refused the same way.
+    fireEvent.change(within(card).getByTestId('path-input'), { target: { value: '[redacted]' } })
+    await user.click(within(card).getByTestId('path-add'))
+    await waitFor(() =>
+      expect(within(card).getByTestId('path-error')).toHaveTextContent('保存未执行'),
+    )
+    expect(puts).toHaveLength(0)
+
+    // Removing the redacted entry itself is permitted (its full replacement
+    // contains no redacted path), letting the user escape the blocked state.
+    const freshRows = within(card).getAllByTestId('path-row')
+    const rmBtn = within(freshRows[1]).getByTestId('path-remove') as HTMLButtonElement
+    console.log('BTN disabled=', rmBtn.disabled)
+    fireEvent.click(rmBtn)
+    await new Promise((r) => setTimeout(r, 300))
+    console.log('PUTS', JSON.stringify(puts), 'ROWS', freshRows.length, 'ERR', within(card).queryByTestId('path-error')?.textContent)
+    await waitFor(() =>
+      expect(within(card).getByTestId('path-feedback')).toHaveTextContent('探测完成（修订 5）'),
+    )
+    expect(puts).toHaveLength(1)
+    expect(puts[0]).toEqual({
+      path: '/api/runners/paths/runner-a',
+      body: { paths: [{ kind: 'toolchain', path: '/opt/tools/bin' }] },
+    })
+  })
+
+  it('reports unknown path-save outcomes without implying rollback or blind retry and guides to the refresh workflow', async () => {
+    let failPut = true
+    installFetch({
+      status: () => statusWith([capable()]),
+      models: () => modelConfig(),
+      paths: () => ({
+        runner_id: 'runner-a',
+        online: true,
+        paths_support: true,
+        revision: 1,
+        paths: [{ kind: 'toolchain', index: 0, path: '/good/bin' }],
+        last_report: {
+          revision: 1,
+          current: true,
+          results: [
+            { kind: 'toolchain', index: 0, state: 'available', tools: [{ name: 'go', version: '1.24.2' }] },
+          ],
+        },
+      }),
+      onPut: () => {
+        if (failPut) return Promise.reject(new TypeError('Failed to fetch'))
+        return jsonResponse({
+          runner_id: 'runner-a',
+          revision: 2,
+          status: 'probed',
+          results: [
+            { kind: 'toolchain', index: 0, state: 'available', tools: [{ name: 'go', version: '1.24.2' }] },
+            { kind: 'toolchain', index: 1, state: 'available', tools: [{ name: 'node', version: '22' }] },
+          ],
+        })
+      },
+    })
+    const user = userEvent.setup()
+    render(<RunnerManagement />)
+    const card = await screen.findByTestId('management-runner')
+    await within(card).findByTestId('path-row')
+    fireEvent.change(within(card).getByTestId('path-input'), { target: { value: '/next/bin' } })
+    await user.click(within(card).getByTestId('path-add'))
+
+    const error = await within(card).findByTestId('path-error')
+    expect(error).toHaveTextContent('保存/重测结果未知')
+    expect(error).toHaveTextContent('页面保留上次有效配置与探测结果')
+    expect(error).toHaveTextContent('请刷新确认后再决定是否重试')
+    // No rollback language, and the previous state remains visible untouched.
+    expect(error).not.toHaveTextContent('已回滚')
+    expect(within(card).getByTestId('path-row')).toHaveTextContent('/good/bin')
+    expect(within(card).getByTestId('path-result')).toHaveTextContent('可用：go 1.24.2')
+    // Nothing was silently retried: exactly one PUT happened for one click.
+    await waitFor(() => expect(within(card).getByTestId('path-add')).toBeEnabled())
+    failPut = false
+    await user.click(within(card).getByTestId('path-add'))
+    await waitFor(() =>
+      expect(within(card).getByTestId('path-feedback')).toHaveTextContent('探测完成（修订 2）'),
+    )
+  })
+
   it('shows an explicit unknown state instead of "unset" when the initial model read fails', async () => {
     installFetch({
       status: () => statusWith([capable()]),

@@ -45,6 +45,20 @@ export interface RunnerPathUiState {
   feedback: Feedback | null
 }
 
+// Paths withheld by the Server's GET redaction arrive with this exact
+// placeholder (identical #1082 shape). It must be displayed as-is but never
+// sent back: a full-replacement PUT containing it would overwrite the real
+// stored value with the placeholder.
+export const REDACTED_PATH = '[redacted]'
+
+export function isRedactedPath(path: string | undefined): boolean {
+  return (path ?? '').trim() === REDACTED_PATH
+}
+
+export function hasRedactedEntry(inputs: RunnerPathInputView[]): boolean {
+  return inputs.some((entry) => isRedactedPath(entry.path))
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }

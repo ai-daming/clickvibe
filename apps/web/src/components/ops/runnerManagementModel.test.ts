@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { normalizeRunnerCapabilities } from './runnerCapabilities'
 import {
   buildPathEntries,
+  hasRedactedEntry,
+  isRedactedPath,
   countOnlineCapable,
   listCLIChoices,
   listModelChoices,
@@ -239,5 +241,14 @@ describe('model and path contract normalization #1082', () => {
       { kind: 'cli', index: 0, path: '/b' },
       { kind: 'toolchain', index: 1, path: '/c' },
     ])
+  })
+
+  it('detects [redacted] placeholder paths so full-replacement saves can refuse them', () => {
+    expect(isRedactedPath('[redacted]')).toBe(true)
+    expect(isRedactedPath(' [redacted] ')).toBe(true)
+    expect(isRedactedPath('/opt/tools/bin')).toBe(false)
+    expect(isRedactedPath(undefined)).toBe(false)
+    expect(hasRedactedEntry([{ kind: 'toolchain', path: '/a' }])).toBe(false)
+    expect(hasRedactedEntry([{ kind: 'toolchain', path: '/a' }, { kind: 'cli', path: '[redacted]' }])).toBe(true)
   })
 })

@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { RunnerPathKind, RunnerStatusView } from '../../api/types'
 import { TriangleAlert } from 'lucide-react'
 import { PATH_KINDS } from './runnerCapabilities'
-import { pathKindLabel, pathObservationText, type RunnerPathUiState } from './runnerManagementModel'
+import { pathKindLabel, pathObservationText, isRedactedPath, type RunnerPathUiState } from './runnerManagementModel'
 import { btnCls, FeedbackBox, inputCls } from './RunnerManagementControls'
 import { Badge } from './RuntimePresentation'
 import type { RuntimeRunner } from './runtimeModel'
@@ -177,6 +177,7 @@ export function RunnerPathPanel({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0">
                         <Badge>{pathKindLabel(entry.kind)}</Badge>
+                        {isRedactedPath(entry.path) && <Badge tone="warn">已脱敏</Badge>}
                         <code className="ml-1.5 break-all">{entry.path}</code>
                         <div
                           data-testid="path-result"
