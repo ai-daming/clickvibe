@@ -26,6 +26,15 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+const (
+	// fsRuntimeAlertTextRunes is the total alert body bound, matching the
+	// Server's rendering bound, and fsRuntimeAlertRefRunes bounds the
+	// per-episode request-ID reference appended to the body so history
+	// reconciliation can never match an identical earlier episode.
+	fsRuntimeAlertTextRunes = 1200
+	fsRuntimeAlertRefRunes  = 64
+)
+
 // auditEntryRuntimeAlert is this send path's audit entry kind. It lives
 // here, not in audit.go, so the alert wiring stays one self-owned file.
 const auditEntryRuntimeAlert = "runtime_capability_alert"
@@ -60,7 +69,14 @@ func (h *feishuHub) notifyRuntimeAlert(ctx context.Context, project, requestID, 
 		return protocol.ReceiptNotSent
 	}
 	key := "runtime-alert/" + requestID
-	content, err := json.Marshal(map[string]string{"text": text})
+	// The reconciliation matches the exact sent body against the provider's
+	// history, so identical earlier episodes would satisfy a new one. The
+	// bounded per-episode request-ID reference makes each episode's body
+	// provably distinct while the total stays inside the alert text bound.
+	ref := clipRunes(requestID, fsRuntimeAlertRefRunes)
+	suffix := "\n（告警回执编号 " + ref + "）"
+	body := clipRunes(text, fsRuntimeAlertTextRunes-len([]rune(suffix))) + suffix
+	content, err := json.Marshal(map[string]string{"text": body})
 	if err != nil {
 		h.audit(auditFact{Project: project, Entry: auditEntryRuntimeAlert,
 			RequestID: key, Effect: "runtime capability alert",
@@ -78,12 +94,24 @@ func (h *feishuHub) notifyRuntimeAlert(ctx context.Context, project, requestID, 
 	if err == nil && !validFsID(id) {
 		// The provider answered code 0 without an echoed message id: the
 		// receipt is incomplete, so classify the send from the provider's
-		// own history instead of assuming either answer.
+		// own history instead of assuming either answer. Only a proven
+		// delivery confirms; anything else stays unknown — a code 0 the
+		// history cannot confirm never becomes a confirmed send without a
+		// usable message id.
 		id, err = h.reconcileRuntimeAlert(sctx, chat, string(content), since)
-		reconciled = "不完全回执：以会话历史核对"
+		switch {
+		case err == nil && validFsID(id):
+			reconciled = "不完全回执：以会话历史核对"
+		case err == nil:
+			reconciled = "不完全回执：会话历史无法证实送达"
+			err = unknownFailf("feishu 运行期失配告警", "回执缺少消息编号且会话历史未证实送达")
+		default:
+			reconciled = "不完全回执：会话历史无法证实"
+		}
 	}
-	if err != nil && fsOutcomeUnknown(err) {
-		// An unknown outcome: a blind resend under the same uuid key can
+	if err != nil && reconciled == "" && fsOutcomeUnknown(err) {
+		// An unknown outcome from the POST itself (not from a reconciliation
+		// already performed above): a blind resend under the same uuid key can
 		// never be proven safe. Reconcile against the provider's history —
 		// a proven delivery is confirmed, a proven absence a definite
 		// non-send, and only an unprovable outcome stays unknown.

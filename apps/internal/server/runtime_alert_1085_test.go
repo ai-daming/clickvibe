@@ -421,3 +421,98 @@ func TestRuntimeCapabilityAlertNotBlockedNoop1085(t *testing.T) {
 		t.Fatalf("healthy project must be a no-op: calls=%v state=%+v", rec.calls(), st)
 	}
 }
+
+// TestRuntimeAlertCrashJournalResume1085: an attempt whose outcome was
+// never recorded (a crash or cancelled round after the pre-send journal)
+// resolves against the provider's uuid dedup window — inside it the same
+// request ID resumes (the channel dedups and reconciles the provider's
+// history, so the resume is provably safe), beyond it the episode stops
+// instead of blindly repeating.
+func TestRuntimeAlertCrashJournalResume1085(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, _ := modelEnv(t)
+	const goodID = "1111111111111111"
+	const badID = "2222222222222222"
+	fact := runtimeAlertBlockedEnv(t, s, goodID, badID)
+
+	rec := &runtimeAlertRecorder{}
+	rec.register(s)
+	ctx := context.Background()
+
+	// Crash after the pre-send journal: the state records an in-flight
+	// attempt with no outcome, moments ago.
+	st := runtimeAlertState{
+		Signature: fact.Signature, RequestID: "ep-crash",
+		Attempts: 1, AttemptedAt: s.now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := s.writeRuntimeAlertState("demo", st); err != nil {
+		t.Fatal(err)
+	}
+	s.runtimeAlertRound(ctx)
+	if len(rec.projects) != 1 || rec.requests[0] != "ep-crash" {
+		t.Fatalf("a recent lost outcome must resume the same episode request ID: %v", rec.calls())
+	}
+	if got := s.readRuntimeAlertState("demo"); got.Outcome != "confirmed" || got.ArmedAt == "" {
+		t.Fatalf("resumed episode must record its known outcome, got %+v", got)
+	}
+
+	// A lost outcome older than the provider's uuid dedup window can no
+	// longer be proven safe to repeat: the episode stops durably instead.
+	s2, _, _, _, _ := modelEnv(t)
+	runtimeAlertBlockedEnv(t, s2, goodID, badID)
+	rec2 := &runtimeAlertRecorder{}
+	rec2.register(s2)
+	stale := runtimeAlertState{
+		Signature: fact.Signature, RequestID: "ep-stale",
+		Attempts: 1, AttemptedAt: s2.now().UTC().Add(-2 * runtimeAlertUUIDWindow).Format(time.RFC3339Nano),
+	}
+	if err := s2.writeRuntimeAlertState("demo", stale); err != nil {
+		t.Fatal(err)
+	}
+	s2.runtimeAlertRound(ctx)
+	if len(rec2.projects) != 0 {
+		t.Fatalf("a stale lost outcome must never be blindly repeated: %v", rec2.calls())
+	}
+	if got := s2.readRuntimeAlertState("demo"); !got.Unresolved {
+		t.Fatalf("a stale lost outcome must durably stop the episode, got %+v", got)
+	}
+	s2.runtimeAlertRound(ctx)
+	if len(rec2.projects) != 0 {
+		t.Fatalf("the stopped episode must stay stopped: %v", rec2.calls())
+	}
+}
+
+// TestRuntimeAlertCancelledRoundPersistsUnknown1085: a round cancelled
+// mid-send whose result is uncertain durably stops the episode even though
+// the round never reached its outcome switch — a restart must not blindly
+// repeat an uncertain send; a definite non-send keeps its finite retry.
+func TestRuntimeAlertCancelledRoundPersistsUnknown1085(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, _ := modelEnv(t)
+	const goodID = "1111111111111111"
+	const badID = "2222222222222222"
+	runtimeAlertBlockedEnv(t, s, goodID, badID)
+
+	rec := &runtimeAlertRecorder{}
+	ctx, cancel := context.WithCancel(context.Background())
+	rec.status = func(ctx context.Context) p.NoticeReceiptStatus {
+		// The Server's round is cancelled while the send is in flight, and
+		// the send still reports an uncertain outcome.
+		cancel()
+		return p.ReceiptUnknown
+	}
+	rec.register(s)
+	s.runtimeAlertRound(ctx)
+	cancel()
+	if got := s.readRuntimeAlertState("demo"); !got.Unresolved {
+		t.Fatalf("an uncertain cancelled round must durably stop the episode, got %+v", got)
+	}
+	if n := len(rec.projects); n != 1 {
+		t.Fatalf("exactly one uncertain attempt must have been made: %v", rec.calls())
+	}
+	// The unknown outcome must survive as a stop across later rounds.
+	s.runtimeAlertRound(context.Background())
+	if len(rec.projects) != 1 {
+		t.Fatalf("an uncertain cancelled round must never retry: %v", rec.calls())
+	}
+}

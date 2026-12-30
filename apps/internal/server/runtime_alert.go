@@ -58,6 +58,12 @@ const (
 	runtimeAlertRunnerLimit = 20
 	runtimeAlertLineRunes   = 200
 	runtimeAlertTextRunes   = 1200
+	// runtimeAlertUUIDWindow mirrors the provider's uuid dedup validity
+	// window (the connector's fsRootWindow): inside it a repeat under the
+	// same per-episode request ID stays provably safe, beyond it an
+	// attempt whose outcome was never recorded can no longer be safely
+	// repeated.
+	runtimeAlertUUIDWindow = 45 * time.Minute
 )
 
 // runtimeAlertSendTimeout bounds one channel's send attempt: it is a var
@@ -141,6 +147,24 @@ func (s *Server) emitRuntimeAlert(ctx context.Context, fact RuntimeCapabilityFac
 	if st.Signature == fact.Signature && (st.ArmedAt != "" || st.Unresolved || st.Attempts >= runtimeAlertMaxAttempts) {
 		return
 	}
+	if st.Signature == fact.Signature && st.AttemptedAt != "" && st.Outcome == "" {
+		// The previous attempt's outcome was never recorded (a crash or a
+		// cancelled round after the pre-send journal). Inside the provider's
+		// uuid dedup window the same request ID stays provably safe — the
+		// channel keys the same dedup uuid and reconciles the provider's
+		// history — so resume this episode; beyond it a repeat can no longer
+		// be proven safe, so stop the episode loudly instead of repeating.
+		t, perr := time.Parse(time.RFC3339Nano, st.AttemptedAt)
+		if perr != nil || s.now().Sub(t) > runtimeAlertUUIDWindow {
+			st.Unresolved = true
+			if err := s.writeRuntimeAlertState(fact.Project, st); err != nil {
+				slog.Error("persist runtime alert state", "project", fact.Project, "err", Safe(err))
+			}
+			slog.Error("运行期失配告警上一次尝试结果未知且超出提供方去重窗口，本失配回合停止重试（恢复或新的失配将开启新告警）",
+				"project", fact.Project, "request_id", clipRunes(st.RequestID, 64))
+			return
+		}
+	}
 	s.runtimeAlertMu.Lock()
 	var sinks []runtimeAlertSink
 	for _, sink := range s.runtimeAlerts {
@@ -159,8 +183,12 @@ func (s *Server) emitRuntimeAlert(ctx context.Context, fact RuntimeCapabilityFac
 		st = runtimeAlertState{Signature: fact.Signature, RequestID: token()}
 	}
 	// Journal the episode and this attempt before any send: a crash or
-	// restart resumes the same request ID and attempt count.
+	// restart resumes the same request ID and attempt count, and the
+	// recorded in-flight instant decides whether that resume is still
+	// provably safe against the provider's uuid dedup window.
 	st.Attempts++
+	st.AttemptedAt = s.now().UTC().Format(time.RFC3339Nano)
+	st.Outcome = ""
 	if err := s.writeRuntimeAlertState(fact.Project, st); err != nil {
 		slog.Error("persist runtime alert episode", "project", fact.Project, "err", Safe(err))
 		return
@@ -181,31 +209,45 @@ func (s *Server) emitRuntimeAlert(ctx context.Context, fact RuntimeCapabilityFac
 			unknown++
 		}
 	}
-	if ctx.Err() != nil {
-		// The Server is shutting down mid-round: the attempt stays
-		// journalled and the episode resumes on the next start; no outcome
-		// class is guessed from a cancelled round.
-		return
-	}
-	switch {
-	case confirmed > 0:
-		st.ArmedAt = s.now().UTC().Format(time.RFC3339Nano)
-		if err := s.writeRuntimeAlertState(fact.Project, st); err != nil {
-			slog.Error("persist runtime alert signature", "project", fact.Project, "err", Safe(err))
-		}
-	case unknown > 0:
+	if unknown > 0 && confirmed == 0 {
 		// An unknown outcome means a repeat under the same request ID can
 		// no longer be proven safe against provider-side dedup: stop this
-		// episode's retries loudly instead of blindly repeating every
-		// round. A new mismatch signature — or recovery plus recurrence —
+		// episode's retries durably — even while the Server is shutting
+		// down mid-round, so a restart never blindly repeats an uncertain
+		// send. A new mismatch signature — or recovery plus recurrence —
 		// opens a fresh episode.
+		st.Outcome = "unknown"
 		st.Unresolved = true
 		if err := s.writeRuntimeAlertState(fact.Project, st); err != nil {
 			slog.Error("persist runtime alert state", "project", fact.Project, "err", Safe(err))
 		}
 		slog.Error("运行期失配告警结果未知，本轮起停止重试（恢复或新的失配将开启新告警）",
 			"project", fact.Project, "request_id", clipRunes(st.RequestID, 64))
+		return
+	}
+	if ctx.Err() != nil {
+		// The Server is shutting down mid-round with no unknown outcome: the
+		// attempt stays journalled in-flight and the episode resumes on the
+		// next start under the same request ID, provably dedup-safe inside
+		// the uuid window; no outcome class is guessed from a cancelled
+		// round.
+		return
+	}
+	switch {
+	case confirmed > 0:
+		st.Outcome = "confirmed"
+		st.ArmedAt = s.now().UTC().Format(time.RFC3339Nano)
+		if err := s.writeRuntimeAlertState(fact.Project, st); err != nil {
+			slog.Error("persist runtime alert signature", "project", fact.Project, "err", Safe(err))
+		}
 	default:
+		// A definite non-send: record the known outcome so the next bounded
+		// round retries this episode as a deliberate finite retry rather
+		// than reading the journal as a lost outcome.
+		st.Outcome = "not_sent"
+		if err := s.writeRuntimeAlertState(fact.Project, st); err != nil {
+			slog.Error("persist runtime alert outcome", "project", fact.Project, "err", Safe(err))
+		}
 		if st.Attempts >= runtimeAlertMaxAttempts {
 			slog.Error("运行期失配告警重试达到有限上限，本失配回合停止重试（恢复或新的失配将开启新告警）",
 				"project", fact.Project, "request_id", clipRunes(st.RequestID, 64), "attempts", st.Attempts)
@@ -216,14 +258,20 @@ func (s *Server) emitRuntimeAlert(ctx context.Context, fact RuntimeCapabilityFac
 // runtimeAlertState is the durable dedup record of one project's mismatch
 // episode: the fact signature (stable identity, never display wording),
 // the episode's request ID used as the channel's provider dedup key, the
-// attempt count behind the finite retry bound, and the instant a send was
-// confirmed (which arms the signature).
+// attempt count behind the finite retry bound, the instant a send was
+// confirmed (which arms the signature), and the in-flight journal of the
+// latest attempt: AttemptedAt with an empty Outcome means the outcome was
+// never recorded (a crash or cancelled round), which the next round
+// resolves against the provider's uuid dedup window instead of blindly
+// repeating.
 type runtimeAlertState struct {
-	Signature  string `json:"signature"`
-	RequestID  string `json:"request_id,omitempty"`
-	ArmedAt    string `json:"armed_at,omitempty"`
-	Attempts   int    `json:"attempts,omitempty"`
-	Unresolved bool   `json:"unresolved,omitempty"`
+	Signature   string `json:"signature"`
+	RequestID   string `json:"request_id,omitempty"`
+	ArmedAt     string `json:"armed_at,omitempty"`
+	Attempts    int    `json:"attempts,omitempty"`
+	Unresolved  bool   `json:"unresolved,omitempty"`
+	AttemptedAt string `json:"attempted_at,omitempty"`
+	Outcome     string `json:"outcome,omitempty"`
 }
 
 func (s *Server) runtimeAlertPath(project string) string {

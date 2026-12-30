@@ -284,3 +284,86 @@ func TestRuntimeAlertBoundedCtx1085(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+// TestRuntimeAlertBareReceipt1085: a code-0 response that echoes no
+// message id is an incomplete receipt — the send is confirmed only when
+// the provider's own history proves the exact body delivered; a code 0 the
+// history cannot confirm is never reported as a confirmed send without a
+// usable message id, and an unprovable bare receipt stays unknown.
+func TestRuntimeAlertBareReceipt1085(t *testing.T) {
+	t.Parallel()
+	hub, f := runtimeAlertTestHub(t, t.TempDir(), "oc_g")
+	text := "⚠️ 运行期能力失配 · 项目 demo"
+	ctx := context.Background()
+
+	// Code 0 without a message id, and the history proves the episode's
+	// body landed: confirmed via reconciliation.
+	f.setBareRoot(true)
+	if got := hub.notifyRuntimeAlert(ctx, "demo", "ep-bare", text); got != protocol.ReceiptConfirmed {
+		t.Fatalf("bare receipt proven delivered status = %v, want confirmed", got)
+	}
+	f.mu.Lock()
+	posts := len(f.history)
+	f.mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("a reconciled bare receipt must never resend: %d POSTs", posts)
+	}
+
+	// Code 0 without a message id, and the history proves nothing: the two
+	// answers contradict, so the outcome stays unknown — never a confirmed
+	// send without an id, and never a definite non-send either.
+	hub2, f2 := runtimeAlertTestHub(t, t.TempDir()+"-bare-miss", "oc_g")
+	f2.setBareRoot(true)
+	f2.setMissHistory(true)
+	if got := hub2.notifyRuntimeAlert(ctx, "demo", "ep-bare-miss", text); got != protocol.ReceiptUnknown {
+		t.Fatalf("unprovable bare receipt status = %v, want unknown", got)
+	}
+	f2.mu.Lock()
+	posts = len(f2.history)
+	f2.mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("an unprovable bare receipt must never resend inside the attempt: %d POSTs", posts)
+	}
+}
+
+// TestRuntimeAlertEpisodeSpecificReconcile1085: the reconciliation matches
+// the exact sent body, and identical earlier mismatch episodes produce
+// identical base bodies — so each episode's body carries a bounded stable
+// request-ID reference that makes it provably distinct: an older identical
+// episode in the provider's history can never satisfy (confirm) a new
+// episode's send.
+func TestRuntimeAlertEpisodeSpecificReconcile1085(t *testing.T) {
+	t.Parallel()
+	hub, f := runtimeAlertTestHub(t, t.TempDir(), "oc_g")
+	text := "⚠️ 运行期能力失配 · 项目 demo"
+	ctx := context.Background()
+
+	if got := hub.notifyRuntimeAlert(ctx, "demo", "episode-a", text); got != protocol.ReceiptConfirmed {
+		t.Fatalf("first episode send = %v", got)
+	}
+	r := <-f.roots
+	if !strings.Contains(r.text, "（告警回执编号 episode-a）") {
+		t.Fatalf("episode-a body must carry its bounded request-ID reference, got %q", r.text)
+	}
+
+	// The new episode's request is lost in transit: the provider's history
+	// holds only the earlier identical episode's body. Reconciliation must
+	// prove the new body absent — the old episode's presence must never
+	// confirm the new send — so the status is a definite non-send and the
+	// attempt never resends inside itself.
+	f.setLostRoot(true)
+	if got := hub.notifyRuntimeAlert(ctx, "demo", "episode-b", text); got != protocol.ReceiptNotSent {
+		t.Fatalf("prior identical episode must not confirm a new send, got %v", got)
+	}
+	f.mu.Lock()
+	posts := len(f.history)
+	f.mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("a proven-absent reconciliation must never resend inside the attempt: %d POSTs", posts)
+	}
+	select {
+	case r := <-f.roots:
+		t.Fatalf("a lost request surfaced as a second POST: %+v", r)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
