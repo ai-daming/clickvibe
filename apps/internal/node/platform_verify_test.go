@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -101,9 +102,16 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := gitexec.Command(t.Context(), args...)
 	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
+	// Stdout only: on a managed host the shim /usr/bin/git can emit xcrun
+	// cache warnings on stderr even when it succeeds, which must never
+	// corrupt a consumed SHA or path. Failures keep the stderr in the cause.
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("git %v: %v\nstdout: %s\nstderr: %s", args, err, out, exitErr.Stderr)
+		}
+		t.Fatalf("git %v: %v\nstdout: %s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
 }

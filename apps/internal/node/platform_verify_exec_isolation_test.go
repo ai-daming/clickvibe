@@ -25,8 +25,9 @@ import (
 // sandbox argv the acceptance command runs under) is actually enforced on
 // this host: a write outside the workspace must be denied. When the host
 // refuses to apply any nested sandbox (the probe the stand-in answers), the
-// boundary cannot be exercised here, so these behaviour tests skip; the
-// refusal path stays covered by TestPlatformVerifyIsolationFailureRefusesCommand.
+// boundary cannot be exercised here, so these live isolation tests skip;
+// the injected boundary-failure orchestration test covers the refusal path
+// separately, without a live boundary.
 func requireRealVerifySandbox(t *testing.T) {
 	t.Helper()
 	work := t.TempDir()
@@ -163,7 +164,16 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 // launcher fail and proves the command never starts, that the runner never
 // falls back to the plain launcher, and that the receipt reports an explicit
 // failure with the bounded cause — never passed, never untested.
+//
+// The injected failure leg is pure controlled orchestration and needs no
+// live boundary, so it never skips. The same-entry recovery leg runs
+// through whatever boundary is in effect on this host: the real platform
+// sandbox (sandbox-exec on macOS, bwrap on Linux) where a nested boundary
+// can be applied, otherwise the declared test stand-in — installed here
+// and logged as such, never silently substituted. Real write isolation
+// itself stays covered by the requireRealVerifySandbox-guarded tests.
 func TestPlatformVerifyIsolationFailureRefusesCommand(t *testing.T) {
+	boundaryBase := teamVerifyBoundaryBase(t)
 	f, req := newVerifyFixture(t, "issue-isolation-fail")
 	marker := filepath.Join(t.TempDir(), "ran")
 	// Written relative to the sandboxed checkout: the attempt workspace is
@@ -231,11 +241,12 @@ func TestPlatformVerifyIsolationFailureRefusesCommand(t *testing.T) {
 	if len(launchedArgv) == 0 || !strings.Contains(strings.Join(launchedArgv, " "), "recovered") {
 		t.Fatalf("plain launcher ran beyond the recovered same-entry command: %v", launchedArgv)
 	}
-	// The same attempt recovers: the second command runs through the real
-	// boundary once it is available again.
+	// The same attempt recovers: the second command runs through the
+	// boundary entry in effect on this host — the real platform sandbox
+	// where a nested one can be applied, the declared stand-in otherwise.
 	if len(launchedArgv) == 0 || !strings.Contains(strings.Join(launchedArgv, " "), "recovered") ||
-		filepath.Base(launchedArgv[0]) != "bwrap" {
-		t.Fatalf("same-entry recovery did not run through the real boundary: %v", launchedArgv)
+		filepath.Base(launchedArgv[0]) != boundaryBase {
+		t.Fatalf("same-entry recovery did not run through the %q boundary: %v", boundaryBase, launchedArgv)
 	}
 	if !strings.Contains(r.Cause, "sandbox unavailable") {
 		t.Fatalf("receipt cause: %q", r.Cause)
