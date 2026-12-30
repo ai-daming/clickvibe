@@ -332,7 +332,7 @@ case "$prompt" in
   *)
     curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data %s "$CLICKVIBE_MCP" >/dev/null || exit 23
     curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data %s "$CLICKVIBE_MCP" >/dev/null || exit 23
-    printf '%%s' "已创建并被接受。"
+    printf '%%s' "建单请求已提交，实际建单结果以系统核实为准。"
     ;;
 esac
 `, issueTestShellQuote(issueTestRPC(t, 1, "cv_prepare_issue", `{}`)),
@@ -388,7 +388,7 @@ func TestPostFilingAssociatedSessionCanFileNewIssueWithCurrentAuthorization(t *t
 		payload := issueTestRPC(t, 1, c.name, c.args)
 		fmt.Fprintf(&b, "    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data %s \"$CLICKVIBE_MCP\" > %s || exit 23\n", issueTestShellQuote(payload), issueTestShellQuote(c.out))
 	}
-	fmt.Fprintf(&b, "    printf '%%s' %s\n    ;;\nesac\n", issueTestShellQuote("已创建修复导出报表超时的新工单。"))
+	fmt.Fprintf(&b, "    printf '%%s' %s\n    ;;\nesac\n", issueTestShellQuote("建单请求已提交，实际建单结果以系统核实为准。"))
 	t.Setenv("PROMPT_DUMP", dump)
 	h := issueTestHandler(t, srv, issueTestWriteScript(t, "model.sh", b.String()))
 
