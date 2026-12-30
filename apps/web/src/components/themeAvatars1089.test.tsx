@@ -55,7 +55,11 @@ describe('WishingTurtle', () => {
     const turtle = screen.getByTestId('wishing-turtle')
     expect(turtle).toHaveAttribute('aria-label', '许愿龟')
     expect(screen.getByTestId('turtle-wish')).toHaveTextContent('许愿龟在此守护需求讨论')
-    await user.click(screen.getByTestId('toss-coin'))
+    // Keyboard path: the trigger is a real button, so Tab reaches it and
+    // Enter tosses the coin.
+    await user.tab()
+    expect(screen.getByTestId('toss-coin')).toHaveFocus()
+    await user.keyboard('{Enter}')
     expect(screen.getByTestId('turtle-wish')).toHaveTextContent('愿望已投进许愿池')
     // The animated coin mounts only when motion is allowed (jsdom has no
     // matchMedia, so prefersReducedMotion() resolves to "allowed").

@@ -68,9 +68,11 @@ const isOpsEntry = (view: View): view is OpsEntry =>
 export default function App() {
   const [view, setView] = useState<View>('workbench')
   // Issue #1089: the presentation-only theme switch lives in the top bar.
-  // It persists to localStorage (with an in-memory fallback when storage is
-  // restricted) and is reflected as data-theme on the document root; it
-  // never touches routing, selection, drafts or any business state.
+  // React state owns the live choice (so a restricted environment still
+  // switches for this page load); localStorage persistence is best-effort
+  // and a refresh lands on what was actually persisted. The switch is
+  // reflected as data-theme on the document root and never touches routing,
+  // selection, drafts or any business state.
   const [theme, setThemeState] = useTheme()
   useEffect(() => {
     applyTheme(theme)

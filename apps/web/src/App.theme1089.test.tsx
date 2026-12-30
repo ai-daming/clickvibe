@@ -123,14 +123,19 @@ it('restricted localStorage degrades silently to the default theme', async () =>
   expect(toggle).toHaveAttribute('aria-pressed', 'true')
 })
 
-it('avatars and the wishing turtle are present through the real entries', async () => {
+it('the wishing turtle exists only in the RPG theme', async () => {
   setup()
   const user = userEvent.setup()
   render(<App />)
   await openComposerDraft(user)
 
-  // The Intake discussion area hosts the wishing turtle with its own
-  // keyboard-reachable trigger.
+  // Classic theme: no turtle at all — not rendered into the layout or the
+  // accessibility tree, so no 投币 trigger is offered.
+  expect(screen.queryByTestId('wishing-turtle')).toBeNull()
+
+  // RPG theme: the Intake discussion area hosts the wishing turtle with its
+  // own keyboard-reachable trigger.
+  await user.click(screen.getByTestId('theme-toggle'))
   expect(screen.getByTestId('wishing-turtle')).toHaveAttribute('aria-label', '许愿龟')
   await user.click(screen.getByTestId('toss-coin'))
   expect(screen.getByTestId('turtle-wish')).toHaveTextContent('愿望已投进许愿池')

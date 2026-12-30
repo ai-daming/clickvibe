@@ -6,23 +6,22 @@ import { useCallback, useState } from 'react'
 // data-theme attribute on the document root, where the RPG CSS variable
 // overrides in theme-rpg.css take over. Storage is best-effort: in a
 // restricted environment (privacy mode, disabled storage) reads and writes
-// fail silently and the theme degrades to the in-memory default 简洁主题 —
-// the page and every business operation continue unaffected.
+// fail silently and the theme degrades to the default 简洁主题 — the page
+// and every business operation continue unaffected. There is deliberately
+// no module-level cache: the React state owns the current page-load choice
+// (so a failed persist still switches the live theme), while loadTheme
+// always answers from storage so a fresh mount reflects what was really
+// persisted — not what a previous attempt merely tried to save.
 
 export type Theme = 'classic' | 'rpg'
 
 const STORAGE_KEY = 'cv-theme'
-
-// In-memory fallback for restricted storage: the choice still works for the
-// current page load, it just does not survive a refresh.
-let memoryTheme: Theme | null = null
 
 function normalize(value: string | null): Theme | null {
   return value === 'rpg' || value === 'classic' ? value : null
 }
 
 export function loadTheme(): Theme {
-  if (memoryTheme) return memoryTheme
   try {
     return normalize(window.localStorage.getItem(STORAGE_KEY)) ?? 'classic'
   } catch {
@@ -31,11 +30,12 @@ export function loadTheme(): Theme {
 }
 
 export function saveTheme(theme: Theme): void {
-  memoryTheme = theme
   try {
     window.localStorage.setItem(STORAGE_KEY, theme)
   } catch {
-    // Restricted storage: keep the in-memory default fallback, never throw.
+    // Restricted storage: best-effort only. The caller's React state keeps
+    // the choice alive for this page load; a refresh lands on whatever the
+    // environment actually persisted (the default when nothing did).
   }
 }
 
