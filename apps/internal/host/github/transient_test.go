@@ -168,6 +168,64 @@ func TestPublishReadFailureIsTransientWithoutWrite(t *testing.T) {
 	}
 }
 
+// Issue #1115: GitHub GraphQL's "rate limit already exceeded" wording is
+// an explicit rate-limit statement: a read-only Get that receives it must
+// carry the typed transient marker (no write was attempted) with the
+// redacted, bounded single-line cause — alone and riding an HTTP 403 frame.
+func TestGetGraphQLRateLimitAlreadyExceededIsTransientWithoutWrite(t *testing.T) {
+	for _, stderr := range []string{
+		"gh: GraphQL: API rate limit already exceeded for user ID 287653203.\\n",
+		"gh: HTTP 403: GraphQL: API rate limit already exceeded for user ID 287653203.\\n",
+	} {
+		rules := authRules()
+		rules = append(rules, fakeRule{"issue view 5 --repo acme/demo*", "1", "", stderr})
+		fakeBin(t, rules...)
+		h, err := Open(testProject(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.Get(t.Context(), "5")
+		if err == nil || !protocol.IsTransient(err) {
+			t.Fatalf("a GraphQL rate limit already exceeded while reading the issue waits out the backoff: %v", err)
+		}
+		if protocol.WriteWasAttempted(err) {
+			t.Fatalf("a failed read proves no write was attempted: %v", err)
+		}
+		if strings.Contains(err.Error(), "\\n") {
+			t.Fatalf("the cause stays a single line: %q", err.Error())
+		}
+		if len([]rune(err.Error())) > 400 {
+			t.Fatalf("the cause stays bounded: %q", err.Error())
+		}
+	}
+}
+
+// The GraphQL "already exceeded" wording never outranks a deterministic
+// refusal in the same stderr, and a bare HTTP 403 without an explicit
+// limit statement stays the refusal.
+func TestGetGraphQLRateLimitWithPermanentRefusalIsNotTransient(t *testing.T) {
+	for _, stderr := range []string{
+		"gh: HTTP 401: Bad credentials\\nGraphQL: API rate limit already exceeded for user ID 287653203.\\n",
+		"gh: HTTP 404: Not Found\\nGraphQL: API rate limit already exceeded for user ID 287653203.\\n",
+		"gh: HTTP 422: Validation Failed\\nGraphQL: API rate limit already exceeded for user ID 287653203.\\n",
+		"gh: GraphQL: API rate limit already exceeded for user ID 287653203. (bad credentials)\\n",
+		"gh: GraphQL: API rate limit already exceeded for user ID 287653203. (billing)\\n",
+		"gh: HTTP 403: Forbidden\\n",
+	} {
+		rules := authRules()
+		rules = append(rules, fakeRule{"issue view 5 --repo acme/demo*", "1", "", stderr})
+		fakeBin(t, rules...)
+		h, err := Open(testProject(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.Get(t.Context(), "5")
+		if err == nil || protocol.IsTransient(err) {
+			t.Fatalf("a deterministic refusal must surface, never blind-wait: %v", err)
+		}
+	}
+}
+
 func TestTransientCauseStaysBoundedAndRedacted(t *testing.T) {
 	failure := newFailure("list issues", errors.New("x"), "gh: HTTP 429: rate limit exceeded for token ghp_ABCDEFGHIJKLMNOPQRSTUVWX\n")
 	if !protocol.IsTransient(failure) {

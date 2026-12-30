@@ -114,6 +114,8 @@ func TestTransientSummaryRegressionMatrix(t *testing.T) {
 		{"http 429", "gh: HTTP 429: Too Many Requests (rate limit exceeded)", "速率限制"},
 		{"error 429", "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}", "速率限制"},
 		{"secondary rate limit on 403", "HTTP 403: You have exceeded a secondary rate limit", "速率限制"},
+		{"graphql rate limit already exceeded", "merge: github get issue: GraphQL: API rate limit already exceeded for user ID 287653203.", "速率限制"},
+		{"graphql rate limit already exceeded on 403", "gh: HTTP 403: GraphQL: API rate limit already exceeded for user ID 287653203.", "速率限制"},
 		{"too many requests", "gh: too many requests", "速率限制"},
 		{"rate_limited", "stream error: RATE_LIMITED; please retry", "速率限制"},
 		// Outages and temporary unavailability.
@@ -160,6 +162,8 @@ func TestTransientSummaryRegressionMatrix(t *testing.T) {
 		{"billing beats 503", "gh: HTTP 503 while billing reports your billing quota is exhausted", ""},
 		{"auth beats 429", "API Error: 429 invalid API key", ""},
 		{"bare 403 refusal", "gh: HTTP 403: Forbidden", ""},
+		{"graphql limit beats auth", "GraphQL: API rate limit already exceeded (HTTP 401: Bad credentials)", ""},
+		{"graphql limit beats billing", "GraphQL: API rate limit already exceeded (billing quota exhausted)", ""},
 		{"certificate refusal", "fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS, handshake failed: The certificate is not trusted.", ""},
 		{"tls fatal alert", "fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS, handshake failed: A TLS fatal alert has been received.", ""},
 		{"ssl certificate problem", "curl: (35) SSL connect error: SSL certificate problem: unable to get local issuer certificate", ""},
