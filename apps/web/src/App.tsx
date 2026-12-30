@@ -111,6 +111,14 @@ export default function App() {
     return dest
   }, [])
 
+  // A cold mount never fires popstate: the initial parse alone would leave
+  // /system (names no page) stuck without an owning entry. The same
+  // normalization navigate and popstate apply runs once on mount, replacing
+  // the landing in place (no back-stack pollution).
+  useEffect(() => {
+    setRoute(normalizeRoute(parseConsoleRoute(window.location.pathname, window.location.search)))
+  }, [normalizeRoute])
+
   // One navigation primitive: write the history entry (push by default,
   // replace only for default landings), then re-read the URL. A navigation
   // to the address already shown is dropped entirely — no duplicate or
@@ -146,6 +154,9 @@ export default function App() {
   }, [])
   useEffect(() => {
     if (route.kind === 'project') lastProject.current = route.project
+    // A URL-driven system route carries the actual project filter (cold
+    // open or popstate); top-bar switches must keep following it.
+    if (route.kind === 'system') systemProject.current = route.project ?? ''
   }, [route])
 
   // The workbench settles the root landing: replace / with the resolved
@@ -185,6 +196,7 @@ export default function App() {
     (next: View, requestedPage?: OpsSubview) => {
       if (isOpsEntry(next)) {
         setFromEntry(null)
+        setTeamOpen(false)
         const page = normalizeEntryPage(next, requestedPage ?? entryPageMemory.current[next])
         if (requestedPage) rememberEntryPage(page)
         navigate({
@@ -193,6 +205,7 @@ export default function App() {
           ...(systemProject.current ? { project: systemProject.current } : {}),
         })
       } else if (next === 'workbench') {
+        setTeamOpen(false)
         navigate(
           lastProject.current
             ? { kind: 'project', project: lastProject.current, page: 'home' }

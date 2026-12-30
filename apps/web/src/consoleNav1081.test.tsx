@@ -200,18 +200,91 @@ describe('five-entry top bar (#1081)', () => {
     expect(screen.getByTestId('ws-route')).toHaveTextContent('"page":"home"')
   })
 
-  it('replaces / and /system default landings without polluting the back stack', async () => {
+  it('replaces the / landing without polluting the back stack', async () => {
     stubConsoleFetch()
     render(<App />)
     // Root landing: replaced in place with the resolved project address.
     await waitFor(() => expect(window.location.pathname).toBe('/projects/demo'))
-    // /system without a page normalizes to 工单总览, keeping an explicit
-    // project filter through the query.
+  })
+
+  it('normalizes a cold /system?project=demo mount to the overview address without popstate', async () => {
+    stubConsoleFetch()
+    // Real cold entry: the address is loaded before the app mounts and no
+    // event is dispatched — the shell normalizes its own landing.
     window.history.replaceState({}, '', '/system?project=demo')
-    fireEvent(window, new PopStateEvent('popstate'))
+    render(<App />)
     await waitFor(() => expect(window.location.pathname + window.location.search).toBe('/system/overview?project=demo'))
     expect(screen.getByRole('tab', { name: '工单总览', selected: true })).toBeTruthy()
     expect(within(screen.getByRole('main', { name: '运维与观察' })).getAllByText('系统与管理').length).toBeGreaterThan(0)
+    expect(topNav().getByRole('tab', { name: '系统与管理', selected: true })).toBeTruthy()
+  })
+
+  it('leaves 团队与规范 when re-entering the entry whose address is already current, keeping history deduped', async () => {
+    stubConsoleFetch()
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByTestId('workspace')
+    await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
+    await user.click(topNav().getByRole('tab', { name: '团队与规范' }))
+    expect(screen.getByRole('main', { name: '团队与规范' })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/system/overview')
+    // Same address: the navigation is dropped, but the team panel leaves.
+    await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
+    expect(window.location.pathname).toBe('/system/overview')
+    expect(screen.queryByRole('main', { name: '团队与规范' })).toBeNull()
+    expect(screen.getByRole('main', { name: '运维与观察' })).toBeInTheDocument()
+    expect(topNav().getByRole('tab', { name: '系统与管理', selected: true })).toBeTruthy()
+    // The dropped navigation added no history entry: back returns to the desk.
+    window.history.back()
+    await waitFor(() => expect(window.location.pathname).toBe('/projects/demo'))
+    expect(topNav().getByRole('tab', { name: '工作台', selected: true })).toBeTruthy()
+  })
+
+  it('leaves 团队与规范 when switching to another entry from the reserved shell', async () => {
+    stubConsoleFetch()
+    const user = userEvent.setup()
+    render(<App />)
+    await screen.findByTestId('workspace')
+    await user.click(topNav().getByRole('tab', { name: '团队与规范' }))
+    expect(screen.getByRole('main', { name: '团队与规范' })).toBeInTheDocument()
+    await user.click(topNav().getByRole('tab', { name: '留言板' }))
+    expect(screen.queryByRole('main', { name: '团队与规范' })).toBeNull()
+    expect(window.location.pathname).toBe('/system/posts')
+    expect(screen.getByLabelText('Agent 留言板')).toBeInTheDocument()
+  })
+
+  it('carries a cold-opened system project filter across top-bar entry switches', async () => {
+    stubConsoleFetch()
+    const user = userEvent.setup()
+    window.history.replaceState({}, '', '/system/logs?project=demo')
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '原始日志', selected: true })).toBeTruthy())
+    // The filter came from the URL, not from a manual report; switching
+    // entries must keep following the actual filter.
+    await user.click(topNav().getByRole('tab', { name: 'Runner 与 Team' }))
+    expect(window.location.pathname + window.location.search).toBe('/system/runtime?project=demo')
+    expect(screen.getByRole('tab', { name: '系统总览', selected: true })).toBeTruthy()
+  })
+
+  it('replays popstate scope in both directions without one mount reporting a stale scope over the forward entry', async () => {
+    stubConsoleFetch()
+    const user = userEvent.setup()
+    window.history.replaceState({}, '', '/system/logs?project=demo')
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '原始日志', selected: true })).toBeTruthy())
+    await user.click(topNav().getByRole('tab', { name: '留言板' }))
+    expect(window.location.pathname + window.location.search).toBe('/system/posts?project=demo')
+    // Back: the ops entry remounts on the popped address and adopts it.
+    window.history.back()
+    await waitFor(() => expect(screen.getByRole('tab', { name: '原始日志', selected: true })).toBeTruthy())
+    expect(window.location.pathname + window.location.search).toBe('/system/logs?project=demo')
+    // Forward: the board entry restores exactly what the forward entry names.
+    window.history.forward()
+    await waitFor(() => expect(screen.getByLabelText('Agent 留言板')).toBeInTheDocument())
+    expect(window.location.pathname + window.location.search).toBe('/system/posts?project=demo')
+    expect(screen.getByRole('tab', { name: 'Agent 留言板', selected: true })).toBeTruthy()
+    // No late echo rewrote the forward address.
+    await waitFor(() => expect(window.location.pathname + window.location.search).toBe('/system/posts?project=demo'))
   })
 
   it('keeps browser history and popstate working across entries and project pages', async () => {
