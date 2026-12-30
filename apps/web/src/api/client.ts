@@ -3,17 +3,32 @@
 // server) and failures surface as a redacted, readable ApiError instead of
 // an uncaught exception: no stack traces, no tokens, no server internals.
 
+import type { ModelCapabilityIssueView } from './types'
+
 export class ApiError extends Error {
   readonly status: number
   // The server's additive machine-readable failure phase (#952 contract),
   // when present and well-formed. Never displayed; only compared so a
   // caller can distinguish failure kinds without parsing localized text.
   readonly phase?: string
-  constructor(status: number, message: string, phase?: string) {
+  // Issue #1082: bounded, validated detail for the opt-in management write
+  // routes only (structured 422 capability diagnostics and invalid-path
+  // causes). Default reads still never touch an error body.
+  readonly detail?: string
+  readonly runnerIssues?: ModelCapabilityIssueView[]
+  constructor(
+    status: number,
+    message: string,
+    phase?: string,
+    detail?: string,
+    runnerIssues?: ModelCapabilityIssueView[],
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.phase = phase
+    this.detail = detail
+    this.runnerIssues = runnerIssues
   }
 }
 
@@ -65,11 +80,14 @@ function headerPhase(res: Response): string | undefined {
 // (old Safari): the helper falls back to AbortController + setTimeout with
 // the same duration, so the first request can never hang forever and a
 // timeout stays distinguishable from a plain network failure.
+type ErrorReader = (res: Response, status: number, phase?: string) => Promise<ApiError | null>
+
 async function apiFetch<T>(
   path: string,
   init?: RequestInit,
   timeoutMs = TIMEOUT_MS,
   read: (res: Response) => Promise<T> = readJson<T>,
+  errorRead?: ErrorReader,
 ): Promise<T> {
   const nativeTimeout = typeof AbortSignal.timeout === 'function'
   const ctrl = nativeTimeout ? null : new AbortController()
@@ -97,8 +115,21 @@ async function apiFetch<T>(
       // Error bodies can contain private diagnostics and may never complete:
       // the classification comes from the bounded header synchronously, the
       // wording from the local status map, and the body is cancelled without
-      // being awaited. Nothing from the body is ever read or shown.
+      // being awaited. Only the opt-in management write routes ask for a
+      // bounded, validated JSON detail; every other reader keeps this rule.
       const phase = headerPhase(res)
+      if (errorRead) {
+        let custom: ApiError | null = null
+        try {
+          custom = await errorRead(res, res.status, phase)
+        } catch {
+          custom = null
+        }
+        if (custom) {
+          void res.body?.cancel().catch(() => {})
+          throw custom
+        }
+      }
       void res.body?.cancel().catch(() => {})
       throw new ApiError(res.status, friendly(res.status), phase)
     }
@@ -168,6 +199,91 @@ export async function apiPost<T>(
     ? { body }
     : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }
   return apiFetch<T>(path, { method: 'POST', ...data, ...init }, timeoutMs)
+}
+
+// Issue #1082: management writes opt into the server's structured failure
+// contract (422 capability diagnostics / invalid-path cause). The body read
+// is bounded and validates only the known fields; an oversized or malformed
+// body falls back to the local status wording, never raw server text.
+function boundedDetail(value: string): string | undefined {
+  const clean = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
+  if (!clean) return undefined
+  if (clean.length <= 1000) return clean
+  return `${clean.slice(0, 400)}…${clean.slice(-595)}`
+}
+
+async function readManagementError(
+  res: Response,
+  status: number,
+  phase?: string,
+): Promise<ApiError | null> {
+  const ct = res.headers.get('Content-Type') ?? ''
+  if (!ct.includes('json')) return null
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const parsed = await Promise.race([
+    res.json().catch(() => null),
+    new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        void res.body?.cancel().catch(() => {})
+        resolve(null)
+      }, 3000)
+    }),
+  ]).finally(() => {
+    if (timer !== null) clearTimeout(timer)
+  })
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+  const raw = parsed as Record<string, unknown>
+  const detail =
+    typeof raw.error === 'string' ? boundedDetail(raw.error) : undefined
+  let runnerIssues: ModelCapabilityIssueView[] | undefined
+  if (Array.isArray(raw.runners)) {
+    const issues: ModelCapabilityIssueView[] = []
+    for (const entry of raw.runners.slice(0, 100)) {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+      const e = entry as Record<string, unknown>
+      if (
+        typeof e.runner !== 'string' ||
+        typeof e.state !== 'string' ||
+        typeof e.reason !== 'string'
+      ) {
+        continue
+      }
+      const runner = boundedDetail(e.runner)
+      const state = boundedDetail(e.state)
+      const reason = boundedDetail(e.reason)
+      if (!runner || !state || !reason) continue
+      issues.push({ runner, state, reason })
+    }
+    if (issues.length) runnerIssues = issues
+  }
+  if (!detail && !runnerIssues) return null
+  return new ApiError(status, friendly(status), phase, detail, runnerIssues)
+}
+
+function apiManagementWrite<T>(
+  method: 'PUT' | 'DELETE',
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  return apiFetch<T>(
+    path,
+    {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    },
+    TIMEOUT_MS,
+    readJson<T>,
+    readManagementError,
+  )
+}
+
+export function apiPut<T>(path: string, body?: unknown): Promise<T> {
+  return apiManagementWrite<T>('PUT', path, body)
+}
+
+export function apiDelete<T>(path: string): Promise<T> {
+  return apiManagementWrite<T>('DELETE', path)
 }
 
 // The server reads uploads for up to 60s before starting the round.

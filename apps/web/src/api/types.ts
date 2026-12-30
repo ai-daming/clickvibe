@@ -819,6 +819,61 @@ export interface EntryCapabilityView {
   reason?: CapabilityReason
 }
 
+// Issue #1079: observations for AI CLI probes, discovered models and the
+// two custom-path classes. These use the literal available/unavailable/
+// unknown vocabulary (distinct from #1064's ready state). Unknown carries
+// probe-failed/probe-unsupported; unavailable carries one fixed cause.
+export type ObservationState = 'available' | 'unavailable' | 'unknown'
+export type ObservationReason =
+  | 'not-found'
+  | 'sandbox-refused'
+  | 'timeout'
+  | 'config-invalid'
+  | 'path-invalid'
+  | 'probe-failed'
+  | 'probe-unsupported'
+
+export type CLIAuthState = 'configured' | 'missing' | 'unknown'
+
+export interface CLIAuthObservationView {
+  state: CLIAuthState
+  reason?: CapabilityReason
+}
+
+export interface SandboxObservationView {
+  state: ObservationState
+  reason?: ObservationReason
+}
+
+export interface CLIToolObservationView {
+  name: string
+  state: ObservationState
+  reason?: ObservationReason
+  version?: string
+  auth?: CLIAuthObservationView
+  sandbox?: SandboxObservationView
+}
+
+export interface CLIModelsView {
+  cli: string
+  models: string[]
+}
+
+export type RunnerPathKind = 'toolchain' | 'cli'
+
+export interface PathToolView {
+  name: string
+  version?: string
+}
+
+export interface PathObservationView {
+  kind: RunnerPathKind
+  index: number
+  state: ObservationState
+  reason?: ObservationReason
+  tools?: PathToolView[]
+}
+
 // The optional, non-sensitive capability block one online Runner reports
 // with its heartbeat (mirrors protocol.RunnerCapabilities). A missing
 // model_logins list means no login state was reported; an explicit empty
@@ -829,6 +884,10 @@ export interface RunnerCapabilitiesView {
   model_logins?: ModelLoginCapabilityView[]
   intake?: IntakeCapabilityView
   entries?: EntryCapabilityView[]
+  // #1079 additive blocks; absent stays unknown/not reported.
+  cli_tools?: CLIToolObservationView[]
+  model_catalog?: CLIModelsView[]
+  custom_paths?: PathObservationView[]
 }
 
 export interface RunnerStatusView {
@@ -844,6 +903,63 @@ export interface RunnerStatusView {
   // and the Server omits it for offline Runners. Any value that somehow
   // reaches an offline card is displayed only as last-reported history.
   capabilities?: RunnerCapabilitiesView
+  // Issue #1082: the Runner declares the custom-path push/retest contract
+  // with "paths-v1". Absent on older Runners; only meaningful when online.
+  paths_support?: string
+}
+
+// ---- Issue #1082: four-tier model configuration management API ----
+
+export interface IdentityModelView {
+  cli: string
+  model?: string
+  effort?: string
+}
+
+export interface ModelsConfigView {
+  global: IdentityModelView | null
+  projects: Record<string, IdentityModelView>
+  runners: Record<string, IdentityModelView>
+}
+
+export interface ModelsConfigResultView {
+  ok: boolean
+  matched_runners: string[]
+}
+
+export interface ModelCapabilityIssueView {
+  runner: string
+  state: string
+  reason: string
+}
+
+// ---- Issue #1082: per-Runner custom-path management API ----
+
+export interface RunnerPathConfigView {
+  runner_id: string
+  online: boolean
+  paths_support: boolean
+  revision: number
+  paths: { kind: RunnerPathKind; index: number; path: string }[]
+  last_report?: {
+    revision: number
+    results: PathObservationView[]
+    at?: string
+    current: boolean
+  }
+}
+
+export interface RunnerPathWriteResultView {
+  runner_id: string
+  revision: number
+  status: 'probed' | 'offline' | 'timeout' | 'cancelled'
+  results?: PathObservationView[]
+  diagnostic?: string
+}
+
+export interface RunnerPathInputView {
+  kind: RunnerPathKind
+  path: string
 }
 
 export interface MemberSnapshotView {
