@@ -232,6 +232,10 @@ type Server struct {
 	// snippets is the global prompt snippet library (#1080), lazily loaded
 	// from snippets.json on first use and guarded by its own mutex.
 	snippets snippetLibrary
+	// identities is the unified team-identity catalog (#1083), lazily loaded
+	// from identities.json on first use and guarded by its own mutex. Lock
+	// order: identities.mu -> snippets.mu.
+	identities identityLibrary
 }
 
 // EnableConsoleLogin turns on the Web Console's in-site login gate (#995).

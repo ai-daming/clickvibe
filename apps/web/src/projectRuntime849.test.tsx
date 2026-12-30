@@ -62,7 +62,7 @@ function stubFetch(runtimeStatus: unknown = status) {
 }
 
 async function openProjectRuntime(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(screen.getByRole('tab', { name: '系统中心' }))
+  await user.click(screen.getByRole('tab', { name: 'Runner 与 Team' }))
   await user.click(screen.getByRole('tab', { name: '项目运行状态' }))
   await screen.findByRole('article', { name: 'alpha' })
 }
@@ -115,12 +115,12 @@ it('routes the same number from workload and queue by project and restores the p
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('beta')
   expect(within(screen.getByTestId('workspace')).getByText('#42 beta 的工作台工单')).toBeInTheDocument()
 
-  await user.click(screen.getByRole('button', { name: '返回系统中心' }))
+  await user.click(screen.getByRole('button', { name: '返回系统与管理' }))
   expect(screen.getByRole('tab', { name: '项目运行状态', selected: true })).toBeInTheDocument()
   const restoredFilter = await screen.findByLabelText('系统项目筛选')
   expect(restoredFilter).toHaveValue('beta')
   await user.selectOptions(restoredFilter, 'alpha')
-  await user.click(screen.getByRole('tab', { name: '项目工作台' }))
+  await user.click(screen.getByRole('tab', { name: '工作台' }))
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('beta')
   await user.type(screen.getByLabelText('需求讨论输入框'), '发给 beta 的工单')
   await user.click(screen.getByRole('button', { name: '发送' }))
@@ -130,7 +130,7 @@ it('routes the same number from workload and queue by project and restores the p
     project: 'beta', conversation_id: 'c-bound-beta', text: '发给 beta 的工单',
   })]))
 
-  await user.click(screen.getByRole('tab', { name: '系统中心' }))
+  await user.click(screen.getByRole('tab', { name: 'Runner 与 Team' }))
   expect(await screen.findByLabelText('系统项目筛选')).toHaveValue('alpha')
   await user.click(await screen.findByRole('button', { name: '打开工单 alpha #42' }))
   expect(await screen.findByLabelText('需求讨论输入框')).toBeInTheDocument()
@@ -153,11 +153,11 @@ it('keeps the workbench merge queue scoped to its project', async () => {
   expect(screen.queryByLabelText('系统项目筛选')).not.toBeInTheDocument()
 })
 
-it.each(['系统中心', '项目工作台'])('keeps readable queue rows at their original positions in %s', async (area) => {
+it.each(['Runner 与 Team', '工作台'])('keeps readable queue rows at their original positions in %s', async (area) => {
   stubFetch({ ...status, projects: [{ ...status.projects[0], queue: [null, ...status.projects[0].queue] }] })
   const user = userEvent.setup()
   render(<App />)
-  if (area === '系统中心') {
+  if (area === 'Runner 与 Team') {
     await openProjectRuntime(user)
   } else {
     await screen.findByLabelText('选择项目')
@@ -171,19 +171,19 @@ it.each(['系统中心', '项目工作台'])('keeps readable queue rows at their
   expect(screen.queryByText('1 张工单')).not.toBeInTheDocument()
 })
 
-it.each(['系统中心', '项目工作台'])('distinguishes an unreadable queue from a verified empty queue in %s', async (area) => {
+it.each(['Runner 与 Team', '工作台'])('distinguishes an unreadable queue from a verified empty queue in %s', async (area) => {
   const openQueue = async (queue: unknown[]) => {
     stubFetch({ ...status, teams: [], projects: [{ ...status.projects[0], queue }] })
     const user = userEvent.setup()
     render(<App />)
-    if (area === '系统中心') {
+    if (area === 'Runner 与 Team') {
       await openProjectRuntime(user)
     } else {
       await screen.findByLabelText('选择项目')
       await user.click(screen.getByRole('button', { name: '合并队列' }))
     }
   }
-  const emptyLabel = area === '系统中心' ? '暂无排队工单' : '暂无待合并工单'
+  const emptyLabel = area === 'Runner 与 Team' ? '暂无排队工单' : '暂无待合并工单'
 
   await openQueue([null])
   expect(await screen.findByText('合并队列部分不可用')).toBeVisible()
@@ -193,7 +193,7 @@ it.each(['系统中心', '项目工作台'])('distinguishes an unreadable queue 
 
   await openQueue([])
   expect(await screen.findByText(emptyLabel)).toBeVisible()
-  if (area === '系统中心') expect(screen.getByText('暂无已关联的活跃 Team。')).toBeVisible()
+  if (area === 'Runner 与 Team') expect(screen.getByText('暂无已关联的活跃 Team。')).toBeVisible()
 })
 
 it('retains readable projects and distinguishes an unknown filter result from a verified empty one', async () => {

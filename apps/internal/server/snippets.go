@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -329,11 +330,18 @@ func (s *Server) UpdateSnippet(id string, in p.SnippetInput) (p.PromptSnippet, e
 }
 
 // DeleteSnippet removes one snippet. A missing ID is ErrSnippetNotFound.
-// A failed write leaves the library unchanged.
+// A snippet still referenced by any identity (global, project local or
+// project overlay) is refused with ErrSnippetReferenced so identity writes
+// and previews can never mount a missing snippet. The reference check and
+// the delete happen under one lock order (identities.mu -> snippets.mu), so
+// an identity write cannot interleave between the check and the delete. A
+// failed write leaves the library unchanged.
 func (s *Server) DeleteSnippet(id string) error {
 	if !p.ValidID(id) {
 		return fmt.Errorf("%w: invalid id %q", p.ErrSnippetInvalid, id)
 	}
+	s.identities.mu.Lock()
+	defer s.identities.mu.Unlock()
 	s.snippets.mu.Lock()
 	defer s.snippets.mu.Unlock()
 	cat, err := s.loadSnippetsLocked()
@@ -342,6 +350,13 @@ func (s *Server) DeleteSnippet(id string) error {
 	}
 	if _, ok := cat.Snippets[id]; !ok {
 		return fmt.Errorf("%w: %q", p.ErrSnippetNotFound, id)
+	}
+	idcat, err := s.loadIdentitiesLocked()
+	if err != nil {
+		return err
+	}
+	if refs := identitySnippetRefsLocked(idcat, id); len(refs) > 0 {
+		return fmt.Errorf("%w: %q is mounted by %s", ErrSnippetReferenced, id, strings.Join(refs, ", "))
 	}
 	next := cloneSnippetCatalog(cat)
 	delete(next.Snippets, id)
@@ -352,14 +367,24 @@ func (s *Server) DeleteSnippet(id string) error {
 	return nil
 }
 
-// SnippetReferences answers which identities currently mount snippet id.
-// It validates the ID and that the snippet exists, then returns the current
-// reference list. The unified TeamIdentity (B1b) is the future source of
-// that relation; until it lands there are no references, answered as an
-// empty JSON array.
+// SnippetReferences answers which identities currently mount snippet id:
+// global identities ("global:<id>"), project-exclusive identities
+// ("project:<project>:<id>") and project overlays
+// ("project:<project>:<id>:overlay"), sorted. It validates the ID and that
+// the snippet exists. The result is never nil, so the JSON stays a list.
+//
+// The identity catalog is read first (identities.mu -> snippets.mu), the same
+// lock order as identity writes and snippet deletes, so a returned reference
+// list is consistent with the library at the time it was read.
 func (s *Server) SnippetReferences(id string) (p.SnippetReferences, error) {
 	if !p.ValidID(id) {
 		return p.SnippetReferences{}, fmt.Errorf("%w: invalid id %q", p.ErrSnippetInvalid, id)
+	}
+	s.identities.mu.Lock()
+	defer s.identities.mu.Unlock()
+	idcat, err := s.loadIdentitiesLocked()
+	if err != nil {
+		return p.SnippetReferences{}, err
 	}
 	s.snippets.mu.Lock()
 	cat, err := s.loadSnippetsLocked()
@@ -371,19 +396,11 @@ func (s *Server) SnippetReferences(id string) (p.SnippetReferences, error) {
 	if !ok {
 		return p.SnippetReferences{}, fmt.Errorf("%w: %q", p.ErrSnippetNotFound, id)
 	}
-	refs := snippetReferenceIDs(id)
+	refs := identitySnippetRefsLocked(idcat, id)
 	if refs == nil {
 		refs = []string{} // the wire shape stays a JSON array, never null
 	}
 	return p.SnippetReferences{SnippetID: id, Version: rec.Version, Refs: refs}, nil
-}
-
-// snippetReferenceIDs is the single callable extension point for the
-// unified TeamIdentity relation (B1b). It returns the sorted IDs of the
-// identities mounting snippet id; until identities exist it is always
-// empty — never nil, so the JSON stays a list.
-func snippetReferenceIDs(string) []string {
-	return []string{}
 }
 
 func cloneSnippetCatalog(cat snippetCatalog) snippetCatalog {

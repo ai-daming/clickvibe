@@ -2,8 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Menu, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import Logo from './components/Logo'
 import NavTabs, { type View } from './components/NavTabs'
+import TeamArea from './components/TeamArea'
 import OpsArea from './components/ops/OpsArea'
-import { DEFAULT_BOARD_SCOPE, type FocusIssue, type OpsLocateTarget, type OpsSubview } from './components/ops/contracts'
+import { DEFAULT_BOARD_SCOPE, OPS_ENTRY_LABELS, entryForPage, entryPages, normalizeEntryPage, type FocusIssue, type OpsEntry, type OpsLocateTarget, type OpsSubview } from './components/ops/contracts'
 import { readConfigReturn, stripConfigReturnState } from './workbenchNav'
 import Workspace from './components/Workspace'
 
@@ -54,8 +55,17 @@ function workbenchLinkQuery(sel: WorkbenchLinkSelection): string {
   return `?${params.toString()}`
 }
 
+// Issue #1081: the top bar now carries five first-class entries. The
+// workbench entry hosts the Workspace unchanged; the three ops entries
+// (Runner 与 Team / 留言板 / 系统与管理) mount the same OpsArea with the
+// entry's own subview set; 团队与规范 is a reserved shell. Switching ops
+// entries remounts OpsArea with the entry's pages and, when the previous
+// subview belongs to another entry, that entry's default view.
+const isOpsEntry = (view: View): view is OpsEntry =>
+  view === 'runners' || view === 'board' || view === 'system'
+
 export default function App() {
-  const [view, setView] = useState<View>('workspace')
+  const [view, setView] = useState<View>('workbench')
   // A shared project+issue link is the initial focus request; the existing
   // focus contract (useProjectScope requested project + ProjectDesk focus
   // effect) resolves it once the project list and conversations load. A
@@ -87,8 +97,16 @@ export default function App() {
   const initialProject = useRef(readWorkbenchLink().project).current
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState(false)
-  const [systemScope, setSystemScope] = useState({ project: '', page: 'overview' as OpsSubview })
-  const [fromSystem, setFromSystem] = useState(false)
+  // Per-entry ops subview memory (issue #1081): each ops entry remembers
+  // its own last view, so switching entries never loses it; the project
+  // filter stays shared. The runners entry boots on 系统总览, the board on
+  // its posts view, the system entry on 工单总览.
+  const [systemScope, setSystemScope] = useState(() => ({
+    project: '',
+    pages: { runners: 'runtime', board: 'posts', system: 'overview' } as Record<OpsEntry, OpsSubview>,
+  }))
+  // The ops entry the current issue jump came from, so 返回 goes back to it.
+  const [fromEntry, setFromEntry] = useState<OpsEntry | null>(null)
   const [boardScope, setBoardScope] = useState(DEFAULT_BOARD_SCOPE)
   const menu = useRef<HTMLButtonElement>(null)
   const collapseButton = useRef<HTMLButtonElement>(null)
@@ -141,7 +159,7 @@ export default function App() {
     // entry's rules origin, so it is left untouched. In-app jumps keep the
     // reset so no stale project selection fights the new focus.
     if (!viaHistory) setDeepLink((current) => (current.project ? { project: '', nonce: current.nonce + 1 } : current))
-    setView('workspace')
+    setView('workbench')
   }, [])
 
   // The workspace's settled selection is mirrored into the address bar. A
@@ -174,26 +192,64 @@ export default function App() {
         // address sync: the desk must not push a project-only address over
         // the popped / — that would drop the forward history.
         setDeepLink((current) => ({ project: link.project, nonce: current.nonce + 1, hold: !link.project }))
-        setView('workspace')
+        setView('workbench')
       }
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [openIssue])
 
-  const openSystemIssue = useCallback((project: string, issue: string) => {
-    setFromSystem(true)
-    openIssue(project, issue)
-  }, [openIssue])
+  // Top-bar navigation. An ops entry normalizes the persisted subview: a
+  // page owned by another entry falls back to that entry's default view,
+  // so the sidebar always shows the clicked entry's own views.
+  const changeView = useCallback((next: View) => {
+    if (isOpsEntry(next)) {
+      // Picking an ops entry from the top bar supersedes any pending
+      // return-origin saved when an ops entry opened an issue.
+      setFromEntry(null)
+      setSystemScope((current) => ({ project: current.project, pages: { ...current.pages, [next]: normalizeEntryPage(next, current.pages[next]) } }))
+    } else if (next !== 'workbench') {
+      setFromEntry(null)
+    }
+    setDrawer(false)
+    setView(next)
+  }, [])
+
+  const openSystemIssue = useCallback(
+    (project: string, issue: string) => {
+      setFromEntry(isOpsEntry(view) ? view : 'system')
+      openIssue(project, issue)
+    },
+    [openIssue, view],
+  )
 
   const returnToSystem = useCallback(() => {
-    setFromSystem(false)
+    const target = fromEntry ?? 'system'
+    setSystemScope((current) => ({ project: current.project, pages: { ...current.pages, [target]: normalizeEntryPage(target, current.pages[target]) } }))
+    setFromEntry(null)
     setDrawer(false)
-    setView('ops')
-  }, [])
+    setView(target)
+  }, [fromEntry])
 
   const focusConsumed = useCallback(() => setFocusIssue(null), [])
   const entryConsumed = useCallback(() => setOpsEntry(null), [])
+
+  // Persist the current ops entry's manual subview/project into its own
+  // memory slot. Returning the same state object when nothing changed keeps
+  // OpsArea's scope-sync effect from re-rendering the shell in a loop.
+  const changeOpsScope = useCallback(
+    (s: { project: string; page: OpsSubview }) => {
+      setSystemScope((current) => {
+        const page = isOpsEntry(view) ? s.page : current.pages.system
+        if (current.project === s.project && (!isOpsEntry(view) || current.pages[view] === page)) return current
+        return {
+          project: s.project,
+          pages: { ...current.pages, ...(isOpsEntry(view) ? { [view]: page } : {}) },
+        }
+      })
+    },
+    [view],
+  )
 
   // From the workbench replay back into the ops area. A collab target from
   // the workspace means "open that issue's replay" — the workspace itself
@@ -205,12 +261,17 @@ export default function App() {
         return
       }
       setOpsEntry({ target, nonce: ++opsNonce.current })
-      returnToSystem()
+      // A locate names a logs/usage view: land on the entry that owns it
+      // and drop any earlier issue-return origin, mirroring the previous
+      // returnToSystem path.
+      setFromEntry(null)
+      setDrawer(false)
+      setView(entryForPage(target.view))
     },
-    [openIssue, returnToSystem],
+    [openIssue],
   )
 
-  const system = view === 'ops'
+  const system = isOpsEntry(view)
   return (
     <div className={`cv-app${collapsed ? ' compact' : ''}${drawer ? ' show-menu' : ''}`}>
       <button
@@ -244,16 +305,10 @@ export default function App() {
         </div>
         <NavTabs
           view={view}
-          onChange={(v) => {
-            if (v === 'ops') returnToSystem()
-            else {
-              setView(v)
-              setDrawer(false)
-            }
-          }}
+          onChange={changeView}
         />
       </header>
-      <div hidden={system} className={system ? undefined : 'contents'}>
+      <div hidden={view !== 'workbench'} className={view === 'workbench' ? 'contents' : undefined}>
         <Workspace
           focusIssue={focusIssue}
           initialProject={initialProject}
@@ -262,18 +317,22 @@ export default function App() {
           onFocusConsumed={focusConsumed}
           onLocate={onLocate}
           onOpenIssue={openIssue}
-          active={!system}
+          active={view === 'workbench'}
           onNavigate={() => setDrawer(false)}
-          onReturnToSystem={fromSystem ? returnToSystem : undefined}
+          onReturnToSystem={fromEntry ? returnToSystem : undefined}
         />
       </div>
+      {view === 'team' && <TeamArea />}
       {system && (
         <OpsArea
+          key={view}
+          entryLabel={OPS_ENTRY_LABELS[view]}
+          pages={entryPages(view)}
           onOpenIssue={openSystemIssue}
           entry={opsEntry}
           onEntryConsumed={entryConsumed}
-          scope={systemScope}
-          onScopeChange={setSystemScope}
+          scope={{ project: systemScope.project, page: systemScope.pages[view] }}
+          onScopeChange={changeOpsScope}
           boardScope={boardScope}
           onBoardScopeChange={setBoardScope}
           onNavigate={() => setDrawer(false)}
