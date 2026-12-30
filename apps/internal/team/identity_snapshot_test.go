@@ -37,7 +37,7 @@ func frozenSnap(t *testing.T, ids ...p.FrozenIdentity) *p.IdentitySnapshot {
 // member's round prompt renders the frozen layer-2 text under the
 // program-owned Specialist Guidance block — never the local configuration.
 func TestFrozenSnapshotConsumedStartDispatchReview(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := teamBehaviorFixture(t)
 	base := headSHA(t, repo)
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"build it","specialist":"integrator"}]}}`,
@@ -139,7 +139,7 @@ func TestFrozenSnapshotInvalidRejectedEarly(t *testing.T) {
 // TestFrozenSnapshotAbsentLegacyFallback: an old Server sends no snapshot —
 // the Runner keeps its local specialists and bindings unchanged.
 func TestFrozenSnapshotAbsentLegacyFallback(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := teamBehaviorFixture(t)
 	base := headSHA(t, repo)
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"build it","specialist":"local-int"}]}}`,
@@ -255,7 +255,7 @@ func equalArgs(a, b []string) bool {
 // snapshot digest is also recorded once as an archived run event for the
 // review audit.
 func TestFrozenSnapshotModelReachesSessionArgv(t *testing.T) {
-	withoutNamespaceSandbox(t)
+	useSandboxStandinIfNestedDenied(t)
 	useClaudeCaptureScratch(t)
 	repo, bin, dir := launchFixture(t)
 	bin, err := filepath.EvalSymlinks(bin)
@@ -346,7 +346,7 @@ func TestFrozenSnapshotModelReachesSessionArgv(t *testing.T) {
 // tool ceilings stay in force independently (an over-privileged snapshot
 // still fails the run before anything starts, per the early-rejection test).
 func TestFrozenSnapshotDeclaredRoleEnforcedAtStaffing(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := teamBehaviorFixture(t)
 	base := headSHA(t, repo)
 	// Turn order: the valid frozen worker staffing produces the candidate,
 	// the crossing reviewer staffing is rejected, then the built-in reviewer

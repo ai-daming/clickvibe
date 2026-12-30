@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -14,11 +15,15 @@ import (
 // git under such a denied ancestor fails the proof before git starts, so the
 // stand-in alone leaves every isolated git command failing. When the nested
 // sandbox is not denied, or the PATH git already resolves, this does nothing.
-// Otherwise it copies the real host git into a test-private directory and
-// prepends that directory to PATH for the test. On Darwin the copy is
-// re-signed ad hoc because the platform kills a copied Apple binary whose
-// signature no longer matches. The copied git is proven to run a real
-// repository command before it becomes the fixture.
+// Otherwise it installs a test-private git launcher that pins GIT_EXEC_PATH
+// to the host git's helper directory and execs the real host git: a copied
+// Apple shim re-resolves its helpers through xcrun and lands on a path that
+// does not exist on the host, breaking every transport command. The launcher
+// is proven to run a real repository command before it becomes the fixture.
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func ProvideProvableGit(t *testing.T) {
 	t.Helper()
 	if !nestedSandboxDenied() {
@@ -31,29 +36,35 @@ func ProvideProvableGit(t *testing.T) {
 	if _, err := filepath.EvalSymlinks(git); err == nil {
 		return
 	}
+	execOut, err := exec.Command(git, "--exec-path").Output()
+	if err != nil {
+		t.Fatalf("host git does not report its exec-path: %v", err)
+	}
 	dir := filepath.Join(t.TempDir(), "gitbin")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	copyPath := filepath.Join(dir, "git")
-	src, err := os.ReadFile(git)
-	if err != nil {
+	launcher := filepath.Join(dir, "git")
+	script := "#!/bin/sh\nGIT_EXEC_PATH=" + shQuote(strings.TrimSpace(string(execOut))) +
+		" exec " + shQuote(git) + " \"$@\"\n"
+	if err := os.WriteFile(launcher, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(copyPath, src, 0o755); err != nil {
-		t.Fatal(err)
+	// Prove the launcher on the ambient default PATH: it must not depend on
+	// this process's PATH entries (such as the Apple CLT shim directories a
+	// developer shell carries) — GIT_EXEC_PATH pins the helpers and the git
+	// path is absolute, so a default PATH suffices.
+	const defaultPATH = "/usr/bin:/bin"
+	versioned := exec.Command(launcher, "--version")
+	versioned.Env = []string{"PATH=" + defaultPATH}
+	if out, err := versioned.CombinedOutput(); err != nil {
+		t.Fatalf("installed git launcher does not report its version on a default PATH: %v: %s", err, out)
 	}
-	sign := exec.Command("/usr/bin/codesign", "-f", "-s", "-", copyPath)
-	if out, err := sign.CombinedOutput(); err != nil {
-		t.Fatalf("ad-hoc re-sign of copied git failed: %v: %s", err, out)
-	}
-	if out, err := exec.Command(copyPath, "--version").CombinedOutput(); err != nil {
-		t.Fatalf("copied git does not report its version: %v: %s", err, out)
-	}
-	prove := exec.Command(copyPath, "init", "--quiet", filepath.Join(dir, "repo"))
+	prove := exec.Command(launcher, "init", "--quiet", filepath.Join(dir, "repo"))
+	prove.Env = []string{"PATH=" + defaultPATH}
 	if out, err := prove.CombinedOutput(); err != nil {
-		t.Fatalf("copied git does not run a real command: %v: %s", err, out)
+		t.Fatalf("installed git launcher does not run a real command on a default PATH: %v: %s", err, out)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Logf("using provable git fixture: %s -> %s", git, copyPath)
+	t.Logf("using provable git fixture: %s -> %s", git, launcher)
 }

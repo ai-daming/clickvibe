@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -496,9 +497,14 @@ func gitRun(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
-	out, err := cmd.CombinedOutput()
+	// Stdout only: on a managed host the shim /usr/bin/git can emit xcrun
+	// cache warnings on stderr even when it succeeds, which must never enter
+	// a consumed SHA or path. Failures keep stderr in the cause.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("git %v: %s (%v)", args, out, err)
+		t.Fatalf("git %v: %s (%v)\nstderr: %s", args, out, err, stderr.Bytes())
 	}
 	return string(out)
 }
