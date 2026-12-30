@@ -449,10 +449,10 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	if w := d.Wait; w != nil && !gapLive && w.Stage == p.WaitStagePlatform &&
 		w.Capability == nil && w.Platform != "" {
 		current, _ := claimPlatformOf(ctx)
-		if !slices.Contains(s.onlinePlatforms(), w.Platform) ||
-			(s.nativeHandoffWindowOver(w) && current.String() != w.Platform) {
+		online := slices.Contains(s.onlinePlatforms(), w.Platform)
+		if !online || (s.nativeHandoffWindowOver(w) && current.String() != w.Platform) {
 			s.applyLeaseRunToDecision(&d, expiredKey, s.now())
-			if err := s.pauseWait(ctx, pr, i, &d, d.Wait); err != nil {
+			if err := s.pauseWait(ctx, pr, i, &d, d.Wait, platformPauseOutcome{offline: !online}); err != nil {
 				unlock()
 				return p.Job{}, err
 			}

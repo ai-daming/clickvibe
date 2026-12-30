@@ -79,6 +79,12 @@ func TestPlatformHandoffOfflineTargetPausesOnceWithRedaction(t *testing.T) {
 	if !strings.Contains(d.Detail, "[redacted]") || !strings.Contains(d.Detail, sha64) {
 		t.Fatalf("pause detail lost the redaction boundary: %s", d.Detail)
 	}
+	// The only stated continuation is the explicit human resume: a paused
+	// issue skips every claim, so the line never promises an automatic
+	// target takeover.
+	if !strings.Contains(d.Detail, "请通过人工恢复入口继续") || strings.Contains(d.Detail, "接手或人工恢复入口可继续") {
+		t.Fatalf("pause tail must name the explicit resume entry: %s", d.Detail)
+	}
 	if d.Wait == nil || d.Wait.Count != 1 {
 		t.Fatalf("wait %+v, want a single armed platform wait", d.Wait)
 	}
@@ -123,6 +129,27 @@ func TestLegacyPlatformWaitOfflinePausesWithTarget(t *testing.T) {
 	d2 := readDecisionOr(t, t.Context(), pr, "opaque")
 	if d2.Hold != "paused" || !strings.Contains(d2.Detail, "linux/amd64") {
 		t.Fatalf("legacy wait did not pause on the target: hold %q detail %s", d2.Hold, d2.Detail)
+	}
+	// The legacy pause line keeps the actual bounded cause but strips the
+	// obsolete automatic-recovery promise, and never falls back to the
+	// external remote-write template: the handoff pause names the explicit
+	// human resume entry, not an automatic takeover or a write to verify.
+	for _, gone := range []string{
+		"系统将按退避计划自动重新领取并继续",
+		"无需人工介入",
+		"自动等待 3 次",
+		"回执未确认",
+		"目标平台接手或人工恢复入口可继续",
+	} {
+		if strings.Contains(d2.Detail, gone) {
+			t.Fatalf("legacy pause line kept obsolete wording %q: %s", gone, d2.Detail)
+		}
+	}
+	if !strings.Contains(d2.Detail, "需要 linux 实机验证") {
+		t.Fatalf("legacy pause line lost the actual cause: %s", d2.Detail)
+	}
+	if !strings.Contains(d2.Detail, "请通过人工恢复入口继续") {
+		t.Fatalf("legacy pause line does not name the resume entry: %s", d2.Detail)
 	}
 }
 
