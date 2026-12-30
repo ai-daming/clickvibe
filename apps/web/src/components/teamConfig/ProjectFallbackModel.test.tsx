@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode } from 'react'
 import userEvent from '@testing-library/user-event'
 import ProjectFallbackModel from './ProjectFallbackModel'
 import { ApiError } from '../../api/client'
@@ -299,5 +300,72 @@ describe('ProjectFallbackModel', () => {
     expect(screen.getByText(/项目数据读取失败/)).toBeTruthy()
     // No duplicate alert/retry: the shared project data read owns it.
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  // React StrictMode (the default entry main.tsx) double-invokes effects on
+  // the first mount in dev. A dropped success/failure/finally after that
+  // replay used to strand `savingProject` (permanent busy) — these tests
+  // pin the simplified lifecycle: settlement always applies.
+  it('applies a successful save under StrictMode and clears the busy lock', async () => {
+    api.setProjectDefaultModel.mockResolvedValue(savedResult)
+    const onCommitted = vi.fn()
+    const onBusyChange = vi.fn()
+    render(<StrictMode><ProjectFallbackModel project="demo" loaded loadError={null} stored={{ cli: 'codex', model: 'gpt-x' }} onCommitted={onCommitted} onBusyChange={onBusyChange} /></StrictMode>)
+    const user = userEvent.setup()
+    const input = screen.getByDisplayValue('gpt-x')
+    await user.clear(input)
+    await user.type(input, 'gpt-y')
+    await user.click(screen.getByRole('button', { name: '保存本项目兜底' }))
+    await waitFor(() => {
+      expect(onCommitted).toHaveBeenCalledWith('demo', { cli: 'codex', model: 'gpt-y' })
+    })
+    expect(onBusyChange).toHaveBeenLastCalledWith(false)
+    expect(await screen.findByTestId('project-fallback-success')).toBeTruthy()
+    // Not a permanent busy lock: a new edit enables saving again.
+    await user.clear(screen.getByDisplayValue('gpt-x'))
+    await user.type(screen.getByDisplayValue('codex'), 'gpt-z')
+    expect((screen.getByRole('button', { name: '保存本项目兜底' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('applies a failed save under StrictMode without getting stuck busy', async () => {
+    api.setProjectDefaultModel.mockRejectedValue(new ApiError(422, '请求失败（422）', undefined, {
+      error: '项目 demo 校验失败',
+      runners: [{ runner: 'runner-a', state: 'unavailable', reason: '缺少模型 missing-model' }],
+    }))
+    const onBusyChange = vi.fn()
+    render(<StrictMode><ProjectFallbackModel project="demo" loaded loadError={null} stored={{ cli: 'codex', model: 'gpt-x' }} onCommitted={vi.fn()} onBusyChange={onBusyChange} /></StrictMode>)
+    const user = userEvent.setup()
+    const input = screen.getByDisplayValue('gpt-x')
+    await user.clear(input)
+    await user.type(input, 'missing-model')
+    await user.click(screen.getByRole('button', { name: '保存本项目兜底' }))
+    expect((await screen.findByRole('alert')).textContent).toContain('missing-model')
+    // The finally must run even after the StrictMode effect replay.
+    expect(onBusyChange).toHaveBeenLastCalledWith(false)
+    expect((screen.getByRole('button', { name: '保存本项目兜底' }) as HTMLButtonElement).disabled).toBe(false)
+    // The failed draft survives for a retry.
+    expect(screen.getByDisplayValue('missing-model')).toBeTruthy()
+  })
+
+  it('drops a stale save retry when nothing is stored and the draft is back to empty', async () => {
+    api.clearProjectDefaultModel
+      .mockRejectedValueOnce(new ApiError(500, '服务出现内部错误，请稍后重试'))
+    // Parent refreshes the view without the tier after the failed clear-back
+    // (a sibling write removed it); the stored value is now null.
+    const { rerender, props } = renderPanel({ stored: { cli: 'codex', model: 'gpt-x' } })
+    const user = userEvent.setup()
+    await user.clear(screen.getByDisplayValue('codex'))
+    await user.clear(screen.getByDisplayValue('gpt-x'))
+    await user.click(screen.getByRole('button', { name: '保存本项目兜底' }))
+    expect((await screen.findByRole('alert')).textContent).toContain('服务出现内部错误')
+    rerender(<ProjectFallbackModel {...props} stored={null} />)
+    // Retry would be a silent no-op now: the failure is dropped instead of
+    // leaving an invalid button, and no extra request is sent.
+    await user.click(screen.getByRole('button', { name: '重试' }))
+    expect(api.setProjectDefaultModel).not.toHaveBeenCalled()
+    expect(api.clearProjectDefaultModel).toHaveBeenCalledTimes(1)
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
+    })
   })
 })

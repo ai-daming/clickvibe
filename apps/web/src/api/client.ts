@@ -78,6 +78,7 @@ async function apiFetch<T>(
   init?: RequestInit,
   timeoutMs = TIMEOUT_MS,
   read: (res: Response) => Promise<T> = readJson<T>,
+  capability422 = false,
 ): Promise<T> {
   const nativeTimeout = typeof AbortSignal.timeout === 'function'
   const ctrl = nativeTimeout ? null : new AbortController()
@@ -105,11 +106,14 @@ async function apiFetch<T>(
       // Error bodies can contain private diagnostics and may never complete:
       // the classification comes from the bounded header synchronously, the
       // wording from the local status map, and the body is cancelled without
-      // being awaited. The one exception is 422: the #1082 capability gate
-      // publishes its {error, runners} contract there, so only that status
-      // reads a bounded JSON body and extracts the documented fields.
+      // being awaited. The one exception is the model-bearing writes that
+      // run the #1082 capability gate (identity create/update/overlay and
+      // the project fallback PUT/DELETE): their 422 publishes the bounded
+      // {error, runners} contract, so only those opt-in requests read a
+      // bounded JSON body and extract the documented fields. Every other
+      // 422 keeps the generic immediate-cancel behaviour.
       const phase = headerPhase(res)
-      const capability = res.status === 422 ? await readCapabilityFailure(res) : undefined
+      const capability = capability422 && res.status === 422 ? await readCapabilityFailure(res) : undefined
       if (!capability) void res.body?.cancel().catch(() => {})
       throw new ApiError(res.status, friendly(res.status), phase, capability)
     }
@@ -164,16 +168,19 @@ export function discussionQuery(project: string, issue: string): string {
 // Generic JSON write helpers for the management APIs (#1087): PUT replaces
 // a resource, DELETE removes one. They reuse apiFetch so the ApiError
 // contract (status, phase, friendly wording) stays identical everywhere.
-export async function apiPut<T>(path: string, body: unknown): Promise<T> {
+// `capability422` opts a write into the #1082 capability-gate diagnostics:
+// only the model-bearing management writes pass true; every other caller
+// keeps the generic contract (error body cancelled without being read).
+export async function apiPut<T>(path: string, body: unknown, capability422 = false): Promise<T> {
   return apiFetch<T>(path, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body ?? {}),
-  })
+  }, undefined, undefined, capability422)
 }
 
-export async function apiDelete<T>(path: string): Promise<T> {
-  return apiFetch<T>(path, { method: 'DELETE' })
+export async function apiDelete<T>(path: string, capability422 = false): Promise<T> {
+  return apiFetch<T>(path, { method: 'DELETE' }, undefined, undefined, capability422)
 }
 
 export function apiGetNDJSON(path: string): Promise<Blob> {  return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
@@ -196,13 +203,13 @@ export function apiGetNDJSON(path: string): Promise<Blob> {  return apiFetch(pat
 export async function apiPost<T>(
   path: string,
   body?: unknown,
-  { timeoutMs, ...init }: RequestInit & { timeoutMs?: number } = {},
+  { timeoutMs, capability422, ...init }: RequestInit & { timeoutMs?: number; capability422?: boolean } = {},
 ): Promise<T> {
   // The browser supplies the multipart boundary for FormData.
   const data = body instanceof FormData
     ? { body }
     : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }
-  return apiFetch<T>(path, { method: 'POST', ...data, ...init }, timeoutMs)
+  return apiFetch<T>(path, { method: 'POST', ...data, ...init }, timeoutMs, undefined, capability422 ?? false)
 }
 
 // The server reads uploads for up to 60s before starting the round.

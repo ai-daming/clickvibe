@@ -18,8 +18,9 @@
 //	         GET /api/snippets/{id}/references
 //	GET      /api/status, GET /api/projects (ProjectsResponse)
 //
-// Model-bearing writes (identity create/update/overlay and the project
-// fallback PUT/DELETE) run the Server's config-time capability gate before
+// Every identity mutation (global/project create, update and delete, both
+// overlay directions) and the project fallback PUT/DELETE run the Server's
+// config-time capability gate before
 // persistence and answer 422 with {error, runners} when no online Runner
 // satisfies the requirements. The ApiError carries those bounded fields as
 // `capability`; the UI displays the missing CLI/model and per-Runner reason.
@@ -186,13 +187,13 @@ export const getGlobalIdentity = (id: string) =>
   apiGet<TeamIdentity>(`/api/identities/${enc(id)}`)
 
 export const createGlobalIdentity = (identity: TeamIdentity) =>
-  apiPost<TeamIdentity>('/api/identities', identity)
+  apiPost<TeamIdentity>('/api/identities', identity, { capability422: true })
 
 export const updateGlobalIdentity = (id: string, identity: TeamIdentity) =>
-  apiPut<TeamIdentity>(`/api/identities/${enc(id)}`, identity)
+  apiPut<TeamIdentity>(`/api/identities/${enc(id)}`, identity, true)
 
 export const deleteGlobalIdentity = (id: string) =>
-  apiDelete<OkResult>(`/api/identities/${enc(id)}`)
+  apiDelete<OkResult>(`/api/identities/${enc(id)}`, true)
 
 // POST /api/identities/preview — assemble the segmented full prompt.
 export const previewIdentity = (req: IdentityPreviewRequest) =>
@@ -211,36 +212,36 @@ export const getProjectIdentity = (project: string, id: string) =>
   )
 
 export const createProjectIdentity = (project: string, identity: TeamIdentity) =>
-  apiPost<TeamIdentity>(`/api/projects/${enc(project)}/identities`, identity)
+  apiPost<TeamIdentity>(`/api/projects/${enc(project)}/identities`, identity, { capability422: true })
 
 export const updateProjectIdentity = (
   project: string,
   id: string,
   identity: TeamIdentity,
-) => apiPut<TeamIdentity>(`/api/projects/${enc(project)}/identities/${enc(id)}`, identity)
+) => apiPut<TeamIdentity>(`/api/projects/${enc(project)}/identities/${enc(id)}`, identity, true)
 
 export const deleteProjectIdentity = (project: string, id: string) =>
-  apiDelete<OkResult>(`/api/projects/${enc(project)}/identities/${enc(id)}`)
+  apiDelete<OkResult>(`/api/projects/${enc(project)}/identities/${enc(id)}`, true)
 
 export const setProjectOverlay = (
   project: string,
   id: string,
   overlay: IdentityOverlay,
-) => apiPut<TeamIdentity>(`/api/projects/${enc(project)}/identities/${enc(id)}/overlay`, overlay)
+) => apiPut<TeamIdentity>(`/api/projects/${enc(project)}/identities/${enc(id)}/overlay`, overlay, true)
 
 export const deleteProjectOverlay = (project: string, id: string) =>
-  apiDelete<OkResult>(`/api/projects/${enc(project)}/identities/${enc(id)}/overlay`)
+  apiDelete<OkResult>(`/api/projects/${enc(project)}/identities/${enc(id)}/overlay`, true)
 
 // ---- #1082 model configuration (project fallback tier) ----
 
 // PUT /api/models/config/project/{project} — body {"model": {...}}. A clear
 // must use the DELETE route; the Server refuses a null/absent model PUT.
 export const setProjectDefaultModel = (project: string, model: IdentityModel) =>
-  apiPut<ModelsConfigResult>(`/api/models/config/project/${enc(project)}`, { model })
+  apiPut<ModelsConfigResult>(`/api/models/config/project/${enc(project)}`, { model }, true)
 
 // DELETE /api/models/config/project/{project} — explicit clear of the tier.
 export const clearProjectDefaultModel = (project: string) =>
-  apiDelete<ModelsConfigResult>(`/api/models/config/project/${enc(project)}`)
+  apiDelete<ModelsConfigResult>(`/api/models/config/project/${enc(project)}`, true)
 
 // ---- global snippet library ----
 

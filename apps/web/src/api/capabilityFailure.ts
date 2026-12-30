@@ -31,13 +31,19 @@ function bounded(value: unknown, max: number): string {
 export function parseCapabilityFailure(payload: unknown): CapabilityFailure | undefined {
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined
   const raw = payload as Record<string, unknown>
-  const error = bounded(raw.error, 1000)
-  const rawRunners = raw.runners
-  if (error === '' && !Array.isArray(rawRunners)) return undefined
+  // Strict #1082 shape: a non-empty `error` string plus a `runners` field
+  // that is either null (the real Server's zero-issue list marshals as
+  // null, not []) or an array. Anything else is not this contract and must
+  // fall back to the generic 422 handling instead of being shown as
+  // capability diagnostics.
+  const error = typeof raw.error === 'string' ? bounded(raw.error, 1000) : ''
+  const runnersField = raw.runners
+  const hasRunnersField = 'runners' in raw && (runnersField === null || Array.isArray(runnersField))
+  if (error === '' || !hasRunnersField) return undefined
 
   const runners: CapabilityRunnerIssue[] = []
-  if (Array.isArray(rawRunners)) {
-    for (const item of rawRunners.slice(0, 64)) {
+  if (Array.isArray(runnersField)) {
+    for (const item of runnersField.slice(0, 64)) {
       if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
       const r = item as Record<string, unknown>
       const runner = bounded(r.runner, 128)

@@ -12,8 +12,12 @@
 // latest draft (including switching a failed save to DELETE when all fields
 // were cleared). Per-project drafts/failures survive scope switches; an
 // in-flight write locks edits and notifies the parent so scope switching is
-// disabled until it settles. The CLI → model picker and online Runner
-// observations are reused from IdentityModelFields.
+// disabled until it settles. Lifecycle protection stays minimal: every
+// settlement checks only the per-request token, and the settling code always
+// runs (including under React StrictMode's dev mount→unmount→mount replay,
+// where a dropped `finally` would leave the panel busy forever). The
+// CLI → model picker and online Runner observations are reused from
+// IdentityModelFields.
 
 import { useEffect, useRef, useState } from 'react'
 import { ApiError } from '../../api/client'
@@ -95,7 +99,12 @@ export default function ProjectFallbackModel({
   const [failures, setFailures] = useState<Record<string, Failure>>({})
   const [successes, setSuccesses] = useState<Record<string, string>>({})
 
-  const aliveRef = useRef(true)
+  // Requests are ordered by token only. There is deliberately no unmount
+  // flag: in StrictMode's dev replay the component instance survives, so
+  // dropping a settled request would strand `savingProject` (permanent
+  // busy). React ignores state updates after a real unmount, and the write
+  // lock on the parent can only be held while this panel is visible (scope
+  // switching is disabled while busy), so no extra teardown is needed.
   const requestSeq = useRef(0)
   const busyCbRef = useRef(onBusyChange)
   busyCbRef.current = onBusyChange
@@ -103,15 +112,6 @@ export default function ProjectFallbackModel({
   useEffect(() => {
     busyCbRef.current?.(savingProject !== null)
   }, [savingProject])
-
-  useEffect(
-    () => () => {
-      aliveRef.current = false
-      requestSeq.current += 1
-      busyCbRef.current?.(false)
-    },
-    [],
-  )
 
   const locked = disabled || savingProject !== null
   const storedModel = normalizeModelInput(stored)
@@ -143,7 +143,7 @@ export default function ProjectFallbackModel({
     setSuccesses((prev) => removeKey(prev, targetProject))
     request()
       .then((res) => {
-        if (!aliveRef.current || token !== requestSeq.current) return
+        if (token !== requestSeq.current) return
         setDrafts((prev) => removeKey(prev, targetProject))
         setFailures((prev) => removeKey(prev, targetProject))
         const matched = (res?.matched_runners ?? []).filter((id): id is string => typeof id === 'string' && id !== '')
@@ -159,7 +159,7 @@ export default function ProjectFallbackModel({
         onCommitted(targetProject, committed)
       })
       .catch((err: unknown) => {
-        if (!aliveRef.current || token !== requestSeq.current) return
+        if (token !== requestSeq.current) return
         const error = err instanceof Error ? err : new Error('请求失败，请稍后重试')
         const capability = err instanceof ApiError ? err.capability : undefined
         setFailures((prev) => ({
@@ -168,7 +168,7 @@ export default function ProjectFallbackModel({
         }))
       })
       .finally(() => {
-        if (!aliveRef.current || token !== requestSeq.current) return
+        if (token !== requestSeq.current) return
         setSavingProject(null)
       })
   }
@@ -189,10 +189,32 @@ export default function ProjectFallbackModel({
     perform(project, 'clear', () => clearProjectDefaultModel(project), null)
   }
 
+  const dropFailure = () => {
+    if (project === null) return
+    setFailures((prev) => removeKey(prev, project))
+  }
+
   const retry = () => {
     if (!failure) return
-    if (failure.action === 'clear') clearNow()
-    else saveNow()
+    if (failure.action === 'clear') {
+      // The stored tier is gone from the authoritative view (e.g. a sibling
+      // refresh), so re-running DELETE would be a silent no-op: drop the
+      // stale failure instead of leaving an invalid retry.
+      if (storedModel === null) {
+        dropFailure()
+        return
+      }
+      clearNow()
+      return
+    }
+    // A save retry re-submits the latest draft. If nothing is stored and the
+    // draft no longer differs (e.g. it was emptied back), the retry would be
+    // a no-op — drop it rather than leaving an invalid button.
+    if (!dirty && storedModel === null) {
+      dropFailure()
+      return
+    }
+    saveNow()
   }
 
   if (project === null) return null

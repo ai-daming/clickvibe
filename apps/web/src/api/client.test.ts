@@ -273,7 +273,7 @@ describe('422 capability-gate diagnostics', () => {
         ),
       ),
     )
-    const err = await expectApiError(apiPut('/api/models/config/project/demo', { model: { cli: 'codex', model: 'missing' } }))
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', { model: { cli: 'codex', model: 'missing' } }, true))
     expect(err.status).toBe(422)
     expect(err.message).toBe('请求失败（422）')
     expect(err.capability).toEqual({
@@ -296,7 +296,7 @@ describe('422 capability-gate diagnostics', () => {
         ),
       ),
     )
-    const err = await expectApiError(apiPut('/api/models/config/project/demo', { model: { cli: 'codex' } }))
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', { model: { cli: 'codex' } }, true))
     expect(err.capability?.runners).toEqual([])
     expect(err.capability?.error).not.toContain('\n')
     expect(err.capability?.error.length).toBeLessThanOrEqual(1000)
@@ -307,7 +307,7 @@ describe('422 capability-gate diagnostics', () => {
       'fetch',
       vi.fn(async () => raw('{broken', 422)),
     )
-    const err = await expectApiError(apiPut('/api/models/config/project/demo', {}))
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
     expect(err.status).toBe(422)
     expect(err.message).toBe('请求失败（422）')
     expect(err.capability).toBeUndefined()
@@ -327,9 +327,110 @@ describe('422 capability-gate diagnostics', () => {
         },
       }) as unknown as Response),
     )
-    const err2 = await expectApiError(apiPut('/api/models/config/project/demo', {}))
+    const err2 = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
     expect(err2.capability).toBeUndefined()
+    expect(err2.message).toBe('请求失败（422）')
     expect(cancelled).toBe(true)
+  })
+
+  it('rejects payloads that do not match the strict {error, runners} shape', async () => {
+    const shapes: unknown[] = [
+      { error: 'refused', runners: 'runner-a' }, // runners must be null or an array
+      { error: 'refused' }, // runners field missing
+      { runners: null }, // error missing
+      { error: '', runners: null }, // empty error
+      { message: 'refused', runners: null }, // legacy field name
+    ]
+    for (const body of shapes) {
+      let cancelled = false
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({
+          ok: false,
+          status: 422,
+          headers: new Headers({ 'Content-Type': 'application/json' }),
+          json: () => Promise.resolve(body),
+          body: {
+            cancel: () => {
+              cancelled = true
+              return Promise.resolve()
+            },
+          },
+        }) as unknown as Response),
+      )
+      const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+      expect(err.capability, JSON.stringify(body)).toBeUndefined()
+      // An unrecognized 422 still cancels its body immediately.
+      expect(cancelled as boolean).toBe(true)
+    }
+  })
+
+  it('never reads the body of a 422 from a non-capability endpoint', async () => {
+    let readJson = false
+    let cancelled = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        json: () => {
+          readJson = true
+          return Promise.resolve({ error: 'diagnostic', runners: null })
+        },
+        body: {
+          cancel: () => {
+            cancelled = true
+            return Promise.resolve()
+          },
+        },
+      }) as unknown as Response),
+    )
+    // Same status, but the caller did not opt in (e.g. a snippet write or
+    // an older route): the generic immediate-cancel contract holds.
+    const err = await expectApiError(apiPut('/api/snippets/s1', {}))
+    expect(err.status).toBe(422)
+    expect(err.capability).toBeUndefined()
+    expect(readJson).toBe(false)
+    expect(cancelled).toBe(true)
+  })
+
+  it('survives a 422 whose JSON body never resolves or rejects', async () => {
+    // A hanging stream: the bounded body read must not be awaited forever —
+    // parseCapabilityFailure rejects through the same catch path, so the
+    // ApiError still surfaces with the local wording.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        json: () => new Promise<never>(() => {}),
+        body: { cancel: () => Promise.resolve() },
+      }) as unknown as Response),
+    )
+    const hanging = expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+    // The pending json() would resolve the request only via timeout; here we
+    // assert the request itself is still pending after a microtask flush.
+    let settled = false
+    hanging.then(() => { settled = true }, () => { settled = true })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(settled).toBe(false)
+
+    // A rejecting body read: falls back to the local 422 wording.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 422,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        json: () => Promise.reject(new Error('stream aborted')),
+        body: { cancel: () => Promise.resolve() },
+      }) as unknown as Response),
+    )
+    const err = await expectApiError(apiPut('/api/models/config/project/demo', {}, true))
+    expect(err.status).toBe(422)
+    expect(err.capability).toBeUndefined()
   })
 })
 

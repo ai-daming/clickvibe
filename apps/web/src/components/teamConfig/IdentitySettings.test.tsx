@@ -640,4 +640,126 @@ describe('IdentitySettings', () => {
       expect(screen.queryByRole('alert')).toBeNull()
     })
   })
+
+  // #1087 regression: a failed delete/restart-style retry must never
+  // re-run its DELETE after the user edited the draft — the new edits
+  // would be wiped on success. Editing drops the stale plan/notice and
+  // the regular save takes over.
+  it('drops a stale delete retry after the draft is edited; the regular save takes over', async () => {
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: /写手/ }))
+    await screen.findByDisplayValue('写手提示词')
+    api.deleteGlobalIdentity.mockRejectedValue(new ApiError(409, 'still referenced'))
+    await user.click(screen.getByRole('button', { name: '删除身份' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('删除身份失败')
+    expect(screen.getByRole('button', { name: '重试' })).toBeTruthy()
+
+    // Editing the failed selection invalidates the old destructive retry.
+    await user.type(screen.getByDisplayValue('写手提示词'), '（编辑后的新内容）')
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
+    })
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
+    expect(api.deleteGlobalIdentity).toHaveBeenCalledTimes(1)
+
+    // The edited draft goes through the regular save instead.
+    api.updateGlobalIdentity.mockResolvedValue(globalIdentity({ id: 'custom-writer', prompt: 'x' }))
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(api.updateGlobalIdentity).toHaveBeenCalledTimes(1)
+    })
+    const body = api.updateGlobalIdentity.mock.calls[0][1] as TeamIdentity
+    expect(body.prompt).toBe('写手提示词（编辑后的新内容）')
+    expect(api.deleteGlobalIdentity).toHaveBeenCalledTimes(1)
+  })
+
+  // #1087 regression: a project-view read that was started before a
+  // fallback-model write commits must not land afterwards and restore the
+  // old default over the freshly committed one.
+  it('a project read overlapping a committed fallback write cannot restore the old default', async () => {
+    let resolveIdentitySave!: (v: TeamIdentity) => void
+    const identitySave = new Promise<TeamIdentity>((res) => { resolveIdentitySave = res })
+    let resolveStaleRead!: (v: ProjectIdentitiesView) => void
+    const staleRead = new Promise<ProjectIdentitiesView>((res) => { resolveStaleRead = res })
+    void staleRead
+    const viewOld: ProjectIdentitiesView = {
+      ...projectView,
+      default: { cli: 'codex', model: 'old-model' },
+    }
+    api.listProjectIdentities
+      .mockResolvedValueOnce(viewOld) // initial project view on scope switch
+      .mockReturnValueOnce(staleRead) // refresh after the identity save
+    api.updateProjectIdentity.mockReturnValue(identitySave)
+    api.setProjectDefaultModel.mockResolvedValue({ ok: true, matched_runners: ['runner-a'] })
+    const user = await renderReady()
+    await user.click(screen.getByRole('tab', { name: 'demo' }))
+    await screen.findByTestId('project-fallback-model')
+
+    // Save an identity edit; its afterSave refresh (the stale read) hangs.
+    await user.click(within(screen.getByLabelText('身份列表')).getByRole('button', { name: /项目专属身份/ }))
+    const promptBox = await screen.findByDisplayValue('项目专属提示词')
+    await user.type(promptBox, '新')
+    await user.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(api.updateProjectIdentity).toHaveBeenCalled()
+    })
+    resolveIdentitySave(globalIdentity({ id: 'proj-only', prompt: '项目专属提示词新' }))
+    await waitFor(() => {
+      // The afterSave refresh is now the pending stale read.
+      expect(api.listProjectIdentities).toHaveBeenCalledTimes(2)
+    })
+
+    // Commit a fallback save while that read is still in flight.
+    const fallback = screen.getByTestId('project-fallback-model')
+    const modelBox = await within(fallback).findByDisplayValue('old-model')
+    await user.clear(modelBox)
+    await user.type(modelBox, 'new-model')
+    await user.click(within(fallback).getByRole('button', { name: '保存本项目兜底' }))
+    await waitFor(() => {
+      expect(within(fallback).getByTestId('project-fallback-success')).toBeTruthy()
+    })
+    expect(within(fallback).getByTestId('project-fallback-success').textContent).toContain('已保存')
+
+    // The pre-write read now lands with the OLD default: it must be dropped.
+    resolveStaleRead(viewOld)
+    await waitFor(() => {
+      expect(within(fallback).getByDisplayValue('new-model')).toBeTruthy()
+    })
+    expect(within(fallback).queryByDisplayValue('old-model')).toBeNull()
+    expect(within(fallback).getByTestId('project-fallback-success')).toBeTruthy()
+  })
+
+  // #1087: identity writes and fallback-model writes are one serialized
+  // lock — while a fallback save is in flight no identity write entry can
+  // start, and vice versa (locked editing/scope switching).
+  it('locks identity write entries while a fallback save is in flight', async () => {
+    let resolveFallback!: (v: { ok: boolean; matched_runners: string[] }) => void
+    const pendingFallback = new Promise<{ ok: boolean; matched_runners: string[] }>((res) => {
+      resolveFallback = res
+    })
+    api.listProjectIdentities.mockResolvedValue({
+      ...projectView,
+      default: { cli: 'codex', model: 'gpt-x' },
+    })
+    api.setProjectDefaultModel.mockReturnValue(pendingFallback)
+    const user = await renderReady()
+    await user.click(screen.getByRole('tab', { name: 'demo' }))
+    const fallback = await screen.findByTestId('project-fallback-model')
+    const modelBox = await within(fallback).findByDisplayValue('gpt-x')
+    await user.clear(modelBox)
+    await user.type(modelBox, 'gpt-y')
+    await user.click(within(fallback).getByRole('button', { name: '保存本项目兜底' }))
+    expect(api.setProjectDefaultModel).toHaveBeenCalledTimes(1)
+
+    // Identity-side write entries are disabled during the fallback save.
+    expect(screen.getByRole('button', { name: '+ 新增身份' })).toHaveProperty('disabled', true)
+    expect(screen.getByRole('tab', { name: '全局默认' })).toHaveProperty('disabled', true)
+    resolveFallback({ ok: true, matched_runners: [] })
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '+ 新增身份' })).toHaveProperty('disabled', false)
+    })
+    expect(api.updateProjectIdentity).not.toHaveBeenCalled()
+    expect(api.deleteProjectIdentity).not.toHaveBeenCalled()
+  })
 })

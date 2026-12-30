@@ -139,10 +139,22 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   const [fallbackBusy, setFallbackBusy] = useState(false)
   // A failed save keeps a retry plan bound to the draft key it was started
   // for. The plan re-derives the request body from the *current* draft at
-  // retry time, so edits made after the failure are what gets submitted;
+  // retry time, so edits made after a failed *save* are what gets submitted;
   // switching scope/identity clears the plan so retry can never target a
-  // different key.
-  const saveRetryRef = useRef<{ key: string; run: (d: IdentityDraft) => void } | null>(null)
+  // different key. Plans marked `staleOnEdit` (reset/delete/clear-style
+  // operations) are instead dropped on any later edit of the same draft:
+  // re-running their DELETE would wipe the new edits on success, so the
+  // regular save button takes over instead.
+  const saveRetryRef = useRef<{ key: string; staleOnEdit?: boolean; run: (d: IdentityDraft) => void } | null>(null)
+  // #1087 race guards: every mutating entry point (identity save/delete/
+  // overlay reset/retry and a fallback-model write) bumps `writeSeqRef`. A
+  // shared project-view read started before a write records the sequence it
+  // saw and discards its response if a write began meanwhile — otherwise a
+  // late stale read could overwrite the freshly committed project default
+  // (or identity list) with pre-write data. Per-project read tokens keep
+  // concurrent reads of one project from landing out of order.
+  const writeSeqRef = useRef(0)
+  const viewReadSeqRef = useRef<Record<string, number>>({})
 
   const loadProjects = useCallback(() => {
     setProjectsError(null)
@@ -161,10 +173,22 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   useEffect(loadGlobal, [loadGlobal])
 
   const loadProjectView = useCallback((project: string) => {
+    const readSeq = (viewReadSeqRef.current[project] ?? 0) + 1
+    viewReadSeqRef.current[project] = readSeq
+    const writeMark = writeSeqRef.current
     setProjectErrors((prev) => ({ ...prev, [project]: '' }))
     listProjectIdentities(project)
-      .then((view) => setProjectViews((prev) => ({ ...prev, [project]: view })))
-      .catch((e: Error) => setProjectErrors((prev) => ({ ...prev, [project]: e.message })))
+      .then((view) => {
+        // Drop a read that overlaps a write or a newer read of the same
+        // project: the write path itself refreshes/patches the view, and a
+        // stale response must never clobber newer data (#1087).
+        if (viewReadSeqRef.current[project] !== readSeq || writeSeqRef.current !== writeMark) return
+        setProjectViews((prev) => ({ ...prev, [project]: view }))
+      })
+      .catch((e: Error) => {
+        if (viewReadSeqRef.current[project] !== readSeq || writeSeqRef.current !== writeMark) return
+        setProjectErrors((prev) => ({ ...prev, [project]: e.message }))
+      })
   }, [])
 
   useEffect(() => {
@@ -224,15 +248,34 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
       // whole draft via afterSave, so edits typed during the request would
       // be silently lost. The disabled attributes are the visible half of
       // this guard; this no-op is the uniform half.
-      if (saving) return
+      if (saving || fallbackBusy) return
       setDrafts((prev) => {
         const current = prev[key] ?? draft
         if (!current) return prev
         const p = typeof patch === 'function' ? patch(current) : patch
         return { ...prev, [key]: { ...current, ...p } }
       })
+      // Editing after a failed reset/delete invalidates that retry plan
+      // (#1087): applying it would re-run the old destructive DELETE and
+      // drop the new edits on success. The failure notice goes with it so
+      // the regular save becomes the only action for the changed draft.
+      const plan = saveRetryRef.current
+      if (plan && plan.key === key && plan.staleOnEdit) {
+        const current = drafts[key] ?? draft
+        if (current) {
+          const p = typeof patch === 'function' ? patch(current) : patch
+          const rec = current as unknown as Record<string, unknown>
+          const changed = Object.keys(p).some((k) =>
+            JSON.stringify(rec[k]) !== JSON.stringify((p as Record<string, unknown>)[k]),
+          )
+          if (changed) {
+            saveRetryRef.current = null
+            setSaveFailure(null)
+          }
+        }
+      }
     },
-    [key, draft, saving],
+    [key, draft, drafts, saving, fallbackBusy],
   )
 
   const role: IdentityRole = editing?.pending?.role ?? editing?.identity?.role ?? 'worker'
@@ -309,7 +352,12 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   }, [scope, globalIdentities, view])
 
   // ---- save / delete / overlay reset ----
+  // `busy` is the single write lock across both write families (#1087):
+  // identity writes and fallback-model writes never overlap, so neither can
+  // start a shared read that clobbers the other's committed result.
   const runSave = (action: string, fn: () => Promise<unknown>, after: () => void) => {
+    if (saving || fallbackBusy) return
+    writeSeqRef.current += 1
     setSaving(true)
     setSaveFailure(null)
     fn()
@@ -362,7 +410,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   }
 
   const handleSave = () => {
-    if (!editing || !draft) return
+    if (!editing || !draft || saving || fallbackBusy) return
     // `run` receives the draft as an argument so a retry re-reads the
     // latest edits instead of the snapshot captured at the failed save.
     const run = (d: IdentityDraft) => {
@@ -419,12 +467,13 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
         () => deleteProjectOverlay(scope, id),
         afterSave(() => loadProjectView(scope), key),
       )
-    saveRetryRef.current = { key, run: () => run() }
+    saveRetryRef.current = { key, staleOnEdit: true, run: () => run() }
     run()
   }
 
   const handleDelete = () => {
     if (!editing || editing.pending || !isDeletable(editing.identity!)) return
+    if (saving || fallbackBusy) return
     const id = editing.identity!.id
     const run = () => {
       if (scope === 'global') {
@@ -448,23 +497,32 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
         )
       }
     }
-    saveRetryRef.current = { key, run: () => run() }
+    saveRetryRef.current = { key, staleOnEdit: true, run: () => run() }
     run()
   }
 
   const retrySave = () => {
-    if (saving) return
+    if (saving || fallbackBusy) return
     const plan = saveRetryRef.current
     if (!plan || plan.key !== key || !editing || !draft) return
     plan.run(draft)
   }
 
   const updateProjectDefault = useCallback((project: string, model: IdentityModel | null) => {
+    // A committed fallback write bumps the write sequence so any project
+    // read still in flight from before the write is discarded instead of
+    // restoring the old default over the new one (#1087).
+    writeSeqRef.current += 1
     setProjectViews((prev) => {
       const view = prev[project]
       if (!view) return prev
       return { ...prev, [project]: { ...view, default: model } }
     })
+  }, [])
+
+  const handleFallbackBusy = useCallback((busy: boolean) => {
+    if (busy) writeSeqRef.current += 1
+    setFallbackBusy(busy)
   }, [])
 
   // ---- create modal ----
@@ -622,8 +680,8 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
         stored={scope !== 'global' && view ? (view.default ?? null) : null}
         loadError={scope === 'global' ? null : (projectErrors[scope] || null)}
         onCommitted={updateProjectDefault}
-        onBusyChange={setFallbackBusy}
-        disabled={saving}
+        onBusyChange={handleFallbackBusy}
+        disabled={saving || fallbackBusy}
       />
 
       <div className="cv-id-grid grid gap-3">
@@ -633,7 +691,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
             <span className="text-xs font-semibold text-inkMuted">
               成员身份（{identityList.length}{pendingNew ? ' + 1 未保存' : ''}）
             </span>
-            <button type="button" className="cv-id-btn cv-id-btn-primary" onClick={openModal} disabled={saving}>
+            <button type="button" className="cv-id-btn cv-id-btn-primary" onClick={openModal} disabled={saving || fallbackBusy}>
               + 新增身份
             </button>
           </div>
@@ -646,7 +704,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
               <li key={identity.id}>
                 <button
                   type="button"
-                  disabled={saving}
+                  disabled={saving || fallbackBusy}
                   className={`cv-id-item w-full ${selectedId === identity.id && !pendingNew ? 'cv-id-item-active' : ''}`}
                   onClick={() => {
                   if (!pendingNew) {
@@ -696,7 +754,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                     )}
                   </div>
                   {!editing.pending && isDeletable(editing.identity!) ? (
-                    <button type="button" className="cv-id-btn cv-id-btn-danger mt-1" onClick={handleDelete} disabled={saving}>
+                    <button type="button" className="cv-id-btn cv-id-btn-danger mt-1" onClick={handleDelete} disabled={saving || fallbackBusy}>
                       删除身份
                     </button>
                   ) : (
@@ -707,7 +765,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                   <input
                     type="checkbox"
                     checked={draft.enabled}
-                    disabled={saving}
+                    disabled={saving || fallbackBusy}
                     onChange={(e) => updateDraft({ enabled: e.target.checked })}
                   />
                   启用
@@ -720,7 +778,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                   <div className="flex gap-1.5">
                     <button
                       type="button"
-                      disabled={saving}
+                      disabled={saving || fallbackBusy}
                       className={`cv-id-btn ${draft.overlayMode === 'append' ? 'cv-id-btn-primary' : ''}`}
                       onClick={() =>
                         updateDraft((d) =>
@@ -734,7 +792,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                     </button>
                     <button
                       type="button"
-                      disabled={saving}
+                      disabled={saving || fallbackBusy}
                       className={`cv-id-btn ${draft.overlayMode === 'override' ? 'cv-id-btn-primary' : ''}`}
                       onClick={() =>
                         updateDraft((d) =>
@@ -748,7 +806,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                     </button>
                   </div>
                   {draft.overlayMode === 'append' && (
-                    <button type="button" className="cv-id-btn mt-1.5" onClick={handleResetOverlay} disabled={saving}>
+                    <button type="button" className="cv-id-btn mt-1.5" onClick={handleResetOverlay} disabled={saving || fallbackBusy}>
                       恢复完全继承（删除项目覆盖）
                     </button>
                   )}
@@ -764,7 +822,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                   type="text"
                   className="cv-id-input"
                   value={draft.name}
-                  disabled={saving}
+                  disabled={saving || fallbackBusy}
                   onChange={(e) => updateDraft({ name: e.target.value })}
                 />
               </label>
@@ -778,7 +836,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                     className="cv-id-input"
                     rows={2}
                     value={draft.description}
-                    disabled={saving}
+                    disabled={saving || fallbackBusy}
                     onChange={(e) => updateDraft({ description: e.target.value })}
                   />
                 </label>
@@ -797,7 +855,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                     className="cv-id-input"
                     rows={6}
                     value={draft.promptAppend}
-                    disabled={saving}
+                    disabled={saving || fallbackBusy}
                     onChange={(e) => updateDraft({ promptAppend: e.target.value })}
                   />
                 ) : (
@@ -805,7 +863,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                     className="cv-id-input"
                     rows={6}
                     value={draft.prompt}
-                    disabled={saving}
+                    disabled={saving || fallbackBusy}
                     onChange={(e) => updateDraft({ prompt: e.target.value })}
                   />
                 )}
@@ -852,7 +910,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                 <div className="font-semibold text-ink">模型覆盖（先选 CLI，再选模型；留空使用兜底模型）</div>
                 <IdentityModelFields
                   value={draft.model ?? null}
-                  disabled={saving}
+                  disabled={saving || fallbackBusy}
                   onChange={(v: IdentityModel | null) =>
                     updateDraft({ model: v ? { cli: v.cli, model: v.model } : null })
                   }
@@ -868,7 +926,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                       type="text"
                       className="cv-id-input"
                       value={draft.effort}
-                      disabled={saving}
+                      disabled={saving || fallbackBusy}
                       onChange={(e) => updateDraft({ effort: e.target.value })}
                       placeholder="如 high"
                     />
@@ -881,7 +939,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                         type="radio"
                         name={`tools-${key}`}
                         checked={!toolsCustom}
-                        disabled={saving}
+                        disabled={saving || fallbackBusy}
                         onChange={() => updateDraft({ tools: null })}
                       />
                       继承该权限范围的完整工具集
@@ -891,7 +949,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                         type="radio"
                         name={`tools-${key}`}
                         checked={toolsCustom}
-                        disabled={saving}
+                        disabled={saving || fallbackBusy}
                         onChange={() => updateDraft({ tools: [] })}
                       />
                       自定义白名单（只能做减法收窄）
@@ -904,7 +962,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                               <input
                                 type="checkbox"
                                 checked={draft.tools?.includes(name) ?? false}
-                                disabled={saving}
+                                disabled={saving || fallbackBusy}
                                 onChange={() => toggleTool(name)}
                               />
                               {name}
@@ -921,7 +979,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
               </details>
 
               <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2">
-                <button type="button" className="cv-id-btn cv-id-btn-primary" onClick={handleSave} disabled={saving}>
+                <button type="button" className="cv-id-btn cv-id-btn-primary" onClick={handleSave} disabled={saving || fallbackBusy}>
                   {saving ? '保存中…' : '保存'}
                 </button>
                 {!saveFailure && <span className="text-inkMuted">改动在保存前仅保留在本页草稿中。</span>}
@@ -932,7 +990,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                   error={saveFailure.error}
                   capability={saveFailure.capability}
                   onRetry={retrySave}
-                  retryDisabled={saving}
+                  retryDisabled={saving || fallbackBusy}
                 />
               )}
             </div>
