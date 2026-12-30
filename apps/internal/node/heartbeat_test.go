@@ -166,9 +166,8 @@ func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 		c.http.Transport = restartTransport(func(r *http.Request) (*http.Response, error) {
 			var s p.RunnerSnapshot
 			err := json.Unmarshal(readBody(r), &s)
-			if r.Method != http.MethodPost ||
-				(r.URL.Path != "/api/v1/exec/heartbeat-capabilities" && r.URL.Path != "/api/v1/exec/heartbeat") ||
-				r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get("X-ClickVibe-Claim") != "" || err != nil {
+			if r.Method != http.MethodPost || err != nil || r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get("X-ClickVibe-Claim") != "" ||
+				(r.URL.Path != "/api/v1/exec/heartbeat-paths" && r.URL.Path != "/api/v1/exec/heartbeat-capabilities" && r.URL.Path != "/api/v1/exec/heartbeat") {
 				t.Errorf("bad heartbeat request %s %s: %v", r.Method, r.URL.Path, err)
 			}
 			at := time.Now()
@@ -177,18 +176,20 @@ func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 			n := len(beats)
 			mu.Unlock()
 			w := httptest.NewRecorder()
-			switch n {
-			case 1: // a silent Server: the client must cut the attempt off;
+			switch {
+			case n == 1: // a silent Server: the client must cut the attempt off;
 				// an unknown outcome never falls back and never rewrites
 				<-r.Context().Done()
 				mu.Lock()
 				held = time.Since(at)
 				mu.Unlock()
 				return nil, r.Context().Err()
-			case 2: // an old Server: definitive 404 on the capability route
+			case n == 2, n == 3: // an old Server: definitive 404 on the paths and
+				// capabilities routes; each fallback carries the newer fields
+				// stripped, then the legacy beat lands on the same beat
 				w.WriteHeader(http.StatusNotFound)
 				w.Write([]byte("no route"))
-			default: // the sticky legacy fallback after the definitive answer
+			default: // the sticky legacy fallback after the definitive answers
 				w.Write([]byte("{}"))
 			}
 			return w.Result(), nil
@@ -215,47 +216,53 @@ func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		want := []struct {
-			path   string
-			caps   bool
-			active int
+			path    string
+			caps    bool
+			support bool
+			active  int
 		}{
-			{"/api/v1/exec/heartbeat-capabilities", true, 1},
-			{"/api/v1/exec/heartbeat-capabilities", true, 3}, // the 404 beat
-			{"/api/v1/exec/heartbeat", false, 3},             // its legacy fallback
+			{"/api/v1/exec/heartbeat-paths", true, true, 1},
+			{"/api/v1/exec/heartbeat-paths", true, true, 3},         // the 404 beat
+			{"/api/v1/exec/heartbeat-capabilities", true, false, 3}, // its stripped fallback
+			{"/api/v1/exec/heartbeat", false, false, 3},             // then the legacy beat
 		}
-		for i := 0; i < 11; i++ { // the backoff window: every beat stays legacy
+		for i := 0; i < 11; i++ { // both backoff windows: every beat stays legacy
 			want = append(want, struct {
-				path   string
-				caps   bool
-				active int
-			}{"/api/v1/exec/heartbeat", false, 3})
+				path    string
+				caps    bool
+				support bool
+				active  int
+			}{"/api/v1/exec/heartbeat", false, false, 3})
 		}
-		// Backoff elapsed: the capabilities route is retried and, answered,
-		// carries the block again — the fallback is not for the Runner's
+		// Backoff elapsed: the paths route is retried and, answered, carries
+		// the support marker again — the fallback is not for the Runner's
 		// whole lifetime.
-		for i := 0; i < 2; i++ { // the retried capabilities route, answered
+		for i := 0; i < 2; i++ { // the retried paths route, answered
 			want = append(want, struct {
-				path   string
-				caps   bool
-				active int
-			}{"/api/v1/exec/heartbeat-capabilities", true, 3})
+				path    string
+				caps    bool
+				support bool
+				active  int
+			}{"/api/v1/exec/heartbeat-paths", true, true, 3})
 		}
 		if len(beats) != len(want) || held != heartbeatTimeout {
 			t.Fatalf("requests=%d held=%v, want %d and held %v", len(beats), held, len(want), heartbeatTimeout)
 		}
 		for i, b := range beats {
 			if paths[i] != want[i].path || (b.Capabilities != nil) != want[i].caps ||
+				(b.PathsSupport == p.PathPushSupportV1) != want[i].support ||
 				b.Active != want[i].active || b.ID != base.ID || b.Capacity != 2 ||
 				b.Version != "dev" || !b.StartedAt.Equal(base.StartedAt) {
-				t.Fatalf("request %d drifted: %s caps=%v %+v", i, paths[i], b.Capabilities != nil, b)
+				t.Fatalf("request %d drifted: %s caps=%v support=%q %+v", i, paths[i], b.Capabilities != nil, b.PathsSupport, b)
 			}
 		}
-		// Beat spacing: the two primary beats are 10s apart, the fallback
-		// lands immediately after its 404 beat, every backoff-window beat
+		// Beat spacing: the two primary beats are 10s apart, the fallbacks
+		// land immediately after their 404 beat, every backoff-window beat
 		// follows its interval exactly, and the retry lands one interval
 		// after the last legacy beat of the window.
 		if ats[1].Sub(ats[0]) != heartbeatInterval || ats[2].Sub(ats[1]) < 0 ||
-			ats[2].Sub(ats[1]) > time.Second || ats[3].Sub(ats[1]) != heartbeatInterval {
+			ats[2].Sub(ats[1]) > time.Second || ats[3].Sub(ats[2]) < 0 ||
+			ats[3].Sub(ats[2]) > time.Second || ats[4].Sub(ats[1]) != heartbeatInterval {
 			t.Fatalf("spacing broken: %v", ats)
 		}
 		for i := 4; i < len(ats); i++ {

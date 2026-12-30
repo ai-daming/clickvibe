@@ -70,11 +70,27 @@ var (
 	ErrSnippetReferenced = fmt.Errorf("%w: snippet is referenced by an identity", p.ErrSnippetInvalid)
 )
 
-// identityCatalog is the on-disk form.
+// identityCatalog is the on-disk form. GlobalDefault is the single
+// admin-configurable global fallback model tier of #1082 (§4.2:
+// `项目内具体身份 > 项目兜底 > Runner 级默认 > 全局兜底`): one optional
+// preference applied under every identity fold — below a global identity's
+// own Model (which stays the identity layer's base, see
+// projectRequirements), and as the lowest tier of project-exclusive local
+// identities, which have no global upper layer. RunnerDefaults is the
+// Runner-level default model tier: one optional preference per registered
+// Runner ID, keyed by the heartbeat registry's Runner ID. All tiers live
+// beside the identity layers in this one durable file so the whole
+// resolution order commits atomically through one writer under one lock; no
+// second model store exists.
 type identityCatalog struct {
-	Initialized bool                           `json:"initialized"`
-	Global      map[string]p.TeamIdentity      `json:"global"`
-	Projects    map[string]p.ProjectIdentities `json:"projects"`
+	Initialized    bool                           `json:"initialized"`
+	Global         map[string]p.TeamIdentity      `json:"global"`
+	Projects       map[string]p.ProjectIdentities `json:"projects"`
+	RunnerDefaults map[string]*p.IdentityModel    `json:"runner_defaults,omitempty"`
+	// GlobalDefault is the 全局兜底 tier (#1082 §4.2), added after the
+	// RunnerDefaults wave. Omitted in JSON when unset, so catalogs written
+	// before it existed load unchanged.
+	GlobalDefault *p.IdentityModel `json:"global_default,omitempty"`
 }
 
 // identityLibrary is the lazily-loaded in-memory state of the catalog,
@@ -119,6 +135,9 @@ func (s *Server) loadIdentitiesLocked() (identityCatalog, error) {
 	}
 	if cat.Projects == nil {
 		cat.Projects = map[string]p.ProjectIdentities{}
+	}
+	if cat.RunnerDefaults == nil {
+		cat.RunnerDefaults = map[string]*p.IdentityModel{}
 	}
 	if !cat.Initialized {
 		// A catalog without the initialization mark never came from this
@@ -242,17 +261,22 @@ func cloneProjectIdentities(in p.ProjectIdentities) p.ProjectIdentities {
 			out.Overlays[k] = cloneOverlay(o)
 		}
 	}
+	out.Default = in.Default.Clone()
 	return out
 }
 
 func cloneIdentityCatalog(cat identityCatalog) identityCatalog {
-	out := identityCatalog{Initialized: cat.Initialized, Global: make(map[string]p.TeamIdentity, len(cat.Global)), Projects: make(map[string]p.ProjectIdentities, len(cat.Projects))}
+	out := identityCatalog{Initialized: cat.Initialized, Global: make(map[string]p.TeamIdentity, len(cat.Global)), Projects: make(map[string]p.ProjectIdentities, len(cat.Projects)), RunnerDefaults: make(map[string]*p.IdentityModel, len(cat.RunnerDefaults))}
 	for k, v := range cat.Global {
 		out.Global[k] = cloneIdentity(v)
 	}
 	for k, v := range cat.Projects {
 		out.Projects[k] = cloneProjectIdentities(v)
 	}
+	for k, v := range cat.RunnerDefaults {
+		out.RunnerDefaults[k] = v.Clone()
+	}
+	out.GlobalDefault = cat.GlobalDefault.Clone()
 	return out
 }
 

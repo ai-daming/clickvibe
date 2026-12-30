@@ -67,14 +67,14 @@ func TestHeartbeatFallsBackOnlyOnDefinite404(t *testing.T) {
 }
 
 func TestHeartbeatUnknownOutcomeNeverRewrites(t *testing.T) {
-	var capsRoute atomic.Int64
+	var pathsRoute atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/exec/heartbeat-capabilities" {
-			capsRoute.Add(1)
+		if r.URL.Path == "/api/v1/exec/heartbeat-paths" {
+			pathsRoute.Add(1)
 			// Result unknown: the connection drops before an answer.
 			panic(http.ErrAbortHandler)
 		}
-		t.Errorf("unexpected legacy heartbeat after an unknown outcome")
+		t.Errorf("unexpected fallback route %s after an unknown outcome", r.URL.Path)
 	}))
 	defer srv.Close()
 	c := NewClient(srv.URL, "token", "", t.TempDir())
@@ -82,10 +82,10 @@ func TestHeartbeatUnknownOutcomeNeverRewrites(t *testing.T) {
 	if err := c.sendHeartbeat(t.Context(), capabilitySnapshot()); err == nil {
 		t.Fatal("unknown outcome must surface as an error")
 	}
-	if capsRoute.Load() != 1 {
-		t.Fatalf("unknown outcome must not retry or rewrite, attempts=%d", capsRoute.Load())
+	if pathsRoute.Load() != 1 {
+		t.Fatalf("unknown outcome must not retry or rewrite, attempts=%d", pathsRoute.Load())
 	}
-	if c.capsRouteUnsupported.Load() {
+	if c.pathsRouteUnsupported.Load() {
 		t.Fatal("unknown outcome must not mark the route unsupported")
 	}
 }
@@ -153,29 +153,45 @@ func TestRunnerCapabilitiesRejectsMalformedView(t *testing.T) {
 	}
 }
 
-// An old Server's definitive 404 keeps the legacy route only for the
-// backoff window; once it elapses the capabilities route is retried, and a
+// An old Server's definitive 404 keeps the fallback routes only for the
+// backoff window; once it elapses the paths route is retried first, and a
 // Server upgraded in the meantime picks the new route up without a Runner
 // restart (old-then-new regression).
 func TestHeartbeatPicksUpAnUpgradedServer(t *testing.T) {
-	var capsStoring atomic.Bool // false: old Server (404); true: upgraded (200)
-	var capsRoute, legacyRoute atomic.Int64
-	var capsHadBlock atomic.Bool
+	var storing atomic.Bool // false: old Server (404); true: upgraded (200)
+	var pathsRoute, capsRoute, legacyRoute atomic.Int64
+	var pathsHadSupport atomic.Bool
+	var capsCarriedPaths atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/exec/heartbeat-capabilities" {
-			capsRoute.Add(1)
-			if !capsStoring.Load() {
+		switch r.URL.Path {
+		case "/api/v1/exec/heartbeat-paths":
+			pathsRoute.Add(1)
+			if !storing.Load() {
 				http.NotFound(w, r)
 				return
 			}
 			var snap p.RunnerSnapshot
-			if json.Unmarshal(readBody(r), &snap) == nil && snap.Capabilities != nil {
-				capsHadBlock.Store(true)
+			if json.Unmarshal(readBody(r), &snap) == nil {
+				if snap.PathsSupport == p.PathPushSupportV1 {
+					pathsHadSupport.Store(true)
+				}
 			}
 			w.Write([]byte("{}"))
 			return
-		}
-		if r.URL.Path == "/api/v1/exec/heartbeat" {
+		case "/api/v1/exec/heartbeat-capabilities":
+			capsRoute.Add(1)
+			if !storing.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			var snap p.RunnerSnapshot
+			if json.Unmarshal(readBody(r), &snap) == nil &&
+				(snap.PathsSupport != "" || snap.RemotePaths != nil) {
+				capsCarriedPaths.Store(true)
+			}
+			w.Write([]byte("{}"))
+			return
+		case "/api/v1/exec/heartbeat":
 			legacyRoute.Add(1)
 			w.Write([]byte("{}"))
 			return
@@ -185,33 +201,38 @@ func TestHeartbeatPicksUpAnUpgradedServer(t *testing.T) {
 	defer srv.Close()
 	c := NewClient(srv.URL, "token", "", t.TempDir())
 	c.setRunner(Config{Runtime: t.TempDir()})
-	// Beat 1: definitive 404 → exactly one stripped legacy fallback.
+	// Beat 1: definitive 404s on both new routes → exactly one stripped
+	// legacy fallback, carrying neither the capabilities block nor the
+	// path-push fields.
 	if err := c.sendHeartbeat(t.Context(), capabilitySnapshot()); err != nil {
 		t.Fatalf("first beat: %v", err)
 	}
-	if legacyRoute.Load() != 1 || capsRoute.Load() != 1 {
-		t.Fatalf("404 beat: caps=%d legacy=%d", capsRoute.Load(), legacyRoute.Load())
+	if legacyRoute.Load() != 1 || capsRoute.Load() != 1 || pathsRoute.Load() != 1 {
+		t.Fatalf("404 beat: paths=%d caps=%d legacy=%d", pathsRoute.Load(), capsRoute.Load(), legacyRoute.Load())
 	}
 	// Within the backoff window every beat stays on the legacy route.
 	if err := c.sendHeartbeat(t.Context(), capabilitySnapshot()); err != nil {
 		t.Fatalf("backoff beat: %v", err)
 	}
-	if capsRoute.Load() != 1 || legacyRoute.Load() != 2 {
-		t.Fatalf("backoff must keep the legacy route: caps=%d legacy=%d", capsRoute.Load(), legacyRoute.Load())
+	if pathsRoute.Load() != 1 || capsRoute.Load() != 1 || legacyRoute.Load() != 2 {
+		t.Fatalf("backoff must keep the legacy route: paths=%d caps=%d legacy=%d", pathsRoute.Load(), capsRoute.Load(), legacyRoute.Load())
 	}
-	// The Server upgrades and the backoff elapses: the next beat returns to
-	// the capabilities route with the full block, with no restart.
-	capsStoring.Store(true)
-	c.capsRouteRetryAt.Store(time.Now().Add(-time.Second).UnixNano())
+	// The Server upgrades and both backoffs elapse: the next beat returns
+	// to the paths route with the support marker — and, had the beat gone
+	// to it, the capabilities route keeps the block without the new fields —
+	// with no restart.
+	storing.Store(true)
+	c.pathsRouteRetryAt.Store(time.Now().Add(-time.Second).UnixNano())
 	if err := c.sendHeartbeat(t.Context(), capabilitySnapshot()); err != nil {
 		t.Fatalf("upgrade beat: %v", err)
 	}
-	if capsRoute.Load() != 2 || legacyRoute.Load() != 2 || !capsHadBlock.Load() {
-		t.Fatalf("upgraded Server must receive capabilities again: caps=%d legacy=%d block=%v",
-			capsRoute.Load(), legacyRoute.Load(), capsHadBlock.Load())
+	if pathsRoute.Load() != 2 || capsRoute.Load() != 1 || legacyRoute.Load() != 2 ||
+		!pathsHadSupport.Load() || capsCarriedPaths.Load() {
+		t.Fatalf("upgraded Server must receive the paths route again: paths=%d caps=%d legacy=%d support=%v leaked=%v",
+			pathsRoute.Load(), capsRoute.Load(), legacyRoute.Load(), pathsHadSupport.Load(), capsCarriedPaths.Load())
 	}
-	if c.capsRouteUnsupported.Load() {
-		t.Fatal("a successful capabilities beat must clear the unsupported mark")
+	if c.pathsRouteUnsupported.Load() {
+		t.Fatal("a successful paths beat must clear the unsupported mark")
 	}
 }
 
@@ -219,33 +240,37 @@ func TestHeartbeatPicksUpAnUpgradedServer(t *testing.T) {
 // 404: the fallback re-arms with a fresh backoff instead of flip-flopping
 // route on every beat, and nothing was stored either way.
 func TestHeartbeatFallbackReArmsOnStillOld404(t *testing.T) {
-	var capsRoute, legacyRoute atomic.Int64
+	var pathsRoute, capsRoute, legacyRoute atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/exec/heartbeat-capabilities" {
+		switch r.URL.Path {
+		case "/api/v1/exec/heartbeat-paths":
+			pathsRoute.Add(1)
+			http.NotFound(w, r)
+		case "/api/v1/exec/heartbeat-capabilities":
 			capsRoute.Add(1)
 			http.NotFound(w, r)
-			return
-		}
-		if r.URL.Path == "/api/v1/exec/heartbeat" {
+		case "/api/v1/exec/heartbeat":
 			legacyRoute.Add(1)
 			w.Write([]byte("{}"))
-			return
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}))
 	defer srv.Close()
 	c := NewClient(srv.URL, "token", "", t.TempDir())
 	c.setRunner(Config{Runtime: t.TempDir()})
 	for i := 0; i < 3; i++ {
-		c.capsRouteRetryAt.Store(time.Now().Add(-time.Second).UnixNano()) // backoff elapsed
+		c.pathsRouteRetryAt.Store(time.Now().Add(-time.Second).UnixNano()) // backoffs elapsed
+		c.capsRouteRetryAt.Store(time.Now().Add(-time.Second).UnixNano())
 		if err := c.sendHeartbeat(t.Context(), capabilitySnapshot()); err != nil {
 			t.Fatalf("beat %d: %v", i, err)
 		}
 	}
-	if capsRoute.Load() != 3 || legacyRoute.Load() != 3 {
-		t.Fatalf("each retry must re-arm the fallback once: caps=%d legacy=%d", capsRoute.Load(), legacyRoute.Load())
+	if pathsRoute.Load() != 3 || capsRoute.Load() != 3 || legacyRoute.Load() != 3 {
+		t.Fatalf("each retry must re-arm the fallback once: paths=%d caps=%d legacy=%d",
+			pathsRoute.Load(), capsRoute.Load(), legacyRoute.Load())
 	}
-	if retry := c.capsRouteRetryAt.Load(); time.Now().UnixNano() >= retry {
+	if retry := c.pathsRouteRetryAt.Load(); time.Now().UnixNano() >= retry {
 		t.Fatalf("a fresh 404 must re-arm a future backoff, retry=%v", retry)
 	}
 }
