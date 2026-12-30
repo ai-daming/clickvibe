@@ -291,12 +291,12 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
   }, [scope, globalIdentities, view])
 
   // ---- save / delete / overlay reset ----
-  const runSave = (fn: () => Promise<unknown>, after: () => void) => {
+  const runSave = (action: string, fn: () => Promise<unknown>, after: () => void) => {
     setSaving(true)
     setSaveError(null)
     fn()
       .then(after)
-      .catch((e: Error) => setSaveError(e.message))
+      .catch((e: Error) => setSaveError(`${action}失败：${e.message}`))
       .finally(() => setSaving(false))
   }
 
@@ -348,11 +348,13 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
         const body = identityBody(d, editing.pending.id, editing.pending.role)
         if (scope === 'global') {
           runSave(
+            '保存',
             () => createGlobalIdentity(body),
             afterSave(loadGlobal, key),
           )
         } else {
           runSave(
+            '保存',
             () => createProjectIdentity(scope, body),
             afterSave(() => { loadProjectView(scope); loadGlobal() }, key),
           )
@@ -362,18 +364,21 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
       if (scope === 'global') {
         const id = editing.identity!.id
         runSave(
+          '保存',
           () => updateGlobalIdentity(id, identityBody(d, id, editing.identity!.role)),
           afterSave(loadGlobal, key),
         )
       } else if (editing.isProjectLocal) {
         const id = editing.identity!.id
         runSave(
+          '保存',
           () => updateProjectIdentity(scope, id, identityBody(d, id, editing.identity!.role)),
           afterSave(() => { loadProjectView(scope); loadGlobal() }, key),
         )
       } else {
         const id = editing.identity!.id
         runSave(
+          '保存',
           () => setProjectOverlay(scope, id, overlayBody(d)),
           afterSave(() => loadProjectView(scope), key),
         )
@@ -388,6 +393,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
     const id = editing.identity!.id
     const run = () =>
       runSave(
+        '恢复完全继承',
         () => deleteProjectOverlay(scope, id),
         afterSave(() => loadProjectView(scope), key),
       )
@@ -401,6 +407,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
     const run = () => {
       if (scope === 'global') {
         runSave(
+          '删除身份',
           () => deleteGlobalIdentity(id),
           afterSave(() => {
             loadGlobal()
@@ -409,6 +416,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
         )
       } else {
         runSave(
+          '删除身份',
           () => deleteProjectIdentity(scope, id),
           afterSave(() => {
             loadProjectView(scope)
@@ -847,7 +855,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                 </button>
                 {saveError && (
                   <span role="alert" className="text-danger">
-                    保存失败：{saveError}
+                    {saveError}
                     <button type="button" className="cv-id-btn ml-1" onClick={retrySave}>
                       重试
                     </button>

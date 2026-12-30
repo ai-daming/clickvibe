@@ -245,6 +245,55 @@ describe('IdentitySettings', () => {
     expect(body.prompt).toBe('写手提示词续')
   })
 
+  it('names the delete operation on failure, keeps the draft and retries the delete', async () => {
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: /写手/ }))
+    await screen.findByDisplayValue('写手提示词')
+    api.deleteGlobalIdentity.mockRejectedValueOnce(
+      new ApiError(409, 'identity is still referenced by a project overlay'),
+    )
+    await user.click(screen.getByRole('button', { name: '删除身份' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('删除身份失败')
+    expect(alert.textContent).toContain('identity is still referenced by a project overlay')
+    expect(alert.textContent).not.toContain('保存失败')
+    // The failed delete keeps the selection and its draft intact.
+    expect(screen.getByDisplayValue('写手提示词')).toBeTruthy()
+
+    api.deleteGlobalIdentity.mockResolvedValue({ ok: true, id: 'custom-writer' })
+    await user.click(screen.getByRole('button', { name: '重试' }))
+    await waitFor(() => {
+      expect(api.deleteGlobalIdentity).toHaveBeenCalledTimes(2)
+    })
+    expect(api.deleteGlobalIdentity).toHaveBeenLastCalledWith('custom-writer')
+  })
+
+  it('names the restore-inheritance operation on failure, keeps the draft and retries the overlay delete', async () => {
+    api.listProjectIdentities.mockResolvedValue(projectView)
+    const user = await renderReady()
+    await user.click(screen.getByRole('tab', { name: 'demo' }))
+    await waitFor(() => {
+      expect(api.listProjectIdentities).toHaveBeenCalledWith('demo')
+    })
+    await user.click(within(screen.getByLabelText('身份列表')).getByRole('button', { name: /Worker/ }))
+    expect(await screen.findByText('项目定制方式')).toBeTruthy()
+    await user.type(screen.getByLabelText(/项目追加提示词/), '未保存补充')
+    api.deleteProjectOverlay.mockRejectedValueOnce(new ApiError(500, 'overlay delete failed'))
+    await user.click(screen.getByRole('button', { name: '恢复完全继承（删除项目覆盖）' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('恢复完全继承失败')
+    expect(alert.textContent).toContain('overlay delete failed')
+    expect(alert.textContent).not.toContain('保存失败')
+    expect(screen.getByDisplayValue('未保存补充')).toBeTruthy()
+
+    api.deleteProjectOverlay.mockResolvedValue({ ok: true, id: 'worker' })
+    await user.click(screen.getByRole('button', { name: '重试' }))
+    await waitFor(() => {
+      expect(api.deleteProjectOverlay).toHaveBeenCalledTimes(2)
+    })
+    expect(api.deleteProjectOverlay).toHaveBeenLastCalledWith('demo', 'worker')
+  })
+
   it('switches to a project scope: overlay editing, no-inheritance note for project-local identities', async () => {
     api.listProjectIdentities.mockResolvedValue(projectView)
     const user = await renderReady()
