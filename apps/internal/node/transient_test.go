@@ -10,12 +10,14 @@ package node
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -65,7 +67,7 @@ func TestTransientReadsCarryTheTypedMarker(t *testing.T) {
 		if strings.Contains(msg, transientToken) || strings.Contains(msg, transientClaim) {
 			t.Fatalf("%s: the failure must not leak the token or the claim: %s", name, msg)
 		}
-		if !strings.Contains(msg, "upstream read failed") || strings.Count(msg, "[redacted]") < 2 {
+		if !strings.Contains(msg, "upstream read failed") || strings.Count(msg, "[redacted]")+strings.Count(msg, "[claim]") < 2 {
 			t.Fatalf("%s: the sanitized cause must stay in the message with both credentials redacted: %s", name, msg)
 		}
 		if len(msg) > 600 {
@@ -297,7 +299,7 @@ func TestTimeoutReadCauseRedactsCredentialsKeepingTheTail(t *testing.T) {
 	if strings.Contains(msg, transientToken) || strings.Contains(msg, transientClaim) {
 		t.Fatalf("the failure must not leak the token or the claim: %s", msg)
 	}
-	if strings.Count(msg, "[redacted]") < 2 {
+	if strings.Count(msg, "[redacted]")+strings.Count(msg, "[claim]") < 2 {
 		t.Fatalf("both credentials must be redacted in place: %s", msg)
 	}
 	if strings.ContainsAny(msg, "\n\r") || len(msg) > 420 {
@@ -439,3 +441,68 @@ func TestForeignDeadlineIsNeverTheAttemptTimeout(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// An observed attempt deadline is exclusive of the legacy transport
+// replay (#1110): when this attempt's own child deadline ends a request
+// whose transport cause is EOF/reset/refused/dial-shaped — all legacy
+// retry classes via Unwrap — the send loop must not enter the legacy
+// replay on a retry-safe op like tick. The transport waits for the child
+// deadline, the loop makes exactly one attempt, and the returned failure
+// keeps the legacy-retryable cause in its text without any marker.
+func TestAttemptDeadlineIsExclusiveOfLegacyTransportRetry(t *testing.T) {
+	cases := map[string]error{
+		"reset":   &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET},
+		"refused": &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
+		"eof":     io.EOF,
+	}
+	for name, cause := range cases {
+		var attempts atomic.Int64
+		c := readSeam(NewClient("http://127.0.0.1:1/x", transientToken, transientClaim, t.TempDir()), heartbeatGrace)
+		c.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			<-r.Context().Done() // this attempt's own deadline ends it
+			return nil, cause
+		})}
+		err := c.send(t.Context(), "tick", nil, nil, true)
+		if err == nil || p.IsTransient(err) || p.WriteWasAttempted(err) {
+			t.Fatalf("%s: a timed-out tick keeps the plain failure semantics: %v", name, err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("%s: the observed attempt deadline must never join the legacy transport replay, got %d attempts", name, attempts.Load())
+		}
+		if !strings.Contains(err.Error(), cause.Error()) {
+			t.Fatalf("%s: the legacy-retryable cause must stay reachable in the failure: %v", name, err)
+		}
+	}
+}
+
+// An oversize single-line send failure carrying the real token and claim
+// keeps exactly one bounded line: both credentials are redacted before
+// the shared clipping — so no claim prefix survives the cutoff — and the
+// real cause stays at the tail.
+func TestOversizeFailureRedactsRealSecretsBeforeClippingAndKeepsTheTail(t *testing.T) {
+	c := readSeam(NewClient("http://127.0.0.1:1/x", transientToken, transientClaim, t.TempDir()), heartbeatGrace)
+	cause := "upstream refused claim " + transientClaim + " with token " + transientToken + ": " +
+		strings.Repeat("padding ", 400) + "root cause: connection refused"
+	c.http = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New(cause)
+	})}
+	err := c.send(t.Context(), "comments", nil, new([][]p.Comment), false)
+	if err == nil {
+		t.Fatal("the transport failure must surface")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, transientToken) || strings.Contains(msg, transientClaim) ||
+		strings.Contains(msg, transientClaim[:24]) {
+		t.Fatalf("the bounded failure must never leak the token or any claim prefix: %s", msg)
+	}
+	if !strings.Contains(msg, "[redacted]") || !strings.Contains(msg, "[claim]") {
+		t.Fatalf("both credentials must be redacted in place: %s", msg)
+	}
+	if strings.ContainsAny(msg, "\n\r") || len(msg) > 420 {
+		t.Fatalf("the failure must stay one bounded line: %q", msg)
+	}
+	if !strings.HasSuffix(msg, "connection refused") {
+		t.Fatalf("the bounded line must keep the real cause at the tail: %q", msg)
+	}
+}

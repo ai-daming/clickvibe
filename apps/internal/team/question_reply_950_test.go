@@ -353,6 +353,7 @@ fi`, []string{
 // records an answered event or clears the pending question, even when an
 // ordinary supplement is present.
 func TestNeedsInputCancelAndTimeoutEmitNoAnswered(t *testing.T) {
+	useSandboxStandinIfNestedDenied(t)
 	t.Run("run cancellation after supplement", func(t *testing.T) {
 		repo, bin, dir := parallelFixture(t)
 		j := baseJob(repo)

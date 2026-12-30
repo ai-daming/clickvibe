@@ -72,9 +72,8 @@ func (e *serverFailure) LogValue() slog.Value {
 // transport handling.
 type attemptTimeout struct{ cause error }
 
-func (e *attemptTimeout) Error() string       { return e.cause.Error() }
-func (*attemptTimeout) attemptDeadline() bool { return true }
-func (e *attemptTimeout) Unwrap() error       { return e.cause }
+func (e *attemptTimeout) Error() string { return e.cause.Error() }
+func (e *attemptTimeout) Unwrap() error { return e.cause }
 
 // attemptDeadlineFired reports that the per-attempt child context expired
 // of its own deadline while the parent context stayed live.
@@ -97,8 +96,7 @@ func (e *readTimeoutError) Transient() bool { return true }
 // replayed, so only these operations gain the bounded timeout retry and
 // the typed transient marker (#1110).
 func timedOutRead(op string, err error) bool {
-	t, ok := err.(*attemptTimeout)
-	if !ok || !t.attemptDeadline() {
+	if _, ok := err.(*attemptTimeout); !ok {
 		return false
 	}
 	switch opName(op) {
@@ -198,6 +196,13 @@ func opName(op string) string {
 // for every operation — nothing was written — while ambiguous writes
 // (spec, propose, review, result) are never replayed.
 func canRetry(op string, err error) bool {
+	// An observed attempt deadline is exclusive of the legacy transport
+	// replay: its cause may be EOF/reset/refused/dial-shaped (Unwrap
+	// exposes it), but the attempt already consumed its own bounded
+	// window, so only timedOutRead may ever route it again (#1110).
+	if _, deadline := err.(*attemptTimeout); deadline {
+		return false
+	}
 	transport := errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) ||
@@ -268,16 +273,20 @@ func (c *Client) sendWithCapability(ctx context.Context, op string, in, out any,
 		}
 		if !wait || time.Since(lastContact) >= c.sendGrace() ||
 			(err != errRestart && !canRetry(op, err) && !timedOutRead(op, err)) || time.Now().After(deadline) {
-			// The final failure is the sanitized, bounded message; a typed
-			// transient cause underneath stays reachable through the
-			// redaction, so no caller ever re-classifies from wording.
-			msg := fmt.Sprintf("%s: %s", op, cleanFailure(err.Error(), c.token))
+			// The final failure is the sanitized, bounded message that keeps
+			// both ends — the op at the head and the real cause at the tail —
+			// inside the shared diagnostic bound. The claim and token are
+			// redacted before the clipping, so no credential prefix ever
+			// crosses the cutoff.
 			// The claim never survives in a failure either. Only a real
-			// claim-shaped key is replaced, so a short claim like a test's
-			// "id" can never mangle arbitrary words in the cause.
+			// claim-shaped key is passed as an explicit secret, so a short
+			// claim like a test's "id" can never mangle arbitrary words in
+			// the cause.
+			secrets := []string{c.token}
 			if validClaimName(c.key) {
-				msg = strings.ReplaceAll(msg, c.key, "[redacted]")
+				secrets = append(secrets, c.key)
 			}
+			msg := fmt.Sprintf("%s: %s", op, p.ExecutionDiagnosticSummary(err.Error(), 400-len([]rune(op))-2, secrets...))
 			if failure, ok := err.(*serverFailure); ok {
 				failure.msg = msg
 				return failure
