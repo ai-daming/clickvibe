@@ -119,12 +119,10 @@ func TestProbeCLIAvailableWithRealSandbox(t *testing.T) {
 		// TestProbeCLISandboxBoundaryUnusable below.
 		t.Skip("real sandbox boundary not usable in this environment")
 	}
-	dir := t.TempDir()
+	dir := isolateCLIFixtureEnv(t)
 	scriptFixture(t, filepath.Join(dir, "claude"), `echo "claude 9.9.9 (fixture)"`)
 	t.Setenv("PATH", dir)
 	cfg := probeConfig(t, nil, nil)
-	// No ambient Claude config may leak into the metadata hook.
-	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	res := probeCLICapabilities(context.Background(), cfg)
 	validateResult(t, res)
 	var claude *p.CLIToolObservation

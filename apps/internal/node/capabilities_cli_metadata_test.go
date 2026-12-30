@@ -51,6 +51,7 @@ func TestProbeCLIMetadataRefusesUnknownCLI(t *testing.T) {
 // configured/known identifiers only under an Anthropic first-party context.
 func TestProbeClaudeMetadataAuthStatusAndModels(t *testing.T) {
 	dir := t.TempDir()
+	isolateCLIFixtureEnv(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
 	// A credential-shaped environment variable whose value must never
 	// surface as a model, even when a settings model field repeats it.
@@ -122,10 +123,8 @@ exit 9`)
 
 func TestProbeClaudeMetadataOlderCLIUnsupportedFallsBackToConfigEvidence(t *testing.T) {
 	dir := t.TempDir()
+	isolateCLIFixtureEnv(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
-	t.Setenv("ANTHROPIC_API_KEY", "")
-	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
-	t.Setenv("ANTHROPIC_OAUTH_TOKEN", "")
 	ctx := context.Background()
 
 	// An older CLI that has no `auth status` subcommand prints non-JSON
@@ -168,9 +167,8 @@ func TestProbeClaudeMetadataOlderCLIUnsupportedFallsBackToConfigEvidence(t *test
 
 func TestProbeClaudeMetadataRejectsContradictoryAndMalformedAnswers(t *testing.T) {
 	dir := t.TempDir()
+	isolateCLIFixtureEnv(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
-	t.Setenv("ANTHROPIC_API_KEY", "")
-	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
 	ctx := context.Background()
 
 	// Exit 0 but JSON says logged out, or an unrecognized/authMethod none
@@ -470,6 +468,7 @@ func TestProbePiMetadataTimeoutIsBounded(t *testing.T) {
 
 func TestProbeClaudeAndCodexTimeoutsAreBounded(t *testing.T) {
 	dir := t.TempDir()
+	isolateCLIFixtureEnv(t)
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
 	t.Setenv("CODEX_HOME", dir)
 	ctx := context.Background()

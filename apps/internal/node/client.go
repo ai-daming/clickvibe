@@ -93,7 +93,7 @@ type Client struct {
 	// cliProbe holds the latest completed #1079 AI CLI / custom path probe
 	// pass, published by its own goroutine; the heartbeat reads it
 	// atomically, so a slow pass never delays a beat.
-	cliProbe atomic.Pointer[cliProbeResult]
+	cliProbe                atomic.Pointer[cliProbeResult]
 	server, token, key, dir string
 	http                    *http.Client
 	git                     *claimGit

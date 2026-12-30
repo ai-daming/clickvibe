@@ -33,10 +33,12 @@ func sandboxArgv(argv []string, dir string, writable []string) ([]string, error)
 }
 
 // SandboxArgvRead is the Linux read-grant form of SandboxArgv: readable adds
-// directories the command may read but not write. The bubblewrap root is
-// already a read-only bind of the whole host tree, so the grants are validated
-// for the shared contract but need no extra bind of their own. An error means
-// the boundary could not be established and the command must not run.
+// entries the command may read but not write — a directory grants its
+// recursive subpath, a regular file its exact real literal. The bubblewrap
+// root is already a read-only bind of the whole host tree, so the grants are
+// validated for the shared contract but need no extra bind of their own. An
+// error means the boundary could not be established and the command must not
+// run.
 func SandboxArgvRead(argv []string, dir string, writable, readable []string) ([]string, error) {
 	boxed, _, _, err := sandboxArgvCommandReadGrantReadOnly(context.Background(), argv, dir, writable, readable, procBaseEnv(), false)
 	return boxed, err
