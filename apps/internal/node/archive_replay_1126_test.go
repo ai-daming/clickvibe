@@ -161,9 +161,9 @@ func TestRefusalReasonIsFixedAndSanitized(t *testing.T) {
 		err  error
 		want string
 	}{
-		"revoked":    {ErrRevoked, "claim revoked"},
-		"conflict":   {&serverFailure{status: http.StatusUnprocessableEntity, eventIDConflict: true}, "event ID conflict"},
-		"other":      {errors.New("secret-cookie pending-1-token.json"), "permanent server refusal"},
+		"revoked":  {ErrRevoked, "claim revoked"},
+		"conflict": {&serverFailure{status: http.StatusUnprocessableEntity, eventIDConflict: true}, "event ID conflict"},
+		"other":    {errors.New("secret-cookie pending-1-token.json"), "permanent server refusal"},
 	}
 	for name, tc := range cases {
 		if got := refusalReason(tc.err); got != tc.want {
@@ -294,4 +294,3 @@ func TestSendLogsClassifiesExactBodyOnTheOpEvent(t *testing.T) {
 		t.Fatalf("spool after conflict = %v (%v), want empty", left, err)
 	}
 }
-
