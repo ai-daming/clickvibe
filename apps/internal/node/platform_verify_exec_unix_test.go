@@ -121,17 +121,32 @@ func TestPlatformVerifyInterruptionLeavesNoReceipt(t *testing.T) {
 func TestPlatformVerifyCommandBoundKillsProcessTree(t *testing.T) {
 	t.Helper()
 	useTeamSandboxStandin(t)
+	// The already prepared execution helper is driven with an explicit
+	// deadline: runVerifyPrepared starts the clock at the actual launch, so
+	// the measured window is the bound governing the kill, independent of
+	// preparation time.
 	work := t.TempDir()
 	scratch, env, toolPath := verifyTestEnv(t, work)
-	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+	argv := []string{"sh", "-c", `sh -c "sleep 30 #828-tree-probe" & wait`}
+	exe0, lookupErr := lookupVerifyExecutable(argv[0], work, toolPath)
+	if lookupErr != nil {
+		t.Fatalf("tool lookup sh: %v", lookupErr)
+	}
+	argv[0] = exe0
+	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, toolPath, nil)
+	if err != nil {
+		t.Fatalf("filesystem isolation unavailable: %v", err)
+	}
+	bound := 400 * time.Millisecond
+	res := runVerifyPrepared(t.Context(), work, boxed, env, p.PlatformVerifyCommand{
 		Name: "stall",
 		// The marker in the argv makes the child identifiable from outside
 		// any pid namespace the sandbox creates: a namespaced pid written to
 		// child.pid cannot be checked against the host namespace, but a
 		// unique command line can be polled with pgrep on both Linux and
 		// macOS.
-		Argv: []string{"sh", "-c", `sh -c "sleep 30 #828-tree-probe" & wait`},
-	}, nil, 400*time.Millisecond)
+		Argv: argv,
+	}, time.Now().Add(bound), bound)
 	if res.Outcome != p.PlatformVerifyFailed {
 		t.Fatalf("outcome: %s, want failed", res.Outcome)
 	}
