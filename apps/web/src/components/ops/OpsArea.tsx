@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
-import { Activity, ChartNoAxesColumn, Database, FolderKanban, List, MessagesSquare, Radio, ScrollText, Server, ShieldCheck, SquareTerminal } from 'lucide-react'
+import { Activity, ChartNoAxesColumn, Database, FolderKanban, List, MessagesSquare, Radio, ScrollText, Server, ShieldCheck, SquareTerminal, Wrench } from 'lucide-react'
 import { apiGet } from '../../api/client'
 import type { ProjectsResponse } from '../../api/types'
 import type { LogLocate, UsageLocate } from './locate'
@@ -11,6 +11,7 @@ import OpsRules from './OpsRules'
 import OpsRuntime from './OpsRuntime'
 import OpsStorage from './OpsStorage'
 import OpsUsage from './OpsUsage'
+import RunnerManagement from './RunnerManagement'
 
 // OpsArea is the shell of the 运维与观察 half of the console. It owns the
 // sub-tab navigation and the shared project filter, fetches the project
@@ -24,7 +25,7 @@ import OpsUsage from './OpsUsage'
 // target exactly once — one navigation, one query. Props contract
 // (OpsViewProps) and the workspace jump (onOpenIssue) are fixed here.
 
-const VIEWS: Record<Exclude<OpsSubview, 'posts'>, ComponentType<OpsViewProps & { page?: RuntimeSubview }>> = {
+const VIEWS: Record<Exclude<OpsSubview, 'posts' | 'runner-config'>, ComponentType<OpsViewProps & { page?: RuntimeSubview }>> = {
   overview: OpsOverview,
   runtime: OpsRuntime,
   'runner-team': OpsRuntime,
@@ -79,7 +80,7 @@ export default function OpsArea({
    * Issue #1084: request a top-bar entry switch (Runner 与 Team → 系统与管理
    * shortcut). The shell resolves it; optional for direct component use.
    */
-  onEntryChange?: (entry: OpsEntry) => void
+  onEntryChange?: (entry: OpsEntry, page?: OpsSubview) => void
 }) {
   // The first entry is folded into the initial state so the target subview
   // is the first thing ever mounted — no placeholder subview flashes or
@@ -193,12 +194,14 @@ export default function OpsArea({
     initialLocate: locate,
     initialCollab: collab,
     onEntryRequest: onEntryChange,
+    onSubviewChange: selectSubview,
   }
-  const View = subview === 'posts' ? null : VIEWS[subview]
+  const View = subview === 'posts' || subview === 'runner-config' ? null : VIEWS[subview]
   const runtimeSubview = RUNTIME_SUBVIEWS.find((view) => view.id === subview)
 
   const icons = {
     overview: List,
+    'runner-config': Wrench,
     runtime: Activity,
     'runner-team': Server,
     'project-runtime': FolderKanban,
@@ -211,9 +214,14 @@ export default function OpsArea({
     usage: ChartNoAxesColumn,
   }
   // The top-bar entry owns the sidebar: only the subviews its entry
-  // surfaces are listed (issue #1081); without an entry every subview is
-  // listed exactly as before.
-  const tabs = pages ? OPS_SUBVIEWS.filter((t) => pages.includes(t.id)) : OPS_SUBVIEWS
+  // surfaces are listed (issue #1081), in that entry's declared order;
+  // without an entry every subview is listed exactly as before.
+  const tabs = pages
+    ? pages.flatMap((id) => {
+        const tab = OPS_SUBVIEWS.find((t) => t.id === id)
+        return tab ? [tab] : []
+      })
+    : OPS_SUBVIEWS
   return (
     <>
       <aside className="cv-side" aria-label="系统导航">
@@ -251,9 +259,11 @@ export default function OpsArea({
               {error}
             </div>
           )}
-          {View
-            ? <View key={navKey} {...props} page={runtimeSubview} />
-            : <OpsPosts key={navKey} {...props} scope={boardScope} onScopeChange={onBoardScopeChange} />}
+          {subview === 'runner-config'
+            ? <RunnerManagement key={navKey} />
+            : View
+              ? <View key={navKey} {...props} page={runtimeSubview} />
+              : <OpsPosts key={navKey} {...props} scope={boardScope} onScopeChange={onBoardScopeChange} />}
         </div>
       </main>
     </>

@@ -57,6 +57,20 @@ func carriesCredential(text, token, password string) bool {
 	return false
 }
 
+// carriesCredentialExact is the write-side guard's form: any non-empty
+// configured credential, however short, embedded in the text is refused.
+// carriesCredential above keeps a 4-character floor because it gates whole
+// free-form snapshot words, where a shorter substring match would over-
+// redact unrelated content; a configured path guard has no such concern.
+func carriesCredentialExact(text string, creds ...string) bool {
+	for _, cred := range creds {
+		if cred != "" && strings.Contains(text, cred) {
+			return true
+		}
+	}
+	return false
+}
+
 // Keep every counter representable by Number.isSafeInteger in the console.
 func displayCount(n int) int { return min(max(n, 0), 1<<53-1) }
 
