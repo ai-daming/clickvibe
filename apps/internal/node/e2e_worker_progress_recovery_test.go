@@ -344,7 +344,7 @@ func (f *recFixture) applyProgress(up p.ProgressUpload, data []byte) (int, strin
 	applyCAS := func(failStatus int, failBody string, args ...string) (int, string) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if _, err := runGitOut(f.repo, "update-ref", args...); err != nil {
+		if _, err := runGitOut(f.repo, append([]string{"update-ref"}, args...)...); err != nil {
 			return failStatus, failBody
 		}
 		if recMeta, ok := recMetaAt(f.t, f.repo, up.Progress.Version); ok {
