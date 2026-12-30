@@ -1434,6 +1434,14 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// new Lead and Reviewer can judge what a change invalidated, what
 	// previous reviewers found, and what is still unresolved.
 	job := p.Job{Platforms: s.onlinePlatforms(), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Board: s.board}
+	// Freeze the project's effective identity snapshot at claim time (#1086):
+	// everything the in-flight Team will judge by travels in the job from
+	// here on. A failure fails this candidate loudly, as the contract
+	// requires — never a degraded or silent start.
+	job, e = s.withIdentitySnapshot(job, pr.Name)
+	if e != nil {
+		return p.Job{}, e
+	}
 	if d.Wait != nil && d.Wait.Stage == p.WaitStagePlatform {
 		job.NativeCheck = d.Wait.Reason
 	}
