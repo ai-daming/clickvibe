@@ -146,7 +146,7 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 		}
 		return protocol.Result{}, err
 	}
-	if err := t.verifyCandidate(wt, synth); err != nil {
+	if err := t.verifyCandidate(ctx, wt, synth); err != nil {
 		return protocol.Result{}, fmt.Errorf("queue verify: %v", err)
 	}
 	if t.checksDesc == "" {

@@ -2038,7 +2038,7 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 			return
 		}
 		if answerable && (out.answeredLead || out.quiet) && out.Action == "" {
-			if err := t.verifyCandidate(m.wt, head); err != nil {
+			if err := t.verifyCandidate(ctx, m.wt, head); err != nil {
 				res.err = fmt.Errorf("workspace changed or unverifiable without cv_done: %w", err)
 			} else if !out.answeredLead {
 				res.err = errors.New("worker stopped without a reply or cv_done; previous result not current")
@@ -3109,7 +3109,7 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 				session.mu.Unlock()
 				if handed {
 					status := "checkout unchanged"
-					if inspectErr := t.verifyCandidate(m.wt, m.start); inspectErr != nil {
+					if inspectErr := t.verifyCandidate(ctx, m.wt, m.start); inspectErr != nil {
 						status = protocol.Diagnostic(inspectErr.Error())
 					}
 					return operation{}, fmt.Errorf("%w (%s): %w", errUnconfirmedDone, status, err)
