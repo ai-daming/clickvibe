@@ -221,10 +221,12 @@ func (s IdentitySnapshot) Freeze() IdentitySnapshot {
 //     valid role and a valid optional model preference;
 //   - tool whitelists stay within the role's ceiling
 //     (ValidateIdentityRoleTools);
-//   - each of the three base roles (lead, worker, reviewer) is covered by
-//     at least one identity — the base trio is the team's shape by
-//     convention, and a project may narrow an identity's tools but never
-//     leave a role with no member to run.
+//   - the three canonical base identities exist and each carries exactly
+//     its matching role (lead→lead, worker→worker, reviewer→reviewer) —
+//     the base trio is the team's shape by convention; custom identities
+//     may share a base role but never substitute for the canonical pair,
+//     and a project may narrow an identity's tools but never leave a role
+//     without its canonical member.
 func (s IdentitySnapshot) Validate() error {
 	if s.Version == "" {
 		return fmt.Errorf("%w: missing content digest", errSnapshotInvalid)
@@ -235,7 +237,7 @@ func (s IdentitySnapshot) Validate() error {
 	if len(s.Identities) == 0 {
 		return fmt.Errorf("%w: no identities", errSnapshotInvalid)
 	}
-	covered := map[IdentityRole]bool{}
+	covered := map[string]bool{}
 	seen := map[string]bool{}
 	for i, id := range s.Identities {
 		switch {
@@ -249,19 +251,30 @@ func (s IdentitySnapshot) Validate() error {
 			return fmt.Errorf("%w: identity %q: unknown role %q", errSnapshotInvalid, id.ID, string(id.Role))
 		}
 		seen[id.ID] = true
-		covered[id.Role] = true
+		covered[id.ID] = true
+		if IsBaseIdentityID(id.ID) && id.Role != IdentityRole(id.ID) {
+			return fmt.Errorf("%w: canonical identity %q must carry the %s role, got %q", errSnapshotInvalid, id.ID, id.ID, string(id.Role))
+		}
 		if id.Model != nil {
-			if _, err := id.Model.Normalize(); err != nil {
+			n, err := id.Model.Normalize()
+			if err != nil {
 				return fmt.Errorf("%w: identity %q: %v", errSnapshotInvalid, id.ID, err)
+			}
+			// A frozen model preference is already resolved: concrete CLI and
+			// model, effort optional. Partial preferences are an inheritance
+			// concept of the identity catalog (IdentityModel.Normalize accepts
+			// them there); once frozen they would leave the Team guessing.
+			if n.CLI == "" || n.Model == "" {
+				return fmt.Errorf("%w: identity %q: frozen model must be concrete (cli and model set), got cli %q model %q", errSnapshotInvalid, id.ID, n.CLI, n.Model)
 			}
 		}
 		if err := ValidateIdentityRoleTools(id.Role, id.Tools); err != nil {
 			return fmt.Errorf("%w: identity %q: %v", errSnapshotInvalid, id.ID, err)
 		}
 	}
-	for _, role := range []IdentityRole{IdentityRoleLead, IdentityRoleWorker, IdentityRoleReviewer} {
-		if !covered[role] {
-			return fmt.Errorf("%w: no %s identity", errSnapshotInvalid, role)
+	for _, id := range BaseIdentityIDs {
+		if !covered[id] {
+			return fmt.Errorf("%w: no %s identity", errSnapshotInvalid, id)
 		}
 	}
 	return nil

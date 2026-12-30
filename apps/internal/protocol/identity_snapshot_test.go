@@ -207,6 +207,79 @@ func TestJobIdentitySnapshotWireCompat(t *testing.T) {
 // the default lead/worker/reviewer convention, one custom worker identity,
 // a resolved model with effort, nil tools inheriting the role set, and an
 // explicit empty whitelist demonstrating the narrowing contract.
+func TestSnapshotValidateCanonicalIdentitiesAndConcreteModel(t *testing.T) {
+	load := func(t *testing.T, mutate func(*IdentitySnapshot)) IdentitySnapshot {
+		t.Helper()
+		var s IdentitySnapshot
+		if err := json.Unmarshal(mustJSON(t, testSnapshot()), &s); err != nil {
+			t.Fatal(err)
+		}
+		mutate(&s)
+		return s.Freeze()
+	}
+
+	// Custom identities sharing a base role stay valid: a second worker
+	// alongside the canonical worker is the documented shape.
+	s := load(t, func(s *IdentitySnapshot) {
+		s.Identities = append(s.Identities, FrozenIdentity{ID: "ops", Name: "运维", Role: IdentityRoleWorker})
+	})
+	if err := s.Validate(); err != nil {
+		t.Fatalf("custom same-role identity refused: %v", err)
+	}
+
+	// Wrong canonical role pair: an ID reserved for a base role must carry
+	// exactly that role.
+	cases := []struct {
+		name    string
+		mutate  func(*IdentitySnapshot)
+		wantErr string
+	}{
+		{"lead as worker", func(s *IdentitySnapshot) { s.Identities[0].Role = IdentityRoleWorker }, "canonical identity \"lead\" must carry the lead role"},
+		{"worker as reviewer", func(s *IdentitySnapshot) { s.Identities[1].Role = IdentityRoleReviewer }, "canonical identity \"worker\" must carry the worker role"},
+		{"reviewer as lead", func(s *IdentitySnapshot) { s.Identities[2].Role = IdentityRoleLead }, "canonical identity \"reviewer\" must carry the reviewer role"},
+		// A role must not be covered by a custom identity alone: the canonical
+		// member itself is required.
+		{"custom substitute", func(s *IdentitySnapshot) {
+			s.Identities[0].ID = "chief"
+			s.Identities = append(s.Identities, FrozenIdentity{ID: "boss", Name: "老板", Role: IdentityRoleLead})
+		}, "no lead identity"},
+		// A frozen model preference is resolved: concrete CLI and model,
+		// effort optional. Partial preferences are accepted only by the
+		// catalog's Normalize, never in a snapshot.
+		{"model without cli", func(s *IdentitySnapshot) { s.Identities[2].Model.CLI = " " }, "frozen model must be concrete"},
+		{"model without model", func(s *IdentitySnapshot) { s.Identities[2].Model.Model = "" }, "frozen model must be concrete"},
+		{"model without effort ok", func(s *IdentitySnapshot) { s.Identities[2].Model.Effort = "" }, ""},
+		{"nil model ok", func(s *IdentitySnapshot) { s.Identities[2].Model = nil }, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := load(t, tc.mutate)
+			err := s.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("valid snapshot refused: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), ErrSnapshotInvalid.Error()) {
+				t.Fatalf("error %q lacks %q / %v", err, tc.wantErr, ErrSnapshotInvalid)
+			}
+		})
+	}
+
+	// IdentityModel.Normalize itself still accepts partial preferences:
+	// inheritance is a catalog-layer concept and stays unchanged.
+	for _, m := range []IdentityModel{
+		{Model: "glm-5.3"},
+		{CLI: IdentityCLIPi},
+		{Effort: "high"},
+	} {
+		if _, err := m.Normalize(); err != nil {
+			t.Fatalf("Normalize refused partial preference %+v: %v", m, err)
+		}
+	}
+}
+
 func testSnapshot() IdentitySnapshot {
 	effort := "medium"
 	return IdentitySnapshot{
