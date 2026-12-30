@@ -53,11 +53,13 @@ func (s *Server) approvalNotice(ctx context.Context, pr p.Project, i p.Issue, d 
 		return nil
 	}
 	s.finishPending[key] = true
+	s.notifyBackgroundChanged()
 	s.finishMu.Unlock()
 	unmark := func() {
 		s.finishMu.Lock()
 		delete(s.finishPending, key)
 		s.finishMu.Unlock()
+		s.notifyBackgroundChanged()
 	}
 
 	// The notice renders the resting approval hold itself, not the live

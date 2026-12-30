@@ -587,9 +587,7 @@ func TestRemoteQueueEnvMissingRetainsHeadThenRecovers(t *testing.T) {
 		t.Fatal("the recovered queue candidate did not close")
 	}
 	synth := git(t, f.project.Path, "rev-parse", "main")
-	if got := git(t, f.project.Path, "rev-parse", "refs/heads/"+tail.job.Branch); got != synth {
-		t.Fatalf("the synthesized commit must stand on the task branch: %s", got)
-	}
+	assertBranchRemoved(t, f.project.Path, tail.job.Branch)
 	final, ok := envDecisionRead(t, f.project, tail.result.Head)
 	if !ok || final.Delivery == nil || !final.Delivery.Authorized {
 		t.Fatalf("the recovered delivery must be authorized: %+v", final)

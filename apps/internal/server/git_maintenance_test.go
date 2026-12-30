@@ -494,14 +494,16 @@ func TestGitMaintenanceKeepsCheckedOutBranch(t *testing.T) {
 	}
 }
 
-// TestGitMaintenanceActiveLeaseDefersMutations proves an active lease
-// defers every mutation while the round still reads and reports.
+// TestGitMaintenanceActiveLeaseDefersMutations proves a live lease on the
+// project's own issue shields that issue's stale integrate registration
+// and its own branch, while the round still reads and reports, and the
+// deferred round is marked for a short-backoff re-run rather than a spent
+// weekly cycle (#1127).
 func TestGitMaintenanceActiveLeaseDefersMutations(t *testing.T) {
 	t.Parallel()
 	s, f, proj, root := setup(t, false)
 	ctx := t.Context()
-	_, head := deliverMerged(t, s, f)
-	branchName := branch("opaque")
+	branchName, head := deliverMerged(t, s, f)
 
 	runtime := t.TempDir()
 	claim := claimHex(t, "lease")
@@ -510,21 +512,22 @@ func TestGitMaintenanceActiveLeaseDefersMutations(t *testing.T) {
 	if err := os.RemoveAll(stale); err != nil {
 		t.Fatal(err)
 	}
-	// A live lease exists without a live Team: the vanished worktree could
-	// belong to it, so every mutation must defer.
+	// A live lease exists for the delivered issue itself: the vanished
+	// worktree could belong to it, so its registration and its own branch
+	// must defer while the round still reports the deferral.
 	s.leases.Lock()
-	s.active["manual-lease"] = &lease{Job: p.Job{Project: p.Project{Name: proj.Name}, Claim: "manual-lease"}, Until: s.now().Add(time.Hour)}
+	s.active["manual-lease"] = &lease{Job: p.Job{Project: p.Project{Name: proj.Name}, Issue: p.Issue{ID: "opaque"}, Branch: branchName, Claim: "manual-lease"}, Until: s.now().Add(time.Hour)}
 	s.leases.Unlock()
 
 	s.maintainGitRound(ctx)
 
 	out, err := git(ctx, proj.Path, nil, "for-each-ref", "refs/heads/"+branchName)
 	if err != nil || out == "" {
-		t.Fatalf("delivered branch deleted while a lease is active: %q %v", out, err)
+		t.Fatalf("delivered branch deleted while its own lease is active: %q %v", out, err)
 	}
 	wts, err := git(ctx, proj.Path, nil, "worktree", "list", "--porcelain")
 	if err != nil || !strings.Contains(wts, claim) {
-		t.Fatalf("stale registration removed while a lease is active:\n%s %v", wts, err)
+		t.Fatalf("stale registration removed while its issue's lease is active:\n%s %v", wts, err)
 	}
 	rep := gitReport(t, root, "demo")
 	if rep.ConsecutiveFailures != 0 {
@@ -532,6 +535,260 @@ func TestGitMaintenanceActiveLeaseDefersMutations(t *testing.T) {
 	}
 	if !strings.Contains(rep.Reason, "active lease") {
 		t.Fatalf("reason must report the deferral: %q", rep.Reason)
+	}
+	if !rep.Deferred {
+		t.Fatalf("a lease-deferred round must be marked for a short re-run: %+v", rep)
+	}
+}
+
+// TestGitMaintenanceActiveLeaseKeepsOtherBranchesReclaiming proves an
+// active lease on one issue never shields unrelated delivered history:
+// the round still removes a delivered branch no live lease names, keeps
+// the branch the lease is working on, defers the project-wide
+// commit-graph build, and marks the round deferred for a short re-run.
+func TestGitMaintenanceActiveLeaseKeepsOtherBranchesReclaiming(t *testing.T) {
+	t.Parallel()
+	s, _, proj, root := setup(t, false)
+	ctx := t.Context()
+	// An unrelated delivered branch: a closed, fully delivered record
+	// on another issue whose tip sits on the protected baseline.
+	other := branch("older")
+	s.mkBranch(t, proj, other)
+	delivered := decision{Hold: "closed", Delivery: &delivery{Issue: "older", Policy: policy(proj),
+		PR: p.PR{Branch: other, Head: seed.base, Base: seed.base, BaseBranch: proj.Base, Merged: true}}}
+	if err := delivered.save(ctx, proj, "older"); err != nil {
+		t.Fatal(err)
+	}
+	// The live lease's own issue and branch.
+	live := branch("live")
+	s.mkBranch(t, proj, live)
+	liveDecision := decision{Hold: "closed", Delivery: &delivery{Issue: "live", Policy: policy(proj),
+		PR: p.PR{Branch: live, Head: seed.base, Base: seed.base, BaseBranch: proj.Base, Merged: true}}}
+	if err := liveDecision.save(ctx, proj, "live"); err != nil {
+		t.Fatal(err)
+	}
+	s.leases.Lock()
+	s.active["lease-live"] = &lease{Job: p.Job{Project: proj, Issue: p.Issue{ID: "live"}, Branch: live, Claim: "lease-live"}, Until: s.now().Add(time.Hour)}
+	s.leases.Unlock()
+
+	s.maintainGitRound(ctx)
+
+	if out, err := git(ctx, proj.Path, nil, "for-each-ref", "refs/heads/"+other); err != nil || out != "" {
+		t.Fatalf("unrelated delivered branch kept while another issue's lease is live: %q %v", out, err)
+	}
+	// Assert the leased branch was kept for the lease reason, not for a
+	// prior protection that happens to come earlier in the note order.
+	if out, err := git(ctx, proj.Path, nil, "for-each-ref", "refs/heads/"+live); err != nil || out == "" {
+		t.Fatalf("the active lease's own branch was removed: %q %v", out, err)
+	}
+	rep := gitReport(t, root, "demo")
+	if !strings.Contains(rep.Reason, "kept "+live+": active lease") {
+		t.Fatalf("lease branch must be kept with the lease reason: %q", rep.Reason)
+	}
+	if rep.ConsecutiveFailures != 0 {
+		t.Fatalf("protection and deferral are not failures: %+v", rep)
+	}
+	if !rep.Deferred {
+		t.Fatalf("round with a live lease must be marked deferred even after reclaiming other branches: %+v", rep)
+	}
+	gitDir, err := git(ctx, proj.Path, nil, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cg := range []string{"objects/info/commit-graph", "objects/info/commit-graphs"} {
+		if _, err := os.Stat(filepath.Join(gitDir, cg)); err == nil {
+			t.Fatalf("commit-graph built while a lease was active: %s", cg)
+		}
+	}
+}
+
+// mkBranch creates a local task branch at the protected baseline tip so a
+// delivered record for it is both at its recorded head and on the baseline.
+func (s *Server) mkBranch(t *testing.T, proj p.Project, name string) {
+	t.Helper()
+	gitTest(t, proj.Path, "update-ref", "refs/heads/"+name, seed.base)
+}
+
+// TestGitMaintenanceDeferredRoundRerunsAfterShortBackoff proves a round
+// a live lease deferred is re-run after the short gitDeferredRetry
+// backoff instead of waiting the weekly interval, and once the project is
+// idle the deferred commit-graph step completes and the report is fresh.
+func TestGitMaintenanceDeferredRoundRerunsAfterShortBackoff(t *testing.T) {
+	t.Parallel()
+	s, f, proj, root := setup(t, false)
+	ctx := t.Context()
+	branchName, _ := deliverMerged(t, s, f)
+	s.leases.Lock()
+	s.active["manual-lease"] = &lease{Job: p.Job{Project: proj, Issue: p.Issue{ID: "opaque"}, Claim: "manual-lease"}, Until: s.now().Add(time.Hour)}
+	s.leases.Unlock()
+	s.maintainGitRound(ctx)
+	if rep := gitReport(t, root, "demo"); !rep.Deferred {
+		t.Fatalf("deferred round not marked: %+v", rep)
+	}
+	// While the deferred report is fresh the scheduler waits the short
+	// backoff, not a week.
+	origNow := s.now
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	t.Cleanup(func() { s.now = origNow })
+	if d := s.gitRoundDelay(nil); d <= 0 || d > gitDeferredRetry+time.Second {
+		t.Fatalf("deferred round delay %v is not the short backoff", d)
+	}
+	// Past the backoff the deferred round is due again even though the
+	// weekly interval has not elapsed.
+	late := now.Add(gitDeferredRetry + time.Second)
+	s.now = func() time.Time { return late }
+	due := s.gitRoundDelay(nil)
+	if due != 0 {
+		t.Fatalf("deferred round not due after the short backoff: %v", due)
+	}
+	// Lease gone: the re-run completes the deferred commit-graph step.
+	s.leases.Lock()
+	delete(s.active, "manual-lease")
+	s.leases.Unlock()
+	s.now = origNow
+	s.maintainGitRound(t.Context())
+	rep := gitReport(t, root, "demo")
+	if rep.Deferred {
+		t.Fatalf("idle re-run still deferred: %+v", rep)
+	}
+	if rep.ConsecutiveFailures != 0 {
+		t.Fatalf("idle re-run failed: %+v", rep)
+	}
+	gitDir, err := git(t.Context(), proj.Path, nil, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(gitDir, "objects", "info", "commit-graph")); err != nil {
+		if _, err2 := os.Stat(filepath.Join(gitDir, "objects", "info", "commit-graphs")); err2 != nil {
+			t.Fatalf("deferred commit-graph never completed on the idle re-run: %v / %v", err, err2)
+		}
+	}
+	_ = branchName
+}
+
+// TestGitMaintenanceDeferredProjectNotMaskedByLaterReport proves the
+// schedule is per project: a deferred project stays due after the short
+// backoff even when another project's completed report carries a later
+// timestamp, and the short retry runs only the deferred project — the
+// unrelated project keeps its previous report and is not re-run early.
+func TestGitMaintenanceDeferredProjectNotMaskedByLaterReport(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	one := p.Project{Name: "one", Kind: "local", Path: testRepo(t), Base: "main"}
+	two := p.Project{Name: "two", Kind: "local", Path: testRepo(t), Base: "main"}
+	s, err := New(root, []p.Project{one, two}, map[string]p.Host{
+		"one": &fixture{issues: []p.Issue{{ID: "a", Title: "work", Body: "goal"}}, base: seed.base},
+		"two": &fixture{issues: []p.Issue{{ID: "b", Title: "work", Body: "goal"}}, base: seed.base},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "storage"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origNow := s.now
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	t.Cleanup(func() { s.now = origNow })
+	// one: deferred just before now; two: completed at a later timestamp.
+	seedReports := map[string]gitMaintenanceReport{
+		"one": {At: now.Add(-time.Minute), Deferred: true, Reason: "active lease: commit-graph deferred"},
+		"two": {At: now.Add(4 * time.Minute), Reason: "kept"},
+	}
+	if err := s.atomicWrite(filepath.Join(root, "storage", "git.json"), seedReports); err != nil {
+		t.Fatal(err)
+	}
+	// Before the short backoff the deferred project is not due, and the
+	// later completed report must not push it to the weekly interval.
+	if d := s.gitRoundDelay(nil); d <= 0 || d > gitDeferredRetry {
+		t.Fatalf("deferred project masked by a later report: delay %v", d)
+	}
+	// Past the short backoff it is due even though the other project's
+	// report is newer.
+	late := now.Add(gitDeferredRetry + time.Second)
+	s.now = func() time.Time { return late }
+	if d := s.gitRoundDelay(nil); d != 0 {
+		t.Fatalf("deferred project not due after the short backoff: %v", d)
+	}
+	// The short retry runs only the due project; the unrelated project's
+	// report is carried forward untouched (no expensive idle steps).
+	ran, written := s.maintainGitDue(t.Context(), nil)
+	if !written || len(ran) != 1 || ran[0] != "one" {
+		t.Fatalf("short retry ran %v (written=%v), want only the deferred project", ran, written)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "storage", "git.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]gitMaintenanceReport
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got["two"].At.Equal(seedReports["two"].At) || got["two"].Reason != seedReports["two"].Reason {
+		t.Fatalf("unrelated project was re-run by the short retry: %+v", got["two"])
+	}
+	if got["one"].Deferred {
+		t.Fatalf("deferred project still deferred on its retry: %+v", got["one"])
+	}
+}
+
+// TestGitMaintenanceActiveLeaseDefersRegistrationIdleOnly proves stale
+// integrate registration removal stays project-idle-only: any live lease
+// on the project keeps every registration, and the deferred round's
+// short backoff re-runs the removal once the project is idle (#1127).
+func TestGitMaintenanceActiveLeaseDefersRegistrationIdleOnly(t *testing.T) {
+	t.Parallel()
+	s, _, proj, root := setup(t, false)
+	ctx := t.Context()
+	claim := claimHex(t, "unrelated")
+	other := branch("older")
+	s.mkBranch(t, proj, other)
+	delivered := decision{Hold: "closed", Delivery: &delivery{Issue: "older", Policy: policy(proj),
+		PR: p.PR{Branch: other, Head: seed.base, Base: seed.base, BaseBranch: proj.Base, Merged: true}}}
+	if err := delivered.save(ctx, proj, "older"); err != nil {
+		t.Fatal(err)
+	}
+	runtime := t.TempDir()
+	stale := registerIntegrateWorktree(t, proj.Path, runtime, claim, seed.base)
+	writeOrigin(t, s, claim, proj.Name, "older")
+	if err := os.RemoveAll(stale); err != nil {
+		t.Fatal(err)
+	}
+	s.leases.Lock()
+	s.active["lease-other"] = &lease{Job: p.Job{Project: proj, Issue: p.Issue{ID: "busy"}, Branch: branch("busy"), Claim: "lease-other"}, Until: s.now().Add(time.Hour)}
+	s.leases.Unlock()
+
+	s.maintainGitRound(ctx)
+
+	wts, err := git(ctx, proj.Path, nil, "worktree", "list", "--porcelain")
+	if err != nil || !strings.Contains(wts, claim) {
+		t.Fatalf("stale registration removed while the project holds a live lease:\n%s %v", wts, err)
+	}
+	rep := gitReport(t, root, "demo")
+	if rep.ConsecutiveFailures != 0 || !rep.Deferred {
+		t.Fatalf("deferred round must be marked for a short idle re-run, not a failure: %+v", rep)
+	}
+
+	// The idle follow-up: the lease is gone, the short-backoff re-run
+	// completes the deferred registration removal.
+	s.leases.Lock()
+	delete(s.active, "lease-other")
+	s.leases.Unlock()
+	rep.At = rep.At.Add(-gitDeferredRetry - time.Minute)
+	if err := s.atomicWrite(filepath.Join(root, "storage", "git.json"), map[string]gitMaintenanceReport{"demo": rep}); err != nil {
+		t.Fatal(err)
+	}
+
+	s.maintainGitRound(ctx)
+
+	wts, err = git(ctx, proj.Path, nil, "worktree", "list", "--porcelain")
+	if err != nil || strings.Contains(wts, claim) {
+		t.Fatalf("idle follow-up did not remove the stale registration:\n%s %v", wts, err)
+	}
+	rep = gitReport(t, root, "demo")
+	if rep.Deferred || rep.ConsecutiveFailures != 0 {
+		t.Fatalf("idle follow-up must complete the round cleanly: %+v", rep)
 	}
 }
 
@@ -1485,5 +1742,89 @@ func TestGitMaintenanceMultiProjectRestartReadsReport(t *testing.T) {
 	}
 	if all["one"].ConsecutiveFailures != 3 || all["two"].ConsecutiveFailures != 6 {
 		t.Fatalf("restart did not continue both counts: %s", data)
+	}
+}
+
+// TestGitMaintenanceDeferredRefusedDeleteStillCountsFailure proves the
+// #1127 acceptance boundary: a live lease on one issue defers the
+// project-wide mutations, but when Git itself refuses the reference
+// deletion of an unrelated delivered branch — through a real
+// reference-transaction hook — the deferred report must record
+// before+1 consecutive failures with the refusal reason retained, and
+// still select the short-backoff re-run, never a clean deferral.
+func TestGitMaintenanceDeferredRefusedDeleteStillCountsFailure(t *testing.T) {
+	t.Parallel()
+	s, _, proj, root := setup(t, false)
+	ctx := t.Context()
+	// An unrelated delivered branch no lease names: the round tries to
+	// reclaim it even while the project is busy.
+	other := branch("older")
+	s.mkBranch(t, proj, other)
+	delivered := decision{Hold: "closed", Delivery: &delivery{Issue: "older", Policy: policy(proj),
+		PR: p.PR{Branch: other, Head: seed.base, Base: seed.base, BaseBranch: proj.Base, Merged: true}}}
+	if err := delivered.save(ctx, proj, "older"); err != nil {
+		t.Fatal(err)
+	}
+	// A live lease on a different issue: the round is deferred.
+	live := branch("lively")
+	s.mkBranch(t, proj, live)
+	liveDecision := decision{Hold: "closed", Delivery: &delivery{Issue: "lively", Policy: policy(proj),
+		PR: p.PR{Branch: live, Head: seed.base, Base: seed.base, BaseBranch: proj.Base, Merged: true}}}
+	if err := liveDecision.save(ctx, proj, "lively"); err != nil {
+		t.Fatal(err)
+	}
+	s.leases.Lock()
+	s.active["lease-live"] = &lease{Job: p.Job{Project: proj, Issue: p.Issue{ID: "lively"}, Branch: live, Claim: "lease-live"}, Until: s.now().Add(time.Hour)}
+	s.leases.Unlock()
+	// A reference-transaction hook that refuses every reference update:
+	// the CAS delete of the unrelated delivered branch really fails.
+	hooks := filepath.Join(proj.Path, ".git", "refuse-hooks")
+	if err := os.MkdirAll(hooks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hooks, "reference-transaction"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitTest(t, proj.Path, "config", "core.hooksPath", hooks)
+	t.Cleanup(func() {
+		gitTest(t, proj.Path, "config", "--unset", "core.hooksPath")
+		os.RemoveAll(hooks)
+	})
+	// A prior failure count seeds continuity: the refused deferred round
+	// must continue it, not reset it.
+	if err := os.MkdirAll(filepath.Join(root, "storage"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prev := map[string]gitMaintenanceReport{proj.Name: {At: s.now().Add(-gitDeferredRetry - time.Minute), ConsecutiveFailures: 2}}
+	prevJSON, err := json.Marshal(prev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "storage", "git.json"), prevJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s.maintainGitRound(ctx)
+
+	rep := gitReport(t, root, proj.Name)
+	if !rep.Deferred {
+		t.Fatalf("a live lease must still mark the round deferred for a short re-run: %+v", rep)
+	}
+	if rep.ConsecutiveFailures != 3 {
+		t.Fatalf("a refused delete inside a deferred round must record before+1: %+v", rep)
+	}
+	if !strings.Contains(rep.Reason, "reference update refused") {
+		t.Fatalf("refusal reason lost from the deferred report: %q", rep.Reason)
+	}
+	// The refused branch and the leased branch both survive.
+	if out, err := git(ctx, proj.Path, nil, "for-each-ref", "refs/heads/"+other); err != nil || out == "" {
+		t.Fatalf("refused delete must keep the branch: %q %v", out, err)
+	}
+	if out, err := git(ctx, proj.Path, nil, "for-each-ref", "refs/heads/"+live); err != nil || out == "" {
+		t.Fatalf("the active lease's own branch was removed: %q %v", out, err)
+	}
+	// The Deferred flag selects the short backoff, never the weekly cycle.
+	if d := s.gitRoundDelay(nil); d <= 0 || d > gitDeferredRetry {
+		t.Fatalf("deferred refused round delay %v is not the short backoff", d)
 	}
 }
