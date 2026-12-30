@@ -254,7 +254,7 @@ export default function OpsRuntime({
             <button
               type="button"
               data-testid="runner-config-shortcut"
-              onClick={() => onEntryRequest('system')}
+              onClick={() => onEntryRequest('system', 'runner-config')}
               className="ml-1 cursor-pointer rounded-lg border border-line px-2 py-0.5 text-xs hover:bg-surface"
             >
               前往系统与管理 →

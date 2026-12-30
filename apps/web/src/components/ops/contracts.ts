@@ -19,6 +19,7 @@ export const RUNTIME_SUBVIEWS = [
 export type RuntimeSubview = (typeof RUNTIME_SUBVIEWS)[number]
 export type OpsSubview =
   | 'overview'
+  | 'runner-config'
   | RuntimeSubview['id']
   | 'posts'
   | 'logs'
@@ -28,10 +29,15 @@ export type OpsSubview =
 
 export const OPS_SUBVIEWS: { id: OpsSubview; label: string }[] = [
   { id: 'overview', label: '工单总览' },
+  // Issue #1088: the write-capable Runner probe/path/model management view
+  // lives under 系统与管理, separate from the read-only Runner 与 Team entry.
+  { id: 'runner-config', label: 'Runner 探针与路径配置' },
+  // The existing rules view is the project-management tab; its id stays
+  // 'rules' so saved shell state and entry ownership keep working.
+  { id: 'rules', label: '项目管理与规则' },
   ...RUNTIME_SUBVIEWS,
   { id: 'posts', label: 'Agent 留言板' },
   { id: 'logs', label: '原始日志' },
-  { id: 'rules', label: '项目规则' },
   { id: 'storage', label: '存储与回收' },
   { id: 'usage', label: '模型用量' },
 ]
@@ -51,7 +57,16 @@ export const OPS_ENTRY_LABELS: Record<OpsEntry, string> = {
 
 export const RUNNERS_PAGES: readonly OpsSubview[] = ['runtime', 'runner-team', 'project-runtime']
 export const BOARD_PAGES: readonly OpsSubview[] = ['posts']
-export const SYSTEM_PAGES: readonly OpsSubview[] = ['overview', 'channels', 'audit', 'logs', 'rules', 'storage', 'usage']
+export const SYSTEM_PAGES: readonly OpsSubview[] = [
+  'overview',
+  'runner-config',
+  'rules',
+  'logs',
+  'usage',
+  'channels',
+  'audit',
+  'storage',
+]
 
 /** The ops subviews surfaced by one top-bar entry. */
 export function entryPages(entry: OpsEntry): readonly OpsSubview[] {
@@ -140,10 +155,17 @@ export interface OpsViewProps {
   initialLocate?: LogLocate | UsageLocate | null
   /**
    * Issue #1084: request a top-bar entry switch (Runner 与 Team → 系统与管理
-   * shortcut). Optional: direct component use in tests omits it and the
-   * shortcut is not rendered.
+   * shortcut). Issue #1088 adds the optional target subview so that shortcut
+   * lands on the dedicated Runner 探针与路径配置 management view. Optional:
+   * direct component use in tests omits it and the shortcut is not rendered.
    */
-  onEntryRequest?: (entry: OpsEntry) => void
+  onEntryRequest?: (entry: OpsEntry, page?: OpsSubview) => void
+  /**
+   * Issue #1088: request a sibling subview switch within the mounted ops
+   * shell (项目管理与规则 → 兜底模型入口). Optional for direct component
+   * use; without it the link is not rendered.
+   */
+  onSubviewChange?: (page: OpsSubview) => void
   /** Shell→logs only: open the inline replay for this project+issue. */
   initialCollab?: { project: string; issue: string } | null
 }
