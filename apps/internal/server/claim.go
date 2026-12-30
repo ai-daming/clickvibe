@@ -263,8 +263,14 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 		}
 		fresh, gerr := h.Get(ctx, r.id)
 		if gerr != nil {
-			if p.IsTransient(gerr) {
-				gerr = s.armWait(ctx, pr, p.Issue{ID: r.id}, &d, waitKind(d.Delivery.Pending), Safe(gerr), proofUnknown)
+			if p.IsTransient(gerr) || errors.Is(gerr, context.Canceled) {
+				// A lost reconciliation read — transient or a shutdown
+				// canceling the very read (#1133) — arms the persisted
+				// backoff on a bounded live context: the due pass re-reads,
+				// never re-writes.
+				wctx, wcancel := liveCancelCtx(ctx)
+				defer wcancel()
+				gerr = s.armWait(wctx, pr, p.Issue{ID: r.id}, &d, waitKind(d.Delivery.Pending), Safe(gerr), proofUnknown)
 			}
 			unlock()
 			failures = errors.Join(failures, gerr)
