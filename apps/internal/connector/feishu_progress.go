@@ -84,9 +84,11 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	if c := h.autoTopic(project, issue); c != nil {
 		cid, root = c.ID, c.Root
 	} else if start {
-		c := h.ensureAutoRootConv(project, issue, protocol.Item{Project: project,
+		conv, rt := h.ensureAutoRootConv(project, issue, protocol.Item{Project: project,
 			Issue: protocol.Issue{ID: issue, URL: s.IssueURL}})
-		cid, root = c.ID, c.Root
+		if conv != nil {
+			cid, root = conv.ID, rt
+		}
 	}
 	h.delivery.Unlock()
 	if cid == "" || root == "" {
@@ -260,7 +262,8 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		return
 	}
 	h.finishAttempt(att, f)
-	h.markProgress(cid, issue, s, now)}
+	h.markProgress(cid, issue, s, now)
+}
 
 // issueStartBoundLocked reports the connector's own durable start fact for
 // an issue: a start-group item the approval released (#957/#958) on any

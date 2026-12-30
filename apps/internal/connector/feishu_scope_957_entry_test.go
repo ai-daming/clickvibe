@@ -386,15 +386,21 @@ func TestScope957DMCallbackStartPartialReplayResume(t *testing.T) {
 	if resp := h.handleCardAction(ev); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("callback must be accepted: %+v", resp)
 	}
-	groups := h.eng.startGroupsOf(cid)
-	if len(groups) != 1 {
-		t.Fatalf("groups: %d", len(groups))
+	group := func() StartGroup {
+		gs := h.eng.startGroupsOf(cid)
+		if len(gs) != 1 {
+			t.Fatalf("groups: %d", len(gs))
+		}
+		return gs[0]
 	}
-	g := groups[0]
+	// handleCardAction dispatches the start asynchronously; the clicked
+	// card's receipt patch is the real completion signal for the partial
+	// round, so the persisted group is only read after it lands.
 	clickPatch := waitChan(t, fake.patches)
 	if clickPatch.root != card.msgID || !strings.Contains(clickPatch.cardRaw, "部分结果已确认：已建 1") {
 		t.Fatalf("clicked card must show the real partial receipt: %+v %s", clickPatch, clickPatch.cardRaw)
 	}
+	g := group()
 	// Persisted partial group: alpha created (still ignored), beta absent.
 	if g.Phase != RoundRunning || g.CountCreated() != 1 || g.CountReleased() != 0 {
 		t.Fatalf("partial group: %+v", g)
@@ -448,7 +454,7 @@ func TestScope957DMCallbackStartPartialReplayResume(t *testing.T) {
 	if nReq != 2 {
 		t.Fatalf("beta must adopt the same request id, got %d requests", nReq)
 	}
-	groups = h.eng.startGroupsOf(cid)
+	groups := h.eng.startGroupsOf(cid)
 	if len(groups) != 1 || groups[0].Phase != RoundDone || groups[0].CountReleased() != 2 {
 		t.Fatalf("resumed group: %+v", groups)
 	}

@@ -97,6 +97,50 @@ func newProgressFeishu(t *testing.T) *progressFeishu {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
 	})
+	// The real anchor POST targets the collection endpoint without a
+	// trailing slash (receive_id_type=chat_id); the reply subtree below
+	// never matches it, so the anchor rides this handler.
+	mux.HandleFunc("POST /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("receive_id_type") != "chat_id" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			UUID      string `json:"uuid"`
+			ReceiveID string `json:"receive_id"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		pf.mu.Lock()
+		pf.posts.Add(1)
+		pf.seq++
+		seq, hook := pf.seq, pf.postHook
+		pf.mu.Unlock()
+		pf.reqs <- progressReq{kind: "post", id: env.ReceiveID, uuid: env.UUID, body: raw}
+		status, id := http.StatusOK, fmt.Sprintf("om_prog_%d", seq)
+		if hook != nil {
+			status, id = hook(seq)
+		}
+		pf.mu.Lock()
+		if pf.dedup {
+			if pf.seen == nil {
+				pf.seen = map[string]string{}
+			}
+			if prev, ok := pf.seen[env.UUID]; ok && status == http.StatusOK {
+				pf.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, prev)
+				return
+			}
+			pf.seen[env.UUID] = id
+		}
+		pf.mu.Unlock()
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
+	})
 	mux.HandleFunc("PATCH /open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		id := strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4]

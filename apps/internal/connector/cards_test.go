@@ -104,6 +104,36 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"code":0,"tenant_access_token":"tok-card","expire":3600}`)
 	})
+	// The real anchor POST targets the collection endpoint without a trailing
+	// slash (receive_id_type=chat_id), so the reply subtree below never
+	// matches it; this handler mirrors its text-send branch.
+	mux.HandleFunc("POST /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("receive_id_type") != "chat_id" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var req struct {
+			ReceiveID string `json:"receive_id"`
+			UUID      string `json:"uuid"`
+			Content   string `json:"content"`
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Errorf("anchor envelope: %v", err)
+		}
+		var obj struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal([]byte(req.Content), &obj)
+		f.mu.Lock()
+		f.sent++
+		id := fmt.Sprintf("om_card%d", f.sent)
+		f.mu.Unlock()
+		f.replyRoots <- req.ReceiveID
+		f.replies <- obj.Text
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
+	})
 	mux.HandleFunc("POST /open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			MsgType string `json:"msg_type"`

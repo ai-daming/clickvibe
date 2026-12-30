@@ -211,9 +211,11 @@ func TestRootChatForBoundGroupOnlyAndDeterministic(t *testing.T) {
 	if got := h.rootChatFor(h.cfg.Project, "640"); got != "chat_a_other" {
 		t.Fatalf("the tie must break on the smallest bound group chat id: got %q", got)
 	}
-	// A p2p-only binding has no hosting group: no topic.
+	// A p2p-only binding has no hosting group: no topic. The creator's weak
+	// association (#1142 keeps it) must be dropped too, or it still hosts.
 	h.eng.mu.Lock()
 	other.Issues = nil
+	creator.IssueID = ""
 	h.eng.mu.Unlock()
 	if got := h.rootChatFor(h.cfg.Project, "640"); got != "" {
 		t.Fatalf("a p2p conversation is never a hosting group: got %q", got)

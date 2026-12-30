@@ -60,12 +60,14 @@ func (h *feishuHub) autoTopic(project, issue string) *conversation {
 // to a topic root, owned by the configured bot, and — when this hub serves a
 // bound socket group — inside that group. Execution-time progress cards,
 // approval cards, Lead questions and completion notices are delivered on
-// this topic only; the original demand topic never receives them again. The
-// caller holds eng.mu.
+// this topic only; the original demand topic never receives them again. A
+// multi-issue topic (the weak per-issue links #954 keeps) hosts every issue
+// associated with it, so each issue's notices stay per-issue. The caller
+// holds eng.mu.
 func (h *feishuHub) autoTopicLocked(project, issue string) *conversation {
 	for _, conv := range h.eng.st.st.Convs {
 		if conv.Kind != "feishu" || !conv.Auto || conv.Reused || conv.Root == "" ||
-			conv.Project != project || conv.IssueID != issue || !h.eng.fsBotMatch(conv) ||
+			conv.Project != project || !conv.hasIssue(issue) || !h.eng.fsBotMatch(conv) ||
 			(h.cfg.socketChat != "" && conv.Chat != h.cfg.socketChat) {
 			continue
 		}
@@ -136,12 +138,16 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 	// an issue without one — Feishu-origin, Web-origin or external alike —
 	// opens one through ensureAutoRoot. The demand conversation keeps its
 	// weak association (IssueID / Issues) for evidence, debugging and reads.
-	// The caller holds eng.mu here.
 	bound := false
 	if conv := h.autoTopicLocked(project, issue); conv != nil {
 		root, bound = conv.Root, true
 	}
 	auto := !bound && (c.Role == "lead" || c.Role == "server")
+	// ensureAutoRoot itself takes eng.mu (rootChatFor in webhook mode and
+	// autoRootRequest both lock it), so it must run outside the hold above:
+	// sync.Mutex is not reentrant, and the first notice for an issue without
+	// a dedicated topic would deadlock the whole hub otherwise.
+	h.eng.mu.Unlock()
 	if root == "" && auto {
 		// An issue without a dedicated topic yet (any origin, #1142): anchor
 		// one auto topic root. The request is persisted and the anchor POST

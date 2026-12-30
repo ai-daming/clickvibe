@@ -56,8 +56,12 @@ func TestLeadNotifiesDedicatedTopicNotDemandTopic(t *testing.T) {
 	if rootRec.chat != "group" || !strings.Contains(rootRec.text, "#7") || !strings.Contains(rootRec.text, "已开工") {
 		t.Fatalf("root %+v", rootRec)
 	}
-	if got := f.waitReply(t); got.rootID != "om_root" || !strings.Contains(got.text, msg.Text) || len(f.replies) != 0 {
-		t.Fatal(got.rootID, len(f.replies))
+	// The oversized notice splits into fsMaxReply-rune chunks: both chunks
+	// gather on the dedicated topic (root om_root), never on a demand topic.
+	a, b := f.waitReply(t), f.waitReply(t)
+	if a.rootID != "om_root" || b.rootID != "om_root" ||
+		!strings.Contains(a.text+b.text, msg.Text) || len(f.replies) != 0 {
+		t.Fatal(a.rootID, b.rootID, len(f.replies))
 	}
 	select {
 	case r := <-f.roots:

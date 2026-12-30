@@ -254,18 +254,24 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 	binds, _ := choiceCardBinds(t, waitChan(t, fake.cards).cardRaw)
 	rec := binds["reply\x00方案B"]
 
-	// A bystander may never answer through the choice buttons: an authorized
-	// non-proposer is refused at the proposer gate, an unauthorized user at
-	// the allowlist gate — neither path reaches the desk.
-	for _, tt := range []struct{ evID, openID, want string }{
-		{"ev-x", "ou_b", "仅原提出人"},
-		{"ev-xu", "ou_z", "未授权用户，禁止操作"},
-	} {
-		if resp := h.handleCardAction(cardEvent(t, tt.evID, "cli_card", "oc_g", "om_"+tt.evID, tt.openID,
-			bindMap(t, rec), map[string]any{"feedback": "方案B"})); !wantToast(resp, "error", tt.want) {
-			t.Fatalf("bystander choice click (%s): %s", tt.openID, toastDesc(resp))
-		}
-		assertActCount(t, desk, 0)
+	// The choice card lives in the auto topic (#1142), so the confirmed
+	// reply-card semantics apply: a user outside the allowlist is still
+	// refused before any desk traffic, while an authorized non-proposer may
+	// answer in an auto topic (the proposer gate rules only a non-auto
+	// conversation, covered in question_card_950_test.go).
+	if resp := h.handleCardAction(cardEvent(t, "ev-xu", "cli_card", "oc_g", "om_xu", "ou_z",
+		bindMap(t, rec), map[string]any{"feedback": "方案B"})); !wantToast(resp, "error", "未授权用户，禁止操作") {
+		t.Fatalf("unauthorized choice click: %s", toastDesc(resp))
+	}
+	assertActCount(t, desk, 0)
+	if resp := h.handleCardAction(cardEvent(t, "ev-x", "cli_card", "oc_g", "om_x", "ou_b",
+		bindMap(t, rec), map[string]any{"feedback": "方案B"})); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("authorized member choice click: %s", toastDesc(resp))
+	}
+	memberAct := waitActs(t, desk, 1)[0]
+	if memberAct.Action != "reply" || memberAct.Text != "方案B" || memberAct.Actor != "feishu:ou_b" ||
+		memberAct.ExpectedWaitID == nil || *memberAct.ExpectedWaitID != "q-1065" {
+		t.Fatalf("member choice action = %+v, want reply 方案B bound to q-1065", memberAct)
 	}
 	// A tampered choice never passes the signed credential check.
 	tampered := bindMap(t, rec)
@@ -274,7 +280,7 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 		tampered, nil)); !wantToast(resp, "error", "卡片数据校验失败") {
 		t.Fatalf("tampered option click: %s", toastDesc(resp))
 	}
-	assertActCount(t, desk, 0)
+	assertActCount(t, desk, 1)
 	// A forged option on a status that never renders option buttons is refused
 	// structurally before any desk read.
 	forged := bindMap(t, h.sign(protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"}, Status: "approval", PR: protocol.PR{Head: "h"}}, "om_root1", "reply"))
@@ -292,7 +298,7 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 		bindMap(t, h2), nil)); !wantToast(resp, "error", "卡片数据校验失败") {
 		t.Fatalf("signed option on a paused card: %s", toastDesc(resp))
 	}
-	assertActCount(t, desk, 0)
+	assertActCount(t, desk, 1)
 
 	// The real click: the form value is ignored, the signed choice wins and
 	// the answer binds to the exact question the card showed.
@@ -300,8 +306,8 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 		bindMap(t, rec), map[string]any{"feedback": "我手写了别的"})); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("choice click toast: %s", toastDesc(resp))
 	}
-	acts := waitActs(t, desk, 1)
-	a := acts[0]
+	acts := waitActs(t, desk, 2)
+	a := acts[1]
 	if a.Action != "reply" || a.Text != "方案B" || a.ExpectedStatus != "running" ||
 		a.QuestionID != "q-1065" || a.ExpectedWaitID == nil || *a.ExpectedWaitID != "q-1065" ||
 		a.Source != "feishu" || a.Actor != "feishu:ou_a" || a.RequestID != "card-ev-ok" {
@@ -312,7 +318,7 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 		bindMap(t, rec), nil)); !wantToast(resp, "error", "已提交过") {
 		t.Fatalf("duplicate choice click: %s", toastDesc(resp))
 	}
-	assertActCount(t, desk, 1)
+	assertActCount(t, desk, 2)
 }
 
 // Clicking a choice on an expired or already-answered question: the click

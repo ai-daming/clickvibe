@@ -141,7 +141,9 @@ func TestActiveQuestionCardCallbackBindsShownQuestion(t *testing.T) {
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-shown",
 			Question: "采用方案 A 还是 B？"}})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
-	attnAutoBind(t, h, "om_root1")
+	// This stays a non-auto bound conversation: the reply card's confirmed
+	// proposer gate (仅原提出人) only applies outside an auto topic, and this
+	// test owns that non-auto coverage (#1142).
 	if _, err := h.sendActions(context.Background(), "om_root1", "q-card", item); err != nil {
 		t.Fatal(err)
 	}
