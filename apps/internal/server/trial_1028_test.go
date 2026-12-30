@@ -120,6 +120,36 @@ func TestSecondHistoricalIssueStaysExcluded(t *testing.T) {
 	}
 }
 
+// The listing projection shares the claim rule: only the confirmed trial
+// renders claimable despite its pre-enrollment creation time; every other
+// historical issue renders the pre-enrollment hold.
+func TestTrialDisplayProjectionMatchesClaim(t *testing.T) {
+	t.Parallel()
+	s, _, pr, root := setup(t, false)
+	pr.TrialIssueID = "trial"
+	s.projects[pr.Name] = pr
+	old := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second)
+	marker := filepath.Join(root, "enrolled-"+hash(pr.Name, pr.Path, pr.Repo))
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"enrolled_at": "` + old.Add(time.Hour).UTC().Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(marker, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Enroll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	trial := s.displayItemFor(pr.Name, p.Issue{ID: "trial", Title: "trial", Body: "goal", CreatedAt: old}, decision{}, lease{})
+	if trial.Status != "available" {
+		t.Fatalf("the confirmed trial must render claimable, got status %q", trial.Status)
+	}
+	other := s.displayItemFor(pr.Name, p.Issue{ID: "other", Title: "other", Body: "goal", CreatedAt: old}, decision{}, lease{})
+	if other.Status != "paused" {
+		t.Fatalf("a second historical issue must render the pre-enrollment hold, got status %q", other.Status)
+	}
+}
+
 // A tagged project without a marker keeps the legacy behavior: Enroll
 // records no boundary and historical matching-label issues stay admissible.
 func TestTaggedProjectWithoutMarkerKeepsLegacyAdmission(t *testing.T) {
