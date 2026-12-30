@@ -387,8 +387,8 @@ func TestRunnerPathsReportValidationAndIsolation1082(t *testing.T) {
 	// Save on A; the supporting Runner stays silent, so the save concludes
 	// with the timeout diagnostic.
 	done := pathPutAsync(t, h, a, `{"paths":[{"kind":"toolchain","path":"/opt/bin"}]}`)
-	rev := pathSavedRevision(t, s, a)
 	res := <-done
+	rev := res.Revision
 	if res.Status != pathStatusTimeout || res.Diagnostic == "" {
 		t.Fatalf("silent runner save: %+v", res)
 	}

@@ -99,9 +99,15 @@ type Client struct {
 	// against; pathsProbe holds the latest completed probe pass for it.
 	// Both publish atomically, so a slow remote probe never delays a beat,
 	// and a pass that outlives its revision is discarded instead of
-	// overwriting a newer configuration.
+	// overwriting a newer configuration. pathsMu binds configuration
+	// installation and result publication into single atomic steps: a
+	// pass's liveness check and its store happen under the same lock as a
+	// newer revision's install, so a paused late pass can never overwrite
+	// a newer pass's result with a stale one — the stale revision would
+	// then shadow the current one forever and never be re-probed.
 	pathsCfg   atomic.Pointer[p.ExpectedPathConfig]
 	pathsProbe atomic.Pointer[pathsProbeResult]
+	pathsMu    sync.Mutex
 	// pathsRouteUnsupported marks an older Server's definitive refusal of
 	// the heartbeat-paths route (#1082); after the same short backoff the
 	// route is retried, so a Server upgraded mid-lifecycle starts
@@ -290,7 +296,10 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, su
 	if claim {
 		req.Header.Set(p.ClaimPlatformHeader, p.RunnerPlatform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}.String())
 	}
-	if c.runnerID != "" && (claim || opName(op) == "tick" || op == "diagnostic" || op == "runner-capabilities") {
+	// The heartbeat-paths route (#1082) binds the body's runner id to the
+	// header's: without the header the Server answers 422 and the pushed
+	// configuration never lands.
+	if c.runnerID != "" && (claim || opName(op) == "tick" || op == "diagnostic" || op == "runner-capabilities" || op == "heartbeat-paths") {
 		req.Header.Set("X-ClickVibe-Runner-ID", c.runnerID)
 		req.Header.Set("X-ClickVibe-Runner-Name", c.runnerName)
 	}

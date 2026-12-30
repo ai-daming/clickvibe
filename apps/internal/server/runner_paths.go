@@ -158,15 +158,16 @@ func (s *Server) SetRunnerPaths(ctx context.Context, id string, in []RunnerPathI
 		return out, err
 	}
 	// Every save issues a fresh, strictly increasing revision: a report can
-	// only ever match the revision it actually probed under.
+	// only ever match the revision it actually probed under. A clear keeps
+	// its entry with an empty path list under the new revision: the
+	// heartbeat-paths downlink is the only channel that reaches the Runner,
+	// so deleting the entry would leave an online Runner owning its last
+	// configuration forever and every clear would time out waiting for a
+	// report that can never arrive.
 	previous, hadPrevious := s.runnerPaths.file.Runners[id]
 	s.runnerPaths.file.Revision++
 	rev := s.runnerPaths.file.Revision
-	if len(paths) == 0 {
-		delete(s.runnerPaths.file.Runners, id)
-	} else {
-		s.runnerPaths.file.Runners[id] = runnerPathConfig{Revision: rev, Paths: paths}
-	}
+	s.runnerPaths.file.Runners[id] = runnerPathConfig{Revision: rev, Paths: paths}
 	if err := s.atomicWrite(s.runnerPathsPath(), s.runnerPaths.file); err != nil {
 		// Roll the in-memory state back with the failed write: the file on
 		// disk is untouched, so an unknown-outcome save never silently skips
@@ -368,6 +369,7 @@ func (s *Server) heartbeatPaths(snap p.RunnerSnapshot, headerID, execToken, admi
 			return resp, nil
 		}
 	} else if storedValid {
+
 		// No report on this beat: the current process already confirmed the
 		// complete probe under the current revision, so no update.
 		return resp, nil

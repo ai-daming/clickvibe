@@ -122,9 +122,16 @@ func (c *Client) applyExpectedConfig(next *p.ExpectedPathConfig) {
 			c.bgLog.Warn("heartbeat-paths", "err", errors.New("revision content conflict rejected"))
 			return
 		}
+		// Installation holds pathsMu so it cannot interleave with a pass's
+		// publish (check and store under the same lock): a revision is
+		// either fully installed before the pass's decision or wholly after
+		// its stale store.
+		c.pathsMu.Lock()
 		if c.pathsCfg.CompareAndSwap(prev, next) {
+			c.pathsMu.Unlock()
 			break
 		}
+		c.pathsMu.Unlock()
 	}
 	c.startPathsProbe(next)
 }
@@ -147,20 +154,35 @@ func sameExpectedPaths(a, b *p.ExpectedPathConfig) bool {
 // and publishes the result only while that revision is still current; the
 // completed pass then asks for a prompt beat so the report lands without
 // waiting the full interval. A pass that outlives its revision — a newer
-// configuration arrived meanwhile — is discarded whole.
+// configuration arrived meanwhile — is discarded whole. The publish's
+// liveness check and store are one step under pathsMu, so a pass paused
+// after an older revision's comparison can never resume and overwrite a
+// newer pass's result: its stale revision would shadow the current one
+// forever and never be re-probed.
 func (c *Client) startPathsProbe(cfg *p.ExpectedPathConfig) {
 	go func() {
 		home, _ := os.UserHomeDir()
 		attempt, cancel := context.WithTimeout(context.Background(), cliProbeTotalBound)
 		defer cancel()
 		results := probeExpectedPaths(attempt, cfg.Paths, home)
-		if cur := c.pathsCfg.Load(); cur == nil || cur.Revision != cfg.Revision {
-			return // a newer revision owns the report now; late work never overwrites
+		if c.publishPathsProbe(cfg, results) {
+			c.nudgeBeat()
 		}
-		results.revision = cfg.Revision
-		c.pathsProbe.Store(&results)
-		c.nudgeBeat()
 	}()
+}
+
+// publishPathsProbe is one atomic step under pathsMu: a completed pass's
+// result is stored only while its revision is still the installed one, and
+// installation of a newer revision cannot interleave with the decision.
+func (c *Client) publishPathsProbe(cfg *p.ExpectedPathConfig, results pathsProbeResult) bool {
+	results.revision = cfg.Revision
+	c.pathsMu.Lock()
+	defer c.pathsMu.Unlock()
+	if cur := c.pathsCfg.Load(); cur == nil || cur.Revision != cfg.Revision {
+		return false
+	}
+	c.pathsProbe.Store(&results)
+	return true
 }
 
 // probeExpectedPaths probes the pushed paths of one configuration, each
