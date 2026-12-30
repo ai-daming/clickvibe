@@ -165,6 +165,7 @@ type Server struct {
 	approval       []approvalSink
 	finishMu       sync.Mutex
 	finishPending  map[string]bool
+	receiptPending map[string]bool // #1106 terminal receipt, guarded by finishMu
 	runnersMu      sync.Mutex
 	runners        map[string]runnerRecord // observation only, never consulted by scheduling
 
@@ -1150,14 +1151,60 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		}
 		return
 	}
-	// A terminal decision with an unannounced completion notice replays
-	// the notice here, before any recovery: the crash window between the
-	// terminal save and the emission left the identifier armed, and the
-	// restart or duplicate pass announces the same id once more — the
-	// receivers dedupe it, never the human.
-	if d.Hold == "closed" && d.Delivery != nil && d.Delivery.Pending == "" && d.FinishNotice != "" {
-		if err := s.finishNotice(ctx, pr, i, d); err != nil {
-			*failures = errors.Join(*failures, err)
+	// A settled terminal record — closed with no pending receipt — never
+	// re-reads the remote (#1106 acceptance): the transition itself handed
+	// the receipt off inside afterMerge, so a record persisted in this
+	// shape is either a crash window that still owes its receipt — marked
+	// by delivery.TerminalReceipt, announced once more under its stable
+	// identifier and converged — or pre-#1106 residue without the marker,
+	// which converges silently with zero emits on the first scan, every
+	// later pass and every restart. A completion notice that is still owed
+	// replays under its own stable identifier (#624), independently of the
+	// residue. No GitHub Get/Lookup, no recover, no further emit.
+	if d.Hold == "closed" && d.Delivery != nil && d.Delivery.Pending == "" {
+		i.Closed = true
+		before := d.revision
+		audible := false
+		if msg := d.Delivery.ApprovalMessage; msg != "" && d.Delivery.TerminalReceipt {
+			// The crash window between the terminal save and the emission
+			// left the receipt owed; the restart or duplicate pass emits it
+			// once more under the same id — the channels dedupe it, never
+			// the human. The identifier clears only after the channel
+			// callbacks return (#1106), never at the in-memory enqueue.
+			if err := s.emitTerminalReceipt(ctx, pr, i, d, msg); err != nil {
+				*failures = errors.Join(*failures, err)
+			}
+			audible = true
+		} else if d.Delivery.ApprovalMessage != "" || d.Delivery.TerminalReceipt {
+			// Pre-#1106 residue — an identifier whose receipt already went
+			// out, or a marker with no identifier — converges silently: a
+			// revision-only save with no progress wake and no connector
+			// callback, on the first scan, every later pass and restart.
+			d.Delivery.ApprovalMessage = ""
+			d.Delivery.TerminalReceipt = false
+			if err := d.save(ctx, pr, i.ID); err != nil {
+				*failures = errors.Join(*failures, err)
+			}
+		}
+		// A legacy approval reminder on a settled terminal record is
+		// obsolete residue: it converges silently with the same restraint.
+		if d.ApprovalNotice != "" {
+			d.ApprovalNotice = ""
+			if err := d.save(ctx, pr, i.ID); err != nil {
+				*failures = errors.Join(*failures, err)
+			}
+		}
+		if d.FinishNotice != "" {
+			if err := s.finishNotice(ctx, pr, i, d); err != nil {
+				*failures = errors.Join(*failures, err)
+			}
+			audible = true
+		}
+		// A pure legacy cleanup is a revision-only change: it emits no
+		// progress wake and no connector callback. Only an audible pass — a
+		// replayed receipt or a completion notice — wakes the channels.
+		if audible {
+			s.progressOnSave(pr.Name, i, d, before)
 		}
 		return
 	}
@@ -1170,12 +1217,23 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 	// keeps a stale identifier from an earlier candidate head from ever
 	// being reminded: a candidate the recovery found changed or externally
 	// merged is judged on its facts, not held by an old notice.
+	// The receipt is captured before the recovery on purpose: the recovery
+	// may legitimately move a resting candidate off approval and clear the
+	// approval fields while the already-approved receipt is still owed —
+	// the captured identifier is then the only authority for the emit below.
+	// The one case that must not emit again is the recovery that reached the
+	// actual terminal transition: afterMerge is the sole authority for the
+	// real merge closure and it hands the receipt off itself (#1106), so a
+	// recovery returning with the closed terminal shape means the receipt
+	// already went out under its stable identifier and the captured value
+	// is stale. A no-change closure clears the delivery entirely and never
+	// carries an armed receipt, so the nil-tolerant shape keeps its old
+	// behavior there.
 	defer s.progressOnSave(pr.Name, i, d, d.revision)
 	receipt := d.Delivery.ApprovalMessage
 	if err := s.recover(ctx, pr, i, d); err != nil {
 		*failures = errors.Join(*failures, err)
-	} else if receipt != "" && (d.Delivery == nil || d.Delivery.Pending == "") && d.Hold != "approval" {
-		// Reuse the normal delivery check. No separate card polling loop.
+	} else if receipt != "" && (d.Delivery == nil || d.Delivery.Pending == "") && d.Hold != "approval" && !(d.Hold == "closed" && d.Delivery != nil) {
 		i.Closed = d.Hold == "closed"
 		it := s.item(pr.Name, i, *d)
 		s.emit(it, p.Comment{Role: "server", ID: receipt, Text: it.Reply(), At: s.now().UTC()})

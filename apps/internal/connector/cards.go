@@ -1111,6 +1111,16 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		result := h.approvalResult(b, it, actErr, readErr)
 		same := readErr == nil && b.Head != "" && it.PR.Head == b.Head
 		outcome, reason := auditAccepted, ""
+		// #1106: the immediate callback's readback can already observe the
+		// same closed-and-merged terminal state the deferred Server receipt
+		// will later deliver. That state takes the same durable attempt claim
+		// on the origin mid:<msgID> record and the same stable
+		// "finish-<msgID>" fallback identity, so whichever path arrives first
+		// patches and (if needed) falls back exactly once and the other is
+		// suppressed by the claim — never two fallback notices with different
+		// IDs for one card. A merged-but-not-yet-closed readback keeps the
+		// ordinary best-effort updateCard semantics.
+		terminal := same && terminalApprovalReceipt(it)
 		switch {
 		case same && it.PR.Merged:
 			outcome = auditConfirmed
@@ -1125,7 +1135,11 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 			outcome, reason = auditRejected, "候选已更新"
 		}
 		report(outcome, reason, result.title+" "+result.body)
-		h.updateCard(b, msgID, eventID, result)
+		if terminal {
+			h.updateTerminalReceiptCard(b, msgID, "finish-"+msgID, result)
+		} else {
+			h.updateCard(b, msgID, eventID, result)
+		}
 		return
 	}
 	if actErr != nil {
