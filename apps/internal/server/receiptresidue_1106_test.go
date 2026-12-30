@@ -1,16 +1,18 @@
 package server
 
-// The terminal-residue convergence of #1106: a decision that already
-// reached Hold "closed" with no pending receipt proved its merge, its issue
-// closure and the read-back at the terminal save itself. A residual
-// approval_notice or delivery.ApprovalMessage beside that state never
-// re-opens the recovery: the pass settles what the terminal state still
-// owes — the approval receipt under its stable identifier at most once
-// more, the completion notice while it stays owed — converges the residual
-// fields onto the record, and every later pass and restart finds a record
-// the scan's own filter leaves fully silent. No GitHub Get/Lookup, no
-// recover, no further emit — while the approval-hold replay (#783) and the
-// FinishNotice completion replay (#624) keep their own semantics.
+// The terminal-residue convergence of #1106. A decision that reached
+// Hold "closed" with no pending receipt proved its merge, its issue
+// closure and the read-back at the afterMerge transition itself, and that
+// transition hands the approval receipt off under its stable identifier
+// and saves the record already converged — so the live approve, lane,
+// queue and resume paths deliver the actual merge receipt exactly once.
+// A record persisted in the terminal shape that still carries an approval
+// identifier or an unsettled approval notice is pre-#1106 residue: it
+// converges silently with zero receipt emits on the first scan, every
+// later pass and every restart, and without any remote read. The
+// FinishNotice completion replay (#624) keeps its own semantics,
+// independent of the residue, and the approval-hold replay (#783) is
+// untouched.
 
 import (
 	"context"
@@ -76,11 +78,43 @@ func waitForTerminalResidueSettled(t *testing.T, ctx context.Context, pr p.Proje
 	}
 }
 
-// A closed record persisted with a residual approval_notice and approval
-// receipt — the exact shape observed in production — converges on the
-// first pass without any remote read: one receipt emit under the stable
-// identifier, then a record the scan never picks up again, across
-// duplicate passes and a restart.
+// assertTerminalSilence runs duplicate passes and a restart over the record
+// and requires the scan to stay fully silent: no emits, no remote reads.
+func assertTerminalSilence(t *testing.T, ctx context.Context, s *Server, pr p.Project, id string, ch chan p.Comment, h *silentHost) {
+	t.Helper()
+	silence := func(t *testing.T, s *Server) {
+		t.Helper()
+		if _, err := s.Claim(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if rest := drainCommentChannel(ch); len(rest) != 0 {
+			t.Fatalf("the converged terminal never emits again: %+v", rest)
+		}
+		if h != nil && (h.gets != 0 || h.lookups != 0) {
+			t.Fatalf("the converged terminal never reads the remote: gets=%d lookups=%d", h.gets, h.lookups)
+		}
+	}
+	silence(t, s)
+	silence(t, s)
+	s2 := restart(t, s, pr)
+	ch2 := collectServerComments(s2, pr, id)
+	if _, err := s2.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if rest := drainCommentChannel(ch2); len(rest) != 0 {
+		t.Fatalf("a restart stays silent on the converged record: %+v", rest)
+	}
+	if h != nil && (h.gets != 0 || h.lookups != 0) {
+		t.Fatalf("a restart never reads the converged record's remote: gets=%d lookups=%d", h.gets, h.lookups)
+	}
+}
+
+// A record persisted in the terminal shape with a residual approval_notice
+// and approval receipt — the exact shape observed in production before
+// #1106 — converges silently: the first scan emits nothing, touches no
+// remote read, settles the residue onto the record, and every duplicate
+// pass and restart stays fully silent. Zero receipt emits from a persisted
+// closed record with nothing pending and no owed notice is the acceptance.
 func TestClosedResidue1106ConvergesSilently(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
@@ -98,15 +132,12 @@ func TestClosedResidue1106ConvergesSilently(t *testing.T) {
 		t.Fatal(err)
 	}
 	ch := collectServerComments(s, pr, "opaque")
+	// The first scan against the persisted residue: zero receipt emits.
 	if _, err := s.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}
-	got := drainCommentChannel(ch)
-	if len(got) != 1 || got[0].ID != "req-approval" {
-		t.Fatalf("exactly one approval receipt under its stable id: %+v", got)
-	}
-	if !strings.Contains(got[0].Text, "已完成") {
-		t.Fatalf("the receipt names the merged terminal fact: %q", got[0].Text)
+	if got := drainCommentChannel(ch); len(got) != 0 {
+		t.Fatalf("the first scan emits nothing for the persisted residue: %+v", got)
 	}
 	if h.gets != 0 || h.lookups != 0 {
 		t.Fatalf("the settled terminal never reads the remote: gets=%d lookups=%d", h.gets, h.lookups)
@@ -115,40 +146,57 @@ func TestClosedResidue1106ConvergesSilently(t *testing.T) {
 	if d.Hold != "closed" {
 		t.Fatalf("the record stays terminal: %+v", d)
 	}
-	// From here on the record is fully silent: no reads, no emits.
-	silence := func(t *testing.T, s *Server) {
-		t.Helper()
-		if _, err := s.Claim(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if rest := drainCommentChannel(ch); len(rest) != 0 {
-			t.Fatalf("the converged terminal never emits again: %+v", rest)
-		}
-		if h.gets != 0 || h.lookups != 0 {
-			t.Fatalf("the converged terminal never reads the remote: gets=%d lookups=%d", h.gets, h.lookups)
-		}
-	}
-	silence(t, s)
-	silence(t, s)
-	s2 := restart(t, s, pr)
-	ch2 := collectServerComments(s2, pr, "opaque")
-	if _, err := s2.Claim(ctx); err != nil {
+	assertTerminalSilence(t, ctx, s, pr, "opaque", ch, h)
+}
+
+// A crash window between the afterMerge terminal save and the receipt
+// emission leaves the identifier armed beside the durable TerminalReceipt
+// marker: the first scan announces the owed receipt exactly once under its
+// stable identifier, converges the record, and every later pass and restart
+// stays silent — the legitimate recovering receipt is preserved, and it is
+// never doubled.
+func TestCrashWindowReceipt1106EmitsOnce(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	h := &silentHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	d := decision{Hold: "closed", Detail: "已完成。已合并到 " + pr.Base,
+		Delivery: &delivery{Issue: "opaque", Summary: "已完成。已合并到 " + pr.Base,
+			PR: p.PR{ID: "pr1", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque", Merged: true}}}
+	d.Delivery.ApprovalMessage = "req-approval"
+	d.Delivery.TerminalReceipt = true
+	if err := d.save(ctx, pr, "opaque"); err != nil {
 		t.Fatal(err)
 	}
-	if rest := drainCommentChannel(ch2); len(rest) != 0 {
-		t.Fatalf("a restart stays silent on the converged record: %+v", rest)
+	ch := collectServerComments(s, pr, "opaque")
+	if _, err := s.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := drainCommentChannel(ch)
+	if len(got) != 1 || got[0].ID != "req-approval" {
+		t.Fatalf("exactly one owed approval receipt under its stable id: %+v", got)
+	}
+	if !strings.Contains(got[0].Text, "已完成") {
+		t.Fatalf("the receipt names the merged terminal fact: %q", got[0].Text)
 	}
 	if h.gets != 0 || h.lookups != 0 {
-		t.Fatalf("a restart never reads the converged record's remote: gets=%d lookups=%d", h.gets, h.lookups)
+		t.Fatalf("the settled terminal never reads the remote: gets=%d lookups=%d", h.gets, h.lookups)
 	}
+	d = waitForTerminalResidueSettled(t, ctx, pr, "opaque")
+	if d.Hold != "closed" || d.Delivery.TerminalReceipt {
+		t.Fatalf("the record stays terminal and converged: %+v", d)
+	}
+	assertTerminalSilence(t, ctx, s, pr, "opaque", ch, h)
 }
 
 // The end-to-end flow: an approval notice that never settled (its channel
 // receipt stayed unknown) when the human approves, merges and closes. The
-// terminal pass carries both the approval receipt and the completion
-// notice exactly once, converges the residual approval_notice and
-// ApprovalMessage onto the record, and later passes and a restart replay
-// nothing.
+// afterMerge transition itself hands the approval receipt off — exactly
+// once, under the human's stable identifier — together with the completion
+// notice, and saves the record already converged. The first scan and a
+// restart replay nothing: the merge receipt is emitted at the transition,
+// never duplicated by a later pass.
 func TestApproveMergeClose1106SettlesUnsettledApprovalNotice(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
@@ -168,21 +216,17 @@ func TestApproveMergeClose1106SettlesUnsettledApprovalNotice(t *testing.T) {
 	if d.ApprovalNotice == "" {
 		t.Fatalf("the unknown receipt keeps the identifier armed: %+v", d)
 	}
-	// The human approves the candidate that still owes its approval notice.
+	ch := collectServerComments(s, pr, j.Issue.ID)
+	// The human approves the candidate that still owes its approval notice:
+	// the receipt is handed off inside the afterMerge transition itself.
 	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "approve", Head: r.Head, RequestID: "human-req-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if f.merges != 1 || f.closes != 1 {
 		t.Fatalf("the approval merges and closes: %+v", f)
 	}
-	d = readDecisionOr(t, ctx, pr, j.Issue.ID)
-	if d.Hold != "closed" || d.Delivery.ApprovalMessage != "human-req-1" || d.ApprovalNotice == "" {
-		t.Fatalf("the merged terminal carries the unsettled residue: %+v", d)
-	}
-	ch := collectServerComments(s, pr, j.Issue.ID)
-	if _, err := s.Claim(ctx); err != nil {
-		t.Fatal(err)
-	}
+	// The transition delivered the actual merge receipt exactly once,
+	// alongside the completion notice — no scan needed, no duplicate.
 	got := drainCommentChannel(ch)
 	var receipts, finishes int
 	finishID := hash(pr.Name + "/" + j.Issue.ID, "finish")
@@ -203,25 +247,55 @@ func TestApproveMergeClose1106SettlesUnsettledApprovalNotice(t *testing.T) {
 		}
 	}
 	if receipts != 1 || finishes != 1 {
-		t.Fatalf("exactly one receipt and one completion notice: %+v", got)
+		t.Fatalf("exactly one merge receipt and one completion notice at the transition: %+v", got)
 	}
-	// The residue converged; the terminal stays silent afterwards.
+	// The record was saved already converged: no residue survives the
+	// terminal save, so no pass or restart can find a receipt to replay.
 	d = waitForTerminalResidueSettled(t, ctx, pr, j.Issue.ID)
-	if d.FinishNotice != "" {
-		t.Fatalf("the completion notice settled with the residue: %+v", d)
+	if d.Hold != "closed" {
+		t.Fatalf("the record stays terminal: %+v", d)
 	}
+	assertTerminalSilence(t, ctx, s, pr, j.Issue.ID, ch, nil)
+}
+
+// The #624 completion replay keeps its own semantics, independent of the
+// #1106 residue: a terminal record that still owes its finish notice — and
+// carries no approval residue — replays the notice on the first scan under
+// its stable identifier, emits no receipt, and stays silent afterwards.
+func TestFinishNotice1106ReplayStaysIndependent(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	h := &silentHost{fixture: f}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	d := decision{Hold: "closed", Detail: "已完成。已合并到 " + pr.Base, FinishNotice: hash(pr.Name+"/opaque", "finish"),
+		Delivery: &delivery{Issue: "opaque", Summary: "已完成。已合并到 " + pr.Base,
+			PR: p.PR{ID: "pr1", Head: seed.head, Base: seed.base, Branch: "clickvibe/opaque", Merged: true}}}
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	ch := collectServerComments(s, pr, "opaque")
 	if _, err := s.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if rest := drainCommentChannel(ch); len(rest) != 0 {
-		t.Fatalf("the settled terminal never re-announces: %+v", rest)
+	got := drainCommentChannel(ch)
+	finishID := hash(pr.Name + "/opaque", "finish")
+	if len(got) != 1 || got[0].ID != "" || got[0].RequestID != finishID {
+		t.Fatalf("exactly the owed completion notice replays, no receipt: %+v", got)
 	}
-	s2 := restart(t, s, pr)
-	ch2 := collectServerComments(s2, pr, j.Issue.ID)
-	if _, err := s2.Claim(ctx); err != nil {
-		t.Fatal(err)
+	if h.gets != 0 || h.lookups != 0 {
+		t.Fatalf("the settled terminal never reads the remote: gets=%d lookups=%d", h.gets, h.lookups)
 	}
-	if rest := drainCommentChannel(ch2); len(rest) != 0 {
-		t.Fatalf("a restart stays silent on the settled terminal: %+v", rest)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		d = readDecisionOr(t, ctx, pr, "opaque")
+		if d.FinishNotice == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the completion notice never settled: %+v", d.FinishNotice)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
+	assertTerminalSilence(t, ctx, s, pr, "opaque", ch, h)
 }

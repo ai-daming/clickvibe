@@ -1144,43 +1144,38 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		return
 	}
 	// A settled terminal record — closed with no pending receipt — never
-	// re-reads the remote: the terminal save itself already proved the
-	// merge, the issue closure and the read-back, so a recovery lookup
-	// here would only re-walk afterMerge over facts already persisted and
-	// re-emit the same receipt every pass forever (#1106). The approval
-	// receipt beside the terminal state announces once under its stable
-	// identifier and the completion notice replays while it stays owed,
-	// and the residual approval fields then converge on the record
-	// itself: the next pass — and every restart after it — reads a record
-	// with neither an owed notice nor a receipt, and the scan's own
-	// filter leaves it fully silent. No GitHub Get/Lookup, no recover,
-	// no further emit.
+	// re-reads the remote (#1106 acceptance): the transition itself handed
+	// the receipt off inside afterMerge, so a record persisted in this
+	// shape is either a crash window that still owes its receipt — marked
+	// by delivery.TerminalReceipt, announced once more under its stable
+	// identifier and converged — or pre-#1106 residue without the marker,
+	// which converges silently with zero emits on the first scan, every
+	// later pass and every restart. A completion notice that is still owed
+	// replays under its own stable identifier (#624), independently of the
+	// residue. No GitHub Get/Lookup, no recover, no further emit.
 	if d.Hold == "closed" && d.Delivery != nil && d.Delivery.Pending == "" {
 		i.Closed = true
 		before := d.revision
 		defer s.progressOnSave(pr.Name, i, d, before)
-		if msg := d.Delivery.ApprovalMessage; msg != "" {
+		if msg := d.Delivery.ApprovalMessage; msg != "" && d.Delivery.TerminalReceipt {
 			// The crash window between the terminal save and the emission
 			// left the receipt owed; the restart or duplicate pass emits it
 			// once more under the same id — the channels dedupe it, never
 			// the human. Clearing it with the save below is what ends the
-			// replay instead of leaving the residue armed forever.
+			// replay instead of leaving the identifier armed forever.
 			it := s.item(pr.Name, i, *d)
 			s.emit(it, p.Comment{Role: "server", ID: msg, Text: it.Reply(), At: s.now().UTC()})
 		}
-		if d.FinishNotice != "" {
-			// The receipt update edits the approval card; the completion
-			// notice beside it gives the Web session — which never sees the
-			// receipt — the same terminal fact, and the Feishu topic its
-			// explicit completion line.
-			if err := s.finishNotice(ctx, pr, i, d); err != nil {
+		if d.Delivery.ApprovalMessage != "" || d.ApprovalNotice != "" {
+			d.Delivery.ApprovalMessage = ""
+			d.Delivery.TerminalReceipt = false
+			d.ApprovalNotice = ""
+			if err := d.save(ctx, pr, i.ID); err != nil {
 				*failures = errors.Join(*failures, err)
 			}
 		}
-		if d.Delivery.ApprovalMessage != "" || d.ApprovalNotice != "" {
-			d.Delivery.ApprovalMessage = ""
-			d.ApprovalNotice = ""
-			if err := d.save(ctx, pr, i.ID); err != nil {
+		if d.FinishNotice != "" {
+			if err := s.finishNotice(ctx, pr, i, d); err != nil {
 				*failures = errors.Join(*failures, err)
 			}
 		}

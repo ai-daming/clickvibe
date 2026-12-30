@@ -1605,6 +1605,26 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		d.FinishNotice = hash(pr.Name+"/"+i.ID, "finish")
 	}
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
+	// The approval receipt is handed off at the actual afterMerge transition
+	// (#1106): the approve action and every lane, queue and resume path
+	// converge here, so the receipt goes out exactly once under its stable
+	// identifier at the moment the merge, the closure and the read-back are
+	// all proved — after the terminal save, so the card update the receipt
+	// triggers reads the settled terminal state, never a mid-transition
+	// one. A crash between the save and the emission (or the converging
+	// save below) leaves the identifier armed beside the durable
+	// TerminalReceipt marker: the recovery announces it once more under the
+	// same id — the channels dedupe it, never the human. The converging
+	// save clears the replay identifier and the unsettled approval notice,
+	// so no scan or restart ever finds a converged record that still owes a
+	// receipt: anything persisted in the terminal shape without the marker
+	// is pre-#1106 residue, and it converges silently (#1106 acceptance:
+	// zero receipt emits from a persisted closed record with nothing
+	// pending and no owed notice, even on the first scan).
+	receipt := x.ApprovalMessage
+	if receipt != "" {
+		x.TerminalReceipt = true
+	}
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
@@ -1615,11 +1635,25 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	// converge on this path, so every real closure marks the same way.
 	s.markIssueEnd(pr.Name, i.ID, s.now())
 	s.retireDeliveredProgress(ctx, pr, i.ID, x.PR.Head, true)
-	if d.FinishNotice != "" && x.ApprovalMessage == "" {
-		// No approval receipt will report this terminal: the notice goes out
-		// here. When a receipt exists, resolvePending emits it and carries
-		// the completion notice with it, so the channels see one card update
-		// plus one completion line, never two competing notices.
+	if receipt != "" {
+		// The close was confirmed above; the item the receipt travels with
+		// must render the settled terminal state, not the stale pre-close
+		// issue copy the post-merge chain started from.
+		i.Closed = true
+		it := s.item(pr.Name, i, *d)
+		s.emit(it, p.Comment{Role: "server", ID: receipt, Text: it.Reply(), At: s.now().UTC()})
+		x.ApprovalMessage = ""
+		x.TerminalReceipt = false
+		d.ApprovalNotice = ""
+		if err := d.save(ctx, pr, i.ID); err != nil {
+			return err
+		}
+	}
+	// The completion notice replays while it stays owed (#624), independently
+	// of the receipt: the receipt update edits the approval card, and the
+	// notice gives the Web session — which never sees the receipt — the same
+	// terminal fact, and the Feishu topic its explicit completion line.
+	if d.FinishNotice != "" {
 		if err := s.finishNotice(ctx, pr, i, d); err != nil {
 			return err
 		}
