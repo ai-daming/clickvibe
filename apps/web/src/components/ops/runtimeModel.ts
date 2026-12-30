@@ -324,6 +324,7 @@ function readRunner(raw: unknown, index: number, report: ReportProblem): Runtime
     online: readField(raw.online, isBoolean, '联系状态', invalid),
     started_at: readField(raw.started_at, isDateString, '启动时间', invalid),
     last_seen: readField(raw.last_seen, isDateString, '最近联系', invalid),
+    paths_support: readField(raw.paths_support, isString, '路径探测支持', invalid),
     capabilities,
   }
   if (fields.length) report(`${runner.id} 的 ${fields.join('、')} 格式异常`)

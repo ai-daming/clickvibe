@@ -73,7 +73,7 @@ describe('five-entry top bar (#1081)', () => {
     expect(within(screen.getByRole('main', { name: '运维与观察' })).getByText('Runner 与 Team')).toBeInTheDocument()
   })
 
-  it('the read-only Runner view offers a working shortcut to 系统与管理 (#1084)', async () => {
+  it('the read-only Runner view offers a working shortcut to Runner 探针与路径配置 (#1084/#1088)', async () => {
     stubConsoleFetch()
     const user = userEvent.setup()
     render(<App />)
@@ -81,23 +81,24 @@ describe('five-entry top bar (#1081)', () => {
     // The view states its read-only scope and exposes no editing controls;
     // the shortcut is pure navigation.
     expect(screen.getByText('纯只读实时状态：每台 Runner 正在跑哪张单、成员实时活动与探针健康。')).toBeInTheDocument()
-    // Truthful label: pure navigation to the existing 系统与管理 entry.
+    // Truthful label: pure navigation to the system management entry, now
+    // landing directly on the write-capable Runner management subview.
     expect(screen.getByTestId('runner-config-shortcut')).toHaveTextContent('前往系统与管理 →')
     await user.click(screen.getByTestId('runner-config-shortcut'))
     expect(topNav().getByRole('tab', { name: '系统与管理', selected: true })).toBeTruthy()
-    expect(screen.getByRole('tab', { name: '工单总览', selected: true })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: 'Runner 探针与路径配置', selected: true })).toBeTruthy()
     // Returning keeps the runners entry's own last view (系统总览).
     await user.click(topNav().getByRole('tab', { name: 'Runner 与 Team' }))
     expect(screen.getByRole('tab', { name: '系统总览', selected: true })).toBeTruthy()
   })
 
-  it('系统与管理 surfaces the low-frequency views and lands on 工单总览', async () => {
+  it('系统与管理 surfaces the management views and lands on 工单总览', async () => {
     stubConsoleFetch()
     const user = userEvent.setup()
     render(<App />)
     await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
     const sidebar = screen.getByRole('tablist', { name: '运维子视图' })
-    for (const label of ['工单总览', '渠道健康', '审计留证', '原始日志', '存储与回收', '模型用量']) {
+    for (const label of ['工单总览', 'Runner 探针与路径配置', '项目管理与规则', '渠道健康', '审计留证', '原始日志', '存储与回收', '模型用量']) {
       expect(within(sidebar).getByRole('tab', { name: label })).toBeInTheDocument()
     }
     for (const label of ['系统总览', 'Runner 与 Team', '项目运行状态', 'Agent 留言板']) {

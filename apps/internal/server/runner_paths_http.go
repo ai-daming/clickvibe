@@ -88,11 +88,13 @@ func (s *Server) runnerPathsGet(w http.ResponseWriter, id, user, secret, passwor
 	}
 	_, current := s.currentPathReportLocked(id, cfg)
 	online, supports := s.runnerContract(id)
-	// The configured path strings are the admin's own input, but they still
-	// pass the credential scrubber before reaching a response.
+	// The configured path strings are the admin's own input: they are
+	// returned exactly as stored, still passing the credential scrubber
+	// before reaching a response (also for data written before a
+	// credential rotation).
 	paths := make([]map[string]any, 0, len(cfg.Paths))
 	for _, e := range cfg.Paths {
-		paths = append(paths, map[string]any{"kind": e.Kind, "index": e.Index, "path": snapshotText(e.Path, secret, password)})
+		paths = append(paths, map[string]any{"kind": e.Kind, "index": e.Index, "path": adminPathText(e.Path, secret, password)})
 	}
 	view := map[string]any{
 		"runner_id":     id,
@@ -107,6 +109,26 @@ func (s *Server) runnerPathsGet(w http.ResponseWriter, id, user, secret, passwor
 		view["last_report"] = map[string]any{"revision": rep.Report.Revision, "results": rep.Report.Results, "at": rep.At, "current": current}
 	}
 	writeSnippetJSON(w, http.StatusOK, view)
+}
+
+// adminPathText returns a configured host path verbatim unless it carries
+// a credential, in which case only the path is redacted. Unlike
+// snapshotText it accepts absolute paths, tildes, spaces and any other
+// protocol-valid host path: a single-token display grammar must not
+// redact the admin's own valid configuration. Two refusal gates cover the
+// credential cases: the shared protocol credential pattern (generic
+// secret-shaped text such as sk- tokens, regardless of what the Server
+// currently has configured), and the write-side guard's exact check — a
+// stored path may only echo credentials that are currently configured on
+// this Server, so a value written before a credential rotation is caught
+// only when it still matches a current credential; arbitrary historical
+// secret values are unidentifiable to the read side.
+func adminPathText(path, token, password string) string {
+	if path == "" || claimKeyPattern.MatchString(path) || p.CarriesCredentialPattern(path) ||
+		carriesCredentialExact(path, token, password) {
+		return "[redacted]"
+	}
+	return path
 }
 
 type runnerPathsPutBody struct {

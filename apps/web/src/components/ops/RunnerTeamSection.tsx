@@ -45,8 +45,9 @@ export default function RunnerTeamSection({ status, onOpenIssue, onEntryRequest 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <h3 className="text-sm font-semibold">Runner 与活跃 Team</h3>
-            {/* Issue #1084: the entry is a pure read-only live view; the
-                shortcut below only navigates to the 系统与管理 entry. */}
+            {/* Issue #1084/#1088: the entry is a pure read-only live view;
+                the shortcut below only navigates to the dedicated Runner
+                探针与路径配置 management subview under 系统与管理. */}
             <p className="text-xs text-inkMuted">
               纯只读实时状态：每台 Runner 正在跑哪张单、成员实时活动与探针健康。
             </p>
@@ -55,7 +56,7 @@ export default function RunnerTeamSection({ status, onOpenIssue, onEntryRequest 
             <button
               type="button"
               data-testid="runner-config-shortcut"
-              onClick={() => onEntryRequest('system')}
+              onClick={() => onEntryRequest('system', 'runner-config')}
               className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-surface"
             >
               前往系统与管理 →

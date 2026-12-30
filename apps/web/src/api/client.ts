@@ -4,6 +4,7 @@
 // an uncaught exception: no stack traces, no tokens, no server internals.
 
 import { parseCapabilityFailure, type CapabilityFailure } from './capabilityFailure'
+import type { ModelCapabilityIssueView } from './types'
 
 export class ApiError extends Error {
   readonly status: number
@@ -11,17 +12,31 @@ export class ApiError extends Error {
   // when present and well-formed. Never displayed; only compared so a
   // caller can distinguish failure kinds without parsing localized text.
   readonly phase?: string
+  // Issue #1082: bounded, validated detail for the opt-in management write
+  // routes only (structured 422 capability diagnostics and invalid-path
+  // causes). Default reads still never touch an error body.
+  readonly detail?: string
+  readonly runnerIssues?: ModelCapabilityIssueView[]
   // The structured #1082 capability-gate refusal attached only to a 422
   // JSON response matching the documented {error, runners} contract. The
   // UI displays these bounded fields explicitly; other error bodies are
   // still cancelled without being read.
   readonly capability?: CapabilityFailure
-  constructor(status: number, message: string, phase?: string, capability?: CapabilityFailure) {
+  constructor(
+    status: number,
+    message: string,
+    phase?: string,
+    capability?: CapabilityFailure,
+    detail?: string,
+    runnerIssues?: ModelCapabilityIssueView[],
+  ) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.phase = phase
     this.capability = capability
+    this.detail = detail
+    this.runnerIssues = runnerIssues
   }
 }
 
@@ -73,12 +88,14 @@ function headerPhase(res: Response): string | undefined {
 // (old Safari): the helper falls back to AbortController + setTimeout with
 // the same duration, so the first request can never hang forever and a
 // timeout stays distinguishable from a plain network failure.
+type ErrorReader = (res: Response, status: number, phase?: string) => Promise<ApiError | null>
+
 async function apiFetch<T>(
   path: string,
   init?: RequestInit,
   timeoutMs = TIMEOUT_MS,
   read: (res: Response) => Promise<T> = readJson<T>,
-  capability422 = false,
+  errorRead?: ErrorReader,
 ): Promise<T> {
   const nativeTimeout = typeof AbortSignal.timeout === 'function'
   const ctrl = nativeTimeout ? null : new AbortController()
@@ -106,16 +123,23 @@ async function apiFetch<T>(
       // Error bodies can contain private diagnostics and may never complete:
       // the classification comes from the bounded header synchronously, the
       // wording from the local status map, and the body is cancelled without
-      // being awaited. The one exception is the model-bearing writes that
-      // run the #1082 capability gate (identity create/update/overlay and
-      // the project fallback PUT/DELETE): their 422 publishes the bounded
-      // {error, runners} contract, so only those opt-in requests read a
-      // bounded JSON body and extract the documented fields. Every other
-      // 422 keeps the generic immediate-cancel behaviour.
+      // being awaited. Only the opt-in management write routes ask for a
+      // bounded, validated JSON detail; every other reader keeps this rule.
       const phase = headerPhase(res)
-      const capability = capability422 && res.status === 422 ? await readCapabilityFailure(res) : undefined
-      if (!capability) void res.body?.cancel().catch(() => {})
-      throw new ApiError(res.status, friendly(res.status), phase, capability)
+      if (errorRead) {
+        let custom: ApiError | null = null
+        try {
+          custom = await errorRead(res, res.status, phase)
+        } catch {
+          custom = null
+        }
+        if (custom) {
+          void res.body?.cancel().catch(() => {})
+          throw custom
+        }
+      }
+      void res.body?.cancel().catch(() => {})
+      throw new ApiError(res.status, friendly(res.status), phase)
     }
     return await read(res)
   } finally {
@@ -130,11 +154,25 @@ async function apiFetch<T>(
 // limit is crossed the stream is cancelled and the local 422 wording wins.
 const CAPABILITY_BODY_LIMIT = 64 * 1024
 
-async function readCapabilityFailure(res: Response): Promise<CapabilityFailure | undefined> {
+// Reads one opted-in management error body ({error, runners} contract or a
+// plain invalid-path {error} cause) with the same byte bound. Returns the
+// parsed object, or undefined when the body is not JSON, oversized, broken
+// or not an object: the caller then falls back to the local status wording
+// and never surfaces raw server text.
+async function readBoundedErrorObject(res: Response): Promise<Record<string, unknown> | undefined> {
   const ct = res.headers.get('Content-Type') ?? ''
   if (!ct.includes('json')) return undefined
   const body = res.body
-  if (!body || typeof body.getReader !== 'function') return undefined
+  if (!body || typeof body.getReader !== 'function') {
+    try {
+      const parsed: unknown = await res.json()
+      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
   const reader = body.getReader()
   try {
     const decoder = new TextDecoder()
@@ -153,7 +191,10 @@ async function readCapabilityFailure(res: Response): Promise<CapabilityFailure |
       text += decoder.decode(value, { stream: true })
     }
     text += decoder.decode()
-    return parseCapabilityFailure(JSON.parse(text))
+    const parsed: unknown = JSON.parse(text)
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined
   } catch {
     return undefined
   }
@@ -190,22 +231,80 @@ export function discussionQuery(project: string, issue: string): string {
   return `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`
 }
 
-// Generic JSON write helpers for the management APIs (#1087): PUT replaces
-// a resource, DELETE removes one. They reuse apiFetch so the ApiError
-// contract (status, phase, friendly wording) stays identical everywhere.
-// `capability422` opts a write into the #1082 capability-gate diagnostics:
-// only the model-bearing management writes pass true; every other caller
-// keeps the generic contract (error body cancelled without being read).
-export async function apiPut<T>(path: string, body: unknown, capability422 = false): Promise<T> {
-  return apiFetch<T>(path, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body ?? {}),
-  }, undefined, undefined, capability422)
+// Issue #1082: management writes opt into the server's structured failure
+// contract (422 capability diagnostics / invalid-path cause). The body read
+// is bounded and validates only the known fields; an oversized or malformed
+// body falls back to the local status wording, never raw server text.
+function boundedDetail(value: string): string | undefined {
+  const clean = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
+  if (!clean) return undefined
+  if (clean.length <= 1000) return clean
+  return `${clean.slice(0, 400)}…${clean.slice(-595)}`
 }
 
-export async function apiDelete<T>(path: string, capability422 = false): Promise<T> {
-  return apiFetch<T>(path, { method: 'DELETE' }, undefined, undefined, capability422)
+async function readManagementError(
+  res: Response,
+  status: number,
+  phase?: string,
+): Promise<ApiError | null> {
+  const raw = await readBoundedErrorObject(res)
+  if (!raw) return null
+  // Strict #1082 capability contract, surfaced to the team-config UI.
+  const capability = parseCapabilityFailure(raw)
+  // Lenient bounded detail / per-Runner issues for the management UI: a
+  // plain {error} cause (invalid path) has no runners field and is still
+  // surfaced through `detail`.
+  const detail = typeof raw.error === 'string' ? boundedDetail(raw.error) : undefined
+  let runnerIssues: ModelCapabilityIssueView[] | undefined
+  if (Array.isArray(raw.runners)) {
+    const issues: ModelCapabilityIssueView[] = []
+    for (const entry of raw.runners.slice(0, 100)) {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+      const e = entry as Record<string, unknown>
+      if (
+        typeof e.runner !== 'string' ||
+        typeof e.state !== 'string' ||
+        typeof e.reason !== 'string'
+      ) {
+        continue
+      }
+      const runner = boundedDetail(e.runner)
+      const state = boundedDetail(e.state)
+      const reason = boundedDetail(e.reason)
+      if (!runner || !state || !reason) continue
+      issues.push({ runner, state, reason })
+    }
+    if (issues.length) runnerIssues = issues
+  }
+  if (!detail && !runnerIssues && !capability) return null
+  return new ApiError(status, friendly(status), phase, capability, detail, runnerIssues)
+}
+
+function apiManagementWrite<T>(
+  method: 'PUT' | 'DELETE',
+  path: string,
+  body?: unknown,
+  capability422 = false,
+): Promise<T> {
+  return apiFetch<T>(
+    path,
+    {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    },
+    TIMEOUT_MS,
+    readJson<T>,
+    capability422 ? readManagementError : undefined,
+  )
+}
+
+export function apiPut<T>(path: string, body?: unknown, capability422 = false): Promise<T> {
+  return apiManagementWrite<T>('PUT', path, body, capability422)
+}
+
+export function apiDelete<T>(path: string, capability422 = false): Promise<T> {
+  return apiManagementWrite<T>('DELETE', path, undefined, capability422)
 }
 
 export function apiGetNDJSON(path: string): Promise<Blob> {  return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
@@ -234,8 +333,9 @@ export async function apiPost<T>(
   const data = body instanceof FormData
     ? { body }
     : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }
-  return apiFetch<T>(path, { method: 'POST', ...data, ...init }, timeoutMs, undefined, capability422 ?? false)
+  return apiFetch<T>(path, { method: 'POST', ...data, ...init }, timeoutMs, undefined, capability422 ? readManagementError : undefined)
 }
+
 
 // The server reads uploads for up to 60s before starting the round.
 // Keep the normal network allowance for the response. Older servers do

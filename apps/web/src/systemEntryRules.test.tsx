@@ -8,7 +8,7 @@ import type { Item } from './api/types'
 // Issue #1081 follow-up: the existing project rules view used to be owned
 // only by the workbench (工作台 → 项目配置). It is now also surfaced, as
 // the SAME view and data (the runtime-owned ProjectRules component over
-// GET /api/status), under 系统与管理 → 项目规则. These regressions cover
+// GET /api/status), under 系统与管理 → 项目管理与规则. These regressions cover
 // both navigation contexts:
 // - top-level system navigation: entry ownership, real rule data, empty
 //   selection and read failure (no stale rule conclusion survives);
@@ -51,7 +51,13 @@ function approvalItem(): Item {
   })
 }
 
-function stubConsoleFetch(options: { items?: Item[]; status?: unknown | (() => unknown); projects?: string[] } = {}) {
+function stubConsoleFetch(options: {
+  items?: Item[]
+  status?: unknown | (() => unknown)
+  projects?: string[]
+  models?: unknown | (() => unknown)
+  approvalPreview?: unknown
+} = {}) {
   let calls = 0
   vi.stubGlobal(
     'fetch',
@@ -67,6 +73,24 @@ function stubConsoleFetch(options: { items?: Item[]; status?: unknown | (() => u
       if (url === '/api/conversations' || url.startsWith('/api/conversations?')) return jsonResponse({ conversations: [makeConv({ id: 'c1', issue_id: '42' })] })
       if (url.startsWith('/api/items/runtime')) return jsonResponse({ projects: [], teams: [], runners: [], channels: {}, audit_preservation: {} })
       if (url.startsWith('/api/items')) return jsonResponse({ items: options.items ?? [] })
+      if (url.startsWith('/api/models/config')) {
+        const models = typeof options.models === 'function'
+          ? await options.models()
+          : options.models ?? {
+              global: { cli: 'codex', model: 'gpt-x' },
+              projects: { demo: { cli: 'claude', model: 'claude-x' } },
+              runners: {},
+            }
+        return jsonResponse(models)
+      }
+      if (url.startsWith('/api/approval/preview')) {
+        return jsonResponse(options.approvalPreview ?? {
+          project: 'demo',
+          mode: 'auto',
+          reason: '未命中保护规则',
+          protected_paths_hit: [],
+        })
+      }
       if (url.includes('/api/conversations/c1')) return jsonResponse(makeConv({ id: 'c1', issue_id: '42' }))
       if (url.startsWith('/api/issues/discussion')) {
         return jsonResponse({ ...makeConv({ id: 'c1', issue_id: '42' }), issue_id: '42', messages: [], item: options.items?.[0] })
@@ -88,7 +112,7 @@ afterEach(() => {
   localStorage.clear()
 })
 
-describe('系统与管理 → 项目规则 (top-level system navigation)', () => {
+describe('系统与管理 → 项目管理与规则 (top-level system navigation)', () => {
   it('lists 项目规则 only under the system entry and renders the real effective rules', async () => {
     stubConsoleFetch({ status: demoStatus })
     const user = userEvent.setup()
@@ -97,12 +121,13 @@ describe('系统与管理 → 项目规则 (top-level system navigation)', () =>
     // The runners entry does not own the rules view.
     await user.click(topNav().getByRole('tab', { name: 'Runner 与 Team' }))
     const runnersSidebar = screen.getByRole('tablist', { name: '运维子视图' })
-    expect(within(runnersSidebar).queryByRole('tab', { name: '项目规则' })).toBeNull()
+    expect(within(runnersSidebar).queryByRole('tab', { name: '项目管理与规则' })).toBeNull()
+    expect(within(runnersSidebar).queryByRole('tab', { name: 'Runner 探针与路径配置' })).toBeNull()
 
     await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
     const sidebar = screen.getByRole('tablist', { name: '运维子视图' })
-    expect(within(sidebar).getByRole('tab', { name: '项目规则' })).toBeInTheDocument()
-    await user.click(within(sidebar).getByRole('tab', { name: '项目规则' }))
+    expect(within(sidebar).getByRole('tab', { name: '项目管理与规则' })).toBeInTheDocument()
+    await user.click(within(sidebar).getByRole('tab', { name: '项目管理与规则' }))
 
     // The same runtime-owned view and data, not a forked implementation.
     const area = screen.getByTestId('ops-rules')
@@ -115,12 +140,92 @@ describe('系统与管理 → 项目规则 (top-level system navigation)', () =>
     expect(within(area).getByTestId('project-rules-paths')).toHaveTextContent('AGENTS.md、docs/**')
   })
 
+  it('shows hosted/checks honesty, existing delivery preview and the fallback model entry', async () => {
+    const candidate = approvalItem()
+    stubConsoleFetch({
+      status: demoStatus,
+      items: [candidate],
+      approvalPreview: {
+        project: 'demo',
+        target_branch: 'main',
+        head: HEAD,
+        base: BASE,
+        mode: 'paths',
+        reason: '候选命中受保护路径',
+        protected_paths_hit: ['AGENTS.md'],
+      },
+    })
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
+    await user.click(screen.getByRole('tab', { name: '项目管理与规则' }))
+    const area = await screen.findByTestId('ops-rules')
+    const select = within(area).getByLabelText('系统项目筛选') as HTMLSelectElement
+    await user.selectOptions(select, 'demo')
+    await waitFor(() => expect(within(area).getByTestId('project-rules')).toBeInTheDocument())
+
+    // Hosting/enrollment stay read-only with honest Checks availability.
+    expect(within(area).getByTestId('ops-project-hosting')).toHaveTextContent('已配置托管')
+    expect(within(area).getByTestId('ops-project-checks')).toHaveTextContent('/api/status 不返回')
+    expect(within(area).getByTestId('ops-project-checks')).toHaveTextContent('server.json')
+    expect(within(area).getByTestId('ops-project-enrollment')).toHaveTextContent('pre_enrollment')
+    const guidance = within(area).getByTestId('ops-project-guidance')
+    expect(guidance).toHaveTextContent('server.json')
+    expect(guidance).toHaveTextContent('checks')
+    expect(guidance).toHaveTextContent('manual')
+    expect(guidance).toHaveTextContent('protected_branches')
+
+    // The existing delivery-preview workflow runs over the real candidate.
+    expect(within(area).getByTestId('project-preview')).toBeInTheDocument()
+    await waitFor(() => expect(within(area).getByTestId('project-preview-mode')).toHaveTextContent('按规则：命中受保护路径'))
+
+    // Project fallback comes from the #1082 read model, linked to its entry.
+    expect(await within(area).findByTestId('ops-project-model-value')).toHaveTextContent('claude → claude-x')
+    expect(within(area).getByTestId('ops-project-global-model')).toHaveTextContent('codex → gpt-x')
+    expect(within(area).getByTestId('ops-project-fallback-link')).toHaveTextContent('Runner 探针与路径配置')
+    // The link requests the dedicated Runner management subview.
+    expect(within(area).getByTestId('ops-project-model')).toHaveTextContent('先选 CLI → 再选模型')
+    // The project fallback editor itself lives in 团队与规范: the readout
+    // points there with the selected project instead of a project-scoped
+    // navigation contract.
+    expect(within(area).getByTestId('ops-project-model-edit-hint')).toHaveTextContent('团队与规范')
+    expect(within(area).getByTestId('ops-project-model-edit-hint')).toHaveTextContent('demo')
+  })
+
+  it('keeps effective rules and explains local failures when model/items reads fail', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        const url = String(path)
+        if (url.startsWith('/api/projects')) return jsonResponse({ projects: ['demo'], model_enabled: true })
+        if (url.startsWith('/api/status')) return jsonResponse(demoStatus)
+        if (url.startsWith('/api/models/config')) throw new Error('模型配置不可用')
+        if (url.startsWith('/api/items')) throw new Error('工单列表不可用')
+        if (url === '/api/conversations' || url.startsWith('/api/conversations?')) return jsonResponse({ conversations: [makeConv({ id: 'c1', issue_id: '42' })] })
+        throw new Error('unexpected fetch: ' + url)
+      }),
+    )
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
+    await user.click(screen.getByRole('tab', { name: '项目管理与规则' }))
+    const area = await screen.findByTestId('ops-rules')
+    const select = within(area).getByLabelText('系统项目筛选') as HTMLSelectElement
+    await user.selectOptions(select, 'demo')
+    await waitFor(() => expect(within(area).getByTestId('project-rules')).toBeInTheDocument())
+    expect(within(area).getByTestId('project-rules-mode')).toHaveTextContent('按保护规则：受保护路径')
+    expect(await within(area).findByTestId('ops-project-model-note')).toHaveTextContent('GET /api/models/config')
+    expect(await within(area).findByTestId('ops-project-items-note')).toHaveTextContent('GET /api/items')
+    // A failed auxiliary read never clears the effective rules or invents a candidate.
+    expect(within(area).getByTestId('project-preview-empty')).toBeInTheDocument()
+  })
+
   it('asks for a project selection before showing any rule', async () => {
     stubConsoleFetch({ status: demoStatus })
     const user = userEvent.setup()
     render(<App />)
     await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
-    await user.click(screen.getByRole('tab', { name: '项目规则' }))
+    await user.click(screen.getByRole('tab', { name: '项目管理与规则' }))
     expect(await screen.findByTestId('ops-rules')).toHaveTextContent('请先在上方选择一个项目')
     expect(screen.queryByTestId('project-rules')).toBeNull()
   })
@@ -131,7 +236,7 @@ describe('系统与管理 → 项目规则 (top-level system navigation)', () =>
     const user = userEvent.setup()
     render(<App />)
     await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
-    await user.click(screen.getByRole('tab', { name: '项目规则' }))
+    await user.click(screen.getByRole('tab', { name: '项目管理与规则' }))
     let area = await screen.findByTestId('ops-rules')
     const select = within(area).getByLabelText('系统项目筛选') as HTMLSelectElement
     await user.selectOptions(select, 'demo')
@@ -177,7 +282,7 @@ describe('系统与管理 → 项目规则 (top-level system navigation)', () =>
     const user = userEvent.setup()
     render(<App />)
     await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
-    await user.click(screen.getByRole('tab', { name: '项目规则' }))
+    await user.click(screen.getByRole('tab', { name: '项目管理与规则' }))
     const area = await screen.findByTestId('ops-rules')
     const select = within(area).getByLabelText('系统项目筛选') as HTMLSelectElement
     const settleAll = (value: unknown) => {
@@ -221,7 +326,7 @@ describe('系统与管理 → 项目规则 (top-level system navigation)', () =>
     const user = userEvent.setup()
     render(<App />)
     await user.click(topNav().getByRole('tab', { name: '系统与管理' }))
-    await user.click(screen.getByRole('tab', { name: '项目规则' }))
+    await user.click(screen.getByRole('tab', { name: '项目管理与规则' }))
     const area = await screen.findByTestId('ops-rules')
     const select = within(area).getByLabelText('系统项目筛选') as HTMLSelectElement
     await user.selectOptions(select, 'demo')
