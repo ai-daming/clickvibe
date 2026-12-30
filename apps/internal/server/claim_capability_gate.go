@@ -27,7 +27,12 @@ package server
 // snapshot and starts no Team — so the merge lane keeps its existing
 // #1064/#1022 checks and is never blocked by this gate.
 
-import "context"
+import (
+	"context"
+	"fmt"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
 
 // claimCapabilityGate returns the project's runtime capability fact when
 // the authenticated requester may not take the project's model work, and
@@ -52,4 +57,60 @@ func (s *Server) claimCapabilityGate(ctx context.Context, project string) (*Runt
 		return nil, nil
 	}
 	return &fact, nil
+}
+
+// finalClaimGate is the near-admission re-judgement of one prepared
+// candidate (#1085 §4.3.2, #1086 snapshot fold). In one coherent read of
+// the identity catalog and the heartbeat registry it does two things:
+//
+//  1. the same capability judgement the per-pass gate made, re-run against
+//     the then-current fleet after prepare's slow remote reads; and
+//  2. a comparison of the candidate's frozen identity snapshot against the
+//     current per-requester configured fold — the exact matchers the freeze
+//     used. A catalog edit between the freeze and admission (a model A
+//     job whose configured model meanwhile moved to B, or a no-model
+//     snapshot under a newly configured requirement) makes the prepared
+//     snapshot describe models the capability gate never judged for this
+//     job, so the stale candidate is dropped: no failure, no backoff, no
+//     lease — the next claim request freezes a fresh snapshot against the
+//     then-current configuration.
+//
+// A job without a snapshot — the queue's mechanical re-verification — is
+// never stale here: it starts no Team and keeps its existing checks.
+func (s *Server) finalClaimGate(ctx context.Context, project string, job *p.Job) (*RuntimeCapabilityFact, bool, error) {
+	runner := claimRunnerOf(ctx)
+	if _, ok := s.projects[project]; !ok {
+		return nil, false, fmt.Errorf("unknown project %q", project)
+	}
+	s.identitiesLock()
+	cat, err := s.loadIdentitiesLocked()
+	if err != nil {
+		s.identitiesUnlock()
+		return nil, false, err
+	}
+	online, offline := s.runnerFacts()
+	resolved := map[string]*p.IdentityModel{}
+	for _, r := range projectRequirements(cat, project, cat.RunnerDefaults[runner.id]) {
+		resolved[r.ID] = r.Model
+	}
+	s.identitiesUnlock()
+	fact := runtimeCapabilityFact(cat, project, online, offline)
+	stale := job.IdentitySnapshot != nil && !snapshotMatchesFold(*job.IdentitySnapshot, resolved)
+	return &fact, stale, nil
+}
+
+// snapshotMatchesFold reports whether a frozen snapshot's member set and
+// per-member resolved models still equal the current per-requester
+// configured fold (sameModel over the resolved map — the matcher the
+// freeze itself used).
+func snapshotMatchesFold(snap p.IdentitySnapshot, resolved map[string]*p.IdentityModel) bool {
+	if len(snap.Identities) != len(resolved) {
+		return false
+	}
+	for _, f := range snap.Identities {
+		if !sameModel(f.Model, resolved[f.ID]) {
+			return false
+		}
+	}
+	return true
 }

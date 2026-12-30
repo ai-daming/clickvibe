@@ -499,14 +499,21 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	// Revalidate the model-capability gate (#1085 §4.3.2) near admission,
 	// after prepare's slow host and progress reads: a Runner that went
 	// offline, lost its auth or dropped a model while this candidate was
-	// being prepared never receives the lease. Nothing was admitted yet, so
-	// dropping here creates no lease and arms no retry — the candidate stays
+	// being prepared never receives the lease. The same coherent read also
+	// compares the candidate's frozen snapshot against the current
+	// per-requester configured fold (#1086): a catalog edit between the
+	// freeze and admission drops the stale candidate — a fresh claim
+	// rebuilds the snapshot — so no job is admitted under models the gate
+	// never judged. Nothing was admitted yet, so dropping here creates no
+	// lease, arms no retry and counts no failure — the candidate stays
 	// claimable in place for the next request.
-	refused, gateErr := s.claimCapabilityGate(ctx, pr.Name)
+	fact, stale, gateErr := s.finalClaimGate(ctx, pr.Name, &job)
+	runner := claimRunnerOf(ctx)
+	refused := gateErr == nil && fact.Required() && !fact.AllowsRunner(runner.id)
 	if gateErr != nil {
 		*failures = errors.Join(*failures, gateErr)
 	}
-	if refused != nil || gateErr != nil {
+	if refused || stale || gateErr != nil {
 		unlock()
 		return p.Job{}, nil
 	}
