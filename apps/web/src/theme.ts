@@ -11,7 +11,10 @@ import { useCallback, useState } from 'react'
 // no module-level cache: the React state owns the current page-load choice
 // (so a failed persist still switches the live theme), while loadTheme
 // always answers from storage so a fresh mount reflects what was really
-// persisted — not what a previous attempt merely tried to save.
+// persisted — not what a previous attempt merely tried to save. saveTheme
+// returns the theme that is actually in effect: the requested one when the
+// write succeeds, the default 简洁主题 when the write is denied — so React
+// state and the document root never claim a theme the page cannot keep.
 
 export type Theme = 'classic' | 'rpg'
 
@@ -29,13 +32,15 @@ export function loadTheme(): Theme {
   }
 }
 
-export function saveTheme(theme: Theme): void {
+export function saveTheme(theme: Theme): Theme {
   try {
     window.localStorage.setItem(STORAGE_KEY, theme)
+    return theme
   } catch {
-    // Restricted storage: best-effort only. The caller's React state keeps
-    // the choice alive for this page load; a refresh lands on whatever the
-    // environment actually persisted (the default when nothing did).
+    // Restricted storage: nothing was persisted, so the effective theme is
+    // the default 简洁主题. The caller syncs this page load to what the
+    // environment can actually honor; a refresh lands on the same default.
+    return 'classic'
   }
 }
 
@@ -46,9 +51,9 @@ export function applyTheme(theme: Theme): void {
 export function useTheme(): [Theme, (next: Theme) => void] {
   const [theme, setTheme] = useState<Theme>(() => loadTheme())
   const change = useCallback((next: Theme) => {
-    setTheme(next)
-    saveTheme(next)
-    applyTheme(next)
+    const effective = saveTheme(next)
+    setTheme(effective)
+    applyTheme(effective)
   }, [])
   return [theme, change]
 }

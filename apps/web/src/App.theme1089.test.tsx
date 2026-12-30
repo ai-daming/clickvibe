@@ -4,6 +4,14 @@ import userEvent from '@testing-library/user-event'
 
 import App from './App'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
+import themeRpgCss from './theme-rpg.css?raw'
+
+// The wishing turtle is mounted by ChatPane and shown purely through the
+// real theme-rpg.css rules (display:none in classic, flex under RPG), so
+// this entry test loads the actual stylesheet and asserts on the 投币
+// control's accessibility visibility (toBeHidden/toBeVisible), not on DOM
+// presence. The keyboard path (Tab/Enter) of that control is covered in
+// components/themeAvatars1089.test.tsx.
 
 // Issue #1089 acceptance, driven through the real App entry: the top-bar
 // one-click theme switch persists to localStorage, a "refresh" re-lands on
@@ -16,6 +24,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   localStorage.clear()
   document.documentElement.removeAttribute('data-theme')
+  document.getElementById('app-theme-rpg-css')?.remove()
 })
 
 function setup() {
@@ -66,7 +75,7 @@ it('top-bar toggle switches the theme, persists it and keeps route & draft', asy
   expect(toggle).toHaveAttribute('aria-pressed', 'false')
   expect(toggle).toHaveAttribute('aria-label', '切换像素 RPG 主题')
 
-  const composer = await openComposerDraft(user)
+  await openComposerDraft(user)
 
   await user.click(toggle)
   expect(document.documentElement.dataset.theme).toBe('rpg')
@@ -116,27 +125,54 @@ it('restricted localStorage degrades silently to the default theme', async () =>
   // The page renders normally on the default theme…
   expect(await screen.findByLabelText('选择项目')).toBeInTheDocument()
   expect(document.documentElement.dataset.theme).toBe('classic')
-  // …and the toggle still works for this page load without throwing.
+  // …and the toggle still works without throwing, but both the read and
+  // the write are denied, so the effective theme stays the default classic
+  // (aria-pressed unchanged, document root unchanged).
   const toggle = screen.getByTestId('theme-toggle')
   await user.click(toggle)
-  expect(document.documentElement.dataset.theme).toBe('rpg')
-  expect(toggle).toHaveAttribute('aria-pressed', 'true')
+  expect(document.documentElement.dataset.theme).toBe('classic')
+  expect(toggle).toHaveAttribute('aria-pressed', 'false')
 })
 
-it('the wishing turtle exists only in the RPG theme', async () => {
+it('a read-restricted environment with working writes still switches the live theme', async () => {
   setup()
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+    throw new Error('storage denied')
+  })
+  const user = userEvent.setup()
+  render(<App />)
+
+  // Reads are denied: the page starts on the default classic theme.
+  expect(await screen.findByLabelText('选择项目')).toBeInTheDocument()
+  expect(document.documentElement.dataset.theme).toBe('classic')
+  // The write succeeds, so the live switch takes effect on this page load.
+  await user.click(screen.getByTestId('theme-toggle'))
+  expect(document.documentElement.dataset.theme).toBe('rpg')
+  expect(screen.getByTestId('theme-toggle')).toHaveAttribute('aria-pressed', 'true')
+  expect(localStorage.getItem('cv-theme')).toBe('rpg')
+})
+
+it('the wishing turtle is offered only under the RPG theme', async () => {
+  setup()
+  // Load the real stylesheet the shipped page uses.
+  const style = document.createElement('style')
+  style.id = 'app-theme-rpg-css'
+  style.textContent = themeRpgCss
+  document.head.appendChild(style)
   const user = userEvent.setup()
   render(<App />)
   await openComposerDraft(user)
 
-  // Classic theme: no turtle at all — not rendered into the layout or the
-  // accessibility tree, so no 投币 trigger is offered.
-  expect(screen.queryByTestId('wishing-turtle')).toBeNull()
+  // Classic theme: the 投币 trigger exists in the DOM but is display:none,
+  // so it is removed from the layout and the accessibility tree — no 投币
+  // trigger is offered.
+  expect(screen.getByTestId('toss-coin')).toBeHidden()
 
-  // RPG theme: the Intake discussion area hosts the wishing turtle with its
-  // own keyboard-reachable trigger.
+  // RPG theme: the Intake discussion area visibly offers the wishing
+  // turtle trigger.
   await user.click(screen.getByTestId('theme-toggle'))
-  expect(screen.getByTestId('wishing-turtle')).toHaveAttribute('aria-label', '许愿龟')
+  expect(screen.getByTestId('wishing-turtle')).toBeVisible()
+  expect(screen.getByTestId('toss-coin')).toBeVisible()
   await user.click(screen.getByTestId('toss-coin'))
   expect(screen.getByTestId('turtle-wish')).toHaveTextContent('愿望已投进许愿池')
 })
