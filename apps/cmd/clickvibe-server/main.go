@@ -181,11 +181,7 @@ func serve(file string) (serveErr error) {
 	if cfg.ConsoleLogin {
 		s.EnableConsoleLogin()
 	}
-	mux := http.NewServeMux()
-	mux.Handle("/", s.Handler(token, cfg.Admin, pw, ui, channels.Token, channels.Feishu.AppSecret, channels.Feishu.VerificationToken, socketSecret))
-	if channels.Registry != nil {
-		mux.Handle(intakeapi.Prefix, channels.Registry)
-	}
+	mux := rootMux(s.Handler(token, cfg.Admin, pw, ui, channels.Token, channels.Feishu.AppSecret, channels.Feishu.VerificationToken, socketSecret), channels.Registry)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, IdleTimeout: 90 * time.Second}
 	ln, e := net.Listen("tcp", cfg.Listen)
 	if e != nil {

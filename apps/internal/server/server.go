@@ -236,6 +236,14 @@ type Server struct {
 	progressSinks   []func(string, string, p.ProgressSummary, bool)
 	pendingProgress map[[2]string]*progressWake
 	decisionSinks   []func(project, issue string) // committed-decision wakes (#958)
+	// Background notification/progress settlement counts for WaitBackground.
+	// notifyPending and decisionPending are guarded by notifyMu; finish
+	// notices and terminal receipts are guarded by finishMu. idleMu guards
+	// only the wake channel used to block without polling.
+	notifyPending   int
+	decisionPending int
+	idleMu          sync.Mutex
+	idleCh          chan struct{}
 
 	// #644 segment tiering: destination, explicit release enablement and
 	// the last operation record. tierMu guards the catalog, destination
@@ -631,7 +639,9 @@ func (s *Server) release(ctx context.Context, key string, issue p.Issue, d *deci
 		if err != nil {
 			return err
 		}
-		return s.announceRelease(key, l, issue, d)
+		err = s.announceRelease(key, l, issue, d)
+		s.releaseTerminalBranchAfter(d, project, issue.ID)
+		return err
 	}
 	// Mark the lease unusable while its timing is settled so a heartbeat
 	// that does not hold the issue lock cannot renew or extend it.
@@ -661,7 +671,25 @@ func (s *Server) release(ctx context.Context, key string, issue p.Issue, d *deci
 			return err
 		}
 	}
-	return s.announceRelease(key, l, issue, d)
+	err := s.announceRelease(key, l, issue, d)
+	s.releaseTerminalBranchAfter(d, project, issue.ID)
+	return err
+}
+
+// releaseTerminalBranchAfter retries the close-time branch cleanup once
+// the closing lease has been released: the in-pass attempt kept the
+// branch when its own live lease still named it. The terminal state is
+// already durable, so a failure only leaves a bounded diagnostic. A
+// genuinely live lease of another round keeps the branch.
+func (s *Server) releaseTerminalBranchAfter(d *decision, project, issueID string) {
+	if d == nil || !terminalBranchCandidate(issueID, *d) {
+		return
+	}
+	pr, ok := s.projects[project]
+	if !ok {
+		return
+	}
+	s.releaseTerminalBranch(context.Background(), pr, issueID)
 }
 
 func (s *Server) announceRelease(key string, l lease, issue p.Issue, d *decision) error {

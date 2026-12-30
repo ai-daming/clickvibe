@@ -263,8 +263,9 @@ func TestQueueE2ELocalMechanicalReverify(t *testing.T) {
 	if d.Delivery.PR.Head != synth || !d.Delivery.Authorized || d.Delivery.Approval != nil {
 		t.Fatalf("the delivery must bind the exact synthesized head: %+v", d.Delivery.PR)
 	}
-	if tip := git(t, pr.Path, "rev-parse", "refs/heads/"+jb.Branch); tip != synth {
-		t.Fatalf("the Server's publish must leave the synthesized head on the branch: %s", tip)
+	assertBranchRemoved(t, pr.Path, jb.Branch)
+	if main != synth {
+		t.Fatalf("the merged target must sit on the exact synthesized head: %s != %s", main, synth)
 	}
 	if closed, e := desk.Item(ctx, pr.Name, a.ID); e != nil || closed.Status != "closed" {
 		t.Fatalf("the first issue stays closed: %+v %v", closed, e)

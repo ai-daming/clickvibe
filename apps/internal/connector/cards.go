@@ -934,9 +934,9 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 	// after the toast the caller already received. Register it in inflight
 	// before dispatch and release it only once runCardAction has returned,
 	// so idle() also covers the callback path's trailing writes.
-	h.inflight.Add(1)
+	h.inflightAdd(1)
 	go func() {
-		defer h.inflight.Add(-1)
+		defer h.inflightAdd(-1)
 		h.runCardAction(b, text, hd.EventID, msgID, openID, chat)
 	}()
 	return resp

@@ -166,13 +166,16 @@ func (s *toolSession) confirmInput(id uint64) []msg {
 // own sequence, duplicate texts stay individually pairable with their send,
 // and only a confirmed claim reaches here. A group post already owns its one
 // team-wide delivery record at send, so recipient confirmation adds none.
+// System notes are synthetic prompt guidance, not a received peer message:
+// like the received event above, they emit no receipt evidence whose
+// background archive originals could overtake the member's own work events.
 func (s *toolSession) emitReceivedEvidence(msgs []msg) {
 	t, m := s.team, s.me
 	if t == nil || m == nil {
 		return
 	}
 	for _, v := range msgs {
-		if v.Group {
+		if v.Group || v.From == "system" {
 			continue
 		}
 		text, _ := t.evidenceBody(v.Text)
