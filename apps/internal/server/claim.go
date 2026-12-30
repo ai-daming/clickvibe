@@ -293,7 +293,10 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 		// Include later rows of this page, and retain earlier pages. Absence
 		// never proves closure: a target may be filtered or on a later page.
 		for _, i := range page {
-			if !i.Closed {
+			if i.Closed {
+				s.settleTrial(pr, i)
+				open[i.ID] = false
+			} else {
 				open[i.ID] = true
 			}
 		}
@@ -358,7 +361,12 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey {
+	trialOK, err := s.trialAllows(pr, i)
+	if err != nil {
+		unlock()
+		return p.Job{}, err
+	}
+	if !admits(pr, i) || !trialOK || s.issueLeaseKey(pr.Name, i.ID) != expiredKey {
 		unlock()
 		return p.Job{}, nil
 	}
