@@ -3,7 +3,6 @@ package connector
 import (
 	"io/fs"
 	"net/http"
-	"net/url"
 	"path"
 	"strings"
 
@@ -27,8 +26,10 @@ func newAppAssets() (*appAssets, error) {
 // serve serves the embedded Vite/React Web Console at the canonical root.
 // It is GET-only: even HEAD is refused with 405 and every response carries the
 // console cache and sniffing contract. Known frontend page routes fall back to
-// index.html so semantic paths survive direct visits and refreshes; everything
-// else, including the retired /app mount, answers 404.
+// index.html so semantic paths survive direct visits and refreshes; an
+// encoded slash on a non-page route never reaches the embedded filesystem
+// (its decoded content must not be read as a different file name);
+// everything else, including the retired /app mount, answers 404.
 func (a *appAssets) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -37,11 +38,15 @@ func (a *appAssets) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	name := strings.TrimPrefix(r.URL.Path, "/")
-	if name == "" {
-		name = "index.html"
-	} else if isConsolePagePath(r.URL) {
-		name = "index.html"
+	name := "index.html"
+	if esc := r.URL.EscapedPath(); esc != "/" && !consolepath.IsPagePath(r.URL) {
+		// Non-page routes are static assets: judge on the escaped path so a
+		// %2F-encoded slash cannot turn into a different embedded file name.
+		if strings.Contains(strings.ToLower(esc), "%2f") {
+			http.NotFound(w, r)
+			return
+		}
+		name = strings.TrimPrefix(r.URL.Path, "/")
 	}
 	if !safeAppPath(name) {
 		http.NotFound(w, r)
@@ -55,13 +60,6 @@ func (a *appAssets) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", appContentType(name))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
-}
-
-// // isConsolePagePath delegates the single authoritative page-route rule to
-// the shared consolepath package, which also guards illegal paths at both
-// mux layers (#1134).
-func isConsolePagePath(u *url.URL) bool {
-	return consolepath.IsPagePath(u)
 }
 
 // safeAppPath rejects anything that is not a clean relative slash path, so a

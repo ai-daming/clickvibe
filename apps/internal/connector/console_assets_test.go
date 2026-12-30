@@ -169,6 +169,7 @@ func TestRootConsoleSPARoutes(t *testing.T) {
 		"/projects/demo/chats/c1",
 		"/projects/demo/issues/i2",
 		"/projects/%E9%A1%B9%E7%9B%AEA",
+		"/index.html",
 		"/projects/a%2Fb",
 		"/projects/demo/chats/chat%2Fid-encoded",
 		"/projects/%2F",
@@ -222,7 +223,10 @@ func TestRootConsoleUnknownAndTraversalNotFound(t *testing.T) {
 		"/assets/does-not-exist.js",
 		"/assets/",
 		"/assets/%2e%2e/index.html",
+		"/projects/a%2F%2e%2e",
+		"/projects/demo%2F%2e%2F%2e%2e",
 		"/assets/a%2Fb.js",
+		"/%2Findex.html",
 	} {
 		res, body := c.do("GET", p, "", "", "")
 		if res.StatusCode != http.StatusNotFound {

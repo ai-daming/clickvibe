@@ -81,6 +81,8 @@ func TestConsoleIllegalPathRejectedAtProductionEntry(t *testing.T) {
 		"//evil.example/x",
 		"/assets//index.html",
 		"/%2e%2e/index.html",
+		"/projects/a%2F%2e%2e", // decoded "a/..": dot part bounded by an encoded slash
+		"/%2Findex.html",        // an encoded slash must not impersonate the root shell
 		"/%00hidden",
 		// /%2F stays a plain first-response 404: neither a page route nor a
 		// file, and neither mux layer redirects it. Legal encoded-slash ids

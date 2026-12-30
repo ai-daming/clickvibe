@@ -14,6 +14,20 @@ import (
 	"strings"
 )
 
+// decodedDotSegment reports whether any slash-delimited part of a decoded
+// segment is "." or "..". A segment may legally carry %2F-encoded slashes,
+// so the dot check must run on every part the decoded content would form,
+// not only on the segment as a whole. This single predicate backs both
+// IllegalRequestPath and IsPagePath.
+func decodedDotSegment(d string) bool {
+	for _, part := range strings.Split(d, "/") {
+		if part == "." || part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // consoleProjectSections are the single-section pages under /projects/<p>.
 var consoleProjectSections = map[string]bool{
 	"chats": true, "issues": true, "todo": true, "queue": true,
@@ -32,9 +46,8 @@ var consoleSystemSections = map[string]bool{
 // exactly one non-empty path segment: segments are split on the raw slash of
 // the escaped path, so URL-encoded characters — including a %2F-encoded
 // slash — stay inside one segment and are legal (a project or chat id may
-// itself contain a slash), because the fallback serves index.html and never
-// touches the embedded filesystem by segment content. Static assets such as
-// /assets/app.js are not page routes.
+// itself contain a slash), as long as the decoded content forms no "." or
+// ".." part. Static assets such as /assets/app.js are not page routes.
 func IsPagePath(u *url.URL) bool {
 	esc := u.EscapedPath()
 	if esc == "/" {
@@ -44,7 +57,7 @@ func IsPagePath(u *url.URL) bool {
 	decoded := make([]string, len(segs))
 	for i, s := range segs {
 		d, err := url.PathUnescape(s)
-		if err != nil || d == "" || d == "." || d == ".." || strings.Contains(d, "\x00") {
+		if err != nil || d == "" || decodedDotSegment(d) || strings.Contains(d, "\x00") {
 			return false
 		}
 		decoded[i] = d
@@ -68,7 +81,9 @@ func IsPagePath(u *url.URL) bool {
 
 // IllegalRequestPath reports whether the request URL is an illegal console
 // path that must be rejected on the first response: literal or encoded dot
-// segments, duplicate slashes, and NUL bytes (raw or %00). Judged on the
+// segments, duplicate slashes, and NUL bytes (raw or %00) — including a
+// "." or ".." part bounded by %2F-encoded slashes inside a decoded segment.
+// Judged on the
 // escaped path before any ServeMux path cleaning. A %2F-encoded slash inside
 // a segment is not illegal by itself — an id may contain a slash — because
 // neither mux layer redirects on it and the page fallback never reads the
@@ -85,7 +100,7 @@ func IllegalRequestPath(u *url.URL) bool {
 	}
 	for _, seg := range strings.Split(strings.TrimPrefix(esc, "/"), "/") {
 		d, err := url.PathUnescape(seg)
-		if err != nil || d == "." || d == ".." || strings.Contains(d, "\x00") {
+		if err != nil || decodedDotSegment(d) || strings.Contains(d, "\x00") {
 			return true
 		}
 	}

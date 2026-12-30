@@ -9,6 +9,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/ai-daming/clickvibe/apps/internal/consolepath"
 	webembed "github.com/ai-daming/clickvibe/apps/web/embed"
 )
 
@@ -154,6 +155,10 @@ func TestAppSPAFallback(t *testing.T) {
 	}
 
 	for _, p := range []string{
+		"/projects/a%2F%2e%2e", // decoded "a/..": an encoded slash bounds a dot part
+		"/projects/%2e%2e",
+		"/projects/demo%2F%2e%2F%2e%2e",
+		"/system/%2e",
 		"/unknown",
 		"/projects",
 		"/projects/",
@@ -166,7 +171,6 @@ func TestAppSPAFallback(t *testing.T) {
 		"/system/unknown",
 		"/system/overview/extra",
 		"/assets/index-a1.js/x",
-		"/projects/demo/%2e%2e",
 	} {
 		w := httptest.NewRecorder()
 		a.serve(w, httptest.NewRequest("GET", p, nil))
@@ -178,13 +182,73 @@ func TestAppSPAFallback(t *testing.T) {
 
 	// Encoded traversal through the handler never escapes: a decoded ".."
 	// segment is not a page route and never reaches the embedded FS.
-	if isConsolePagePath(mustURL(t, "/projects/%2e%2e")) {
-		t.Fatalf("decoded traversal segment must not be a page route")
+	// Decoded dot parts — even when bounded by legal %2F-encoded slashes
+	// inside one segment — are not page routes and are illegal for the guard.
+	if consolepath.IsPagePath(mustURL(t, "/projects/a%2F%2e%2e")) {
+		t.Fatalf("a dot part bounded by an encoded slash must not be a page route")
+	}
+	if !consolepath.IllegalRequestPath(mustURL(t, "/projects/a%2F%2e%2e")) {
+		t.Fatalf("a dot part bounded by an encoded slash must be an illegal request path")
 	}
 	// An encoded slash stays inside one raw segment and is a valid page route.
-	if !isConsolePagePath(mustURL(t, "/projects/a%2Fb")) {
+	if !consolepath.IsPagePath(mustURL(t, "/projects/a%2Fb")) {
 		t.Fatalf("encoded characters inside one segment must be a page route")
 	}
+}
+
+// A non-page route with an encoded slash never reads another embedded file
+// name: /assets/a%2Fb.js must not resolve to a real assets/a/b.js entry,
+// while the literal path /assets/a/b.js keeps serving it.
+func TestAppAssetsEncodedSlashNotFileName(t *testing.T) {
+	a := &appAssets{files: fstest.MapFS{
+		"index.html":         &fstest.MapFile{Data: []byte(`<div id="root"></div>`)},
+		"assets/a/b.js":      &fstest.MapFile{Data: []byte(`console.log("nested")`)},
+		"assets/a%2Fb.js":    &fstest.MapFile{Data: []byte(`console.log("literal-percent")`)},
+	}}
+	w := httptest.NewRecorder()
+	a.serve(w, httptest.NewRequest("GET", "/assets/a%2Fb.js", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("GET /assets/a%%2Fb.js: status %d, want 404 before any fs lookup", w.Code)
+	}
+	assertAppSecurityHeaders(t, "GET /assets/a%2Fb.js", w.Result())
+
+	w = httptest.NewRecorder()
+	a.serve(w, httptest.NewRequest("GET", "/assets/a/b.js", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "nested") {
+		t.Fatalf("GET /assets/a/b.js: status %d body %q, want the nested asset", w.Code, w.Body.String())
+	}
+	assertAppSecurityHeaders(t, "GET /assets/a/b.js", w.Result())
+
+	// The literal %252F-encoded file name stays reachable under its real
+	// escaped spelling.
+	w = httptest.NewRecorder()
+	a.serve(w, httptest.NewRequest("GET", "/assets/a%252Fb.js", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "literal-percent") {
+		t.Fatalf("GET /assets/a%%252Fb.js: status %d body %q", w.Code, w.Body.String())
+	}
+}
+
+// Against the real embedded build: /index.html is a real static file and
+// answers 200, while /%2Findex.html must not impersonate the root shell and
+// stays a plain 404.
+func TestAppAssetsRealEmbeddedIndexBoundary(t *testing.T) {
+	a, err := newAppAssets()
+	if err != nil {
+		t.Fatalf("new app assets: %v", err)
+	}
+	w := httptest.NewRecorder()
+	a.serve(w, httptest.NewRequest("GET", "/index.html", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `id="root"`) {
+		t.Fatalf("GET /index.html: status %d body %.60q", w.Code, w.Body.String())
+	}
+	assertAppSecurityHeaders(t, "GET /index.html", w.Result())
+
+	w = httptest.NewRecorder()
+	a.serve(w, httptest.NewRequest("GET", "/%2Findex.html", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("GET /%%2Findex.html: status %d, want 404", w.Code)
+	}
+	assertAppSecurityHeaders(t, "GET /%2Findex.html", w.Result())
 }
 
 func mustURL(t *testing.T, raw string) *url.URL {
