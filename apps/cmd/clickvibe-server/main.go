@@ -3,11 +3,9 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -28,46 +26,12 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/server"
+	"github.com/ai-daming/clickvibe/apps/internal/servercfg"
 )
 
-type config struct {
-	Feishu   connector.FeishuConfig  `json:"feishu"`
-	Listen   string                  `json:"listen"`
-	DataDir  string                  `json:"data_dir"`
-	Admin    string                  `json:"admin"`
-	Projects []p.Project             `json:"projects"`
-	Board    bool                    `json:"board"`
-	Socket   *connector.SocketConfig `json:"feishu_socket"`
-	Intake   connector.Endpoint      `json:"intake"`
-	// Web Console optional admin login (#995): deliberately default-off;
-	// an unset switch keeps the console open exactly as before. Enabling
-	// requires an explicit admin username and the console password.
-	ConsoleLogin bool `json:"console_login"`
-	// Deprecated #952 opt-ins, removed in #999: an old server.json with
-	// either field present (true or false) still decodes; both are ignored
-	// with a warning keyed on field presence — continuous discussion is now
-	// the only route on every channel. Absent fields stay silent.
-	WebDiscussion    deprecatedFlag `json:"web_discussion"`
-	FeishuDiscussion deprecatedFlag `json:"feishu_discussion"`
-}
-
-// deprecatedFlag records whether a deprecated boolean field appeared in the
-// JSON document (regardless of its value, which is discarded) so the
-// deprecation warning can be raised on presence alone.
-type deprecatedFlag struct{ present bool }
-
-func (f *deprecatedFlag) UnmarshalJSON(data []byte) error {
-	var v bool
-	if err := json.Unmarshal(data, &v); err != nil {
-		return fmt.Errorf("deprecated boolean field: %w", err)
-	}
-	f.present = true
-	return nil
-}
-
-func (f deprecatedFlag) MarshalJSON() ([]byte, error) {
-	return []byte("false"), nil // round-trip only; the value is never read
-}
+// config is the server configuration document, now defined in
+// apps/internal/servercfg; the alias keeps existing call sites unchanged.
+type config = servercfg.Config
 
 func main() {
 	if buildinfo.PrintVersion(os.Args[1:], os.Stdout) {
@@ -82,29 +46,12 @@ func main() {
 	}
 }
 func serve(file string) (serveErr error) {
-	f, e := os.Open(file)
+	// The document schema, strict decoding and listen/admin defaults live in
+	// apps/internal/servercfg so the bootstrap configuration step validates
+	// against the same rules; startup-only checks stay here.
+	cfg, e := servercfg.Load(file)
 	if e != nil {
 		return e
-	}
-	var cfg config
-	d := json.NewDecoder(f)
-	d.DisallowUnknownFields()
-	e = d.Decode(&cfg)
-	if e == nil && d.Decode(new(any)) != io.EOF {
-		e = errors.New("unexpected server configuration content")
-	}
-	f.Close()
-	if e != nil {
-		return e
-	}
-	if cfg.WebDiscussion.present || cfg.FeishuDiscussion.present {
-		slog.Warn("web_discussion / feishu_discussion 已废弃并忽略：持续讨论现在是所有渠道的唯一路由")
-	}
-	if cfg.Listen == "" {
-		cfg.Listen = "127.0.0.1:8787"
-	}
-	if !cfg.ConsoleLogin && cfg.Admin == "" {
-		cfg.Admin = "admin"
 	}
 	token, pw := os.Getenv("CV_SERVER_TOKEN"), os.Getenv("CV_ADMIN_PASSWORD")
 	if token == "" {
