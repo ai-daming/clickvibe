@@ -143,7 +143,10 @@ func statusVerdict(s string, overflow bool) int {
 }
 
 // probeCodexLogin runs `codex login status` and maps the CLI's own
-// explicit answer onto the capability contract. The answer may travel on
+// explicit answer onto the capability contract. It is the one #1064
+// observation shared by the capability probe and the #1079 metadata probe
+// (probeCodexMetadata, capabilities_cli_metadata_codex.go); the judging
+// rule lives in loginStatusCapability. The answer may travel on
 // stdout or stderr (observed in the wild: exit 0, empty stdout, the status
 // line on stderr), so both streams are captured, bounded and judged:
 // exit 0 needs one explicit positive answer and no negative one;
@@ -152,7 +155,6 @@ func statusVerdict(s string, overflow bool) int {
 // contradictory answers, any other exit, any other output, a start failure
 // or an exceeded bound are all unknown/probe-failed.
 func probeCodexLogin(ctx context.Context, argv0 string) p.ModelLoginCapability {
-	failed := p.ModelLoginCapability{ID: "openai", State: p.CapabilityUnknown, Reason: p.CapabilityReasonProbeFailed}
 	ctx, cancel := context.WithTimeout(ctx, loginStatusBound)
 	defer cancel()
 	// exec.CommandContext kills the process when the bound elapses;
@@ -164,8 +166,27 @@ func probeCodexLogin(ctx context.Context, argv0 string) p.ModelLoginCapability {
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.Env = nil // inherit this process's environment: the launch path's own identity selection
 	err := cmd.Run()
-	vOut := statusVerdict(stdout.buf.String(), stdout.overflow)
-	vErr := statusVerdict(stderr.buf.String(), stderr.overflow)
+	return loginStatusCapability(statusExchange{err: err, stdout: stdout.buf.String(), stderr: stderr.buf.String(), stdoutOverflow: stdout.overflow, stderrOverflow: stderr.overflow})
+}
+
+// statusExchange is one captured `codex login status` exchange: both
+// bounded streams and the process outcome. Raw output is judged here and
+// never leaves this file.
+type statusExchange struct {
+	err                            error
+	stdout, stderr                 string
+	stdoutOverflow, stderrOverflow bool
+}
+
+// loginStatusCapability judges one captured `codex login status`
+// exchange and maps the CLI's own explicit answer onto the capability
+// contract (see probeCodexLogin). It is the single judge of the exchange,
+// shared by the #1064 capability observation and the #1079 metadata probe.
+func loginStatusCapability(x statusExchange) p.ModelLoginCapability {
+	failed := p.ModelLoginCapability{ID: "openai", State: p.CapabilityUnknown, Reason: p.CapabilityReasonProbeFailed}
+	err := x.err
+	vOut := statusVerdict(x.stdout, x.stdoutOverflow)
+	vErr := statusVerdict(x.stderr, x.stderrOverflow)
 	if vOut == statusUntrusted || vErr == statusUntrusted {
 		return failed
 	}
