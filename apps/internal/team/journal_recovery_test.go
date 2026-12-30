@@ -340,3 +340,86 @@ func TestJournalReplayDoesNotClobberInterruptedSpool(t *testing.T) {
 		t.Fatalf("the interrupted spool's identity must stay the dead run's: %s", b)
 	}
 }
+
+// A real harvest failure with the source still on disk — here, the only
+// native session file is unreadable — is not a genuine capture gap: the
+// original bytes are captured nowhere, so the salvage keeps the spool and
+// its recorded NativeSource instead of scrubbing and archiving it. A later
+// attempt after the read failure clears recovers the bytes and ends the
+// record.
+func TestJournalSalvageKeepsSourceForLaterRecovery(t *testing.T) {
+	t.Parallel()
+	tm, sink, dir := journalTeam(t)
+	j := &durableJournal{t: tm}
+	state, body := fakeState(t, "codex")
+	id := ident(16, 1)
+	if err := j.SpoolBegin(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.SpoolSource(id, []string{"codex"}, state); err != nil {
+		t.Fatal(err)
+	}
+	sp := filepath.Join(dir, protocol.JournalRoot, dirName(id))
+	// The real read failure: the only allowlisted native session file is
+	// unreadable, so the harvest captures nothing while the source survives.
+	native := filepath.Join(state, "sessions", "2026", "rollout-1.jsonl")
+	if err := os.Chmod(native, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	newDurableJournal(tm)
+
+	// The spool stays: no interrupted summary event, no archived marker,
+	// and meta.json still names the private source the retry harvests from.
+	summary, originals := journalKinds(sink)
+	if len(summary) != 0 || originals != 0 {
+		t.Fatalf("a failed harvest must not end the record: %d summaries, %d originals", len(summary), originals)
+	}
+	var pm protocol.JournalSummary
+	b, err := os.ReadFile(filepath.Join(sp, protocol.JournalMetaName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &pm); err != nil {
+		t.Fatal(err)
+	}
+	if pm.NativeSource != state || pm.Member != id.Member {
+		t.Fatalf("a failed harvest keeps the spool and its recorded source: %+v", pm)
+	}
+	if _, err := os.Lstat(filepath.Join(sp, protocol.JournalArchivedName)); !os.IsNotExist(err) {
+		t.Fatalf("a failed harvest must not write the archived marker: %v", err)
+	}
+
+	// The later recovery: the read failure cleared, the same spool's
+	// salvage succeeds — the original bytes travel byte-exact and the
+	// record ends in its archive form without the private source.
+	if err := os.Chmod(native, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newDurableJournal(tm)
+	summary, originals = journalKinds(sink)
+	if len(summary) != 1 || originals == 0 {
+		t.Fatalf("the recovered harvest must end the record: %d summaries, %d originals", len(summary), originals)
+	}
+	// The successful recovery ends the spool: its bytes travelled to the
+	// original store, the archived meta drops the private source, and the
+	// native session file is in the record's file listing byte-counted.
+	if _, err := os.Stat(sp); !os.IsNotExist(err) {
+		t.Fatalf("the successful recovery must end and remove the spool: %v", err)
+	}
+	var am protocol.JournalSummary
+	if err := json.Unmarshal([]byte(summary[0].Text), &am); err != nil {
+		t.Fatal(err)
+	}
+	if am.NativeSource != "" {
+		t.Fatalf("the archived summary must drop the private source after a successful harvest: %+v", am)
+	}
+	listed := false
+	for _, f := range am.Files {
+		if f.Rel == "native/sessions/2026/rollout-1.jsonl" && f.Size == int64(len(body)) {
+			listed = true
+		}
+	}
+	if !listed {
+		t.Fatalf("the recovered native session file must be in the record: %+v", am.Files)
+	}
+}

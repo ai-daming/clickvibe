@@ -302,9 +302,19 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 	// If the launch recorded its private CLI state directory before exec
 	// and that directory survived the kill, its allowlisted native session
 	// files travel with the fragments now — no CLI is re-run, only the
-	// bytes still on disk move.
-	if cause := harvestNativeSource(dir, meta); cause != "" {
-		meta.Gaps = appendGapUnique(meta.Gaps, cause)
+	// bytes still on disk move. A real harvest failure with the source
+	// still on disk (unreadable source, failed copy) is not a genuine
+	// capture gap: the original bytes have not been captured anywhere, so
+	// the spool and its recorded NativeSource stay for a later attempt —
+	// the sweep's scratch release keeps the cli-* generation the meta
+	// still names, and recovery retries the harvest instead of archiving
+	// a record that silently loses the only local copy. An absent source
+	// is the genuine gap it names, and a successful harvest archives.
+	cause, keepSource := harvestNativeSource(dir, meta)
+	meta.Gaps = appendGapUnique(meta.Gaps, cause)
+	if keepSource {
+		c.note(meta.Member, "Journal spool "+name+" native session source harvest failed and the spool is kept with its recorded source for a later attempt: "+c.redactClaim(protocol.Diagnostic(cause)))
+		return
 	}
 	// The interrupted record is honest about what it is: an outcome of its
 	// own, no invented end time, and the gap named in words.
@@ -351,16 +361,21 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 // that survived the kill. It spools them into the interrupted launch's
 // spool exactly as a completed launch would have, without re-running the
 // CLI. The returned cause is empty on success or when there is nothing to
-// recover, and a bounded gap otherwise.
-func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) string {
+// recover, and a bounded gap otherwise. The second result reports that the
+// source still exists on disk but this attempt failed to read or copy it:
+// the original native bytes are captured nowhere yet, so the caller keeps
+// the spool and its recorded NativeSource for a later attempt instead of
+// ending the record. A source that no longer exists is an ordinary genuine
+// gap, not a failure.
+func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) (string, bool) {
 	if meta.NativeSource == "" {
-		return ""
+		return "", false
 	}
 	if _, err := os.Lstat(meta.NativeSource); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return "the private CLI state directory recorded before the launch no longer exists; its native session files could not be recovered"
+			return "the private CLI state directory recorded before the launch no longer exists; its native session files could not be recovered", false
 		}
-		return "the private CLI state directory recorded before the launch is unreadable: " + protocol.Diagnostic(err.Error())
+		return "the private CLI state directory recorded before the launch is unreadable: " + protocol.Diagnostic(err.Error()), true
 	}
 	ev, err := spoolNativeCapture(spoolDir, nativeCapturePlan{
 		CLI:         meta.CLI,
@@ -377,12 +392,12 @@ func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) string {
 		Launch: metaIdent(meta),
 	}, nil)
 	if err != nil {
-		return "recovery from the recorded private CLI state directory: " + protocol.Diagnostic(err.Error())
+		return "recovery from the recorded private CLI state directory: " + protocol.Diagnostic(err.Error()), true
 	}
 	if len(ev.NativeFiles) > 0 {
-		return strconv.Itoa(len(ev.NativeFiles)) + " native session file(s) were recovered from the private CLI state directory that survived the interruption"
+		return strconv.Itoa(len(ev.NativeFiles)) + " native session file(s) were recovered from the private CLI state directory that survived the interruption", false
 	}
-	return ""
+	return "", false
 }
 
 // handoff streams the spool's files into the issue's original store and

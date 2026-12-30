@@ -967,34 +967,51 @@ func journalUnarchived(dir string) (bool, error) {
 
 // journalNativeSourceKept reports whether at least one unarchived journal
 // spool in the claim directory still records a native session source that
-// exists on disk — the private CLI state directory a later handoff
-// attempt's salvage harvests from. A spool whose meta no longer names it
-// (harvested and rewritten into the archive form, archived, removed) or
-// whose recorded source is already gone needs no cli-* scratch, so the
-// caller may release it; a present one is evidence and stays. The on-disk
-// meta is the single authority, exactly what the recovery engine reads.
+// may still hold uncaptured bytes — the private CLI state directory a
+// later handoff attempt's salvage harvests from. Only proven absence
+// releases the cli-* scratch: a spool whose meta no longer names a source
+// (harvested and rewritten into the archive form, archived, removed), or
+// whose recorded source provably no longer exists, is an ordinary genuine
+// capture gap. Any doubt keeps the source as evidence: a journal listing,
+// archived-marker, meta read or parse failure, or an unreadable source is
+// unknown, not absent, and an unreadable or failed harvest needs a later
+// attempt against the original bytes. The on-disk meta is the single
+// authority, exactly what the recovery engine reads.
 func journalNativeSourceKept(dir string) bool {
 	entries, err := os.ReadDir(filepath.Join(dir, p.JournalRoot))
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
 		return false
+	}
+	if err != nil {
+		return true // unknown, not absent
 	}
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
 		spool := filepath.Join(dir, p.JournalRoot, e.Name())
-		if _, err := os.Lstat(filepath.Join(spool, p.JournalArchivedName)); err == nil {
+		_, archivedErr := os.Lstat(filepath.Join(spool, p.JournalArchivedName))
+		if archivedErr == nil {
 			continue // already ended
 		}
+		if !errors.Is(archivedErr, os.ErrNotExist) {
+			return true // unknown, not absent
+		}
 		b, err := os.ReadFile(filepath.Join(spool, p.JournalMetaName))
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			continue // no identity recorded: no source to keep
 		}
+		if err != nil {
+			return true // unknown, not absent
+		}
 		var meta p.JournalSummary
-		if json.Unmarshal(b, &meta) != nil || meta.NativeSource == "" {
+		if json.Unmarshal(b, &meta) != nil {
+			return true // unknown metadata keeps the source it may name
+		}
+		if meta.NativeSource == "" {
 			continue
 		}
-		if _, err := os.Lstat(meta.NativeSource); err == nil {
+		if _, err := os.Lstat(meta.NativeSource); err == nil || !errors.Is(err, os.ErrNotExist) {
 			return true
 		}
 	}
