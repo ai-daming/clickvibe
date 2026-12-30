@@ -81,6 +81,13 @@ export default function useRunnerManagement() {
   const pathsRef = useRef<Record<string, RunnerPathUiState>>({})
   const busyModels = useRef<Set<string>>(new Set())
   const busyPaths = useRef<Set<string>>(new Set())
+  // Runners whose last full-replacement write ended with an UNKNOWN outcome
+  // (transport failure or unparseable response): the server may or may not
+  // have applied it, so the local view may be stale. Another full
+  // replacement built from that view could silently drop changes the server
+  // did apply. Such a write is blocked until one successful, non-overlapping
+  // read of this Runner's path config (the authority) confirms the state.
+  const pathsNeedingRefresh = useRef<Set<string>>(new Set())
   const refreshingRef = useRef(false)
 
   const updatePath = useCallback(
@@ -146,29 +153,46 @@ export default function useRunnerManagement() {
             }
             updatePath(id, (prev) => {
               const loadedAt = new Date().toLocaleTimeString()
+              const writtenDuringRead = (pathWriteSeq.current[id] ?? 0) !== writeSeqAtStart
+              // A completed, non-overlapping read is the authority on this
+              // Runner's saved config: it resolves any earlier unknown write
+              // outcome and the guidance it produced.
+              if (!writtenDuringRead) pathsNeedingRefresh.current.delete(id)
               // A GET started before a concurrent PUT can resolve afterwards;
               // never let a lower revision overwrite a newer saved result.
               if (prev.config && prev.config.revision > parsed.revision) {
                 return { ...prev, loading: false, error: null, stale: false, loadedAt }
               }
-              const writtenDuringRead = (pathWriteSeq.current[id] ?? 0) !== writeSeqAtStart
               if (writtenDuringRead && prev.config && prev.config.revision >= parsed.revision) {
                 return { ...prev, loading: false, error: null, stale: false, loadedAt }
               }
-              // Same revision, previously confirmed current, and the fresh read
-              // explicitly reports current=false (e.g. after a restart/offline
-              // window): the later authoritative read wins — history is kept
-              // but the result is no longer presented as current. A read that
-              // merely lacks the report (or overlaps an in-flight write) is
-              // not evidence that the confirmed result stopped being current.
+              // Same revision, previously confirmed current, and a fresh
+              // (non-overlapping, thus authoritative) read contradicts it —
+              // either an explicit current=false report after a restart, or a
+              // missing report (authoritative absence). History is kept but
+              // the result is no longer presented as current. An overlapping
+              // read started before a concurrent write — with or without a
+              // report — is older evidence and is ignored.
               if (
                 prev.config &&
                 prev.config.revision === parsed.revision &&
                 Boolean(prev.config.last_report?.current) &&
                 !parsed.last_report?.current &&
-                !(parsed.last_report && !writtenDuringRead)
+                !writtenDuringRead
               ) {
-                return { ...prev, loading: false, error: null, stale: false, loadedAt }
+                const nextConfig = parsed.last_report
+                  ? parsed
+                  : prev.config.last_report
+                    ? { ...parsed, last_report: { ...prev.config.last_report, current: false } }
+                    : parsed
+                return {
+                  ...prev,
+                  config: nextConfig,
+                  loading: false,
+                  error: null,
+                  stale: false,
+                  loadedAt,
+                }
               }
               return {
                 ...prev,
@@ -178,6 +202,7 @@ export default function useRunnerManagement() {
                 error: null,
                 stale: false,
                 loadedAt,
+                writeError: null,
               }
             })
           } catch (err) {
@@ -253,6 +278,17 @@ export default function useRunnerManagement() {
       if (busyPaths.current.has(runnerId)) return false
       const previous = pathsRef.current[runnerId]?.config
       if (!previous) return false
+      // Unknown-outcome guard: until a successful authoritative read confirms
+      // the server state, any full replacement built from the local view
+      // could silently drop changes from the write with the unknown outcome.
+      if (pathsNeedingRefresh.current.has(runnerId)) {
+        updatePath(runnerId, (prev) => ({
+          ...prev,
+          writeError:
+            '保存未执行：上一次保存的结果未知，页面显示的配置可能与服务端不一致。请先刷新读取该 Runner 的路径配置；刷新成功后才能再次保存。',
+        }))
+        return false
+      }
       // Full-replacement guard: a `[redacted]` placeholder (returned by the
       // Server when a stored path must be withheld, or typed in manually) is
       // never a real path. Sending it back would overwrite the genuine stored
@@ -275,6 +311,7 @@ export default function useRunnerManagement() {
         if (!mounted.current) return false
         const result = normalizeRunnerPathWriteResult(raw)
         if (!result || result.runner_id !== runnerId) {
+          pathsNeedingRefresh.current.add(runnerId)
           updatePath(runnerId, (prev) => ({
             ...prev,
             saving: false,
@@ -373,6 +410,7 @@ export default function useRunnerManagement() {
         let message: string
         if (err instanceof ApiError) {
           if (err.status === 0) {
+            pathsNeedingRefresh.current.add(runnerId)
             message = `保存/重测结果未知：${err.message}。页面保留上次有效配置与探测结果，请刷新确认后再决定是否重试。`
           } else if (err.status === 422) {
             message = `路径保存被拒绝：${err.detail ?? err.message}。配置未修改，保留上次有效状态。`
