@@ -1,10 +1,14 @@
 // clickvibe-init is the standalone initialization entry for a blank machine
-// (Issue #1023). It runs from the prebuilt artifact, before any service,
-// project or compilation is available: no arguments, it uses the current
-// directory as the install root, recognizes an earlier run there, records
-// only the customer's choices and reports the live state of the components
-// those choices require. It never starts a service, authenticates anyone,
-// changes the ambient PATH or grants a system privilege.
+// (Issues #1023, #1026). It runs from the prebuilt artifact, before any
+// service, project or compilation is available: no arguments, it uses the
+// current directory as the install root, recognizes an earlier run there,
+// records only the customer's choices, checks and prepares the components
+// those choices require, then prepares or recognizes the local service
+// configuration, verifies repository access or the existing Server
+// connection, and verifies the selected role tools after explicit
+// confirmation of any billable model call. It never starts a service,
+// changes the ambient PATH, global Git or shell configuration, or grants a
+// system privilege.
 //
 // Usage:
 //
@@ -12,8 +16,8 @@
 //	clickvibe-init -version   print the build version
 //
 // Re-run the same entry from the install root to re-check or resume; an
-// interrupted run keeps its recorded choices and re-verifies every component
-// from the filesystem.
+// interrupted run keeps its recorded choices and already valid configuration
+// and re-verifies every step from the filesystem.
 //
 // On Windows the entry is launched from an open terminal (PowerShell or
 // Command Prompt: clickvibe-init.exe), not by double-clicking the file: the
@@ -55,18 +59,27 @@ const (
 	ExitUnknown     = 5 // one or more checks are not implemented in this build (readiness unknown)
 )
 
-// run is the testable entry.
+// run is the testable entry with the default authorization composition.
 func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer, hooks bootstrap.Hooks) int {
+	return runWithAuth(ctx, args, in, out, errOut, hooks, bootstrap.EntryAuthorization())
+}
+
+// runWithAuth is the testable entry with explicit authorization hooks.
+func runWithAuth(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer, hooks bootstrap.Hooks, auth bootstrap.Authorization) int {
 	switch {
 	case len(args) == 0:
 	case len(args) == 1 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help"):
-		fmt.Fprintf(out, "usage: %s\nNo arguments are needed: run it from the install directory, or press Enter to accept the current directory.\n", bootstrap.EntryName())
+		fmt.Fprintf(out, "usage: %s\n"+
+			"Run without arguments from the install directory (press Enter to accept the current directory).\n"+
+			"It checks and optionally prepares required components, then prepares or recognizes server.json/runner.json/intake.json, verifies repository read/pull or the existing Server connection and authorization scope, and verifies the selected role tools through their real tool channel.\n"+
+			"Write permission is never probed and stays unknown. No service is started automatically, no global Git or shell configuration is changed, and billable model calls run only after their purpose and cost source are shown and you explicitly confirm them; when configuration or identity cannot be verified, paid role checks are skipped. A new server.json with zero projects is prepared, but the Server startup command is withheld until the first repository is imported.\n"+
+			"Exit codes: 0 ready, 1 runtime error, 2 usage error, 3 interrupted (re-run to resume), 4 action required, 5 readiness unknown (unimplemented step).\n", bootstrap.EntryName())
 		return ExitReady
 	default:
 		fmt.Fprintf(errOut, "%s: unexpected arguments %q; run without arguments (or -version)\n", bootstrap.EntryName(), args)
 		return ExitUsage
 	}
-	flow := &bootstrap.Flow{Term: bootstrap.NewTerminal(in, out), Hooks: hooks}
+	flow := &bootstrap.Flow{Term: bootstrap.NewTerminal(in, out), Hooks: hooks, Auth: auth}
 	results, err := flow.Run(ctx)
 	if err != nil {
 		if errors.Is(err, bootstrap.ErrCancelled) || ctx.Err() != nil {
@@ -89,6 +102,12 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		if rejected := bootstrap.StartupPathRejections(results); len(rejected) > 0 {
 			fmt.Fprintf(errOut, "%s: startup commands are withheld: %s's verified directory cannot be placed on the service PATH (see the note in the report); fix the named directory's location, then re-run this entry to re-check\n", bootstrap.EntryName(), rejected[0].Component)
 			return ExitNeedsAction
+		}
+		switch bootstrap.SummarizeAuth(flow.AuthResults) {
+		case bootstrap.RecoveryNeedsAction:
+			return ExitNeedsAction
+		case bootstrap.RecoveryIncomplete:
+			return ExitUnknown
 		}
 		return ExitReady
 	case bootstrap.RecoveryNeedsAction:

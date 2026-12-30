@@ -202,6 +202,9 @@ func (t *team) bindReviewerSpecialist(id string) (specialist, []string, error) {
 	}
 	sp, err := bindSpecialist(t.models, id, t.skills)
 	if err == nil {
+		err = checkDeclaredRole("reviewer", &sp)
+	}
+	if err == nil {
 		err = checkRoleTools("reviewer", &sp)
 	}
 	var argv []string

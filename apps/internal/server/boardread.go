@@ -35,7 +35,7 @@ func (s *Server) recordBoardRead(key string, j p.Job, r p.BoardRequest, posts []
 		Issue:   j.Issue.ID,
 		Role:    r.Role,
 		Agent:   r.Agent,
-		Profile: profile(j.Project.WorkerProfiles, r.Role, r.Agent),
+		Profile: s.memberProfile(key, j.Project.WorkerProfiles, r.Role, r.Agent),
 		Query:   r.Query,
 		Filter:  r.Filter,
 		PostIDs: ids,
