@@ -235,6 +235,24 @@ func runDuplexCmd(dctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd
 	return tail(), nil
 }
 
+// commandCause keeps a classified command failure's rendered message while
+// keeping the raw process cause reachable underneath, so decision points
+// classify from the process's real exit status instead of re-reading the
+// rendered text.
+type commandCause struct{ msg, cause error }
+
+func (e *commandCause) Error() string   { return e.msg.Error() }
+func (e *commandCause) Unwrap() []error { return []error{e.msg, e.cause} }
+
+// keepCommandCause attaches the command's raw failure cause underneath a
+// classified error without changing its message. A nil cause is kept as-is.
+func keepCommandCause(e, cause error) error {
+	if cause == nil {
+		return e
+	}
+	return &commandCause{msg: e, cause: cause}
+}
+
 // classifyCommandFailure keeps the single judgment the one-shot path
 // always made: the command's real cause decides, the kept message carries
 // the stderr tail, and transient wording maps to a retryable failure.
@@ -368,9 +386,9 @@ func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stder
 		return e
 	}
 	if protocol.TransientWording(causeSource) {
-		return &transientCommand{err: e}
+		return &transientCommand{err: keepCommandCause(e, err)}
 	}
-	return e
+	return keepCommandCause(e, err)
 }
 
 // stdinRecorder serializes concurrent writes into the child's stdin pipe
@@ -1177,98 +1195,6 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 	t.checksDesc = strings.Join(passed, "\n")
 	t.checkTestScopes = scopes
 	t.mu.Unlock()
-	return nil
-}
-
-// candidateChangedError is a fact observed about the candidate tree itself:
-// the worktree is dirty or HEAD moved off the reviewed SHA. It is never
-// transient — no retry can clear it and publication must never pass it.
-type candidateChangedError struct{ msg string }
-
-func (e *candidateChangedError) Error() string { return e.msg }
-
-// privateGitVerify is the sandbox boundary verifyCandidate's read-only git
-// commands run through. Production passes the real sandboxCommand; tests
-// substitute it to reproduce sandbox transient failures deterministically.
-var privateGitVerify = isolatedCommand(sandboxCommand).privateGit
-
-// verifyCandidate asserts the reviewed worktree is still clean and pinned to
-// the candidate SHA. The read-only sandbox git commands may die transiently
-// — the host killed the sandbox process or the attempt hit its timeout —
-// without any candidate change behind them, so each attempt keeps its own
-// bound and the whole check retries in place under the shared bounded short
-// backoff; a parent cancellation (pause, revoke, budget stop) cuts every
-// backoff and retry at once through the derived context. A real dirty
-// worktree or a moved HEAD is never retried: it is a candidateChangedError
-// and publication must never pass it. When the retry window is exhausted
-// the last sandbox failure is returned typed transient with its real cause
-// preserved, so the existing auto-wait path decides instead of a hard
-// failure that reads as a changed candidate.
-func (t *team) verifyCandidate(ctx context.Context, wt, cand string) error {
-	attempts, backoff, window := t.readRetryPolicy()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	rctx, rcancel := context.WithCancel(ctx)
-	defer rcancel()
-	var last error
-	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		err := verifyCandidateAttempt(rctx, wt, cand)
-		if err == nil {
-			return nil
-		}
-		var real *candidateChangedError
-		if errors.As(err, &real) {
-			return real
-		}
-		last = err
-		if attempt == 0 {
-			// The retry window only starts once a first transient failure is
-			// observed; one shared deadline derived from the parent covers the
-			// backoff sleeps and every retry attempt, so the exhausted check
-			// can never stretch past the bound while a parent cancellation
-			// still ends it at once.
-			var wcancel context.CancelFunc
-			rctx, wcancel = context.WithDeadline(ctx, time.Now().Add(window))
-			defer wcancel()
-		}
-		next := attempt + 1
-		if next > attempts || rctx.Err() != nil {
-			return &transientCommand{err: fmt.Errorf("candidate sandbox verify: %v", last)}
-		}
-		select {
-		case <-rctx.Done():
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return &transientCommand{err: fmt.Errorf("candidate sandbox verify: %v", last)}
-		case <-time.After(backoff(attempt)):
-		}
-	}
-}
-
-// verifyCandidateAttempt runs one bounded read-only sandbox verification:
-// the private clone must be clean and pinned to the candidate SHA.
-func verifyCandidateAttempt(ctx context.Context, wt, cand string) error {
-	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	st, err := privateGitVerify(actx, wt, "", "status", "--porcelain")
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(st) != "" {
-		return &candidateChangedError{msg: fmt.Sprintf("worktree dirty: %s", oneLine(st))}
-	}
-	head, err := privateGitVerify(actx, wt, "", "rev-parse", "HEAD")
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(head) != cand {
-		return &candidateChangedError{msg: fmt.Sprintf("head moved from %s to %s", short(cand), short(strings.TrimSpace(head)))}
-	}
 	return nil
 }
 
