@@ -1,4 +1,5 @@
 import type { MemberSnapshotView } from '../../api/types'
+import PixelAvatar from '../PixelAvatar'
 import {
   formatDuration,
   isCount,
@@ -59,6 +60,7 @@ function MemberCard({
   return (
     <div className="rounded-lg bg-surface p-2 ring-1 ring-line">
       <div className="mb-1 flex flex-wrap items-center gap-1">
+        <PixelAvatar name={member.id} role={member.role} />
         <span className="text-sm font-medium break-all">{member.id}</span>
         <Badge tone="warn">{memberRoleName(member)}</Badge>
         <Badge tone={stateTone(member.state)}>{memberStateName(member)}</Badge>

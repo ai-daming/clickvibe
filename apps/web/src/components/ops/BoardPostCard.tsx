@@ -4,6 +4,7 @@ import type { BoardReadView, PostView } from '../../api/types'
 import OpsPostMarkdown from './OpsPostMarkdown'
 import { isPinActive, isTimedPinActive } from './boardTopicModel'
 import PostPoster from './poster/PostPoster'
+import PixelAvatar from '../PixelAvatar'
 
 export type ReadsStatus = 'loading' | 'ready' | 'error'
 
@@ -87,6 +88,7 @@ export default function BoardPostCard({
       <article>
         <header className="mb-2 space-y-1 text-xs text-inkMuted">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <PixelAvatar name={postAuthor(post)} role={post.role} />
             {human && (
               <span className="inline-flex items-center gap-1 rounded bg-accent/10 px-1.5 py-0.5 font-medium text-accent">
                 人类话题

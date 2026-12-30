@@ -6,6 +6,7 @@ import TeamArea from './components/TeamArea'
 import OpsArea from './components/ops/OpsArea'
 import { DEFAULT_BOARD_SCOPE, OPS_ENTRY_LABELS, entryForPage, entryPages, normalizeEntryPage, type FocusIssue, type OpsEntry, type OpsLocateTarget, type OpsSubview } from './components/ops/contracts'
 import { readConfigReturn, stripConfigReturnState } from './workbenchNav'
+import { applyTheme, useTheme, type Theme } from './theme'
 import Workspace from './components/Workspace'
 
 // App is the two-half shell from #626: the requirement workspace (#627)
@@ -66,6 +67,19 @@ const isOpsEntry = (view: View): view is OpsEntry =>
 
 export default function App() {
   const [view, setView] = useState<View>('workbench')
+  // Issue #1089: the presentation-only theme switch lives in the top bar.
+  // The hook returns the theme actually in effect: a restricted environment
+  // (denied storage) keeps the default 简洁主题 even when toggling, and
+  // the switch is otherwise reflected as data-theme on the document root
+  // and never touches routing, selection, drafts or any business state.
+  const [theme, setThemeState] = useTheme()
+  useEffect(() => {
+    applyTheme(theme)
+  }, [theme])
+  const setTheme = useCallback((next: Theme) => setThemeState(next), [setThemeState])
+  const toggleTheme = useCallback(() => {
+    setTheme(theme === 'rpg' ? 'classic' : 'rpg')
+  }, [theme, setTheme])
   // A shared project+issue link is the initial focus request; the existing
   // focus contract (useProjectScope requested project + ProjectDesk focus
   // effect) resolves it once the project list and conversations load. A
@@ -300,6 +314,17 @@ export default function App() {
           <Logo className="h-7 w-7" />
           <strong>ClickVibe</strong>
           <button
+            type="button"
+            className="cv-icon"
+            data-testid="theme-toggle"
+            aria-pressed={theme === 'rpg'}
+            aria-label={theme === 'rpg' ? '切换简洁默认主题' : '切换像素 RPG 主题'}
+            title={theme === 'rpg' ? '切换简洁默认主题' : '切换像素 RPG 主题'}
+            onClick={toggleTheme}
+          >
+            {theme === 'rpg' ? '🖥️' : '🎮'}
+          </button>
+          <button
             ref={collapseButton}
             className="cv-icon ml-auto"
             aria-label={drawer ? '收起导航' : collapsed ? '展开侧栏' : '收起侧栏'}
@@ -314,6 +339,7 @@ export default function App() {
         <NavTabs
           view={view}
           onChange={changeView}
+          rpg={theme === 'rpg'}
         />
       </header>
       <div hidden={view !== 'workbench'} className={view === 'workbench' ? 'contents' : undefined}>

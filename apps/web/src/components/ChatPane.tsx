@@ -17,6 +17,7 @@ import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intak
 import { ActiveScopeCard, StartGroupCard } from './ScopeCards957'
 import { authorizedStartRound, type ItemLookup } from './scopeGroups957'
 import type { OpsLocateTarget } from './ops/contracts'
+import WishingTurtle from './WishingTurtle'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
 export { pendingDraft } from './intakeOperation'
@@ -714,6 +715,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           </div>
         )}
         <div id="composer-recipient" className="text-xs text-inkMuted">
+          <WishingTurtle />
           <p className="font-medium text-ink">需求讨论 · 私有</p>
           {devMode && <p>普通发送进入原会话需求讨论，不会写入工单评论；工单留言与答复请使用明确操作。</p>}
         </div>

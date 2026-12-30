@@ -19,6 +19,7 @@ import {
   type IdentityDraft,
 } from './identityDraftModel'
 import './IdentitySettings.css'
+import PixelAvatar from '../PixelAvatar'
 import type {
   IdentityModel,
   IdentityOverlay,
@@ -727,6 +728,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
                   setSelectedId(identity.id)
                 }}
                 >
+                  <PixelAvatar name={identity.name} role={identity.role} />
                   <span className="font-semibold text-ink">{identity.name}</span>
                   <span className="cv-id-pill">{roleLabel(identity.role)}</span>
                   {scope !== 'global' && view?.local.some((l) => l.id === identity.id) && (
