@@ -1,0 +1,850 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import IdentityModelFields from './IdentityModelFields'
+import IdentityPreviewPane from './IdentityPreviewPane'
+import {
+  ROLE_OPTIONS,
+  ROLE_TOOL_CATALOG,
+  composeDraftPreview,
+  dedupeSnippetRefs,
+  draftIdentityModel,
+  isDeletable,
+  proposeIdentityId,
+  roleLabel,
+  seedIdentityDraft,
+  seedOverlayDraft,
+  type IdentityDraft,
+} from './identityDraftModel'
+import './IdentitySettings.css'
+import type {
+  IdentityModel,
+  IdentityOverlay,
+  IdentityPreviewResponse,
+  IdentityRole,
+  ProjectIdentitiesView,
+  PromptSnippet,
+  TeamIdentity,
+} from '../../api/team'
+import {
+  createGlobalIdentity,
+  createProjectIdentity,
+  deleteGlobalIdentity,
+  deleteProjectIdentity,
+  deleteProjectOverlay,
+  getProjects,
+  listGlobalIdentities,
+  listProjectIdentities,
+  previewIdentity,
+  setProjectOverlay,
+  updateGlobalIdentity,
+  updateProjectIdentity,
+} from '../../api/team'
+import type { ProjectsResponse } from '../../api/types'
+
+// #1087 「团队与规范 → 成员身份与提示词」: global + per-project unified
+// identity management. Frontend-only: all reads/writes go through the real
+// team API in ../../api/team. The parent tab shell owns the global snippet
+// library (props snippets/snippetsReady) and keeps this component mounted
+// after first visit; unsaved drafts live here, keyed per scope + identity,
+// so scope switches, tab switches and failed saves never lose input.
+//
+// The right-hand preview always shows the authoritative stored layer-1 base
+// and closing notice fetched from POST /api/identities/preview; the layer-2
+// sections are recomposed locally from the current draft (identityDraftModel,
+// mirroring identity_prompt.go) and are labelled as browser drafts — the
+// server never previews a draft. An unsaved new identity uses the built-in
+// identity of its chosen role as the stored base.
+//
+// Known absent backend APIs (see ../../api/team): no model/CLI capability
+// validation endpoint and no project fallback-model endpoint. Accordingly
+// this UI renders no availability counts and no fake validation status; the
+// server's save-time shape checks are the only gate and their failures are
+// surfaced verbatim with retry.
+
+export interface IdentitySettingsProps {
+  snippets: PromptSnippet[]
+  snippetsReady: boolean
+}
+
+type Scope = 'global' | string // string = project name
+
+interface PendingNew {
+  id: string
+  name: string
+  role: IdentityRole
+}
+
+function draftKey(scope: Scope, identityKey: string): string {
+  return `${scope}:${identityKey}`
+}
+
+function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div role="alert" className="rounded border border-danger/40 bg-surface p-2 text-xs text-danger">
+      <p>{message}</p>
+      <button type="button" className="cv-id-btn mt-1" onClick={onRetry}>
+        重试
+      </button>
+    </div>
+  )
+}
+
+export default function IdentitySettings({ snippets, snippetsReady }: IdentitySettingsProps) {
+  const [scope, setScope] = useState<Scope>('global')
+
+  // ---- server data ----
+  const [projects, setProjects] = useState<ProjectsResponse | null>(null)
+  const [projectsError, setProjectsError] = useState<string | null>(null)
+  const [globalIdentities, setGlobalIdentities] = useState<TeamIdentity[] | null>(null)
+  const [globalError, setGlobalError] = useState<string | null>(null)
+  const [projectViews, setProjectViews] = useState<Record<string, ProjectIdentitiesView>>({})
+  const [projectError, setProjectError] = useState<string | null>(null)
+
+  // ---- editor state ----
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [drafts, setDrafts] = useState<Record<string, IdentityDraft>>({})
+  const [pendingNew, setPendingNew] = useState<PendingNew | null>(null)
+  const [modalOpen, setModalOpen] = useState(false)
+  const [modalName, setModalName] = useState('')
+  const [modalRole, setModalRole] = useState<IdentityRole>('worker')
+  const [modalError, setModalError] = useState<string | null>(null)
+
+  // ---- preview state ----
+  const [storedPreview, setStoredPreview] = useState<IdentityPreviewResponse | null>(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewError, setPreviewError] = useState<string | null>(null)
+  const [builtinPreviews, setBuiltinPreviews] = useState<Partial<Record<IdentityRole, IdentityPreviewResponse>>>({})
+
+  // ---- save state ----
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const lastSaveRef = useRef<(() => void) | null>(null)
+
+  const loadProjects = useCallback(() => {
+    setProjectsError(null)
+    getProjects()
+      .then(setProjects)
+      .catch((e: Error) => setProjectsError(e.message))
+  }, [])
+  useEffect(loadProjects, [loadProjects])
+
+  const loadGlobal = useCallback(() => {
+    setGlobalError(null)
+    listGlobalIdentities()
+      .then((r) => setGlobalIdentities(r.identities))
+      .catch((e: Error) => setGlobalError(e.message))
+  }, [])
+  useEffect(loadGlobal, [loadGlobal])
+
+  const loadProjectView = useCallback((project: string) => {
+    setProjectError(null)
+    listProjectIdentities(project)
+      .then((view) => setProjectViews((prev) => ({ ...prev, [project]: view })))
+      .catch((e: Error) => setProjectError(e.message))
+  }, [])
+
+  useEffect(() => {
+    if (scope !== 'global' && !projectViews[scope] && !projectError) loadProjectView(scope)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scope])
+
+  const view = scope === 'global' ? null : (projectViews[scope] ?? null)
+
+  // Editing-context resolution for the current selection.
+  const editing = useMemo(() => {
+    if (pendingNew) return { pending: pendingNew as PendingNew, identity: null as TeamIdentity | null, overlay: null as IdentityOverlay | null, isProjectLocal: scope !== 'global' }
+    if (!selectedId) return null
+    if (scope === 'global') {
+      const identity = globalIdentities?.find((i) => i.id === selectedId) ?? null
+      return identity ? { pending: null, identity, overlay: null, isProjectLocal: false } : null
+    }
+    if (!view) return null
+    const local = view.local.find((i) => i.id === selectedId)
+    if (local) return { pending: null, identity: local, overlay: null, isProjectLocal: true }
+    const identity = view.identities.find((i) => i.id === selectedId) ?? null
+    if (!identity) return null
+    return { pending: null, identity, overlay: view.overlays?.[selectedId] ?? null, isProjectLocal: false }
+  }, [pendingNew, selectedId, scope, globalIdentities, view])
+
+  const identityKey = pendingNew ? `pending:${pendingNew.id}` : (selectedId ?? '')
+  const key = draftKey(scope, identityKey)
+
+  // The draft for the current selection, seeded lazily from the stored
+  // record; edits persist it so scope/tab switches and failed saves keep it.
+  const draft: IdentityDraft = useMemo(() => {
+    if (!editing) return null as unknown as IdentityDraft
+    if (drafts[key]) return drafts[key]
+    if (editing.pending) {
+      return {
+        name: editing.pending.name,
+        description: '',
+        prompt: '',
+        snippetIds: [],
+        enabled: true,
+        overlayMode: 'append',
+        promptAppend: '',
+        snippetIdsAppend: [],
+        model: null,
+        effort: '',
+        tools: null,
+      }
+    }
+    if (scope === 'global' || editing.isProjectLocal) return seedIdentityDraft(editing.identity!)
+    return seedOverlayDraft(editing.identity!, editing.overlay)
+  }, [editing, drafts, key, scope])
+
+  const updateDraft = useCallback(
+    (patch: Partial<IdentityDraft> | ((d: IdentityDraft) => Partial<IdentityDraft>)) => {
+      setDrafts((prev) => {
+        const current = prev[key] ?? draft
+        if (!current) return prev
+        const p = typeof patch === 'function' ? patch(current) : patch
+        return { ...prev, [key]: { ...current, ...p } }
+      })
+    },
+    [key, draft],
+  )
+
+  const role: IdentityRole = editing?.pending?.role ?? editing?.identity?.role ?? 'worker'
+
+  // ---- authoritative stored preview ----
+  const refreshStoredPreview = useCallback(() => {
+    setPreviewError(null)
+    if (!editing || editing.pending) {
+      // Unsaved new identity: the built-in identity of its role is the
+      // authoritative stored base. Fetched once per role, globally scoped.
+      const cached = builtinPreviews[role]
+      if (cached) {
+        setStoredPreview(cached)
+        return
+      }
+      setPreviewLoading(true)
+      previewIdentity({ id: role })
+        .then((resp) => {
+          setBuiltinPreviews((prev) => ({ ...prev, [role]: resp }))
+          setStoredPreview(resp)
+        })
+        .catch((e: Error) => setPreviewError(e.message))
+        .finally(() => setPreviewLoading(false))
+      return
+    }
+    setPreviewLoading(true)
+    previewIdentity({ project: scope === 'global' ? undefined : scope, id: editing.identity!.id })
+      .then(setStoredPreview)
+      .catch((e: Error) => setPreviewError(e.message))
+      .finally(() => setPreviewLoading(false))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing, scope, role, builtinPreviews])
+
+  useEffect(() => {
+    setStoredPreview(null)
+    setSaveError(null)
+    if (editing) refreshStoredPreview()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, scope, selectedId, pendingNew?.id, pendingNew?.role])
+
+  const preview = useMemo(() => {
+    if (!draft) return null
+    return composeDraftPreview({
+      scope: scope === 'global' ? 'global' : 'project',
+      draft,
+      isProjectLocal: editing?.isProjectLocal ?? false,
+      isInheritedGlobal: scope !== 'global' && !!editing && !editing.pending && !editing.isProjectLocal,
+      globalIdentity: globalIdentities?.find((i) => i.id === (editing?.identity?.id ?? '')) ?? null,
+      storedSegments: storedPreview?.segments ?? null,
+      snippets,
+    })
+  }, [draft, scope, editing, globalIdentities, storedPreview, snippets])
+
+  // ---- identity list for the current scope ----
+  const identityList: TeamIdentity[] = useMemo(() => {
+    if (scope === 'global') return globalIdentities ?? []
+    const resolved = view?.identities ?? []
+    return [...resolved, ...(view?.local ?? [])]
+  }, [scope, globalIdentities, view])
+
+  // ---- save / delete / overlay reset ----
+  const runSave = (fn: () => Promise<unknown>, after: () => void) => {
+    setSaving(true)
+    setSaveError(null)
+    lastSaveRef.current = () => runSave(fn, after)
+    fn()
+      .then(after)
+      .catch((e: Error) => setSaveError(e.message))
+      .finally(() => setSaving(false))
+  }
+
+  const identityBody = (d: IdentityDraft, id: string, r: IdentityRole): TeamIdentity => ({
+    id,
+    name: d.name.trim(),
+    description: d.description.trim() || undefined,
+    role: r,
+    prompt: d.prompt.trim() || undefined,
+    snippet_ids: d.snippetIds,
+    model: draftIdentityModel(d),
+    tools: d.tools,
+    enabled: d.enabled,
+  })
+
+  const overlayBody = (d: IdentityDraft): IdentityOverlay =>
+    d.overlayMode === 'override'
+      ? {
+          mode: 'override',
+          prompt: d.prompt.trim(),
+          snippet_ids: d.snippetIds,
+          model: draftIdentityModel(d),
+          tools: d.tools,
+          enabled: d.enabled,
+        }
+      : {
+          mode: 'append',
+          prompt_append: d.promptAppend.trim(),
+          snippet_ids_append: d.snippetIdsAppend,
+          model: draftIdentityModel(d),
+          tools: d.tools,
+          enabled: d.enabled,
+        }
+
+  const afterSave = (refresh: () => void, clearKey?: string) => () => {
+    if (clearKey) setDrafts((prev) => { const { [clearKey]: _drop, ...rest } = prev; return rest })
+    setPendingNew(null)
+    refresh()
+  }
+
+  const handleSave = () => {
+    if (!editing || !draft) return
+    if (editing.pending) {
+      const body = identityBody(draft, editing.pending.id, editing.pending.role)
+      if (scope === 'global') {
+        runSave(
+          () => createGlobalIdentity(body),
+          afterSave(loadGlobal, key),
+        )
+      } else {
+        runSave(
+          () => createProjectIdentity(scope, body),
+          afterSave(() => { loadProjectView(scope); loadGlobal() }, key),
+        )
+      }
+      return
+    }
+    if (scope === 'global') {
+      const id = editing.identity!.id
+      runSave(
+        () => updateGlobalIdentity(id, identityBody(draft, id, editing.identity!.role)),
+        afterSave(loadGlobal, key),
+      )
+    } else if (editing.isProjectLocal) {
+      const id = editing.identity!.id
+      runSave(
+        () => updateProjectIdentity(scope, id, identityBody(draft, id, editing.identity!.role)),
+        afterSave(() => { loadProjectView(scope); loadGlobal() }, key),
+      )
+    } else {
+      const id = editing.identity!.id
+      runSave(
+        () => setProjectOverlay(scope, id, overlayBody(draft)),
+        afterSave(() => loadProjectView(scope), key),
+      )
+    }
+  }
+
+  const handleResetOverlay = () => {
+    if (!editing || editing.pending || editing.isProjectLocal || scope === 'global') return
+    const id = editing.identity!.id
+    runSave(
+      () => deleteProjectOverlay(scope, id),
+      afterSave(() => loadProjectView(scope), key),
+    )
+  }
+
+  const handleDelete = () => {
+    if (!editing || editing.pending || !isDeletable(editing.identity!)) return
+    const id = editing.identity!.id
+    if (scope === 'global') {
+      runSave(
+        () => deleteGlobalIdentity(id),
+        afterSave(() => {
+          loadGlobal()
+          setSelectedId(null)
+        }, key),
+      )
+    } else {
+      runSave(
+        () => deleteProjectIdentity(scope, id),
+        afterSave(() => {
+          loadProjectView(scope)
+          loadGlobal()
+          setSelectedId(null)
+        }, key),
+      )
+    }
+  }
+
+  const retrySave = () => lastSaveRef.current?.()
+
+  // ---- create modal ----
+  const openModal = () => {
+    setModalName('')
+    setModalRole('worker')
+    setModalError(null)
+    setModalOpen(true)
+  }
+
+  const confirmModal = () => {
+    const name = modalName.trim()
+    if (!name) {
+      setModalError('请填写身份名称')
+      return
+    }
+    const existing = identityList.map((i) => i.id)
+    const id = proposeIdentityId(name, existing)
+    if (existing.includes(id)) {
+      setModalError('按名称生成的标识与现有身份冲突，请换个名称')
+      return
+    }
+    setPendingNew({ id, name, role: modalRole })
+    setSelectedId(id)
+    setModalOpen(false)
+  }
+
+  // ---- rendering ----
+  const projectNames = projects?.projects ?? []
+
+  const renderScopeSwitcher = () => (
+    <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="管理范围">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={scope === 'global'}
+        className={`cv-id-tab ${scope === 'global' ? 'cv-id-tab-active' : ''}`}
+        onClick={() => { setPendingNew(null); setSelectedId(null); setScope('global') }}
+      >
+        全局默认
+      </button>
+      {projectNames.map((name) => (
+        <button
+          key={name}
+          type="button"
+          role="tab"
+          aria-selected={scope === name}
+          className={`cv-id-tab ${scope === name ? 'cv-id-tab-active' : ''}`}
+          onClick={() => { setPendingNew(null); setSelectedId(null); setScope(name) }}
+        >
+          {name}
+        </button>
+      ))}
+    </div>
+  )
+
+  const mountedIds = useMemo(() => {
+    if (!draft) return new Set<string>()
+    if (scope !== 'global' && editing && !editing.pending && !editing.isProjectLocal && draft.overlayMode === 'append') {
+      return new Set(dedupeSnippetRefs([editing.identity?.snippet_ids ?? [], draft.snippetIdsAppend]))
+    }
+    return new Set(draft.snippetIds)
+  }, [draft, scope, editing])
+
+  const toggleSnippet = (snippetId: string) => {
+    if (scope !== 'global' && editing && !editing.pending && !editing.isProjectLocal && draft.overlayMode === 'append') {
+      const inherited = (editing.identity?.snippet_ids ?? []).includes(snippetId)
+      if (inherited) return // inherited mounts are not locally removable in append mode
+      updateDraft((d) => ({
+        snippetIdsAppend: d.snippetIdsAppend.includes(snippetId)
+          ? d.snippetIdsAppend.filter((s) => s !== snippetId)
+          : [...d.snippetIdsAppend, snippetId],
+      }))
+      return
+    }
+    updateDraft((d) => ({
+      snippetIds: d.snippetIds.includes(snippetId) ? d.snippetIds.filter((s) => s !== snippetId) : [...d.snippetIds, snippetId],
+    }))
+  }
+
+  const toolsCustom = draft?.tools !== null && draft?.tools !== undefined
+  const catalog = ROLE_TOOL_CATALOG[role]
+
+  const toggleTool = (name: string) => {
+    updateDraft((d) => {
+      const list = d.tools ?? []
+      return { tools: list.includes(name) ? list.filter((t) => t !== name) : [...list, name] }
+    })
+  }
+
+  if (!snippetsReady) {
+    return (
+      <div className="cv-id-root p-4 text-sm text-inkMuted">
+        全局规范片段库加载中，身份编辑将在片段库就绪后开放。
+      </div>
+    )
+  }
+
+  return (
+    <div className="cv-id-root space-y-3">
+      <div className="cv-id-toolbar rounded border border-line bg-surfaceRaised p-2.5">
+        <div className="mb-1.5 text-xs font-semibold text-inkMuted">管理范围</div>
+        {projectsError ? (
+          <LoadError message={`项目列表加载失败：${projectsError}`} onRetry={loadProjects} />
+        ) : (
+          renderScopeSwitcher()
+        )}
+      </div>
+
+      <div className="cv-id-grid grid gap-3">
+        {/* left: identity list */}
+        <aside className="cv-id-pane-list rounded border border-line bg-surfaceRaised p-3" aria-label="身份列表">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-semibold text-inkMuted">
+              成员身份（{identityList.length}{pendingNew ? ' + 1 未保存' : ''}）
+            </span>
+            <button type="button" className="cv-id-btn cv-id-btn-primary" onClick={openModal}>
+              + 新增身份
+            </button>
+          </div>
+          {globalError && <LoadError message={`全局身份加载失败：${globalError}`} onRetry={loadGlobal} />}
+          {scope !== 'global' && projectError && (
+            <LoadError message={`项目身份加载失败：${projectError}`} onRetry={() => loadProjectView(scope)} />
+          )}
+          <ul className="space-y-1">
+            {identityList.map((identity) => (
+              <li key={identity.id}>
+                <button
+                  type="button"
+                  className={`cv-id-item w-full ${selectedId === identity.id && !pendingNew ? 'cv-id-item-active' : ''}`}
+                  onClick={() => { setPendingNew(null); setSelectedId(identity.id) }}
+                >
+                  <span className="font-semibold text-ink">{identity.name}</span>
+                  <span className="cv-id-pill">{roleLabel(identity.role)}</span>
+                  {scope !== 'global' && view?.local.some((l) => l.id === identity.id) && (
+                    <span className="cv-id-pill">项目专属</span>
+                  )}
+                  {identity.enabled === false && <span className="cv-id-pill cv-id-pill-danger">已停用</span>}
+                </button>
+              </li>
+            ))}
+            {pendingNew && (
+              <li>
+                <button type="button" className="cv-id-item w-full cv-id-item-active cv-id-item-pending" onClick={() => setSelectedId(pendingNew.id)}>
+                  <span className="font-semibold text-ink">{pendingNew.name}</span>
+                  <span className="cv-id-pill">{roleLabel(pendingNew.role)}</span>
+                  <span className="cv-id-pill cv-id-pill-danger">未保存</span>
+                </button>
+              </li>
+            )}
+          </ul>
+        </aside>
+
+        {/* middle: editor */}
+        <section className="cv-id-pane-editor rounded border border-line bg-surfaceRaised p-4" aria-label="身份编辑">
+          {!editing || !draft ? (
+            <p className="text-sm text-inkMuted">从左侧选择一个身份，或新增身份开始编辑。</p>
+          ) : (
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line pb-2">
+                <div>
+                  <div className="text-sm font-bold text-ink">
+                    {draft.name || editing.identity?.name}
+                    {!editing.pending && <span className="cv-id-pill ml-1">{roleLabel(role)}</span>}
+                    {scope !== 'global' && editing.isProjectLocal && <span className="cv-id-pill ml-1">项目专属</span>}
+                    {scope !== 'global' && !editing.pending && !editing.isProjectLocal && (
+                      <span className="cv-id-pill ml-1">继承自全局</span>
+                    )}
+                  </div>
+                  {!editing.pending && isDeletable(editing.identity!) ? (
+                    <button type="button" className="cv-id-btn cv-id-btn-danger mt-1" onClick={handleDelete} disabled={saving}>
+                      删除身份
+                    </button>
+                  ) : (
+                    !editing.pending && <span className="cv-id-pill">基础身份不可删除</span>
+                  )}
+                </div>
+                <label className="flex items-center gap-1">
+                  <input
+                    type="checkbox"
+                    checked={draft.enabled}
+                    onChange={(e) => updateDraft({ enabled: e.target.checked })}
+                  />
+                  启用
+                </label>
+              </div>
+
+              {scope !== 'global' && !editing.pending && !editing.isProjectLocal && (
+                <div className="rounded bg-surface p-2.5">
+                  <div className="mb-1.5 font-semibold text-ink">项目定制方式</div>
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      className={`cv-id-btn ${draft.overlayMode === 'append' ? 'cv-id-btn-primary' : ''}`}
+                      onClick={() =>
+                        updateDraft((d) =>
+                          d.overlayMode === 'append'
+                            ? {}
+                            : { overlayMode: 'append', promptAppend: '', snippetIdsAppend: [] },
+                        )
+                      }
+                    >
+                      默认追加
+                    </button>
+                    <button
+                      type="button"
+                      className={`cv-id-btn ${draft.overlayMode === 'override' ? 'cv-id-btn-primary' : ''}`}
+                      onClick={() =>
+                        updateDraft((d) =>
+                          d.overlayMode === 'override'
+                            ? {}
+                            : { overlayMode: 'override', prompt: d.prompt || editing.identity!.prompt || '', snippetIds: [...d.snippetIds] },
+                        )
+                      }
+                    >
+                      克隆独立（覆盖）
+                    </button>
+                  </div>
+                  {draft.overlayMode === 'append' && (
+                    <button type="button" className="cv-id-btn mt-1.5" onClick={handleResetOverlay} disabled={saving}>
+                      恢复完全继承（删除项目覆盖）
+                    </button>
+                  )}
+                </div>
+              )}
+              {scope !== 'global' && editing.isProjectLocal && !editing.pending && (
+                <div className="rounded bg-surface p-2 text-inkMuted">项目专属新建身份，无全局上层继承。</div>
+              )}
+
+              <label className="block space-y-1">
+                <span className="font-semibold text-ink">名称</span>
+                <input
+                  type="text"
+                  className="cv-id-input"
+                  value={draft.name}
+                  onChange={(e) => updateDraft({ name: e.target.value })}
+                />
+              </label>
+
+              {/* The description is a global/own-record field; a clone-override
+                  does not replace it, so it stays read-only there. */}
+              {!(scope !== 'global' && !editing.pending && !editing.isProjectLocal && draft.overlayMode === 'override') && (
+                <label className="block space-y-1">
+                  <span className="font-semibold text-ink">定位说明</span>
+                  <textarea
+                    className="cv-id-input"
+                    rows={2}
+                    value={draft.description}
+                    onChange={(e) => updateDraft({ description: e.target.value })}
+                  />
+                </label>
+              )}
+
+              <label className="block space-y-1">
+                <span className="font-semibold text-ink">
+                  {scope !== 'global' && !editing.pending && !editing.isProjectLocal && draft.overlayMode === 'append'
+                    ? '项目追加提示词'
+                    : scope !== 'global' && !editing.pending && !editing.isProjectLocal && draft.overlayMode === 'override'
+                      ? '项目覆盖提示词（整体替换全局层）'
+                      : '层 2：专业提示词'}
+                </span>
+                {scope !== 'global' && !editing.pending && !editing.isProjectLocal && draft.overlayMode === 'append' ? (
+                  <textarea
+                    className="cv-id-input"
+                    rows={6}
+                    value={draft.promptAppend}
+                    onChange={(e) => updateDraft({ promptAppend: e.target.value })}
+                  />
+                ) : (
+                  <textarea
+                    className="cv-id-input"
+                    rows={6}
+                    value={draft.prompt}
+                    onChange={(e) => updateDraft({ prompt: e.target.value })}
+                  />
+                )}
+              </label>
+
+              <fieldset className="space-y-1.5">
+                <legend className="font-semibold text-ink">挂载全局规范片段</legend>
+                {snippets.length === 0 ? (
+                  <p className="text-inkMuted">片段库为空，可先在「全局规范片段库」中新增。</p>
+                ) : (
+                  <ul className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    {snippets.map((sn) => {
+                      const inherited =
+                        scope !== 'global' &&
+                        !!editing && !editing.pending && !editing.isProjectLocal &&
+                        draft.overlayMode === 'append' &&
+                        (editing.identity?.snippet_ids ?? []).includes(sn.id)
+                      return (
+                        <li key={sn.id}>
+                          <label className={`cv-id-snippet flex items-start gap-2 ${inherited ? 'cv-id-snippet-inherited' : ''}`}>
+                            <input
+                              type="checkbox"
+                              className="mt-0.5"
+                              checked={mountedIds.has(sn.id)}
+                              disabled={inherited}
+                              onChange={() => toggleSnippet(sn.id)}
+                            />
+                            <span className="min-w-0">
+                              <span className="block truncate font-medium text-ink">{sn.name}</span>
+                              <span className="block text-[11px] text-inkMuted">
+                                {sn.id}
+                                {inherited ? ' · 继承自全局' : ''}
+                              </span>
+                            </span>
+                          </label>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )}
+              </fieldset>
+
+              <div className="rounded bg-surface p-2.5 space-y-2">
+                <div className="font-semibold text-ink">模型覆盖（先选 CLI，再选模型；留空使用兜底模型）</div>
+                <IdentityModelFields
+                  value={draft.model ?? null}
+                  onChange={(v: IdentityModel | null) =>
+                    updateDraft((d) => ({ model: v ? { cli: v.cli, model: v.model } : null }))
+                  }
+                />
+              </div>
+
+              <details className="rounded bg-surface p-2.5">
+                <summary className="cursor-pointer select-none font-semibold text-ink">高级选项（effort 与工具收窄）</summary>
+                <div className="mt-2 space-y-2">
+                  <label className="block space-y-1">
+                    <span className="font-medium text-ink">effort（留空继承）</span>
+                    <input
+                      type="text"
+                      className="cv-id-input"
+                      value={draft.effort}
+                      onChange={(e) => updateDraft({ effort: e.target.value })}
+                      placeholder="如 high"
+                    />
+                    <span className="block text-[11px] text-inkMuted">仅格式提示：小写字母开头的短标识，服务端在保存时校验。</span>
+                  </label>
+                  <fieldset className="space-y-1.5">
+                    <legend className="font-medium text-ink">工具白名单</legend>
+                    <label className="flex items-center gap-1.5">
+                      <input
+                        type="radio"
+                        name={`tools-${key}`}
+                        checked={!toolsCustom}
+                        onChange={() => updateDraft({ tools: null })}
+                      />
+                      继承该权限范围的完整工具集
+                    </label>
+                    <label className="flex items-center gap-1.5">
+                      <input
+                        type="radio"
+                        name={`tools-${key}`}
+                        checked={toolsCustom}
+                        onChange={() => updateDraft({ tools: [] })}
+                      />
+                      自定义白名单（只能做减法收窄）
+                    </label>
+                    {toolsCustom && (
+                      <ul className="flex flex-wrap gap-1.5">
+                        {catalog.map((name) => (
+                          <li key={name}>
+                            <label className={`cv-id-tool ${draft.tools?.includes(name) ? 'cv-id-tool-on' : ''}`}>
+                              <input
+                                type="checkbox"
+                                checked={draft.tools?.includes(name) ?? false}
+                                onChange={() => toggleTool(name)}
+                              />
+                              {name}
+                            </label>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    <span className="block text-[11px] text-inkMuted">
+                      工具名单为编辑辅助，最终以服务端保存时按权限上限的校验为准。
+                    </span>
+                  </fieldset>
+                </div>
+              </details>
+
+              <div className="flex items-center gap-2 border-t border-line pt-2">
+                <button type="button" className="cv-id-btn cv-id-btn-primary" onClick={handleSave} disabled={saving}>
+                  {saving ? '保存中…' : '保存'}
+                </button>
+                {saveError && (
+                  <span role="alert" className="text-danger">
+                    保存失败：{saveError}
+                    <button type="button" className="cv-id-btn ml-1" onClick={retrySave}>
+                      重试
+                    </button>
+                  </span>
+                )}
+                {!saveError && <span className="text-inkMuted">改动在保存前仅保留在本页草稿中。</span>}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* right: live preview */}
+        <div className="cv-id-pane-preview rounded border border-line bg-surfaceRaised p-4">
+          {preview ? (
+            <IdentityPreviewPane
+              segments={preview.segments}
+              draftFlags={preview.draftFlags}
+              hasStoredBase={preview.hasStoredBase}
+              missingSnippetIds={preview.missingSnippetIds}
+              previewError={previewError}
+              onRetryPreview={refreshStoredPreview}
+              previewLoading={previewLoading}
+            />
+          ) : (
+            <p className="text-sm text-inkMuted">选择身份后显示完整提示词预览。</p>
+          )}
+        </div>
+      </div>
+
+      {/* single-role create modal */}
+      {modalOpen && (
+        <div className="cv-id-modal" role="dialog" aria-modal="true" aria-label="新增身份">
+          <div className="cv-id-modal-card rounded border border-line bg-surfaceRaised p-4 text-xs">
+            <h2 className="mb-2 text-sm font-bold text-ink">新增身份（{scope === 'global' ? '全局' : `项目 ${scope}`}）</h2>
+            <label className="mb-2 block space-y-1">
+              <span className="font-semibold text-ink">名称</span>
+              <input type="text" className="cv-id-input" value={modalName} onChange={(e) => setModalName(e.target.value)} />
+            </label>
+            <fieldset className="mb-2">
+              <legend className="font-semibold text-ink">权限（单选，创建后不可更改）</legend>
+              <ul className="mt-1 space-y-1">
+                {ROLE_OPTIONS.map((r) => (
+                  <li key={r.value}>
+                    <label className="flex items-start gap-2">
+                      <input
+                        type="radio"
+                        name="identity-role"
+                        className="mt-0.5"
+                        checked={modalRole === r.value}
+                        onChange={() => setModalRole(r.value)}
+                      />
+                      <span>
+                        <span className="font-medium text-ink">{r.label}</span>
+                        <span className="block text-[11px] text-inkMuted">{r.hint}</span>
+                      </span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            </fieldset>
+            {modalError && (
+              <p role="alert" className="mb-2 text-danger">
+                {modalError}
+              </p>
+            )}
+            <div className="flex justify-end gap-1.5">
+              <button type="button" className="cv-id-btn" onClick={() => setModalOpen(false)}>
+                取消
+              </button>
+              <button type="button" className="cv-id-btn cv-id-btn-primary" onClick={confirmModal}>
+                创建草稿
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
