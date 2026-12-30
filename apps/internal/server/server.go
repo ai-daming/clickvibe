@@ -689,7 +689,9 @@ func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decisio
 // whole overview against a single captured identity snapshot without the
 // per-issue reread that could mix two moments of lease state.
 func (s *Server) displayItemFor(n string, i p.Issue, d decision, l lease) p.Item {
-	if d.revision == "" && historical(i, s.pl(n).enrolledAt()) {
+	// The confirmed trial issue alone (#1028) renders claimable despite its
+	// pre-enrollment creation time, matching the claim path exactly.
+	if d.revision == "" && historical(i, s.pl(n).enrolledAt()) && i.ID != s.projects[n].TrialIssueID {
 		d.Hold = "paused"
 		d.clearResult()
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"

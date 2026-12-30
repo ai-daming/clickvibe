@@ -109,6 +109,11 @@ func serve(file string) (serveErr error) {
 	for _, name := range []string{"CV_INTAKE_TOKEN", "CV_SERVER_TOKEN", "CV_ADMIN_PASSWORD", "CV_FEISHU_SECRET", "CV_FEISHU_VERIFICATION_TOKEN"} {
 		os.Unsetenv(name)
 	}
+	releaseRepos, e := lockProjectRepositories(context.Background(), cfg.Projects)
+	if e != nil {
+		return e
+	}
+	defer releaseRepos()
 	hosts := map[string]p.Host{}
 	paths := map[string]bool{}
 	for idx, pr := range cfg.Projects {
