@@ -768,24 +768,29 @@ func (s *Server) uncertain(pr p.Project, i p.Issue, d *decision, cause error) er
 	// claiming that no human action is needed while it holds one. The lane
 	// position stays with the receipt — the next recovery pass releases it
 	// when the read still cannot confirm the write.
-	if d.Delivery != nil && d.Delivery.Pending != "" {
-		s.auditWriteUnconfirmed(pr, i, d, d.Delivery.Pending, Safe(cause))
-	}
 	d.Wait = nil
 	d.Hold = "needs_input"
-	d.Detail = p.Diagnostic(d.Delivery.Pending + ": " + Safe(cause))
+	// ExecutionDiagnosticSummary keeps both ends of the redacted cause: a
+	// long joined host error carries its stage phrase at the head and the
+	// line that decides at the tail, so neither truncation end alone may
+	// record only padding in the audit, detail, notice and returned error.
+	detail := p.ExecutionDiagnosticSummary(d.Delivery.Pending+": "+SafeLine(cause), 400)
+	detailCause := strings.TrimPrefix(detail, d.Delivery.Pending+": ")
+	if d.Delivery.Pending != "" {
+		s.auditWriteUnconfirmed(pr, i, d, d.Delivery.Pending, detailCause)
+	}
+	d.Detail = detail
 	d.clearResult()
 	notice := armUncertain(d, pr.Name, i.ID)
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(context.Background(), pr, i.ID); e != nil {
-		detail := p.ExecutionDiagnosticSummary(Safe(cause), 180)
-		saveCause := p.ExecutionDiagnosticSummary(Safe(e), 120)
-		return errors.New(p.Diagnostic("delivery " + d.Delivery.Pending + ": " + detail + "（保存记录失败：" + saveCause + "）"))
+		saveCause := p.ExecutionDiagnosticSummary(SafeLine(e), 120)
+		return errors.New(p.ExecutionDiagnosticSummary("delivery "+d.Delivery.Pending+": "+detailCause+"（保存记录失败："+saveCause+"）", 400))
 	}
 	if notice != "" {
 		s.emitUncertainNotice(pr, i, d, notice)
 	}
-	return errors.New(p.Diagnostic("delivery " + d.Delivery.Pending + ": " + Safe(cause)))
+	return errors.New(p.ExecutionDiagnosticSummary("delivery "+d.Delivery.Pending+": "+detailCause, 400))
 }
 
 // emitUncertainNotice sends the one bounded, redacted notice for a

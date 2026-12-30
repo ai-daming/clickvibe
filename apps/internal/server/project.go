@@ -38,6 +38,22 @@ func Safe(err error) string {
 	if err == nil {
 		return ""
 	}
+	return p.Diagnostic(safeStripped(err))
+}
+
+// SafeLine keeps the same path stripping and credential redaction as Safe
+// but without any length bound, so a caller that must keep both the head
+// and the tail of a long joined host error bounds it itself with
+// p.ExecutionDiagnosticSummary — never losing the real trailing cause to
+// a fixed window applied first.
+func SafeLine(err error) string {
+	if err == nil {
+		return ""
+	}
+	return p.DiagnosticLine(safeStripped(err))
+}
+
+func safeStripped(err error) string {
 	var pe *fs.PathError
 	if errors.As(err, &pe) {
 		err = fmt.Errorf("%s: %w", pe.Op, pe.Err)
@@ -46,7 +62,7 @@ func Safe(err error) string {
 	if errors.As(err, &le) {
 		err = fmt.Errorf("%s: %w", le.Op, le.Err)
 	}
-	return p.Diagnostic(err.Error())
+	return err.Error()
 }
 func git(ctx context.Context, dir string, input []byte, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)

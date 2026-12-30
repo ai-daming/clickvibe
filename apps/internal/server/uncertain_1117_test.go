@@ -424,7 +424,8 @@ func TestUncertain1117NotificationFailureKeepsDecisionAndSafeDiagnostic(t *testi
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
-	cause := errors.New("merge not confirmed: Authorization: Bearer top-secret-1117\nsecond line " + strings.Repeat("x", 700))
+	cause := errors.New("merge not confirmed: Authorization: Bearer top-secret-1117\nsecond line " +
+		strings.Repeat("x", 700) + " unique-tail-cause-1117")
 	d := decision{Hold: "needs_input", Detail: "Checking merge",
 		Delivery: &delivery{Issue: "opaque", Pending: "merge", PR: p.PR{ID: "pr", Head: seed.head, Branch: "clickvibe/opaque", Base: seed.base}}}
 	if err := d.save(ctx, pr, "opaque"); err != nil {
@@ -438,11 +439,14 @@ func TestUncertain1117NotificationFailureKeepsDecisionAndSafeDiagnostic(t *testi
 		}
 	})
 	err := s.uncertain(pr, f.issues[0], &d, cause)
-	if err == nil || !strings.Contains(err.Error(), "merge not confirmed") {
+	if !strings.Contains(err.Error(), "merge not confirmed") {
 		t.Fatalf("uncertain must still report the real unconfirmed cause: %v", err)
 	}
 	if strings.Contains(err.Error(), "top-secret-1117") || strings.ContainsAny(err.Error(), "\r\n") || len([]rune(err.Error())) > 401 {
 		t.Fatalf("the returned diagnostic is not safe/single-line/bounded: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "unique-tail-cause-1117") {
+		t.Fatalf("the returned diagnostic lost the real trailing cause: %q", err.Error())
 	}
 	saved := readDecisionOr(t, ctx, pr, "opaque")
 	if saved.Hold != "needs_input" || saved.Wait != nil || saved.Delivery == nil || !saved.Delivery.Uncertain || saved.Delivery.UncertainNotice == "" {
@@ -451,13 +455,35 @@ func TestUncertain1117NotificationFailureKeepsDecisionAndSafeDiagnostic(t *testi
 	if strings.Contains(saved.Detail, "top-secret-1117") || strings.ContainsAny(saved.Detail, "\r\n") || len([]rune(saved.Detail)) > 401 {
 		t.Fatalf("the persisted diagnostic is not safe/single-line/bounded: %q", saved.Detail)
 	}
+	if !strings.Contains(saved.Detail, "unique-tail-cause-1117") {
+		t.Fatalf("the persisted diagnostic lost the real trailing cause: %q", saved.Detail)
+	}
 	notice := awaitUncertainNotice(t, got)
+	es, lerr := s.LogsQuery(ctx, p.LogQuery{Project: pr.Name, Issue: "opaque", Kind: deliveryKind})
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	auditTail := false
+	for _, e := range es {
+		if strings.Contains(e.Text, "unique-tail-cause-1117") {
+			auditTail = true
+		}
+		if strings.Contains(e.Text, "top-secret-1117") || strings.ContainsAny(e.Text, "\r\n") {
+			t.Fatalf("the audit record is not safe/single-line: %q", e.Text)
+		}
+	}
+	if !auditTail {
+		t.Fatalf("the audit record lost the real trailing cause: %+v", es)
+	}
 	if strings.Contains(notice.Text, "top-secret-1117") || !strings.Contains(notice.Text, "[redacted]") ||
 		strings.ContainsAny(notice.Text, "\r\n") || len([]rune(notice.Text)) > 401 {
 		t.Fatalf("the notice diagnostic is not redacted/single-line/bounded: %q", notice.Text)
 	}
 	if !strings.Contains(notice.Text, "merge") || !strings.Contains(notice.Text, "#opaque") {
 		t.Fatalf("the notice lost its stage or issue entry: %q", notice.Text)
+	}
+	if !strings.Contains(notice.Text, "unique-tail-cause-1117") {
+		t.Fatalf("the notice lost the real trailing cause: %q", notice.Text)
 	}
 	it, err := s.Item(ctx, pr.Name, "opaque")
 	if err != nil {
@@ -466,6 +492,9 @@ func TestUncertain1117NotificationFailureKeepsDecisionAndSafeDiagnostic(t *testi
 	assertUncertainItem(t, it, "merge", "merge not confirmed")
 	if strings.Contains(it.Detail, "top-secret-1117") {
 		t.Fatalf("the projected hold leaked a credential: %q", it.Detail)
+	}
+	if !strings.Contains(it.Detail, "unique-tail-cause-1117") {
+		t.Fatalf("the projected hold lost the real trailing cause: %q", it.Detail)
 	}
 }
 
