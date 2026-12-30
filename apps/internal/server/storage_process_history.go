@@ -48,7 +48,7 @@ type storageProcessConfig struct {
 var storageVCSVersionPattern = regexp.MustCompile(`^[0-9a-f]{7,40}(?:-dirty)?$`)
 
 func validStorageVersion(v string) bool {
-	return (runnerVersionPattern.MatchString(v) || storageVCSVersionPattern.MatchString(v)) && !claimKeyPattern.MatchString(v)
+	return (runnerVersionPattern.MatchString(v) || storageVCSVersionPattern.MatchString(v)) && !containsClaimKey(v)
 }
 
 func installedStorageVersion() string {
