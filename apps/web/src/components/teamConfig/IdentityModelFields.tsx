@@ -36,6 +36,7 @@ import {
 } from './identityModelFields'
 import {
   aggregateCLIObservations,
+  cliKnownUnavailable,
   type CLIObservationAggregate,
 } from './identityCLIObservation'
 
@@ -126,12 +127,44 @@ export default function IdentityModelFields({
     ? aggregateCLIObservations(status.runners)
     : null
   const observedCLINames = new Set(observed?.clis.map((c) => c.id) ?? [])
+  const draftCLI = draft.cli.trim()
   const draftCatalogEntry =
-    observed && draft.cli.trim() !== ''
-      ? observed.catalog.find((c) => c.cli === draft.cli.trim())
-      : undefined
+    observed && draftCLI !== '' ? observed.catalog.find((c) => c.cli === draftCLI) : undefined
   const catalogHasModels =
     draftCatalogEntry !== undefined && draftCatalogEntry.models.length > 0
+  // #1079 observation names may carry segments the identity write API
+  // rejects (e.g. more than one '/'). Such names are never offered as new
+  // options — picking a known-unsavable value would only fail at save —
+  // while an already stored value keeps its visible option below.
+  const selectableModels =
+    draftCatalogEntry?.entries.filter((e) => validIdentityModel(e.model)) ?? []
+  const selectableNames = new Set(selectableModels.map((e) => e.model))
+
+  const cliCountLabel = (c: {
+    id: string
+    available: number
+    unavailable: number
+    unknown: number
+    notReported: number
+  }): string => {
+    if (cliKnownUnavailable(c)) return '已知不可用'
+    const parts: string[] = []
+    if (c.available > 0) parts.push(`${c.available} 在线可用`)
+    if (c.unavailable > 0) parts.push(`${c.unavailable} 不可用`)
+    if (c.unknown > 0) parts.push(`${c.unknown} 未知`)
+    if (c.notReported > 0) parts.push(`${c.notReported} 缺报`)
+    return parts.length > 0 ? parts.join('、') : '未知'
+  }
+
+  const modelCountLabel = (e: {
+    model: string
+    cliAvailableListed: number
+    listedCLINotAvailable: number
+  }): string => {
+    if (e.cliAvailableListed > 0) return `${e.model}（${e.cliAvailableListed} 台在线观测可用）`
+    if (e.listedCLINotAvailable > 0) return `${e.model}（${e.listedCLINotAvailable} 台已上报、CLI 可用性未证实）`
+    return `${e.model}（0 台在线观测可用）`
+  }
 
   const inputClass =
     'w-full rounded border border-line bg-surface px-2 py-1 text-sm text-ink disabled:opacity-50'
@@ -145,23 +178,21 @@ export default function IdentityModelFields({
           className={inputClass}
           value={draft.cli}
           disabled={disabled}
-          onChange={(e) => emit({ ...draft, cli: e.target.value })}
+          onChange={(e) =>
+            // Switching CLI must not silently carry the old CLI's model
+            // into the new one; effort and the rest of the draft stay.
+            emit({ ...draft, cli: e.target.value, model: '' })
+          }
         >
           <option value="">留空继承</option>
-          {draft.cli.trim() !== '' && !observedCLINames.has(draft.cli.trim()) && (
-            <option value={draft.cli}>{draft.cli}（未在观测中上报）</option>
+          {draftCLI !== '' && !observedCLINames.has(draftCLI) && (
+            <option value={draft.cli}>{draftCLI}（未在观测中上报）</option>
           )}
           {observed.clis.map((c) => {
-            const knownUnavailable = c.available === 0 && c.unavailable > 0
-            const label =
-              c.available > 0
-                ? `${c.id}（${c.available} 在线可用）`
-                : knownUnavailable
-                  ? `${c.id}（已知不可用）`
-                  : `${c.id}（未知）`
+            const knownUnavailable = cliKnownUnavailable(c)
             return (
-              <option key={c.id} value={c.id} disabled={knownUnavailable && c.id !== draft.cli}>
-                {label}
+              <option key={c.id} value={c.id} disabled={knownUnavailable && c.id !== draftCLI}>
+                {`${c.id}（${cliCountLabel(c)}）`}
               </option>
             )
           })}
@@ -183,7 +214,7 @@ export default function IdentityModelFields({
   const modelField =
     observed !== null && observed.catalogObserved && catalogHasModels ? (
       <label className="block">
-        <span className="mb-0.5 block text-xs text-inkMuted">模型（{draft.cli.trim()} 观测目录）</span>
+        <span className="mb-0.5 block text-xs text-inkMuted">模型（{draftCLI} 观测目录）</span>
         <select
           data-testid="model-model-select"
           className={inputClass}
@@ -192,14 +223,26 @@ export default function IdentityModelFields({
           onChange={(e) => emit({ ...draft, model: e.target.value })}
         >
           <option value="">留空继承</option>
-          {draft.model.trim() !== '' && !draftCatalogEntry!.models.includes(draft.model.trim()) && (
-            <option value={draft.model}>{draft.model}（未在观测目录中）</option>
-          )}
-          {draftCatalogEntry!.models.map((m) => (
-            <option key={m} value={m}>
-              {m}
+          {draft.model.trim() !== '' && !selectableNames.has(draft.model.trim()) && (
+            <option value={draft.model}>
+              {draftCatalogEntry!.models.includes(draft.model.trim())
+                ? `${draft.model}（在观测目录中，但保存将被拒绝）`
+                : `${draft.model}（未在观测目录中）`}
             </option>
-          ))}
+          )}
+          {selectableModels.map((e) => {
+            const cliSummary = observed.clis.find((c) => c.id === draftCLI)
+            const knownUnavailable = cliSummary !== undefined && cliKnownUnavailable(cliSummary)
+            return (
+              <option
+                key={e.model}
+                value={e.model}
+                disabled={e.cliAvailableListed === 0 && knownUnavailable}
+              >
+                {modelCountLabel(e)}
+              </option>
+            )
+          })}
         </select>
       </label>
     ) : (
@@ -223,9 +266,9 @@ export default function IdentityModelFields({
         {modelField}
       </div>
 
-      {observed !== null && observed.catalogObserved && draft.cli.trim() !== '' && !catalogHasModels && (
+      {observed !== null && observed.catalogObserved && draftCLI !== '' && !catalogHasModels && (
         <p data-testid="model-catalog-missing" className="mt-1 text-xs text-inkMuted">
-          {draft.cli.trim()} 未上报模型目录或目录为空：可用性未知，可保留手填值。
+          {draftCLI} 未上报模型目录或目录为空：可用性未知，可保留手填值。
         </p>
       )}
 
@@ -273,7 +316,7 @@ export default function IdentityModelFields({
               ? observed.clis
                   .map(
                     (c) =>
-                      `${c.id} ${c.available} 在线可用 / ${c.unavailable} 不可用 / ${c.unknown} 未知`,
+                      `${c.id} ${c.available} 在线可用 / ${c.unavailable} 不可用 / ${c.unknown} 未知 / ${c.notReported} 缺报`,
                   )
                   .join('；')
               : '未上报'}

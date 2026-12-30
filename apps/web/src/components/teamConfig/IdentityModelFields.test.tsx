@@ -143,21 +143,29 @@ describe('IdentityModelFields', () => {
     render(<IdentityModelFields value={null} onChange={onChange} />)
     const note = await screen.findByTestId('model-availability')
     expect(note.textContent).toContain('在线 Runner 2 台')
-    expect(note.textContent).toContain('codex 2 在线可用 / 0 不可用 / 0 未知')
-    // claude is known unavailable; pi only came from an offline Runner and
-    // stays unknown, never available.
-    expect(note.textContent).toContain('claude 0 在线可用 / 1 不可用 / 1 未知')
-    expect(note.textContent).toContain('pi 0 在线可用 / 0 不可用 / 2 未知')
+    expect(note.textContent).toContain('codex 2 在线可用 / 0 不可用 / 0 未知 / 0 缺报')
+    // claude is unavailable on r1 and absent from r2's reported list:
+    // one bucket unavailable, one unknown — never folded into
+    // "known unavailable".
+    expect(note.textContent).toContain('claude 0 在线可用 / 1 不可用 / 1 未知 / 0 缺报')
+    expect(note.textContent).toContain('pi 0 在线可用 / 0 不可用 / 2 未知 / 0 缺报')
     expect(note.textContent).toContain('codex 2 个模型')
     expect(note.textContent).toContain('不构成保存前能力校验')
 
-    // CLI select first: observed options with their state, known
-    // unavailable disabled.
+    // CLI select first: observed options carry per-CLI counts; a mixed
+    // report (unavailable + unknown) is NOT known unavailable and stays
+    // selectable; only a CLI every online Runner explicitly reported
+    // unavailable is disabled.
     const cliSelect = screen.getByTestId('model-cli-select') as HTMLSelectElement
     const codexOption = screen.getByRole('option', { name: 'codex（2 在线可用）' }) as HTMLOptionElement
     expect(codexOption.disabled).toBe(false)
-    expect((screen.getByRole('option', { name: 'claude（已知不可用）' }) as HTMLOptionElement).disabled).toBe(true)
-    expect((screen.getByRole('option', { name: 'pi（未知）' }) as HTMLOptionElement).disabled).toBe(false)
+    expect(
+      (screen.getByRole('option', { name: 'claude（1 不可用、1 未知）' }) as HTMLOptionElement)
+        .disabled,
+    ).toBe(false)
+    expect((screen.getByRole('option', { name: 'pi（2 未知）' }) as HTMLOptionElement).disabled).toBe(
+      false,
+    )
 
     // Picking a CLI links the model select to that CLI's observed catalog.
     const user = userEvent.setup()
@@ -168,8 +176,235 @@ describe('IdentityModelFields', () => {
     const modelOptions = [...modelSelect.options].map((o) => o.value)
     expect(modelOptions).toContain('gpt-5.4')
     expect(modelOptions).toContain('gpt-5.3')
+    // Each model option carries its same-runner count: both Runners
+    // report codex available AND list both models.
+    const gpt54 = screen.getByRole('option', { name: 'gpt-5.4（2 台在线观测可用）' }) as HTMLOptionElement
+    expect(gpt54.disabled).toBe(false)
+    const gpt53 = screen.getByRole('option', { name: 'gpt-5.3（1 台在线观测可用）' }) as HTMLOptionElement
+    expect(gpt53.disabled).toBe(false)
     await user.selectOptions(modelSelect, 'gpt-5.4')
     expect(onChange).toHaveBeenLastCalledWith({ cli: 'codex', model: 'gpt-5.4' })
+  })
+
+  it('never cross-counts CLI availability with the catalog: model counts follow the same Runner', async () => {
+    const onChange = vi.fn()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(
+          statusWith([
+            {
+              id: 'r1',
+              online: true,
+              capabilities: {
+                cli_tools: [{ name: 'codex', state: 'available' }],
+                model_catalog: [{ cli: 'codex', models: ['gpt-5.3'] }],
+              },
+            },
+            {
+              id: 'r2',
+              online: true,
+              capabilities: {
+                cli_tools: [{ name: 'codex', state: 'unknown', reason: 'probe-failed' }],
+                model_catalog: [{ cli: 'codex', models: ['gpt-5.4'] }],
+              },
+            },
+          ]),
+        ),
+      ),
+    )
+    render(<IdentityModelFields value={null} onChange={onChange} />)
+    const user = userEvent.setup()
+    await screen.findByTestId('model-cli-select')
+    await user.selectOptions(screen.getByTestId('model-cli-select'), 'codex')
+    const modelSelect = screen.getByTestId('model-model-select') as HTMLSelectElement
+    // gpt-5.4 is listed only by r2 whose codex is not confirmed available;
+    // r1's available CLI without this model must not leak into the count.
+    const gpt54 = screen.getByRole('option', {
+      name: 'gpt-5.4（1 台已上报、CLI 可用性未证实）',
+    }) as HTMLOptionElement
+    expect(gpt54.textContent).not.toContain('在线观测可用')
+    expect(gpt54.disabled).toBe(false)
+    // gpt-5.3 comes from the one Runner that also reports codex available.
+    expect(
+      screen.getByRole('option', { name: 'gpt-5.3（1 台在线观测可用）' }),
+    ).toBeTruthy()
+    expect(modelSelect.value).toBe('')
+  })
+
+  it('keeps a mixed 缺报 report selectable and only disables a fully-unavailable CLI', async () => {
+    const onChange = vi.fn()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(
+          statusWith([
+            {
+              id: 'r1',
+              online: true,
+              capabilities: { cli_tools: [{ name: 'claude', state: 'unavailable', reason: 'not-found' }] },
+            },
+            {
+              id: 'r2',
+              online: true,
+              capabilities: { cli_tools: [{ name: 'codex', state: 'available' }] },
+            },
+            // online but reports nothing at all: 缺报 for every CLI.
+            { id: 'r3', online: true },
+          ]),
+        ),
+      ),
+    )
+    const view = render(<IdentityModelFields value={null} onChange={onChange} />)
+    await screen.findByTestId('model-cli-select')
+    // claude: 1 unavailable + 1 unknown (absent from r2's reported list)
+    // + 1 缺报 (r3) — three separate buckets, NOT disabled.
+    expect(
+      (
+        screen.getByRole('option', { name: 'claude（1 不可用、1 未知、1 缺报）' }) as HTMLOptionElement
+      ).disabled,
+    ).toBe(false)
+    // codex: 1 available + 1 unknown + 1 缺报 stays selectable.
+    expect(
+      (
+        screen.getByRole('option', { name: 'codex（1 在线可用、1 未知、1 缺报）' }) as HTMLOptionElement
+      ).disabled,
+    ).toBe(false)
+    // pi: no Runner reported a state for it — 2 unknown (absent from
+    // r1's and r2's reported lists) + 1 缺报 (r3), never "available".
+    expect(
+      (
+        screen.getByRole('option', { name: 'pi（2 未知、1 缺报）' }) as HTMLOptionElement
+      ).disabled,
+    ).toBe(false)
+    expect(screen.getByTestId('model-availability').textContent).toContain(
+      'claude 0 在线可用 / 1 不可用 / 1 未知 / 1 缺报',
+    )
+
+    // Without any unknown or 缺报 left, a CLI every online Runner
+    // explicitly reported unavailable is known unavailable and disabled.
+    view.unmount()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(
+          statusWith([
+            {
+              id: 'r1',
+              online: true,
+              capabilities: {
+                cli_tools: [
+                  { name: 'pi', state: 'unavailable', reason: 'timeout' },
+                  { name: 'codex', state: 'available' },
+                ],
+              },
+            },
+            {
+              id: 'r2',
+              online: true,
+              capabilities: { cli_tools: [{ name: 'pi', state: 'unavailable', reason: 'not-found' }] },
+            },
+          ]),
+        ),
+      ),
+    )
+    render(<IdentityModelFields value={null} onChange={onChange} />)
+    await screen.findByTestId('model-cli-select')
+    expect(
+      (screen.getByRole('option', { name: 'pi（已知不可用）' }) as HTMLOptionElement).disabled,
+    ).toBe(true)
+    expect(
+      (screen.getByRole('option', { name: 'codex（1 在线可用、1 未知）' }) as HTMLOptionElement)
+        .disabled,
+    ).toBe(false)
+  })
+
+  it('does not offer observed model names the write API rejects, but keeps stored values visible', async () => {
+    const onChange = vi.fn()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(
+          statusWith([
+            {
+              id: 'r1',
+              online: true,
+              capabilities: {
+                cli_tools: [{ name: 'codex', state: 'available' }],
+                // 'a/b/c' has two slashes: #1079 accepts it in the catalog
+                // but the identity write API (max one '/') rejects it.
+                model_catalog: [{ cli: 'codex', models: ['gpt-5.4', 'a/b/c'] }],
+              },
+            },
+          ]),
+        ),
+      ),
+    )
+    // Without a stored value: the unsavable name is not offered.
+    const onChange2 = vi.fn()
+    const view = render(<IdentityModelFields value={null} onChange={onChange} />)
+    const user = userEvent.setup()
+    await screen.findByTestId('model-cli-select')
+    await user.selectOptions(screen.getByTestId('model-cli-select'), 'codex')
+    const options = [...(screen.getByTestId('model-model-select') as HTMLSelectElement).options]
+    expect(options.map((o) => o.value)).toEqual(['', 'gpt-5.4'])
+    view.unmount()
+
+    // With the unsavable name already stored: it stays visible (存量可见),
+    // still editable, never dropped.
+    render(<IdentityModelFields value={{ cli: 'codex', model: 'a/b/c' }} onChange={onChange2} />)
+    await screen.findByTestId('model-model-select')
+    const stored = [...(screen.getByTestId('model-model-select') as HTMLSelectElement).options]
+    expect(stored.map((o) => o.value)).toEqual(['', 'a/b/c', 'gpt-5.4'])
+    expect(
+      (screen.getByRole('option', { name: 'a/b/c（在观测目录中，但保存将被拒绝）' }) as HTMLOptionElement)
+        .disabled,
+    ).toBe(false)
+  })
+
+  it('clears the old CLI model when the user switches CLI and keeps effort and the rest of the draft', async () => {
+    const onChange = vi.fn()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse(
+          statusWith([
+            {
+              id: 'r1',
+              online: true,
+              capabilities: {
+                cli_tools: [
+                  { name: 'codex', state: 'available' },
+                  { name: 'claude', state: 'available' },
+                ],
+                model_catalog: [
+                  { cli: 'codex', models: ['gpt-5.4'] },
+                  { cli: 'claude', models: ['claude-opus'] },
+                ],
+              },
+            },
+          ]),
+        ),
+      ),
+    )
+    render(
+      <IdentityModelFields
+        value={{ cli: 'codex', model: 'gpt-5.4', effort: 'high' }}
+        onChange={onChange}
+      />,
+    )
+    await screen.findByTestId('model-model-select')
+    // A stored config loads as-is: model stays.
+    expect((screen.getByTestId('model-model-select') as HTMLSelectElement).value).toBe('gpt-5.4')
+    expect((screen.getByDisplayValue('high') as HTMLInputElement).value).toBe('high')
+
+    const user = userEvent.setup()
+    await user.selectOptions(screen.getByTestId('model-cli-select'), 'claude')
+    // The codex model must not silently ride along to claude.
+    expect(onChange).toHaveBeenLastCalledWith({ cli: 'claude', effort: 'high' })
+    expect((screen.getByTestId('model-model-select') as HTMLSelectElement).value).toBe('')
+    // effort survives the switch.
+    expect((screen.getByDisplayValue('high') as HTMLInputElement).value).toBe('high')
   })
 
   it('keeps an unreported stored config selectable and keeps hand-filled models', async () => {
@@ -199,7 +434,7 @@ describe('IdentityModelFields', () => {
     const cliSelect = screen.getByTestId('model-cli-select') as HTMLSelectElement
     expect(cliSelect.value).toBe('pi')
     expect(
-      (screen.getByRole('option', { name: 'pi（未知）' }) as HTMLOptionElement).disabled,
+      (screen.getByRole('option', { name: 'pi（1 未知）' }) as HTMLOptionElement).disabled,
     ).toBe(false)
     // No catalog entry for 'pi': the model stays a hand-filled input with a
     // missing-catalog notice.
@@ -269,7 +504,7 @@ describe('IdentityModelFields', () => {
     await user.type(screen.getByDisplayValue('sonnet'), '-4-5')
     expect(onChange).toHaveBeenLastCalledWith({ model: 'sonnet-4-5' })
 
-    // Retry issues a fresh /api/status.
+    // Retry issues a fresh /api/status and keeps the draft values.
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => jsonResponse(statusWith([{ id: 'r1', online: true }])),
@@ -279,6 +514,7 @@ describe('IdentityModelFields', () => {
     await waitFor(() => {
       expect(screen.getByTestId('model-availability').textContent).toContain('未知')
     })
+    expect((screen.getByDisplayValue('sonnet-4-5') as HTMLInputElement).value).toBe('sonnet-4-5')
   })
 
   it('disables inputs when disabled is set', async () => {
