@@ -1014,6 +1014,173 @@ describe('RunnerManagement #1088', () => {
     expect(puts).toHaveLength(2)
   })
 
+  it('a models read that began before a successful save cannot undo the saved tier (global and per-Runner)', async () => {
+    const gate: { release: ((value: unknown) => void) | null } = { release: null }
+    const releaseGate = (value: unknown) => { gate.release?.(value); gate.release = null }
+    let holdNextRead = false
+    installFetch({
+      status: () => statusWith([capable()]),
+      models: () => {
+        if (holdNextRead) {
+          holdNextRead = false
+          return new Promise((resolve) => {
+            gate.release = (value: unknown) => resolve(jsonResponse(value))
+          })
+        }
+        return modelConfig()
+      },
+      paths: (id) => emptyPaths(id),
+      onPut: () => jsonResponse({ ok: true, matched_runners: ['runner-a'] }),
+    })
+    const user = userEvent.setup()
+    render(<RunnerManagement />)
+    await screen.findByTestId('management-runner')
+    await waitFor(() => expect(screen.getByTestId('global-saved')).toHaveTextContent('未设置'))
+
+    // Hold a models GET open, then save the global tier while it is in flight.
+    holdNextRead = true
+    await user.click(screen.getByTestId('management-refresh'))
+    await waitFor(() => expect(gate.release).not.toBeNull())
+    await user.selectOptions(screen.getByTestId('global-cli'), 'codex')
+    await user.selectOptions(screen.getByTestId('global-model'), 'gpt-x')
+    await user.click(screen.getByTestId('global-save'))
+    await waitFor(() =>
+      expect(screen.getByTestId('global-model-feedback')).toHaveTextContent('已保存全局兜底模型'),
+    )
+    expect(screen.getByTestId('global-saved')).toHaveTextContent('codex → gpt-x')
+
+    // The delayed GET still reports the pre-save config: it must not undo
+    // the saved global tier.
+    releaseGate(modelConfig())
+    await waitFor(() => expect(gate.release).toBeNull())
+    expect(screen.queryByTestId('management-models-error')).toBeNull()
+    expect(screen.getByTestId('global-saved')).toHaveTextContent('codex → gpt-x')
+
+    // Same overlap for a per-Runner default: the old GET cannot clear it.
+    gate.release = null
+    holdNextRead = true
+    await user.click(screen.getByTestId('management-refresh'))
+    await waitFor(() => expect(gate.release).not.toBeNull())
+    const card = cardFor('runner-a')
+    await user.selectOptions(within(card).getByLabelText('runner-a Agent CLI'), 'claude')
+    await user.selectOptions(within(card).getByLabelText('runner-a 模型'), 'claude-x')
+    await user.click(within(card).getByTestId('runner-a-save'))
+    await waitFor(() =>
+      expect(within(card).getByTestId('runner-model-feedback')).toHaveTextContent(
+        '已保存 Runner runner-a 的默认模型',
+      ),
+    )
+    expect(within(card).getByTestId('runner-a-saved')).toHaveTextContent('claude → claude-x')
+
+    releaseGate(
+      modelConfig({ global: { cli: 'codex', model: 'gpt-x' } }),
+    )
+    await waitFor(() => expect(gate.release).toBeNull())
+    expect(screen.getByTestId('global-saved')).toHaveTextContent('codex → gpt-x')
+    expect(within(cardFor('runner-a')).getByTestId('runner-a-saved')).toHaveTextContent(
+      'claude → claude-x',
+    )
+  })
+
+  it('a deferred path read begun before a failed (unknown-outcome) PUT cannot unlock saving; a fresh successful read does', async () => {
+    const gate: { release: ((value: unknown) => void) | null } = { release: null }
+    const releaseGate = (value: unknown) => { gate.release?.(value); gate.release = null }
+    let holdNextRead = false
+    let failPut = true
+    installFetch({
+      status: () => statusWith([capable()]),
+      models: () => modelConfig(),
+      paths: () => {
+        if (holdNextRead) {
+          holdNextRead = false
+          return new Promise((resolve) => {
+            gate.release = (value: unknown) => resolve(jsonResponse(value))
+          })
+        }
+        return {
+          runner_id: 'runner-a',
+          online: true,
+          paths_support: true,
+          revision: 1,
+          paths: [{ kind: 'toolchain', index: 0, path: '/good/bin' }],
+          last_report: {
+            revision: 1,
+            current: true,
+            results: [
+              {
+                kind: 'toolchain',
+                index: 0,
+                state: 'available',
+                tools: [{ name: 'go', version: '1.24.2' }],
+              },
+            ],
+          },
+        }
+      },
+      onPut: () => {
+        if (failPut) return Promise.reject(new TypeError('Failed to fetch'))
+        return jsonResponse({
+          runner_id: 'runner-a',
+          revision: 2,
+          status: 'probed',
+          results: [
+            { kind: 'toolchain', index: 0, state: 'available', tools: [{ name: 'go', version: '1.24.2' }] },
+            { kind: 'toolchain', index: 1, state: 'available', tools: [{ name: 'node', version: '22' }] },
+          ],
+        })
+      },
+    })
+    const user = userEvent.setup()
+    render(<RunnerManagement />)
+    const card = await screen.findByTestId('management-runner')
+    await within(card).findByTestId('path-row')
+
+    // Begin a read, then let an unknown-outcome PUT complete while it hangs.
+    holdNextRead = true
+    await user.click(screen.getByTestId('management-refresh'))
+    await waitFor(() => expect(gate.release).not.toBeNull())
+    fireEvent.change(within(card).getByTestId('path-input'), { target: { value: '/next/bin' } })
+    await user.click(within(card).getByTestId('path-add'))
+    await waitFor(() =>
+      expect(within(card).getByTestId('path-error')).toHaveTextContent('保存/重测结果未知'),
+    )
+
+    // The read that began before the failed PUT resolves afterwards. It is
+    // older evidence: it must not clear the unknown-write safety gate.
+    releaseGate({
+      runner_id: 'runner-a',
+      online: true,
+      paths_support: true,
+      revision: 1,
+      paths: [{ kind: 'toolchain', index: 0, path: '/good/bin' }],
+      last_report: {
+        revision: 1,
+        current: true,
+        results: [
+          { kind: 'toolchain', index: 0, state: 'available', tools: [{ name: 'go', version: '1.24.2' }] },
+        ],
+      },
+    })
+    await waitFor(() => expect(gate.release).toBeNull())
+    // Saving is still blocked: the gate survives the stale read.
+    await user.click(within(card).getByTestId('path-add'))
+    await waitFor(() =>
+      expect(within(card).getByTestId('path-error')).toHaveTextContent('保存未执行'),
+    )
+    expect(within(card).getByTestId('path-error')).toHaveTextContent('结果未知')
+    expect(within(card).getByTestId('path-error')).toHaveTextContent('刷新成功后才能再次保存')
+
+    // A fresh successful read (started after the unknown write) reconciles
+    // the state and unlocks saving.
+    failPut = false
+    await user.click(screen.getByTestId('management-refresh'))
+    await waitFor(() => expect(within(card).queryByTestId('path-error')).toBeNull())
+    await user.click(within(card).getByTestId('path-add'))
+    await waitFor(() =>
+      expect(within(card).getByTestId('path-feedback')).toHaveTextContent('探测完成（修订 2）'),
+    )
+  })
+
   it('shows an explicit unknown state instead of "unset" when the initial model read fails', async () => {
     installFetch({
       status: () => statusWith([capable()]),

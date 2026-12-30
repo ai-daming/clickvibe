@@ -74,6 +74,10 @@ export default function useRunnerManagement() {
   const mounted = useRef(true)
   const statusGen = useRef(0)
   const modelsGen = useRef(0)
+  // Counts completed model writes (PUT/DELETE). A models read that started
+  // before a write completed is older evidence and must not undo the saved
+  // tier the write just recorded.
+  const modelsWriteSeq = useRef(0)
   const pathGen = useRef<Record<string, number>>({})
   const pathWriteSeq = useRef<Record<string, number>>({})
   const runnersRef = useRef<RuntimeRunner[] | null>(null)
@@ -103,12 +107,23 @@ export default function useRunnerManagement() {
 
   const loadModels = useCallback(async () => {
     const mine = ++modelsGen.current
+    // A read that starts after the most recent completed write is fresh
+    // evidence; one that overlaps a write (the write completed while this
+    // read was in flight) is older evidence and must not clobber the
+    // optimistic tier the write saved.
+    const writeSeqAtStart = modelsWriteSeq.current
     setModelsInfo((prev) => ({ ...prev, loading: true }))
     try {
       const raw = await apiGet<unknown>('/api/models/config')
       if (!mounted.current || mine !== modelsGen.current) return
       const parsed = normalizeModelsConfig(raw)
       if (!parsed) throw new Error('返回数据格式异常')
+      if (modelsWriteSeq.current !== writeSeqAtStart && modelsRef.current) {
+        // The read overlapped a completed save and cannot undo the saved
+        // tier; keep the saved config and only clear the loading state.
+        setModelsInfo((prev) => ({ ...prev, loading: false, error: null, stale: false }))
+        return
+      }
       modelsRef.current = parsed.config
       setModels(parsed.config)
       setModelsInfo({
@@ -154,18 +169,20 @@ export default function useRunnerManagement() {
             updatePath(id, (prev) => {
               const loadedAt = new Date().toLocaleTimeString()
               const writtenDuringRead = (pathWriteSeq.current[id] ?? 0) !== writeSeqAtStart
-              // A completed, non-overlapping read is the authority on this
-              // Runner's saved config: it resolves any earlier unknown write
-              // outcome and the guidance it produced.
-              if (!writtenDuringRead) pathsNeedingRefresh.current.delete(id)
-              // A GET started before a concurrent PUT can resolve afterwards;
-              // never let a lower revision overwrite a newer saved result.
+              // A lower-revision read is older evidence and is ignored: it
+              // must also never clear the unknown-write safety gate.
               if (prev.config && prev.config.revision > parsed.revision) {
                 return { ...prev, loading: false, error: null, stale: false, loadedAt }
               }
               if (writtenDuringRead && prev.config && prev.config.revision >= parsed.revision) {
                 return { ...prev, loading: false, error: null, stale: false, loadedAt }
               }
+              // From here the read is accepted evidence. A completed,
+              // non-overlapping read (started after the last completed write,
+              // including an unknown-outcome one) is the authority on this
+              // Runner's saved config: it resolves any earlier unknown write
+              // outcome and the guidance it produced.
+              if (!writtenDuringRead) pathsNeedingRefresh.current.delete(id)
               // Same revision, previously confirmed current, and a fresh
               // (non-overlapping, thus authoritative) read contradicts it —
               // either an explicit current=false report after a restart, or a
@@ -312,6 +329,10 @@ export default function useRunnerManagement() {
         const result = normalizeRunnerPathWriteResult(raw)
         if (!result || result.runner_id !== runnerId) {
           pathsNeedingRefresh.current.add(runnerId)
+          // Unknown outcome: the server may have committed. Count the write
+          // so reads that began before it are treated as overlapping and
+          // cannot clear the safety gate above.
+          pathWriteSeq.current[runnerId] = (pathWriteSeq.current[runnerId] ?? 0) + 1
           updatePath(runnerId, (prev) => ({
             ...prev,
             saving: false,
@@ -409,8 +430,13 @@ export default function useRunnerManagement() {
         if (!mounted.current) return false
         let message: string
         if (err instanceof ApiError) {
-          if (err.status === 0) {
+          if (err.status === 0 || err.status >= 500) {
             pathsNeedingRefresh.current.add(runnerId)
+            // Unknown outcome: a transport failure or 5xx (the server could
+            // have committed before failing). Count the write so reads that
+            // began before it are treated as overlapping and cannot clear
+            // the safety gate above.
+            pathWriteSeq.current[runnerId] = (pathWriteSeq.current[runnerId] ?? 0) + 1
             message = `保存/重测结果未知：${err.message}。页面保留上次有效配置与探测结果，请刷新确认后再决定是否重试。`
           } else if (err.status === 422) {
             message = `路径保存被拒绝：${err.detail ?? err.message}。配置未修改，保留上次有效状态。`
@@ -461,6 +487,7 @@ export default function useRunnerManagement() {
           }))
           return false
         }
+        modelsWriteSeq.current += 1
         const matchedText = result.matched_runners.length
           ? `匹配在线 Runner：${result.matched_runners.join('、')}`
           : '当前没有匹配的在线 Runner'
