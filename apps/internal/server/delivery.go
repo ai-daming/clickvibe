@@ -1267,7 +1267,35 @@ func (s *Server) land(ctx context.Context, pr p.Project, i p.Issue, d *decision,
 	if err != nil || !merged {
 		return err
 	}
-	return s.afterMerge(ctx, pr, i, d)
+	// The post-merge chain (#1133) also runs on a live context: a merge
+	// whose receipt was just confirmed live closes normally — bounded —
+	// even when the caller's context was canceled mid-merge, instead of
+	// the dead context forging an unknown close receipt. But the close is
+	// fresh remote work, never work already in flight: after the server's
+	// own shutdown no new write starts under any detached context. A live
+	// service bounds the chain on the lifecycle (so a shutdown that
+	// arrives mid-close still stops it), and a dead one persists the
+	// confirmed merge receipt for the read-only reconciliation that
+	// finishes the delivery on a later pass.
+
+	if ctx.Err() != nil {
+		if s.lifecycleContext().Err() != nil {
+			bctx, bcancel := liveCancelCtx(ctx)
+			defer bcancel()
+			x := d.Delivery
+			x.PR.Merged = true
+			x.PreMerge = false
+			x.clearUncertain()
+			s.auditConfirmed(pr, i, d, "merge", "合入已确认：PR "+x.PR.ID+"（head "+x.PR.Head+"）已进入 "+x.PR.Base)
+			return d.save(bctx, pr, i.ID)
+		}
+		live, cancelLive := context.WithTimeout(s.lifecycleContext(), mergeCancelBound)
+		defer cancelLive()
+		return s.afterMerge(live, pr, i, d)
+	}
+	actx, acancel := liveCancelCtx(ctx)
+	defer acancel()
+	return s.afterMerge(actx, pr, i, d)
 }
 
 // landLocked is land's guarded body: the merge guard is held on entry and
@@ -1444,7 +1472,17 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 			return false, s.returnCIFailed(ctx, pr, i, d, diag, Safe(writeErr))
 		}
 	}
-	if !p.WriteWasAttempted(writeErr) && p.IsTransient(writeErr) {
+	// A canceled context (#1133) is a transport or shutdown interruption,
+	// never a remote verdict: with no write attempted it joins the typed
+	// transient pre-write recovery below, and the persisted restore runs
+	// on a bounded live context so the dead one cannot forge a receipt. A
+	// failed context with a nil write error is the opposite — the adapter
+	// completed the write and returned success — so it is never pre-write
+	// evidence; the confirmation read below settles it.
+	canceled := writeErr != nil && (errors.Is(writeErr, context.Canceled) || ctx.Err() != nil)
+	pctx, pcancel := liveCancelCtx(ctx)
+	defer pcancel()
+	if !p.WriteWasAttempted(writeErr) && (p.IsTransient(writeErr) || canceled) {
 		// A typed transient failure of the merge gate's own reads proves no
 		// write was issued — a rate limit while reading the PR state must
 		// never read as a merge that was called. The pre-merge state is
@@ -1477,16 +1515,28 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		default:
 			d.Hold = "queue"
 		}
-		return false, s.armWait(ctx, pr, i, d, waitKind(pendingBefore), Safe(writeErr), proofPreWrite)
+		return false, s.armWait(pctx, pr, i, d, waitKind(pendingBefore), Safe(writeErr), proofPreWrite)
 	}
-	actual, e = h.Lookup(ctx, i.ID, x.PR.Branch)
-	if p.IsTransient(e) {
+	// The post-write confirmation read (#1133) never reuses a canceled
+	// context: a dead ctx would turn even a successful merge into a forged
+	// "github lookup pr: context canceled" unknown receipt. A canceled
+	// caller confirms through one bounded live read; a shutdown that
+	// cancels this very read mid-flight (the adapter now surfaces it as a
+	// typed cancellation) joins the same lost-read recovery as a transient
+	// below — never a second merge write, never a forged unknown receipt.
+	lctx, lcancel := liveCancelCtx(ctx)
+	defer lcancel()
+	actual, e = h.Lookup(lctx, i.ID, x.PR.Branch)
+	if p.IsTransient(e) || errors.Is(e, context.Canceled) {
 		// The merge was issued; only its confirmation read is lost. The
 		// pending receipt stays and the backoff gates the re-read — the due
 		// reconciliation completes the delivery by reading, never a second
-		// merge.
+		// merge. The persistence runs on a bounded live context so the
+		// retryable state survives even a shutdown-induced cancellation.
+		wctx, wcancel := liveCancelCtx(lctx)
+		defer wcancel()
 		s.auditWriteUnconfirmed(pr, i, d, "merge", Safe(e))
-		return false, s.armWait(ctx, pr, i, d, "merge", Safe(e), proofWritten)
+		return false, s.armWait(wctx, pr, i, d, "merge", Safe(e), proofWritten)
 	}
 	if e != nil || !actual.Merged || actual.ID != x.PR.ID || actual.Head != x.PR.Head {
 		return false, s.uncertain(pr, i, d, errors.Join(writeErr, e, errors.New("merge not confirmed")))
@@ -1500,8 +1550,15 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 // releasing the lane position — never masked by a spent wait, never
 // holding the queue head.
 func (s *Server) landRead(ctx context.Context, pr p.Project, i p.Issue, d *decision, err error) error {
-	if p.IsTransient(err) {
-		return s.armWait(ctx, pr, i, d, waitKind(d.Delivery.Pending), Safe(err), proofUnknown)
+	// A canceled context (#1133) is a lost poll or a shutdown, not a
+	// remote refusal: like a typed transient it arms the persisted backoff
+	// of the interrupted stage — never a needs_input manual hold. The
+	// persistence runs on a bounded live context so the record durably
+	// keeps its retryable pre-write state.
+	if p.IsTransient(err) || errors.Is(err, context.Canceled) {
+		wctx, wcancel := liveCancelCtx(ctx)
+		defer wcancel()
+		return s.armWait(wctx, pr, i, d, waitKind(d.Delivery.Pending), Safe(err), proofUnknown)
 	}
 	laneClear(d)
 	d.Wait = nil
@@ -1569,12 +1626,17 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	}
 	fresh, e := h.Get(ctx, i.ID)
 	if e != nil {
-		if p.IsTransient(e) {
-			// The post-merge read is lost, not the merge: the backoff gates
-			// the re-read, which decides the close below by reading. The
-			// decision keeps its needs_input marker beneath the automatic
-			// wait line, so no human question is manufactured.
-			return s.armWait(ctx, pr, i, d, waitKind(x.Pending), Safe(e), proofUnknown)
+		if p.IsTransient(e) || errors.Is(e, context.Canceled) {
+			// The post-merge read is lost, not the merge — to a transient
+			// cause or to a shutdown canceling the very read (#1133): the
+			// backoff gates the re-read, which decides the close below by
+			// reading. The decision keeps its needs_input marker beneath
+			// the automatic wait line, so no human question is
+			// manufactured. The persistence survives the cancellation on a
+			// bounded live context.
+			wctx, wcancel := liveCancelCtx(ctx)
+			defer wcancel()
+			return s.armWait(wctx, pr, i, d, waitKind(x.Pending), Safe(e), proofUnknown)
 		}
 		return s.uncertain(pr, i, d, e)
 	}
@@ -1596,14 +1658,20 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		writeErr := h.Close(ctx, i.ID)
 		actual, readErr := h.Get(ctx, i.ID)
 		if readErr != nil {
-			if p.IsTransient(readErr) {
-				// The close was issued; only its confirmation read is lost.
-				// The backoff gates the re-read — never a second close. The
-				// lane position stays until the closure confirms, so the
-				// record keeps reconciling through the lane head even when
-				// the closed issue has left the host's issue list.
+			if p.IsTransient(readErr) || errors.Is(readErr, context.Canceled) {
+				// The close was issued; only its confirmation read is lost —
+				// to a transient cause or to a shutdown canceling the very
+				// read (#1133). The backoff gates the re-read — never a
+				// second close. The lane position stays until the closure
+				// confirms, so the record keeps reconciling through the lane
+				// head even when the closed issue has left the host's issue
+				// list. A reconciliation that later reads the issue still
+				// open confirms the ambiguity the existing manual handling
+				// already owns; a retry never writes blindly.
+				wctx, wcancel := liveCancelCtx(ctx)
+				defer wcancel()
 				s.auditWriteUnconfirmed(pr, i, d, "close", Safe(readErr))
-				return s.armWait(ctx, pr, i, d, "close", Safe(readErr), proofUnknown)
+				return s.armWait(wctx, pr, i, d, "close", Safe(readErr), proofUnknown)
 			}
 			return s.uncertain(pr, i, d, errors.Join(writeErr, readErr, errors.New("issue closure not confirmed")))
 		}
@@ -1913,15 +1981,20 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	}
 	actual, e := s.hosts[pr.Name].Lookup(ctx, i.ID, x.PR.Branch)
 	if e != nil {
-		if p.IsTransient(e) {
+		if p.IsTransient(e) || errors.Is(e, context.Canceled) {
 			if uncertain {
 				// The human already owns this unresolved receipt; a lost
 				// re-read must not turn it into an automatic wait.
 				return nil
 			}
-			// A lost reconciliation read waits out the persisted backoff
-			// instead of re-reading the remote on every claim pass.
-			return s.armWait(ctx, pr, i, d, stage, Safe(e), proofUnknown)
+			// A lost reconciliation read — a transient cause or a shutdown
+			// canceling the very read (#1133) — waits out the persisted
+			// backoff instead of re-reading the remote on every claim
+			// pass. The persistence survives the cancellation on a bounded
+			// live context; the retry reads, it never re-writes.
+			wctx, wcancel := liveCancelCtx(ctx)
+			defer wcancel()
+			return s.armWait(wctx, pr, i, d, stage, Safe(e), proofUnknown)
 		}
 		// A deterministic read refusal — an auth rejection, a gone record —
 		// surfaces with its real cause and releases the position at once:
@@ -1995,8 +2068,10 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		}); ok && !actual.Merged {
 			actual, e = reconciler.ReconcileMerge(ctx, i.ID, x.PR)
 			if e != nil {
-				if p.IsTransient(e) {
-					return s.armWait(ctx, pr, i, d, stage, Safe(e), proofUnknown)
+				if p.IsTransient(e) || errors.Is(e, context.Canceled) {
+					wctx, wcancel := liveCancelCtx(ctx)
+					defer wcancel()
+					return s.armWait(wctx, pr, i, d, stage, Safe(e), proofUnknown)
 				}
 				if x.PreMerge {
 					// The resumed breakpoint's reconciliation read refused
@@ -2057,10 +2132,14 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		}
 		found, e := reader.ReviewRecorded(ctx, x.PR, x.Review)
 		if e != nil {
-			if p.IsTransient(e) {
+			if p.IsTransient(e) || errors.Is(e, context.Canceled) {
 				// A lost verification read says nothing about any write: the
 				// chain waits on, keeping whatever proof it already carries.
-				return s.armWait(ctx, pr, i, d, "review", Safe(e), proofUnknown)
+				// A shutdown canceling the very read (#1133) joins it; the
+				// persistence survives on a bounded live context.
+				wctx, wcancel := liveCancelCtx(ctx)
+				defer wcancel()
+				return s.armWait(wctx, pr, i, d, "review", Safe(e), proofUnknown)
 			}
 			return e
 		}

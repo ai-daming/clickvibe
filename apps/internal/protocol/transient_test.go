@@ -234,3 +234,28 @@ func TestTransientWording(t *testing.T) {
 		}
 	}
 }
+
+func TestRefusalWording(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		text    string
+		refusal bool
+	}{
+		{"gh: HTTP 401: Bad credentials", true},
+		{"HTTP 404: Not Found", true},
+		{"remote: Permission denied", true},
+		{"gh: HTTP 403: Resource not accessible by integration", true},
+		// A 403 frame with the explicit limit statement is the temporary
+		// rate limit, not the refusal.
+		{"gh: HTTP 403: API rate limit exceeded", false},
+		{"API rate limit exceeded for 93.1.2.3.", false},
+		{"HTTP 503: Service Unavailable", false},
+		{"connection reset by peer", false},
+		{"", false},
+	}
+	for _, c := range cases {
+		if got := RefusalWording(c.text); got != c.refusal {
+			t.Fatalf("RefusalWording(%q) = %v, want %v", c.text, got, c.refusal)
+		}
+	}
+}

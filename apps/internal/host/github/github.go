@@ -130,6 +130,18 @@ func (e *writeAttemptedError) Error() string        { return e.err.Error() }
 func (e *writeAttemptedError) Unwrap() error        { return e.err }
 func (e *writeAttemptedError) WriteAttempted() bool { return true }
 
+// canceledFailure is a failure whose external command was cut while it
+// ran by the caller's canceled context: exec kills the process and gh or
+// git leaves only "signal: killed" — newFailure alone would flatten the
+// typed cancellation into a plain refusal-looking cause (#1133). The type
+// keeps the bounded, redacted cause and unwraps to context.Canceled, so a
+// caller tells the transport or shutdown interruption from a remote
+// verdict with errors.Is. It is never transient: a cancellation arms the
+// caller's own recovery, never a wording backoff.
+type canceledFailure struct{ *failure }
+
+func (e *canceledFailure) Unwrap() error { return context.Canceled }
+
 var (
 	tokenPattern = regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{16,}`)
 	patPattern   = regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`)
@@ -160,6 +172,16 @@ func markWrite(err error) error {
 // bounded, redacted last meaningful line.
 func newFailure(phase string, err error, stderr string) error {
 	transient := protocol.TransientWording(stderr + "\n" + errString(err))
+	f := boundedFailure(phase, err, stderr)
+	if transient {
+		return &transientFailure{f}
+	}
+	return f
+}
+
+// boundedFailure builds the failure's bounded, redacted cause — the
+// single place newFailure and canceledCommand take it from.
+func boundedFailure(phase string, err error, stderr string) *failure {
 	cause := lastMeaningful(stderr)
 	if cause == "" {
 		cause = lastMeaningful(errString(err))
@@ -171,11 +193,20 @@ func newFailure(phase string, err error, stderr string) error {
 	if len(cause) > maxCauseChars {
 		cause = cause[:maxCauseChars] + "…"
 	}
-	f := &failure{phase: phase, cause: cause}
-	if transient {
-		return &transientFailure{f}
+	return &failure{phase: phase, cause: cause}
+}
+
+// canceledCommand builds the typed cancellation of a command whose caller
+// canceled while it ran. A deterministic refusal the remote printed before
+// the kill stays a refusal — the verdict wins the race, never the
+// cancellation that merely coincided with it (#1133); every other failure
+// text wraps context.Canceled so the caller sees the interruption, not a
+// forged refusal-looking receipt.
+func canceledCommand(phase string, err error, stderr string) error {
+	if protocol.RefusalWording(stderr + "\n" + errString(err)) {
+		return newFailure(phase, err, stderr)
 	}
-	return f
+	return &canceledFailure{boundedFailure(phase, err, stderr)}
 }
 
 // lastMeaningful returns the last non-empty line that is not a bare
@@ -377,6 +408,12 @@ func (h *Host) run(ctx context.Context, phase, dir, name string, args ...string)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return "", &transientFailure{&failure{phase: phase, cause: "command timed out"}}
+		}
+		if ctx.Err() == context.Canceled {
+			// The caller canceled while the command ran (#1133): the typed
+			// cancellation surfaces instead of a flattened refusal-looking
+			// failure — unless the remote had already refused.
+			return "", canceledCommand(phase, err, errb.String())
 		}
 		return "", newFailure(phase, err, errb.String())
 	}
