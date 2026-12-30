@@ -332,7 +332,7 @@ case "$prompt" in
   *)
     curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data %s "$CLICKVIBE_MCP" >/dev/null || exit 23
     curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data %s "$CLICKVIBE_MCP" >/dev/null || exit 23
-    printf '%%s' "建单请求已提交，实际建单结果以系统核实为准。"
+    printf '%%s' "已创建并被接受。"
     ;;
 esac
 `, issueTestShellQuote(issueTestRPC(t, 1, "cv_prepare_issue", `{}`)),
