@@ -1038,7 +1038,7 @@ func integrate(ctx context.Context, repo, dir, base string, commits []string) (s
 // syncLead keeps experiments available for diagnosis, without carrying
 // tracked or untracked edits into a different integration snapshot.
 func (t *team) syncLead(ctx context.Context, lead *member, cand string) error {
-	if err := t.verifyCandidate(lead.wt, t.base); err == nil {
+	if err := t.verifyCandidate(ctx, lead.wt, t.base); err == nil {
 		if cand == t.base {
 			return nil
 		}
@@ -1180,24 +1180,94 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 	return nil
 }
 
+// candidateChangedError is a fact observed about the candidate tree itself:
+// the worktree is dirty or HEAD moved off the reviewed SHA. It is never
+// transient — no retry can clear it and publication must never pass it.
+type candidateChangedError struct{ msg string }
+
+func (e *candidateChangedError) Error() string { return e.msg }
+
+// privateGitVerify is the sandbox boundary verifyCandidate's read-only git
+// commands run through. Production passes the real sandboxCommand; tests
+// substitute it to reproduce sandbox transient failures deterministically.
+var privateGitVerify = isolatedCommand(sandboxCommand).privateGit
+
 // verifyCandidate asserts the reviewed worktree is still clean and pinned to
-// the candidate SHA.
-func (t *team) verifyCandidate(wt, cand string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+// the candidate SHA. The read-only sandbox git commands may die transiently
+// — the host killed the sandbox process or the attempt hit its timeout —
+// without any candidate change behind them, so each attempt keeps its own
+// bound and the whole check retries in place under the shared bounded short
+// backoff; a parent cancellation (pause, revoke, budget stop) cuts every
+// backoff and retry at once through the derived context. A real dirty
+// worktree or a moved HEAD is never retried: it is a candidateChangedError
+// and publication must never pass it. When the retry window is exhausted
+// the last sandbox failure is returned typed transient with its real cause
+// preserved, so the existing auto-wait path decides instead of a hard
+// failure that reads as a changed candidate.
+func (t *team) verifyCandidate(ctx context.Context, wt, cand string) error {
+	attempts, backoff, window := t.readRetryPolicy()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rctx, rcancel := context.WithCancel(ctx)
+	defer rcancel()
+	var last error
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := verifyCandidateAttempt(rctx, wt, cand)
+		if err == nil {
+			return nil
+		}
+		var real *candidateChangedError
+		if errors.As(err, &real) {
+			return real
+		}
+		last = err
+		if attempt == 0 {
+			// The retry window only starts once a first transient failure is
+			// observed; one shared deadline derived from the parent covers the
+			// backoff sleeps and every retry attempt, so the exhausted check
+			// can never stretch past the bound while a parent cancellation
+			// still ends it at once.
+			var wcancel context.CancelFunc
+			rctx, wcancel = context.WithDeadline(ctx, time.Now().Add(window))
+			defer wcancel()
+		}
+		next := attempt + 1
+		if next > attempts || rctx.Err() != nil {
+			return &transientCommand{err: fmt.Errorf("candidate sandbox verify: %v", last)}
+		}
+		select {
+		case <-rctx.Done():
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return &transientCommand{err: fmt.Errorf("candidate sandbox verify: %v", last)}
+		case <-time.After(backoff(attempt)):
+		}
+	}
+}
+
+// verifyCandidateAttempt runs one bounded read-only sandbox verification:
+// the private clone must be clean and pinned to the candidate SHA.
+func verifyCandidateAttempt(ctx context.Context, wt, cand string) error {
+	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	st, err := privateGit(ctx, wt, "", "status", "--porcelain")
+	st, err := privateGitVerify(actx, wt, "", "status", "--porcelain")
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(st) != "" {
-		return fmt.Errorf("worktree dirty: %s", oneLine(st))
+		return &candidateChangedError{msg: fmt.Sprintf("worktree dirty: %s", oneLine(st))}
 	}
-	head, err := privateGit(ctx, wt, "", "rev-parse", "HEAD")
+	head, err := privateGitVerify(actx, wt, "", "rev-parse", "HEAD")
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(head) != cand {
-		return fmt.Errorf("head moved from %s to %s", short(cand), short(strings.TrimSpace(head)))
+		return &candidateChangedError{msg: fmt.Sprintf("head moved from %s to %s", short(cand), short(strings.TrimSpace(head)))}
 	}
 	return nil
 }
