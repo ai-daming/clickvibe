@@ -218,8 +218,11 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 		// The snapshot only chose the lock; the reloaded record decides.
 		// A receipt that has already advanced, moved to another issue, or
 		// whose record became paused or cancelled no longer applies — and
-		// dereferencing its delivery would be wrong.
-		if x := d.Delivery; x == nil || x.Issue != r.id || (x.Pending == "" && d.FinishNotice == "" && d.ApprovalNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" {
+		// dereferencing its delivery would be wrong. A terminal record still
+		// carrying the #1106 TerminalReceipt marker, or only the pre-#1106
+		// approval-message residue, stays in: it owes its crash-window
+		// receipt exactly once, or converges silently.
+		if x := d.Delivery; x == nil || x.Issue != r.id || deliverySettled(&d) || d.Hold == "paused" || d.Hold == "cancelled" {
 			unlock()
 			continue
 		}
@@ -233,10 +236,12 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 			failures = errors.Join(failures, err)
 			continue
 		}
-		if d.Hold == "closed" && d.Delivery != nil && d.Delivery.Pending == "" && d.FinishNotice != "" {
-			// A settled terminal notice needs no remote read: the decision
-			// already carries the PR and merged branch, so replaying it is
-			// independent of whether the closed issue is still listed.
+		// A settled terminal record needs no remote read at all: the terminal
+		// save itself proved the merge and the closure, so resolvePending
+		// settles the owed receipts and converges the residual approval
+		// fields (#1106) without touching GitHub — and the record goes fully
+		// silent once nothing is owed.
+		if d.Hold == "closed" && d.Delivery != nil && d.Delivery.Pending == "" {
 			s.resolvePending(ctx, pr, p.Issue{ID: r.id, Closed: true}, &d, &failures)
 			unlock()
 			continue
