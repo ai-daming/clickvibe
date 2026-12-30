@@ -150,6 +150,38 @@ func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardRes
 		project = h.cfg.Project
 	}
 	actionReq := cardRequestID(b, eventID, msgID)
+	// #1106: the patch intent is claimed on the durable outbound table under
+	// the producer's event identity (the server's "finish-<receipt id>" or
+	// the provider callback event id) before the POST. A replay of the same
+	// receipt — a repeated state callback, a restarted server re-announcing
+	// an owed terminal receipt or an unconfirmed patch outcome — re-reads
+	// the same claim and never patches or falls back again; the key carries
+	// the event identity, not only the card id, so the click's own result
+	// patch and the later server terminal receipt of the same card stay
+	// distinct legitimate patches.
+	patchKey := "cardpatch/" + eventID
+	_, res, claimErr := h.claimOutboundStatus(patchKey)
+	if res == claimExists {
+		h.audit(auditFact{Project: project, Issue: b.Issue, Entry: auditEntryCardPatch,
+			RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: version,
+			Outcome: auditDedup, Reason: "card_patch_already_attempted"})
+		return auditUnconfirmed
+	}
+	if res == claimFailed {
+		// The claim could not be persisted, so a replay of the same event
+		// cannot be recognized: the patch falls back to the previous
+		// best-effort behavior (a re-patch renders the same content), while
+		// the bounded audit record keeps the lost dedup protection
+		// diagnosable.
+		reason := "claim_not_persisted"
+		if claimErr != nil {
+			reason = errMessage(claimErr, h.secrets)
+			h.logf("intake: %s", reason)
+		}
+		h.audit(auditFact{Project: project, Issue: b.Issue, Entry: auditEntryCardPatch,
+			RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: version,
+			Outcome: auditFailed, Reason: reason})
+	}
 	base := auditFact{Project: project, Issue: b.Issue, Entry: auditEntryCardPatch,
 		RequestID: actionReq, MessageID: msgID, Candidate: b.Head, Version: version,
 		Outcome: auditConfirmed, Effect: "card patched in place"}
@@ -163,26 +195,75 @@ func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardRes
 		f.Outcome, f.Reason, f.Effect = outcome, errMessage(err, h.secrets), "card patch failed; fallback notice"
 		h.finishAttempt(att, f)
 		h.logf("intake: card update: %s", errMessage(err, h.secrets))
-		text := result.title + "。" + result.body
-		if result.link != "" {
-			text += "\n" + result.link
-		}
-		nf := base
-		nf.Entry, nf.RequestID, nf.MessageID = auditEntryCardNotice, "cardres-"+eventID, ""
-		nf.Outcome, nf.Reason, nf.Effect = auditSent, "", "fallback for card patch "+outcome+" action="+actionReq
-		natt := h.beginAttempt(auditAttemptMeta{Kind: "card_notice", Target: b.Root, RequestID: "cardres-" + eventID}, nf)
-		noticeID, sendErr := h.cardNotice(b.Root, eventID, text)
-		nf.MessageID = noticeID
-		if sendErr != nil {
-			nf.Outcome = auditFailed
-			if fsOutcomeUnknown(sendErr) {
-				nf.Outcome = auditUnconfirmed
-			}
-			nf.Reason = errMessage(sendErr, h.secrets)
-		}
-		h.finishAttempt(natt, nf)
-		return outcome
+		return h.cardFallbackNotice(base, patchKey, b, eventID, result, outcome, actionReq)
 	}
+	// The claim itself is the durable dedup marker: an existing claim
+	// suppresses any replay of the same event identity, so the confirmed
+	// outcome needs no second persisted write on the hot card path.
 	h.finishAttempt(att, base)
 	return auditConfirmed
+}
+
+// cardFallbackNotice reports one card result as a topic notice after the
+// in-place patch failed or ended unknown (#1106). The fallback intent is
+// claimed on the durable outbound table under the same event identity, so
+// a replay — in the same process, after a restart, or after the Feishu
+// uuid dedup window has expired — neither resends the notice nor patches
+// again; existence of the claim is the suppression, so the delivered
+// outcome needs no second persisted write. A definite non-send of the
+// notice releases both claims, so a later replay may retry the still-
+// missing result. The bounded, redacted audit trail keeps the patch
+// outcome, the fallback attempt and every suppression diagnosable.
+func (h *feishuHub) cardFallbackNotice(base auditFact, patchKey string, b cardBind, eventID string, result cardResult, patchOutcome, actionReq string) string {
+	fbKey := "cardres/" + eventID
+	_, res, claimErr := h.claimOutboundStatus(fbKey)
+	if res == claimExists {
+		h.audit(auditFact{Project: base.Project, Issue: base.Issue, Entry: auditEntryCardNotice,
+			RequestID: "cardres-" + eventID, Candidate: base.Candidate, Version: base.Version,
+			Outcome: auditDedup, Reason: "fallback_already_attempted",
+			Effect: "fallback for card patch " + patchOutcome + " action=" + actionReq})
+		return patchOutcome
+	}
+	if res == claimFailed {
+		// The fallback claim could not be persisted; the notice keeps the
+		// previous best-effort behavior (the provider uuid still dedupes
+		// inside its validity window) and the bounded audit names the gap.
+		reason := "claim_not_persisted"
+		if claimErr != nil {
+			reason = errMessage(claimErr, h.secrets)
+			h.logf("intake: %s", reason)
+		}
+		h.audit(auditFact{Project: base.Project, Issue: base.Issue, Entry: auditEntryCardNotice,
+			RequestID: "cardres-" + eventID, Candidate: base.Candidate, Version: base.Version,
+			Outcome: auditFailed, Reason: reason,
+			Effect: "fallback for card patch " + patchOutcome + " action=" + actionReq})
+	}
+	text := result.title + "。" + result.body
+	if result.link != "" {
+		text += "\n" + result.link
+	}
+	nf := base
+	nf.Entry, nf.RequestID, nf.MessageID = auditEntryCardNotice, "cardres-"+eventID, ""
+	nf.Outcome, nf.Reason, nf.Effect = auditSent, "", "fallback for card patch "+patchOutcome+" action="+actionReq
+	natt := h.beginAttempt(auditAttemptMeta{Kind: "card_notice", Target: b.Root, RequestID: "cardres-" + eventID}, nf)
+	noticeID, sendErr := h.cardNotice(b.Root, eventID, text)
+	nf.MessageID = noticeID
+	switch {
+	case sendErr == nil:
+		h.finishAttempt(natt, nf)
+	case fsOutcomeUnknown(sendErr):
+		// The notice may have landed: both claims stay, so a replay of the
+		// same receipt never resends either leg.
+		nf.Outcome, nf.Reason = auditUnconfirmed, errMessage(sendErr, h.secrets)
+		h.finishAttempt(natt, nf)
+	default:
+		// Both the patch and the notice definitely never reached the
+		// provider, so a later replay of the same receipt may retry exactly
+		// this missing result.
+		nf.Outcome, nf.Reason = auditFailed, errMessage(sendErr, h.secrets)
+		h.finishAttempt(natt, nf)
+		h.releaseOutbound(patchKey)
+		h.releaseOutbound(fbKey)
+	}
+	return patchOutcome
 }

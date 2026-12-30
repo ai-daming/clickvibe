@@ -596,6 +596,8 @@ func (h *feishuHub) claimOutboundStatus(key string) (string, outboundClaim, erro
 // settleOutbound records the outcome class of an attempted notice part
 // whose claim stays: only "unknown" is written, so a later replay of the
 // same notice knows the part may have landed and must never resend it.
+// (Card patch and fallback claims #1106 rely on the claim's existence
+// alone and record no outcome class.)
 func (h *feishuHub) settleOutbound(key, status string) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
