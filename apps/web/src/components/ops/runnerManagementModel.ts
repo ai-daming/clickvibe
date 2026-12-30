@@ -19,7 +19,7 @@ import {
   PATH_KIND_LABELS,
   parsePathObservationView,
 } from './runnerCapabilities'
-import type { RuntimeRunner } from './runtimeModel'
+import { hasOwn, type RuntimeRunner } from './runtimeModel'
 
 // Issue #1088: pure browser-side model for Runner management. It mirrors the
 // #1082 server contract (four-tier model config + custom-path push/retest)
@@ -100,8 +100,11 @@ function validPathString(value: unknown): value is string {
 export function reasonName(reason: string | undefined): string {
   if (!reason) return '原因未记录'
   // #1132: an untrusted reason value is never echoed back; it degrades to
-  // the same fixed Chinese text as an absent reason.
-  return OBSERVATION_REASON_NAMES[reason as keyof typeof OBSERVATION_REASON_NAMES] ?? '原因未记录'
+  // the same fixed Chinese text as an absent reason. Own keys only, so
+  // prototype keys like 'toString' or '__proto__' cannot leak inherited
+  // values through the allow-list index.
+  const map = OBSERVATION_REASON_NAMES as Record<string, string>
+  return hasOwn(map, reason) ? map[reason] : '原因未记录'
 }
 
 export function observationText(
