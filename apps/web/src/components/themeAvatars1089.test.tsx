@@ -2,10 +2,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
-import App from '../App'
 import PixelAvatar, { pixelAvatarKind } from './PixelAvatar'
 import WishingTurtle from './WishingTurtle'
-import { jsonResponse, projectsResponse } from '../test/helpers'
 
 // Issue #1089: pixel avatars and the wishing turtle mascot. The avatar
 // markup is always present so the classic theme's DOM is identical apart

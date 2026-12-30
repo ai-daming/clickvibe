@@ -1,10 +1,17 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+
+import { readFileSync } from 'node:fs'
 
 import App from './App'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
-import themeRpgCss from './theme-rpg.css?raw'
+
+// vitest stubs CSS modules and the vite ?raw transform answers '' for css
+// under this runner, and vite rewrites import.meta.url away from a file
+// scheme, so resolve the real stylesheet from the runner root (apps/web,
+// where npm test and the direct vitest invocation both run).
+const themeRpgCss = readFileSync('src/theme-rpg.css', 'utf8')
 
 // The wishing turtle is mounted by ChatPane and shown purely through the
 // real theme-rpg.css rules (display:none in classic, flex under RPG), so
@@ -113,10 +120,10 @@ it('a fresh mount ("refresh") re-lands on the persisted theme', async () => {
 
 it('restricted localStorage degrades silently to the default theme', async () => {
   setup()
-  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+  vi.spyOn(window.localStorage, 'getItem').mockImplementation(() => {
     throw new Error('storage denied')
   })
-  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+  vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
     throw new Error('storage denied')
   })
   const user = userEvent.setup()
@@ -136,9 +143,12 @@ it('restricted localStorage degrades silently to the default theme', async () =>
 
 it('a read-restricted environment with working writes still switches the live theme', async () => {
   setup()
-  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+  vi.spyOn(window.localStorage, 'getItem').mockImplementation(() => {
     throw new Error('storage denied')
   })
+  // Reads are denied, so the persisted write is asserted via a passthrough
+  // setItem spy instead of a denied read.
+  const setSpy = vi.spyOn(window.localStorage, 'setItem')
   const user = userEvent.setup()
   render(<App />)
 
@@ -149,7 +159,7 @@ it('a read-restricted environment with working writes still switches the live th
   await user.click(screen.getByTestId('theme-toggle'))
   expect(document.documentElement.dataset.theme).toBe('rpg')
   expect(screen.getByTestId('theme-toggle')).toHaveAttribute('aria-pressed', 'true')
-  expect(localStorage.getItem('cv-theme')).toBe('rpg')
+  expect(setSpy).toHaveBeenCalledWith('cv-theme', 'rpg')
 })
 
 it('the wishing turtle is offered only under the RPG theme', async () => {
@@ -166,7 +176,7 @@ it('the wishing turtle is offered only under the RPG theme', async () => {
   // Classic theme: the 投币 trigger exists in the DOM but is display:none,
   // so it is removed from the layout and the accessibility tree — no 投币
   // trigger is offered.
-  expect(screen.getByTestId('toss-coin')).toBeHidden()
+  expect(screen.getByTestId('toss-coin')).not.toBeVisible()
 
   // RPG theme: the Intake discussion area visibly offers the wishing
   // turtle trigger.

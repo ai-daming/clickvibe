@@ -83,7 +83,10 @@ export default function WishingTurtle() {
         >
           🪙 投币
         </button>
-        <p role="status" data-testid="turtle-wish">
+        {/* aria-live instead of role="status": the decorative wish line must
+            not add a second status landmark that collides with the
+            conversation's own status line in the accessibility tree. */}
+        <p aria-live="polite" data-testid="turtle-wish">
           {wishing ? '咕噜…愿望已投进许愿池！' : '许愿龟在此守护需求讨论'}
         </p>
       </div>

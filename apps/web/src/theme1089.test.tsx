@@ -10,6 +10,10 @@ import { applyTheme, loadTheme, saveTheme, useTheme } from './theme'
 // document root to that effective theme. loadTheme always answers from what
 // was actually persisted — reads never trust a live-page attempt.
 
+// The restricted-storage scenarios spy on the storage instance the app
+// actually reads and writes (window.localStorage, the test stand-in), not on
+// Storage.prototype: the stand-in is not an instance of Storage, so
+// prototype spies would never bind to it.
 afterEach(() => {
   localStorage.clear()
   vi.restoreAllMocks()
@@ -35,14 +39,14 @@ describe('theme storage', () => {
   })
 
   it('falls back to the classic theme when reading storage throws', () => {
-    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+    vi.spyOn(window.localStorage, 'getItem').mockImplementation(() => {
       throw new Error('storage denied')
     })
     expect(loadTheme()).toBe('classic')
   })
 
   it('keeps working when writing storage throws, without pretending it persisted', () => {
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
       throw new Error('storage denied')
     })
     expect(() => saveTheme('rpg')).not.toThrow()
@@ -56,7 +60,7 @@ describe('theme storage', () => {
   it('keeps the effective theme classic through the hook when writing throws', async () => {
     const { renderHook, act } = await import('@testing-library/react')
     const { default: React } = await import('react')
-    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => {
       throw new Error('storage denied')
     })
     const { result } = renderHook(() => useTheme(), { wrapper: React.Fragment })
@@ -75,15 +79,18 @@ describe('theme storage', () => {
     // Independent scenario: reads are denied but writes work (e.g. the
     // storage is writable yet unreadable back). The live page may switch
     // because the write succeeds; only the fresh-mount re-read degrades.
-    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+    vi.spyOn(window.localStorage, 'getItem').mockImplementation(() => {
       throw new Error('storage denied')
     })
+    // Reads are denied, so persistence is asserted via a passthrough
+    // write spy instead of a denied read.
+    const setSpy = vi.spyOn(window.localStorage, 'setItem')
     const { result } = renderHook(() => useTheme(), { wrapper: React.Fragment })
     expect(result.current[0]).toBe('classic')
     act(() => result.current[1]('rpg'))
     expect(result.current[0]).toBe('rpg')
     expect(document.documentElement.dataset.theme).toBe('rpg')
-    expect(localStorage.getItem('cv-theme')).toBe('rpg')
+    expect(setSpy).toHaveBeenCalledWith('cv-theme', 'rpg')
     // A fresh mount re-reads storage: the read denial still yields classic.
     const second = renderHook(() => useTheme(), { wrapper: React.Fragment })
     expect(second.result.current[0]).toBe('classic')
