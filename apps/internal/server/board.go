@@ -311,7 +311,7 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 		start = pos + 1
 	}
 	var mineID, marker string
-	if me := profile(j.Project.WorkerProfiles, r.Role, r.Agent); me != nil {
+	if me := s.memberProfile(key, j.Project.WorkerProfiles, r.Role, r.Agent); me != nil {
 		mineID = me.ID
 	} else {
 		marker = hash(key, r.Role, r.Agent)
@@ -367,8 +367,12 @@ func rememberMember(l *lease, agent, role string) bool {
 // bindRegisteredMember folds an authenticated Runner member registration —
 // the Team's "profile" event, written before that member's session starts —
 // into the claim's identity binding. Newer Runners also push a synchronous
-// binding tick; this path keeps older Runners' first reads bound too.
-func (s *Server) bindRegisteredMember(key, agent, role string) {
+// binding tick; this path keeps older Runners' first reads bound too. A
+// profile event that names a member instance the acting claim's frozen
+// snapshot actually contains additionally records the unified identity
+// binding (identity_binding.go); anything else keeps the legacy path.
+func (s *Server) bindRegisteredMember(key string, e p.Event) {
+	role := e.Role
 	if key == "" || role != "lead" && role != "worker" && role != "reviewer" {
 		return
 	}
@@ -378,7 +382,11 @@ func (s *Server) bindRegisteredMember(key, agent, role string) {
 	if l == nil || l.Released || !s.now().Before(l.Until) {
 		return
 	}
-	if rememberMember(l, agent, role) {
+	changed := rememberMember(l, e.Agent, role)
+	if bindUnifiedMember(l, e) {
+		changed = true
+	}
+	if changed {
 		if err := s.persist(l); err != nil {
 			slog.Error("board binding persist failed", "err", Safe(err))
 		}
@@ -465,7 +473,7 @@ func (s *Server) Board(ctx context.Context, key string, r p.BoardRequest) ([]p.P
 		}
 	}
 	r.Filter, r.Query = nil, ""
-	v := p.Post{BoardRequest: r, Profile: profile(j.Project.WorkerProfiles, r.Role, r.Agent), Time: s.now().UTC().Format(time.RFC3339Nano), Project: j.Project.Name, Issue: j.Issue.ID}
+	v := p.Post{BoardRequest: r, Profile: s.memberProfile(key, j.Project.WorkerProfiles, r.Role, r.Agent), Time: s.now().UTC().Format(time.RFC3339Nano), Project: j.Project.Name, Issue: j.Issue.ID}
 	rec := boardRecord{Post: v, Identity: hash(key, r.Role, r.Agent)}
 	if err := s.record(filepath.Join(s.root, "board"), r.ID, rec); err != nil {
 		return nil, err

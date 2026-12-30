@@ -252,7 +252,7 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	if e := s.verifyScopeOriginal(s.artifactDir(target.Project, target.Issue), event); e != nil {
 		return e
 	}
-	event.Profile = profile(target.Profiles, event.Role, event.Agent)
+	event.Profile = s.memberProfile(key, target.Profiles, event.Role, event.Agent)
 	event.Project, event.Issue = target.Project, target.Issue
 	authored := event.ID
 	event.ID = id
@@ -261,7 +261,7 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	}
 	s.recordTeamStorageDiagnostic(event)
 	if event.Kind == "profile" {
-		s.bindRegisteredMember(key, event.Agent, event.Role)
+		s.bindRegisteredMember(key, event)
 	}
 	// The index projection is updated best-effort after the authoritative
 	// record is durable: a projection failure leaves an explicit dirty

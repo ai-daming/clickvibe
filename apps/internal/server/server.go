@@ -76,6 +76,13 @@ type lease struct {
 	// (a revoked/stopped member stays attributable), and a later assertion
 	// can never overwrite an already-bound member's role.
 	Bound map[string]string `json:"bound,omitempty"`
+	// BoundID is the claim's unified identity binding (identity_binding.go):
+	// each agent the Team's profile event proved against this lease's frozen
+	// identity snapshot — same ID, role and content version — maps to the
+	// frozen identity ID it acts under. Persisted with the lease, only
+	// grows, and absent whenever no snapshot or no validated instance
+	// exists, so legacy jobs keep the legacy attribution exactly.
+	BoundID map[string]string `json:"bound_id,omitempty"`
 	// IssuedDigests records the requirement versions this claim actually
 	// received through the issue endpoint, beyond its claim-time Job.Digest.
 	// A progress upload may bind to any of them while this exact live lease
@@ -1434,6 +1441,14 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// new Lead and Reviewer can judge what a change invalidated, what
 	// previous reviewers found, and what is still unresolved.
 	job := p.Job{Platforms: s.onlinePlatforms(), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Board: s.board}
+	// Freeze the project's effective identity snapshot at claim time (#1086):
+	// everything the in-flight Team will judge by travels in the job from
+	// here on. A failure fails this candidate loudly, as the contract
+	// requires — never a degraded or silent start.
+	job, e = s.withIdentitySnapshot(job, pr.Name)
+	if e != nil {
+		return p.Job{}, e
+	}
 	if d.Wait != nil && d.Wait.Stage == p.WaitStagePlatform {
 		job.NativeCheck = d.Wait.Reason
 	}

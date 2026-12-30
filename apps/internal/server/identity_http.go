@@ -206,15 +206,10 @@ func (s *Server) identitiesPreview(w http.ResponseWriter, r *http.Request) {
 		writeIdentityFailure(w, err)
 		return
 	}
-	if !local && overlay != nil {
-		// The preview renders the same effective model/tools the project
-		// view resolves: effort-only overlay keeps the global CLI/model, an
-		// explicit CLI switch drops the old CLI's model, and project tools
-		// may only narrow the global whitelist.
-		ov := cloneOverlay(*overlay)
-		ov.Model = resolveEffectiveModel(identity.Model, overlay.Model)
-		ov.Tools = narrowIdentityTools(identity.Tools, overlay.Tools)
-		overlay = &ov
+	if !local {
+		// The preview renders the same effective model/tools the project view
+		// resolves — the shared preparation the snapshot freeze uses too.
+		overlay = effectiveOverlay(identity, overlay)
 	}
 	snips, err := s.snippetMap()
 	if err != nil {
