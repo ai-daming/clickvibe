@@ -773,13 +773,41 @@ func (s *Server) uncertain(pr p.Project, i p.Issue, d *decision, cause error) er
 	}
 	d.Wait = nil
 	d.Hold = "needs_input"
-	d.Detail = d.Delivery.Pending + ": " + Safe(cause)
+	d.Detail = p.Diagnostic(d.Delivery.Pending + ": " + Safe(cause))
 	d.clearResult()
+	notice := armUncertain(d, pr.Name, i.ID)
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(context.Background(), pr, i.ID); e != nil {
 		return errors.Join(e, cause)
 	}
-	return fmt.Errorf("delivery %s: %w", d.Delivery.Pending, cause)
+	if notice != "" {
+		s.emitUncertainNotice(pr, i, d, notice)
+	}
+	return errors.New(p.Diagnostic("delivery " + d.Delivery.Pending + ": " + Safe(cause)))
+}
+
+// emitUncertainNotice sends the one bounded, redacted notice for a
+// persisted uncertain delivery receipt through the existing channel
+// notification route. The caller has already persisted the decision and
+// its stable notice identifier, so a channel failure can never change the
+// recorded human hold or the returned diagnostic.
+func (s *Server) emitUncertainNotice(pr p.Project, i p.Issue, d *decision, notice string) {
+	if notice == "" || d.Delivery == nil || d.Delivery.Pending == "" {
+		return
+	}
+	stage := d.Delivery.Pending
+	cause := strings.TrimPrefix(d.Detail, stage+": ")
+	if cause == d.Detail {
+		cause = d.Detail
+	}
+	cause = p.ExecutionDiagnosticSummary(cause, 180)
+	text := p.Diagnostic("交付结果需要人工核对：#" + i.ID + " 在 " + stage +
+		" 阶段无法自动确认回执，系统未重放写入。原因：" + cause +
+		"。请在 Web Console 打开工单 #" + i.ID + " 核对实际状态后恢复执行。")
+	it := s.displayItem(pr.Name, i, *d, lease{})
+	s.auditDelivery(pr, i, d, "notify", attemptNoted,
+		"交付不确定回执通知（请求 "+notice+"）：阶段 "+stage+" 原因 "+cause, notice)
+	s.emit(it, p.Comment{Role: "server", RequestID: notice, Text: text, At: s.now().UTC()})
 }
 func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decision, actual p.PR, resumed bool) error {
 	x := d.Delivery
@@ -789,6 +817,10 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 	d.PublicationMismatch = nil
 	x.PR.ID, x.PR.URL = actual.ID, actual.URL
 	x.PriorPR = nil
+	// A confirmed publication resolves any previous uncertain receipt; a
+	// later review-stage uncertainty is a fresh state with its own notice.
+	x.Uncertain = false
+	x.UncertainNotice = ""
 	// A recovered publish receipt can carry a stale PR base. Only the
 	// target branch can confirm drift from the candidate's verified base.
 	if actual.Base != "" && actual.Base != x.PR.Base {
@@ -861,6 +893,8 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 		return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
 	}
 	x.Pending = ""
+	x.Uncertain = false
+	x.UncertainNotice = ""
 	// The publish-and-review chain completed: its wait, if any, is over.
 	// The next independent failure of a later step arms a fresh chain with
 	// its own retry budget.
@@ -1491,8 +1525,11 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	x := d.Delivery
 	x.PR.Merged = true
 	// The merge is settled: a stale pre-write breakpoint marker must not
-	// survive the transition into the post-merge chain.
+	// survive the transition into the post-merge chain, and an earlier
+	// uncertain merge receipt is resolved (a close receipt is a new state).
 	x.PreMerge = false
+	x.Uncertain = false
+	x.UncertainNotice = ""
 	s.auditConfirmed(pr, i, d, "merge", "合入已确认：PR "+x.PR.ID+"（head "+x.PR.Head+"）已进入 "+x.PR.Base)
 	// The merge write is confirmed here: a pre-merge chain the wait still
 	// carries — hosted checks, publish, review — is genuinely over, so the
@@ -1585,6 +1622,8 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	d.clearResult()
 	d.Detail = x.Summary
 	x.Pending = ""
+	x.Uncertain = false
+	x.UncertainNotice = ""
 	d.Wait = nil
 	// The completion time is persisted atomically with the terminal save
 	// itself: the audit event below is recorded before the save, so a save
@@ -1852,6 +1891,14 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		// this record.
 		return nil
 	}
+	uncertain := deliveryRequiresHuman(d)
+	if uncertain {
+		// Once a receipt is a human verification stop (#1117) it stays one:
+		// reconciliation may still read remote facts to converge a landed
+		// write, but it never re-arms an automatic wait or re-drives a write
+		// behind the human. The marker is persisted with the next save.
+		x.Uncertain = true
+	}
 	// The reconciliation serves the interrupted step the chain is armed
 	// for: a pending publish read is the publish stage's read, and a
 	// resting approval re-checking its candidate continues the publish
@@ -1864,6 +1911,11 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	actual, e := s.hosts[pr.Name].Lookup(ctx, i.ID, x.PR.Branch)
 	if e != nil {
 		if p.IsTransient(e) {
+			if uncertain {
+				// The human already owns this unresolved receipt; a lost
+				// re-read must not turn it into an automatic wait.
+				return nil
+			}
 			// A lost reconciliation read waits out the persisted backoff
 			// instead of re-reading the remote on every claim pass.
 			return s.armWait(ctx, pr, i, d, stage, Safe(e), proofUnknown)
@@ -1873,9 +1925,12 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		// it never holds the queue head, and a stale wait never masks it.
 		laneClear(d)
 		d.Hold = "needs_input"
-		d.Detail = x.Pending + ": " + Safe(e)
+		d.Detail = p.Diagnostic(x.Pending + ": " + Safe(e))
 		d.clearResult()
 		d.Wait = nil
+		if uncertain {
+			x.Uncertain = true
+		}
 		if saveErr := d.save(ctx, pr, i.ID); saveErr != nil {
 			return errors.Join(saveErr, e)
 		}
@@ -1914,6 +1969,11 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		// so the recovery never overwrites changed remote state and never
 		// creates a duplicate beside a PR the filtered lookup missed.
 		if waiting(d, s.now()) {
+			return nil
+		}
+		if uncertain {
+			// The human verification stop never falls back to the bounded
+			// automatic chain behind the human; the receipt stays actionable.
 			return nil
 		}
 		cause := publishReceiptUnconfirmed
@@ -1967,6 +2027,11 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	}
 	switch x.Pending {
 	case "gate":
+		if uncertain {
+			// A human gate refusal rests until the human acts; a scan never
+			// re-enters the automatic gate/approval chain behind it.
+			return nil
+		}
 		if x.Policy != policy(pr) {
 			return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
 		}

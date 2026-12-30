@@ -125,11 +125,71 @@ func (s *Server) changedCandidate(ctx context.Context, pr p.Project, i p.Issue, 
 	return s.returnToLead(ctx, pr, i, d, "候选 PR 在交付确认期间被外部改动（"+cause+"），退回独立核对。")
 }
 
+// deliveryRequiresHuman reports whether a delivery hold is the human
+// verification stop s.uncertain persisted, rather than the automatic
+// first-read reconciliation window. The explicit marker is authoritative.
+// Records saved before the marker existed are recognized from the exact
+// evidence those paths wrote: s.uncertain wrote "<pending>: <cause>" and
+// the pre-approval gate refusal wrote "checks: ..." under the gate pending.
+// A fresh automatic window writes "Checking PR publication"/"Checking
+// merge", so those legacy records stay automatic; the merge receipt
+// normalizer's later detail keeps no human marker of its own and is not
+// mistaken for a stop.
+func deliveryRequiresHuman(d *decision) bool {
+	x := d.Delivery
+	if x == nil {
+		return false
+	}
+	if x.Uncertain {
+		return true
+	}
+	if d.Hold != "needs_input" || d.Wait != nil || x.Pending == "" {
+		return false
+	}
+	if strings.HasPrefix(d.Detail, x.Pending+": ") {
+		return true
+	}
+	return x.Pending == "gate" && strings.HasPrefix(d.Detail, "checks: ")
+}
+
+// uncertainNoticeID derives the stable notification identifier of one
+// uncertain delivery receipt: the same issue, pending stage and candidate
+// receipt always derive the same id across repeated scans and restarts,
+// while a genuinely different receipt derives a new one. The channel and
+// Web receivers dedupe on it, and the persisted identifier suppresses a
+// repeated scan in the Server itself before any callback is booked.
+func uncertainNoticeID(project, issue string, d *decision) string {
+	x := d.Delivery
+	if x == nil {
+		return ""
+	}
+	return hash("uncertain", project, issue, x.Pending, x.PR.ID, x.PR.Branch, x.PR.Head, x.PR.Base, x.Review.Digest, fmt.Sprintf("%d", x.Review.Round))
+}
+
+// armUncertain marks the delivery as a human verification hold and arms
+// its stable notice identifier when this uncertain state has not been
+// announced yet. It returns the identifier to announce, or "" when the
+// same state is already marked/notified. The caller must persist before
+// emitting the notice.
+func armUncertain(d *decision, project, issue string) string {
+	x := d.Delivery
+	if x == nil {
+		return ""
+	}
+	x.Uncertain = true
+	id := uncertainNoticeID(project, issue, d)
+	if id == "" || x.UncertainNotice == id {
+		return ""
+	}
+	x.UncertainNotice = id
+	return id
+}
+
 // Surface only work that the receipt scan can advance. A post-merge
 // requirement change cannot be resolved by waiting for a receipt.
 func reconcilingDelivery(d *decision, i p.Issue) bool {
 	x := d.Delivery
-	if d.Hold != "needs_input" || x == nil || x.Issue != i.ID || preMergeHold(d) || d.Proposal != nil {
+	if d.Hold != "needs_input" || x == nil || x.Issue != i.ID || preMergeHold(d) || d.Proposal != nil || deliveryRequiresHuman(d) {
 		return false
 	}
 	if x.PR.Merged && x.Review.Digest != "" && digest(i) != x.Review.Digest {

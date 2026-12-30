@@ -250,6 +250,18 @@ type delivery struct {
 	// identity if a refused publish parks the candidate for re-verification.
 	// An empty PR records known absence, while nil denotes no snapshot.
 	PriorPR *p.PR `json:"prior_pr,omitempty"`
+	// Uncertain marks a delivery hold that s.uncertain placed in needs_input
+	// for human verification (#1117): the write receipt could not be
+	// reconciled automatically, so it is not the automatic first-read
+	// window reconcilingDelivery surfaces. Optional and omitempty so records
+	// persisted before the marker stay readable and are recognized from their
+	// legacy detail evidence.
+	Uncertain bool `json:",omitempty"`
+	// UncertainNotice is the stable notification identifier of the human
+	// verification notice already emitted for this uncertain receipt. It is
+	// persisted before the channel emission and kept while the same uncertain
+	// state remains, so repeated receipt scans never re-notify.
+	UncertainNotice string `json:",omitempty"`
 	// PreMerge records that the pending merge breakpoint precedes any
 	// merge write: a pre-merge read failure parked the delivery in
 	// needs_input while the candidate, review and approval stayed valid.

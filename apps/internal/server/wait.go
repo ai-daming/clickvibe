@@ -646,7 +646,7 @@ func waiting(d *decision, now time.Time) bool {
 // diagnostics, so the two genuine human holds are excluded here — they
 // must never be masked into an automatic wait.
 func autoWaiting(d *decision) bool {
-	return d.Wait != nil && d.Hold != "paused" && d.Hold != "cancelled"
+	return d.Wait != nil && d.Hold != "paused" && d.Hold != "cancelled" && !deliveryRequiresHuman(d)
 }
 
 // waitKind names the interrupted step a recovery wait re-drives. A lane

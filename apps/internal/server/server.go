@@ -1232,6 +1232,17 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 	// carries an armed receipt, so the nil-tolerant shape keeps its old
 	// behavior there.
 	defer s.progressOnSave(pr.Name, i, d, d.revision)
+	// A legacy uncertain hold recognized from its detail evidence is
+	// migrated onto the explicit marker before recovery, so normalizing its
+	// detail can never lose the human-verification stop and the same
+	// persisted record carries the stable notice identity.
+	if d.Delivery != nil && deliveryRequiresHuman(d) && !d.Delivery.Uncertain {
+		d.Delivery.Uncertain = true
+		if err := d.save(ctx, pr, i.ID); err != nil {
+			*failures = errors.Join(*failures, err)
+			return
+		}
+	}
 	receipt := d.Delivery.ApprovalMessage
 	if err := s.recover(ctx, pr, i, d); err != nil {
 		*failures = errors.Join(*failures, err)
@@ -1255,6 +1266,19 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 	if approvalNoticeOwed(d, pr.Name, i.ID) {
 		if err := s.approvalNotice(ctx, pr, i, d); err != nil {
 			*failures = errors.Join(*failures, err)
+		}
+	}
+	// An uncertain receipt that still holds after reconciliation owes its
+	// one deduplicated notice. The identifier is persisted before the
+	// emission, and a repeated scan of the same state finds it armed and
+	// emits nothing; a channel failure never alters the human hold.
+	if deliveryRequiresHuman(d) {
+		if notice := armUncertain(d, pr.Name, i.ID); notice != "" {
+			if err := d.save(ctx, pr, i.ID); err != nil {
+				*failures = errors.Join(*failures, err)
+			} else {
+				s.emitUncertainNotice(pr, i, d, notice)
+			}
 		}
 	}
 }
@@ -1837,6 +1861,8 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Delivery.Authorized = false
 			d.Delivery.ApprovalMessage = ""
 			d.Delivery.Approval = nil
+			d.Delivery.Uncertain = false
+			d.Delivery.UncertainNotice = ""
 		}
 		d.Hold = "paused"
 		d.clearResult()
