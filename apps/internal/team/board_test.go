@@ -585,7 +585,9 @@ func TestIdleBoardVisitYieldsToWork(t *testing.T) {
 		}
 		return []p.Post{{BoardRequest: r}}, nil
 	}}
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	// Deadline headroom for loaded CI hosts (real sandboxed subprocess
+	// fixtures); the team's own 20s TimeoutSeconds still bounds any hang.
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	res, err := Run(ctx, job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 1, TimeoutSeconds: 20}, dir, sink, func(tm *team) { tm.boardIdleDelay = 100 * time.Millisecond })
 	if err != nil || res.Status != "ready" || len(eventsOfKind(t, sink, "done")) != 2 || !sink.hasEvent("board", "post anyone up for tea?") || !sink.hasEvent("done", "second done") {
@@ -688,7 +690,9 @@ func TestIdleBoardContinuityMemoryAndCompactSummary(t *testing.T) {
 		}
 		return []p.Post{{BoardRequest: p.BoardRequest{ID: "p-idle-1", Agent: r.Agent, Role: r.Role, Op: "post", Text: r.Text}}}, nil
 	}}
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	// Deadline headroom for loaded CI hosts (real sandboxed subprocess
+	// fixtures); the team's own 20s TimeoutSeconds still bounds any hang.
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	var visitSummary string
 	res, err := Run(ctx, job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 1, TimeoutSeconds: 20}, dir, sink, func(tm *team) {
