@@ -9,6 +9,7 @@ package node
 // the rest, and a dead claim's directory is left reclaimable.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -140,8 +141,10 @@ func TestPermanentRefusalMatchesOnlyTheExactConflict(t *testing.T) {
 	}{
 		"revoked":              {ErrRevoked, true},
 		"wrapped revoked":      {fmt.Errorf("send: %w", ErrRevoked), true},
-		"exact 422 conflict":   {&serverFailure{msg: "HTTP 422: event ID conflict\n", status: http.StatusUnprocessableEntity}, true},
+		"typed 422 conflict":   {&serverFailure{msg: "event: HTTP 422: event ID conflict", status: http.StatusUnprocessableEntity, eventIDConflict: true}, true},
+		"crafted suffix body":  {&serverFailure{msg: "event: HTTP 422: other: HTTP 422: event ID conflict", status: http.StatusUnprocessableEntity}, false},
 		"422 other diagnostic": {&serverFailure{msg: "HTTP 422: event session does not match this claim", status: http.StatusUnprocessableEntity}, false},
+		"422 truncated body":   {&serverFailure{msg: "HTTP 422: event ID conf", status: http.StatusUnprocessableEntity}, false},
 		"500":                  {&serverFailure{msg: "HTTP 500: boom", status: http.StatusInternalServerError}, false},
 		"plain error":          {errors.New("boom"), false},
 		"nil":                  {nil, false},
@@ -149,6 +152,22 @@ func TestPermanentRefusalMatchesOnlyTheExactConflict(t *testing.T) {
 	for name, tc := range cases {
 		if got := permanentRefusal(tc.err); got != tc.want {
 			t.Errorf("%s: permanentRefusal = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestRefusalReasonIsFixedAndSanitized(t *testing.T) {
+	cases := map[string]struct {
+		err  error
+		want string
+	}{
+		"revoked":    {ErrRevoked, "claim revoked"},
+		"conflict":   {&serverFailure{status: http.StatusUnprocessableEntity, eventIDConflict: true}, "event ID conflict"},
+		"other":      {errors.New("secret-cookie pending-1-token.json"), "permanent server refusal"},
+	}
+	for name, tc := range cases {
+		if got := refusalReason(tc.err); got != tc.want {
+			t.Errorf("%s: refusalReason = %q, want %q", name, got, tc.want)
 		}
 	}
 }
@@ -180,3 +199,99 @@ func TestRetirePendingEntryRemovesPlainAndPublishEntries(t *testing.T) {
 		t.Fatalf("retiring a missing entry must be idempotent: %v", err)
 	}
 }
+
+func TestSendLogsClassifiesExactBodyOnTheOpEvent(t *testing.T) {
+	// The 422 body is classified once, from its exact trimmed bytes at the
+	// op event, before formatting: a crafted suffix body that merely ends
+	// with the conflict diagnostic, and a body truncated by the bound, are
+	// both transient — only the exact body retires its entry.
+	events := map[string]string{
+		"ev-suffix":    "other: HTTP 422: event ID conflict",
+		"ev-truncated": strings.Repeat("x", 600) + "event ID conflict",
+		"ev-exact":     "event ID conflict\n",
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/exec/event", func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var ev p.Event
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			http.Error(w, "bad", http.StatusUnprocessableEntity)
+			return
+		}
+		body, ok := events[ev.ID]
+		if !ok {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Error(w, body, http.StatusUnprocessableEntity)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	c := NewClient(srv.URL, "token", testClaimKey, dir)
+	log, closer := openTeamLog(dir, "token", testClaimKey)
+	c.bgLog = log
+	ctx := context.Background()
+	ordered := []string{"ev-suffix", "ev-truncated", "ev-exact"}
+	for _, id := range ordered {
+		if err := c.Log(ctx, p.Event{ID: id, Kind: "journal-summary"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A transient failure stops the pass at the first crafted body — with
+	// the raw body staying out of the log.
+	err := c.flush(ctx)
+	if err == nil || !strings.Contains(err.Error(), "other: HTTP 422: event ID conflict") {
+		t.Fatalf("the crafted suffix body is transient, flush must report it: %v", err)
+	}
+	if err := closer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, teamLogName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte("HTTP 422")) || bytes.Contains(b, []byte("other:")) || bytes.Contains(b, []byte(strings.Repeat("x", 50))) {
+		t.Fatalf("the log keeps the status, never a raw body: %s", b)
+	}
+	left, err := pendingEvents(dir)
+	if err != nil || len(left) != 3 {
+		t.Fatalf("spool after transient pass = %v (%v), want all three kept", left, err)
+	}
+
+	// The exact body is the one permanent refusal: its entry retires with
+	// a fixed sanitized reason and never the entry's own basename.
+	dir2 := t.TempDir()
+	mux2 := http.NewServeMux()
+	mux2.HandleFunc("/api/v1/exec/event", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "event ID conflict\n", http.StatusUnprocessableEntity)
+	})
+	srv2 := httptest.NewServer(mux2)
+	defer srv2.Close()
+	c2 := NewClient(srv2.URL, "token", testClaimKey, dir2)
+	log2, closer2 := openTeamLog(dir2, "token", testClaimKey)
+	c2.bgLog = log2
+	if err := c2.Log(ctx, p.Event{ID: "ev-conflict", Kind: "journal-summary"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.flush(ctx); err != nil {
+		t.Fatalf("a retired conflict leaves nothing pending, flush drains clean: %v", err)
+	}
+	if err := closer2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b2, err := os.ReadFile(filepath.Join(dir2, teamLogName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b2, []byte(`"reason":"event ID conflict"`)) ||
+		bytes.Contains(b2, []byte("pending-")) {
+		t.Fatalf("retirement log must carry the fixed reason only: %s", b2)
+	}
+	left, err = pendingEvents(dir2)
+	if err != nil || len(left) != 0 {
+		t.Fatalf("spool after conflict = %v (%v), want empty", left, err)
+	}
+}
+
