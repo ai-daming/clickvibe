@@ -11,6 +11,8 @@ import {
   normalizeModelsConfig,
   normalizeRunnerPathConfig,
   normalizeRunnerPathWriteResult,
+  observationText,
+  reasonName,
   unknownOnlineCapabilityCount,
 } from './runnerManagementModel'
 import type { RuntimeRunner } from './runtimeModel'
@@ -114,6 +116,91 @@ describe('normalizeRunnerCapabilities #1079 fields', () => {
     expect(result.capabilities!.cli_tools).toBeUndefined()
     expect(result.capabilities!.model_catalog).toBeUndefined()
     expect(result.capabilities!.custom_paths).toBeUndefined()
+  })
+})
+
+describe('normalizeRunnerCapabilities #1132 runtime-missing', () => {
+  it('accepts runtime-missing on CLI tools, sandbox sub-observations and custom paths', () => {
+    const result = normalizeRunnerCapabilities({
+      cli_tools: [
+        {
+          name: 'codex',
+          state: 'unavailable',
+          reason: 'runtime-missing',
+          auth: { state: 'configured' },
+          sandbox: { state: 'unavailable', reason: 'runtime-missing' },
+        },
+      ],
+      custom_paths: [{ kind: 'toolchain', index: 0, state: 'unavailable', reason: 'runtime-missing' }],
+    })
+    expect(result.capabilities!.cli_tools).toEqual([
+      {
+        name: 'codex',
+        state: 'unavailable',
+        reason: 'runtime-missing',
+        auth: { state: 'configured' },
+        sandbox: { state: 'unavailable', reason: 'runtime-missing' },
+      },
+    ])
+    expect(result.capabilities!.custom_paths).toEqual([
+      { kind: 'toolchain', index: 0, state: 'unavailable', reason: 'runtime-missing' },
+    ])
+    expect(result.invalidFields).toEqual([])
+  })
+
+  it('keeps an untrusted unavailable reason degraded to unavailable without echoing it, and keeps valid siblings', () => {
+    const result = normalizeRunnerCapabilities({
+      cli_tools: [
+        { name: 'codex', state: 'unavailable', reason: 'future-reason', sandbox: { state: 'unavailable', reason: 'future-reason' } },
+        { name: 'claude', state: 'available', version: '1.0', auth: { state: 'configured' }, sandbox: { state: 'available' } },
+      ],
+      custom_paths: [
+        { kind: 'cli', index: 0, state: 'unavailable', reason: 'future-reason' },
+        { kind: 'toolchain', index: 0, state: 'available', tools: [{ name: 'go' }] },
+      ],
+    })
+    expect(result.capabilities!.cli_tools).toEqual([
+      { name: 'codex', state: 'unavailable', sandbox: { state: 'unavailable' } },
+      { name: 'claude', state: 'available', version: '1.0', auth: { state: 'configured' }, sandbox: { state: 'available' } },
+    ])
+    expect(result.capabilities!.custom_paths).toEqual([
+      { kind: 'cli', index: 0, state: 'unavailable' },
+      { kind: 'toolchain', index: 0, state: 'available', tools: [{ name: 'go' }] },
+    ])
+  })
+
+  it('diagnoses a runtime-missing CLI as unavailable with the fixed Chinese reason name', () => {
+    const rt = runner({
+      id: 'rt',
+      capabilities: {
+        cli_tools: [
+          { name: 'codex', state: 'unavailable', reason: 'runtime-missing', auth: { state: 'configured' }, sandbox: { state: 'available' } },
+        ],
+        model_catalog: [{ cli: 'codex', models: ['gpt-x'] }],
+      },
+    })
+    expect(matchModelOnRunner(rt, { cli: 'codex', model: 'gpt-x' })).toEqual({
+      state: 'unavailable',
+      reason: 'CLI codex 不可用（缺少运行依赖）',
+    })
+  })
+})
+
+describe('reasonName #1132 prototype-key guard', () => {
+  it('degrades non-own keys (prototype members) to the fixed fallback text', () => {
+    for (const reason of ['toString', 'constructor', '__proto__', 'hasOwnProperty']) {
+      expect(reasonName(reason)).toBe('原因未记录')
+      expect(observationText({ state: 'unavailable', reason })).toBe(
+        `不可用（原因未记录）`,
+      )
+    }
+  })
+
+  it('still maps every own allow-list key', () => {
+    expect(reasonName('runtime-missing')).toBe('缺少运行依赖')
+    expect(reasonName('not-found')).toBe('未找到可执行文件')
+    expect(reasonName(undefined)).toBe('原因未记录')
+    expect(reasonName('')).toBe('原因未记录')
   })
 })
 

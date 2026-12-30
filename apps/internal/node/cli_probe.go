@@ -365,7 +365,7 @@ func probeSandboxVersion(ctx context.Context, exe string, pathDirs []string) *sa
 		// direct run never substitutes for the sandbox self-check.
 		return unknown
 	}
-	sandboxOut, _, sandboxErr := boundedCommand(ctx, boxed, scratch, env)
+	sandboxOut, sandboxErrOut, outOverflow, errOverflow, sandboxErr := boundedCommandStreams(ctx, boxed, scratch, env)
 	switch {
 	case sandboxErr == nil:
 		// The version is reported only for a CLI the sandbox actually
@@ -387,6 +387,28 @@ func probeSandboxVersion(ctx context.Context, exe string, pathDirs []string) *sa
 		// under the boundary, which is exactly the #1024 conclusion —
 		// unavailable with the fixed sandbox reason, never a host-side
 		// direct run standing in for the self-check.
+		//
+		// #1132 narrows one case out of that conclusion: when the sandbox
+		// demonstrably launched the CLI and the run failed only because an
+		// interpreter/runtime (e.g. `node` behind a shebang `env`) is missing
+		// from the probe PATH, the reason is the runtime-missing enum — the
+		// sandbox is not to blame, the runtime dependency is. The
+		// classification is controlled (fixed enums, exit status 127 plus the
+		// concrete env/shell wording on a complete capture) and conservative:
+		// timeouts, real refusals, unknown non-zero exits, signal deaths and
+		// truncated output all keep the sandbox-side verdict. A failure never
+		// carries a version or any stderr text.
+		reason := classifySandboxLaunchFailure(sandboxOut, sandboxErrOut, outOverflow, errOverflow, sandboxErr)
+		if reason == p.CLIReasonRuntimeMissing {
+			// The launcher ran inside the boundary, so the sandbox itself is
+			// launchable: the sub-observation stays a plain available with no
+			// reason, exactly like the success case, and the runtime failure
+			// lives only in the CLI observation's controlled reason.
+			return &sandboxVersionProbe{
+				state: p.ObservationUnavailable, reason: p.CLIReasonRuntimeMissing,
+				sandbox: &p.SandboxObservation{State: p.ObservationAvailable},
+			}
+		}
 		return &sandboxVersionProbe{
 			state: p.ObservationUnavailable, reason: p.CLIReasonSandboxRefused,
 			sandbox: &p.SandboxObservation{State: p.ObservationUnavailable, Reason: p.CLIReasonSandboxRefused},
@@ -811,6 +833,14 @@ func dedupePaths(paths []string) []string {
 // leaves the probe process: the captured text is only ever reduced to a
 // sanitized version token.
 func boundedCommand(ctx context.Context, argv []string, dir string, env []string) (string, string, error) {
+	stdout, stderr, _, _, err := boundedCommandStreams(ctx, argv, dir, env)
+	return stdout, stderr, err
+}
+
+// boundedCommandStreams is boundedCommand with the streams' truncation
+// reported: a stream that overflowed its bounded writer is flagged so a
+// failure classifier can refuse to draw conclusions from partial evidence.
+func boundedCommandStreams(ctx context.Context, argv []string, dir string, env []string) (string, string, bool, bool, error) {
 	attempt, cancel := context.WithTimeout(ctx, cliCommandBound)
 	defer cancel()
 	cmd := exec.CommandContext(attempt, argv[0], argv[1:]...)
@@ -821,9 +851,9 @@ func boundedCommand(ctx context.Context, argv []string, dir string, env []string
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
 	if err != nil && attempt.Err() != nil {
-		return "", "", attempt.Err()
+		return "", "", stdout.overflow, stderr.overflow, attempt.Err()
 	}
-	return stdout.buf.String(), stderr.buf.String(), err
+	return stdout.buf.String(), stderr.buf.String(), stdout.overflow, stderr.overflow, err
 }
 
 // isDeadline reports whether err is the probe's own bound elapsing.

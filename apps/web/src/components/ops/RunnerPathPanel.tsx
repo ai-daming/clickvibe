@@ -2,7 +2,14 @@ import { useState } from 'react'
 import type { RunnerPathKind, RunnerStatusView } from '../../api/types'
 import { TriangleAlert } from 'lucide-react'
 import { PATH_KINDS } from './runnerCapabilities'
-import { pathKindLabel, pathObservationText, isRedactedPath, type RunnerPathUiState } from './runnerManagementModel'
+import {
+  isRuntimeMissing,
+  pathKindLabel,
+  pathObservationText,
+  RUNTIME_MISSING_HINT,
+  isRedactedPath,
+  type RunnerPathUiState,
+} from './runnerManagementModel'
 import { btnCls, FeedbackBox, inputCls } from './RunnerManagementControls'
 import { Badge } from './RuntimePresentation'
 import type { RuntimeRunner } from './runtimeModel'
@@ -191,6 +198,11 @@ export function RunnerPathPanel({
                         >
                           {text.text}
                         </div>
+                        {isRuntimeMissing(result?.reason) && (
+                          <div data-testid="path-runtime-hint" className="mt-1 text-inkMuted">
+                            {RUNTIME_MISSING_HINT}
+                          </div>
+                        )}
                       </div>
                       <button
                         type="button"
