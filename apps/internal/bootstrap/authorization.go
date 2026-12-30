@@ -328,7 +328,26 @@ func (f *Flow) componentsReady(ctx context.Context, fctx *Context, results []Che
 	if err != nil {
 		return err
 	}
-	authResults := f.Auth.Run(ctx, AuthRequest{
+	auth := f.Auth
+	// Recovery of an existing imported setup recognizes the matching
+	// project from the earlier choice record, server.json and the repository
+	// the access step verifies live. Paid role tools are not re-probed just
+	// to recover/restart that already-authorized service; the result states
+	// that explicitly and config/access are still verified. A fresh first
+	// import (no earlier choice record or no matching configured project)
+	// keeps full role verification.
+	if postReadyApplicable(fctx.Choices) && auth.VerifyRoles != nil {
+		if project, ok := f.recoveredProject(fctx.Root, inputs.FirstRepoPath); ok {
+			name := roleSafe(project)
+			auth.VerifyRoles = func(context.Context, AuthRequest) AuthResult {
+				return AuthResult{
+					Status: AuthReady,
+					Detail: "existing imported project " + name + " recovery: role tool readiness was not re-probed and no billable model call was started",
+				}
+			}
+		}
+	}
+	authResults := auth.Run(ctx, AuthRequest{
 		Context:          fctx,
 		Results:          results,
 		AfterPrepare:     afterPrepare,
@@ -345,6 +364,21 @@ func (f *Flow) componentsReady(ctx context.Context, fctx *Context, results []Che
 		return nil
 	}
 	fmt.Fprintf(f.Term.Out, "All required components are ready under %s.\n", fctx.Root)
-	WriteStartupCommands(f.Term.Out, fctx.Root, fctx.Choices, results)
+	// Post-ready phase (Issue #1028): only after components AND authorization
+	// are verified ready does the entry import the first repository and
+	// launch the selected services. A cancelled terminal or context stops
+	// the run with ErrCancelled; completed facts stay on disk and a re-run
+	// recognizes them.
+	if err := f.runPostReady(ctx, fctx, results, inputs.FirstRepoPath); err != nil {
+		return err
+	}
+	if len(f.PostReadyResults) == 0 {
+		// The post-ready phase did not record an outcome (not applicable, no
+		// composition, or no verified repository): keep the previous
+		// ready-to-copy startup commands and withheld-Server note. Once an
+		// entry ran, its launch handoff (or failure recovery hint) is the
+		// single start path, so no second manual start command is printed.
+		WriteStartupCommands(f.Term.Out, fctx.Root, fctx.Choices, results)
+	}
 	return nil
 }

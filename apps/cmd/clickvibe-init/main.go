@@ -6,9 +6,12 @@
 // those choices require, then prepares or recognizes the local service
 // configuration, verifies repository access or the existing Server
 // connection, and verifies the selected role tools after explicit
-// confirmation of any billable model call. It never starts a service,
-// changes the ambient PATH, global Git or shell configuration, or grants a
-// system privilege.
+// confirmation of any billable model call. After everything is verified
+// ready, a new installation with a local Server imports its first repository
+// only on explicit confirmation and starts or recognizes the selected
+// services; it never changes the ambient PATH, global Git or shell
+// configuration, grants a system privilege, or installs an unattended
+// background service.
 //
 // Usage:
 //
@@ -59,27 +62,30 @@ const (
 	ExitUnknown     = 5 // one or more checks are not implemented in this build (readiness unknown)
 )
 
-// run is the testable entry with the default authorization composition.
+// run is the testable entry with the default authorization and post-ready
+// compositions.
 func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer, hooks bootstrap.Hooks) int {
-	return runWithAuth(ctx, args, in, out, errOut, hooks, bootstrap.EntryAuthorization())
+	return runWithAuth(ctx, args, in, out, errOut, hooks, bootstrap.EntryAuthorization(), bootstrap.EntryPostReady())
 }
 
-// runWithAuth is the testable entry with explicit authorization hooks.
-func runWithAuth(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer, hooks bootstrap.Hooks, auth bootstrap.Authorization) int {
+// runWithAuth is the testable entry with explicit authorization and post-ready
+// hooks.
+func runWithAuth(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer, hooks bootstrap.Hooks, auth bootstrap.Authorization, postReady bootstrap.PostReadyEntries) int {
 	switch {
 	case len(args) == 0:
 	case len(args) == 1 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help"):
 		fmt.Fprintf(out, "usage: %s\n"+
 			"Run without arguments from the install directory (press Enter to accept the current directory).\n"+
 			"It checks and optionally prepares required components, then prepares or recognizes server.json/runner.json/intake.json, verifies repository read/pull or the existing Server connection and authorization scope, and verifies the selected role tools through their real tool channel.\n"+
-			"Write permission is never probed and stays unknown. No service is started automatically, no global Git or shell configuration is changed, and billable model calls run only after their purpose and cost source are shown and you explicitly confirm them; when configuration or identity cannot be verified, paid role checks are skipped. A new server.json with zero projects is prepared, but the Server startup command is withheld until the first repository is imported.\n"+
+			"Write permission is never probed and stays unknown. No service is started before its configuration, access and required authorization are verified; no global Git or shell configuration is changed, and billable model calls run only after their purpose and cost source are shown and you explicitly confirm them; when configuration or identity cannot be verified, paid role checks are skipped. A new server.json with zero projects is prepared, and nothing starts its Server until the first repository import is confirmed.\n"+
+			"After everything is verified ready, a new installation with a local Server imports its first repository using the repository the authorization step just verified (previewing the target branch, adoption labels, history scope and check suggestions, adopted only on your explicit confirmation), registers it once, then starts or recognizes the selected services, showing the project, the Runner connection, the console URL and the session limits. Re-running with the recorded choices after the import recognizes the existing project, re-verifies configuration and repository access live, and recovers or restarts the service with the original configuration without another import confirmation or renewed billable role probes (a fresh first import still verifies the selected role tools). Services stay in the current login session (signing out on Windows, or a machine restart, stops them); no unattended background service is installed, and re-running after a restart reuses the same configuration to start them again. Joining an existing Server ends after the Runner connection and role values; it never imports or starts a Server here.\n"+
 			"Exit codes: 0 ready, 1 runtime error, 2 usage error, 3 interrupted (re-run to resume), 4 action required, 5 readiness unknown (unimplemented step).\n", bootstrap.EntryName())
 		return ExitReady
 	default:
 		fmt.Fprintf(errOut, "%s: unexpected arguments %q; run without arguments (or -version)\n", bootstrap.EntryName(), args)
 		return ExitUsage
 	}
-	flow := &bootstrap.Flow{Term: bootstrap.NewTerminal(in, out), Hooks: hooks, Auth: auth}
+	flow := &bootstrap.Flow{Term: bootstrap.NewTerminal(in, out), Hooks: hooks, Auth: auth, PostReady: postReady}
 	results, err := flow.Run(ctx)
 	if err != nil {
 		if errors.Is(err, bootstrap.ErrCancelled) || ctx.Err() != nil {
@@ -107,6 +113,12 @@ func runWithAuth(ctx context.Context, args []string, in io.Reader, out, errOut i
 		case bootstrap.RecoveryNeedsAction:
 			return ExitNeedsAction
 		case bootstrap.RecoveryIncomplete:
+			return ExitUnknown
+		}
+		if postState := bootstrap.SummarizePostReady(flow.PostReadyResults); postState != bootstrap.RecoveryReady {
+			if postState == bootstrap.RecoveryNeedsAction {
+				return ExitNeedsAction
+			}
 			return ExitUnknown
 		}
 		return ExitReady

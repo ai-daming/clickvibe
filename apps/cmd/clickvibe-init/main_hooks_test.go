@@ -71,7 +71,7 @@ func TestRunNeedsActionWhenStartupPathDirUnrepresentable(t *testing.T) {
 	// this #1023 PATH test fails only for the unrepresentable directory and
 	// is not masked by unrelated new-flow input.
 	input := "\n\n\n\n\n\n\n\n"
-	code, out, errOut := runAuthIn(t, dir, input, hooks, bootstrap.Authorization{})
+	code, out, errOut := runAuthIn(t, dir, input, hooks, bootstrap.Authorization{}, bootstrap.PostReadyEntries{})
 	if code != ExitNeedsAction {
 		t.Fatalf("code = %d, want %d. err=%q\n%s", code, ExitNeedsAction, errOut, out)
 	}
