@@ -145,3 +145,161 @@ func assertAppSecurityHeaders(t *testing.T, what string, res *http.Response) {
 		t.Fatalf("%s: got X-Content-Type-Options %q, want nosniff", what, got)
 	}
 }
+
+// SPA page routes served end to end through the real HTTP entry: known
+// frontend paths (with encoded segments and query strings) return the
+// embedded index.html with the HTML content type and console headers.
+func TestRootConsoleSPARoutes(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+
+	paths := []string{
+		"/",
+		"/?tab=chats",
+		"/projects/demo",
+		"/projects/demo?x=1",
+		"/projects/demo/chats",
+		"/projects/demo/issues",
+		"/projects/demo/todo",
+		"/projects/demo/queue",
+		"/projects/demo/config",
+		"/projects/demo/logs",
+		"/projects/demo/usage",
+		"/projects/demo/storage",
+		"/projects/demo/chats/c1",
+		"/projects/demo/issues/i2",
+		"/projects/%E9%A1%B9%E7%9B%AEA",
+		"/index.html",
+		"/projects/a%2Fb",
+		"/projects/demo/chats/chat%2Fid-encoded",
+		"/projects/%2F",
+		"/projects/demo/chats/chat%20one",
+		"/system",
+		"/system/overview",
+		"/system/runtime",
+		"/system/runner-team",
+		"/system/project-runtime",
+		"/system/channels",
+		"/system/audit",
+		"/system/posts",
+		"/system/logs",
+		"/system/storage",
+		"/system/usage",
+	}
+	for _, p := range paths {
+		res, body := c.do("GET", p, "", "", "")
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status %d body %s", p, res.StatusCode, body)
+		}
+		if ct := res.Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
+			t.Fatalf("GET %s: content type %q", p, ct)
+		}
+		assertAppSecurityHeaders(t, "GET "+p, res)
+		if !strings.Contains(string(body), `id="root"`) {
+			t.Fatalf("GET %s: body must be the app shell, got %s", p, body)
+		}
+	}
+}
+
+// Failure paths end to end: retired /app routes, unknown pages, overlong
+// segments, missing assets and traversal attempts all stay 404 on the first
+// response — the no-redirect client proves no intermediate 301 masks them.
+func TestRootConsoleUnknownAndTraversalNotFound(t *testing.T) {
+	srv := newTestServer(t, nil, "")
+	c := newClient(t, srv)
+
+	for _, p := range []string{
+		"/app",
+		"/app/",
+		"/app/assets/app.js",
+		"/unknown",
+		"/projects",
+		"/projects/",
+		"/projects/demo/unknown",
+		"/projects/demo/chats/c1/extra",
+		"/projects/demo/issues/i2/x",
+		"/system/unknown",
+		"/system/overview/extra",
+		"/assets/does-not-exist.js",
+		"/assets/",
+		"/assets/%2e%2e/index.html",
+		"/projects/a%2F%2e%2e",
+		"/projects/demo%2F%2e%2F%2e%2e",
+		"/assets/a%2Fb.js",
+		"/%2Findex.html",
+	} {
+		res, body := c.do("GET", p, "", "", "")
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: status %d body %s, want 404", p, res.StatusCode, body)
+		}
+		if res.StatusCode/100 == 3 {
+			t.Fatalf("GET %s: unexpected redirect", p)
+		}
+		assertAppSecurityHeaders(t, "GET "+p, res)
+		if strings.Contains(string(body), `id="root"`) {
+			t.Fatalf("GET %s must not fall back to index.html", p)
+		}
+	}
+
+	// Traversal with encoded dot segments under real prefixes: the first
+	// response is a plain 404 — no redirect, no app shell.
+	for _, p := range []string{"/assets/%2e%2e/index.html", "/projects/%2e%2e/index.html", "/%2e%2e/%2e%2e/etc/passwd"} {
+		res, _ := c.do("GET", p, "", "", "")
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: first response status %d, want 404", p, res.StatusCode)
+		}
+		assertAppSecurityHeaders(t, "GET "+p, res)
+	}
+
+	// Literal dot segments, duplicate slashes and NUL bytes must be rejected
+	// on the first response — a plain 404 with no Location and never the
+	// index.html shell. Neither ServeMux layer may clean and redirect them
+	// into a canonical console path (#1134). A %2F-encoded slash inside a
+	// segment is NOT rejected: an id may contain a slash, so /projects/a%2Fb
+	// and /projects/demo/chats/chat%2Fid-encoded are legal page routes (see
+	// TestRootConsoleSPARoutes) and /projects/%2F is one non-empty encoded
+	// project segment. /%2F itself is still 404 on the first response — it is
+	// neither a page route nor a file, and no mux layer redirects it.
+	for _, p := range []string{
+		"/../index.html",
+		"/./index.html",
+		"/projects/../index.html",
+		"/app/../",
+		"/..",
+		"/.",
+		"//evil.example/x",
+		"/assets//index.html",
+		"/%2e%2e/index.html",
+		"/%2E%2E/",
+		"/%00hidden",
+	} {
+		res, body := c.do("GET", p, "", "", "")
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: first response status %d body %s, want 404", p, res.StatusCode, body)
+		}
+		if loc := res.Header.Get("Location"); loc != "" {
+			t.Fatalf("GET %s: unexpected Location %q", p, loc)
+		}
+		assertAppSecurityHeaders(t, "GET "+p, res)
+		if strings.Contains(string(body), `id="root"`) {
+			t.Fatalf("GET %s must not fall back to index.html", p)
+		}
+	}
+
+	// Encoded slashes never redirect at either layer and never read another
+	// embedded static file path: /%2F and an encoded-slash asset path stay a
+	// plain first-response 404 with the console headers and no shell.
+	for _, p := range []string{"/%2F", "/assets/a%2Fb.js"} {
+		res, body := c.do("GET", p, "", "", "")
+		if res.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s: first response status %d body %s, want 404", p, res.StatusCode, body)
+		}
+		if loc := res.Header.Get("Location"); loc != "" {
+			t.Fatalf("GET %s: unexpected Location %q", p, loc)
+		}
+		assertAppSecurityHeaders(t, "GET "+p, res)
+		if strings.Contains(string(body), `id="root"`) {
+			t.Fatalf("GET %s must not fall back to index.html", p)
+		}
+	}
+}
