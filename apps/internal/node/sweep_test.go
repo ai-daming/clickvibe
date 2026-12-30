@@ -1005,12 +1005,13 @@ func TestSweepUnreadableJournalKeepsNativeScratch(t *testing.T) {
 
 // TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases: a dead claim's
 // stale spool names a private CLI state generation whose native session
-// file is unreadable — a real capture failure, not a genuine gap. The
-// salvage must keep the spool with its recorded native_source, so the sweep
-// keeps the cli-* generation while still releasing tmp/, wt/ and home/.
-// After the read failure clears, the next sweep's recovery captures the
-// bytes, ends the spool, releases the cli generation, and — with the
-// pending evidence drained — fully reclaims the claim directory.
+// files are one readable and one unreadable — a partial real I/O failure,
+// not a genuine gap. The salvage must keep the spool with its recorded
+// native_source, so the sweep keeps only the cli-* generation the meta
+// names while releasing unrelated cli-* scratch and tmp/, wt/ and home/.
+// After the read failure clears, the next sweep's recovery captures both
+// original files byte-exact, ends the spool, releases the cli generation,
+// and — with the pending evidence drained — fully reclaims the claim.
 func TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads through permission bits")
@@ -1022,19 +1023,32 @@ func TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases(t *testing.T) {
 		t.Fatal(err)
 	}
 	cliDir := filepath.Join(dir, "cli-fail", "state")
-	nativeRel := filepath.Join("sessions", "2026", "rollout-fail.jsonl")
-	nativeSrc := filepath.Join(cliDir, nativeRel)
-	source := []byte("native session facts of the failed capture")
-	writeNative := func(mode os.FileMode) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(nativeSrc), 0o700); err != nil {
+	otherCli := filepath.Join(dir, "cli-other", "state")
+	for _, sub := range []string{otherCli, filepath.Join(dir, "tmp/lead/cache"), filepath.Join(dir, "wt/repo/.git"), filepath.Join(dir, "home/lead/.claude")} {
+		if err := os.MkdirAll(sub, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(nativeSrc, source, mode); err != nil {
+		if err := os.WriteFile(filepath.Join(sub, "scratch"), []byte("scratch"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	writeNative(0o600)
+	readableRel := filepath.Join("sessions", "2026", "rollout-ok.jsonl")
+	blockedRel := filepath.Join("sessions", "2026", "rollout-fail.jsonl")
+	readableSrc := filepath.Join(cliDir, readableRel)
+	nativeSrc := filepath.Join(cliDir, blockedRel)
+	readableBody := []byte("{\"type\":\"ok\",\"seq\":1}\n")
+	source := []byte("{\"type\":\"blocked\",\"seq\":2}\n")
+	for _, f := range []struct {
+		path string
+		body []byte
+	}{{readableSrc, readableBody}, {nativeSrc, source}} {
+		if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.path, f.body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	spool := filepath.Join(dir, p.JournalRoot, "launch-fail")
 	if err := os.MkdirAll(filepath.Join(spool, "bodies"), 0o700); err != nil {
 		t.Fatal(err)
@@ -1059,12 +1073,8 @@ func TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(spool, "bodies", "input.txt"), []byte("prompt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, sub := range []string{"tmp/lead/cache", "wt/repo/.git", "home/lead/.claude"} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// The real capture failure: the only native session file is unreadable.
+	// The real partial I/O failure: one allowlisted native file is readable
+	// and the other is unreadable.
 	if err := os.Chmod(nativeSrc, 0o000); err != nil {
 		t.Fatal(err)
 	}
@@ -1073,11 +1083,11 @@ func TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases(t *testing.T) {
 	var notes []string
 	sweepRuntime(Config{Runtime: runtime, SweepAfterSeconds: 3600, journalPublisher: okPublisher}, time.Now(), func(n string) { notes = append(notes, n) })
 
-	// The failed capture keeps the evidence source: the spool stays open
-	// with its recorded native_source, the cli generation stays, and the
-	// heavy execution-only scratch releases regardless.
+	// The partial failure keeps the evidence source: the spool stays open
+	// with its recorded native_source, the named cli generation stays, and
+	// every unrelated cli-* generation plus heavy execution scratch releases.
 	if _, err := os.Stat(filepath.Join(spool, p.JournalArchivedName)); !os.IsNotExist(err) {
-		t.Fatalf("a failed capture must not end the spool: %v", err)
+		t.Fatalf("a partial capture failure must not end the spool: %v", err)
 	}
 	var kept map[string]any
 	if err := json.Unmarshal(mustRead(t, filepath.Join(spool, p.JournalMetaName)), &kept); err != nil {
@@ -1089,8 +1099,14 @@ func TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases(t *testing.T) {
 	if _, err := os.Stat(nativeSrc); err != nil {
 		t.Fatalf("the original native source must survive a failed capture: %v", err)
 	}
+	if got := mustRead(t, readableSrc); string(got) != string(readableBody) {
+		t.Fatalf("the readable original must survive untouched: %q", got)
+	}
 	if _, err := os.Stat(cliDir); err != nil {
 		t.Fatalf("a failed capture keeps the cli generation it may yet harvest: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "cli-other")); !os.IsNotExist(err) {
+		t.Fatalf("the metadata names exactly one generation; the unrelated cli-* releases: %v", err)
 	}
 	for _, sub := range []string{"tmp", "wt", "home"} {
 		if _, err := os.Stat(filepath.Join(dir, sub)); !os.IsNotExist(err) {
@@ -1101,19 +1117,19 @@ func TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases(t *testing.T) {
 		t.Fatalf("the pending evidence stays for the drain: %v", err)
 	}
 
-	// The later recovery: the read failure cleared and the pending evidence
-	// drained, so the next sweep captures the bytes, ends the spool and
-	// fully reclaims the claim directory.
+	// Both original files — the one that was readable all along and the one
+	// whose read failure cleared — travel byte-exact into the pending
+	// upload queue through the real spoolArtifact publisher: the recovery
+	// hands the same bytes to the store the drain will upload.
 	if err := os.Remove(pending); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(nativeSrc, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	writeNative(0o600) // re-create the original bytes
 	ageDir(t, dir, 2*time.Hour)
 	notes = nil
-	sweepRuntime(Config{Runtime: runtime, SweepAfterSeconds: 3600, journalPublisher: okPublisher}, time.Now(), func(n string) { notes = append(notes, n) })
+	sweepRuntime(Config{Runtime: runtime, SweepAfterSeconds: 3600}, time.Now(), func(n string) { notes = append(notes, n) })
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("the recovery's own events keep the claim for the drain: %v", err)
 	}
@@ -1126,15 +1142,39 @@ func TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases(t *testing.T) {
 	if after := pendings(t, dir); after < 2 {
 		t.Fatalf("the recovery's summary and original events are spooled for the drain: %d", after)
 	}
-	// The drain succeeded: its pending entries are gone, and the next sweep
-	// fully reclaims the claim directory.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var recovered [][]byte
+	for _, e := range entries {
+		if !pendingEntry(e.Name()) || !strings.HasSuffix(e.Name(), pendingArtifactSuffix) {
+			continue
+		}
+		var ev p.Event
+		if err := load(filepath.Join(dir, e.Name(), "event.json"), &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind != p.OriginalKind {
+			continue
+		}
+		recovered = append(recovered, mustRead(t, filepath.Join(dir, e.Name(), "content")))
+	}
+	seen := map[string]bool{}
+	for _, body := range recovered {
+		seen[string(body)] = true
+	}
+	if !seen[string(readableBody)] || !seen[string(source)] {
+		t.Fatalf("both original byte contents must be recovered byte-exact: got %q", recovered)
+	}
+	if _, err := os.Stat(readableSrc); !os.IsNotExist(err) {
+		t.Fatalf("the recovered cli generation is released after capture: %v", err)
+	}
+	// The drain succeeded: its pending entries are gone, and the next sweep
+	// fully reclaims the claim directory.
 	for _, e := range entries {
 		if pendingEntry(e.Name()) {
-			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1152,18 +1192,21 @@ func TestSweepFailedHarvestKeepsCliScratchThenRecoveryReleases(t *testing.T) {
 	}
 }
 
-// TestJournalNativeSourceKeptUnknownMetadataSafety: only proven absence
-// releases the cli scratch. A corrupt (unparseable) or unreadable spool
-// meta, or a source whose existence cannot be proven, is unknown — never
-// treated as absent.
-func TestJournalNativeSourceKeptUnknownMetadataSafety(t *testing.T) {
+// TestJournalNativeSourcesKeptUnknownMetadataSafety: only proven absence
+// releases the cli scratch, and only the positively identified generation.
+// A corrupt (unparseable) or unreadable spool meta, or a source whose
+// existence cannot be proven, is unknown — never treated as absent, and it
+// keeps every cli-* as plausible scratch. A meta that positively names one
+// existing generation keeps exactly that entry and releases the unrelated
+// ones.
+func TestJournalNativeSourcesKeptUnknownMetadataSafety(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads through permission bits")
 	}
 	build := func(t *testing.T) (dir, cliDir string) {
 		t.Helper()
 		dir = t.TempDir()
-		cliDir = filepath.Join(dir, "cli-gen", "state")
+		cliDir = filepath.Join(dir, "cli-gen")
 		if err := os.MkdirAll(filepath.Join(dir, p.JournalRoot, "launch-u"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1182,55 +1225,78 @@ func TestJournalNativeSourceKeptUnknownMetadataSafety(t *testing.T) {
 	t.Run("present source is kept", func(t *testing.T) {
 		dir, cliDir := build(t)
 		writeMeta(t, dir, `{"cli":"codex","native_source":"`+cliDir+`"}`)
-		if !journalNativeSourceKept(dir) {
-			t.Fatal("a present source is evidence and stays")
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || !kept["cli-gen"] {
+			t.Fatalf("a present source is evidence and stays: kept=%v keepAll=%v", kept, keepAll)
 		}
 	})
 	t.Run("proven absent source releases", func(t *testing.T) {
 		dir, _ := build(t)
 		writeMeta(t, dir, `{"cli":"codex","native_source":"`+filepath.Join(t.TempDir(), "gone")+`"}`)
-		if journalNativeSourceKept(dir) {
-			t.Fatal("a proven absent source is a genuine gap and releases")
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || len(kept) != 0 {
+			t.Fatalf("a proven absent source is a genuine gap and releases: kept=%v keepAll=%v", kept, keepAll)
 		}
 	})
 	t.Run("missing meta releases", func(t *testing.T) {
 		dir, _ := build(t)
-		if journalNativeSourceKept(dir) {
-			t.Fatal("no recorded identity names no source")
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || len(kept) != 0 {
+			t.Fatalf("no recorded identity names no source: kept=%v keepAll=%v", kept, keepAll)
 		}
 	})
 	t.Run("no journal root releases", func(t *testing.T) {
-		if journalNativeSourceKept(t.TempDir()) {
-			t.Fatal("no journal at all releases")
+		kept, keepAll := journalNativeSourcesKept(t.TempDir())
+		if keepAll || len(kept) != 0 {
+			t.Fatalf("no journal at all releases: kept=%v keepAll=%v", kept, keepAll)
 		}
 	})
-	t.Run("corrupt meta keeps", func(t *testing.T) {
+	t.Run("corrupt meta keeps every generation", func(t *testing.T) {
 		dir, _ := build(t)
-		writeMeta(t, dir, `{"cli":`) // unknown metadata: it may name a source
-		if !journalNativeSourceKept(dir) {
-			t.Fatal("unknown metadata keeps the source it may name")
+		writeMeta(t, dir, `{"cli":`) // unknown metadata: it may name any generation
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if !keepAll {
+			t.Fatalf("unknown metadata keeps the scratch it may name: kept=%v keepAll=%v", kept, keepAll)
 		}
 	})
-	t.Run("unreadable meta keeps", func(t *testing.T) {
+	t.Run("unreadable meta keeps every generation", func(t *testing.T) {
 		dir, cliDir := build(t)
 		writeMeta(t, dir, `{"cli":"codex","native_source":"`+cliDir+`"}`)
 		if err := os.Chmod(filepath.Join(dir, p.JournalRoot, "launch-u"), 0o000); err != nil {
 			t.Fatal(err)
 		}
 		defer os.Chmod(filepath.Join(dir, p.JournalRoot, "launch-u"), 0o700)
-		if !journalNativeSourceKept(dir) {
+		if _, keepAll := journalNativeSourcesKept(dir); !keepAll {
 			t.Fatal("an unreadable meta is unknown, not absent")
 		}
 	})
-	t.Run("unreadable source keeps", func(t *testing.T) {
+	t.Run("unreadable source keeps its identified generation", func(t *testing.T) {
 		dir, cliDir := build(t)
 		writeMeta(t, dir, `{"cli":"codex","native_source":"`+cliDir+`"}`)
 		if err := os.Chmod(cliDir, 0o000); err != nil {
 			t.Fatal(err)
 		}
 		defer os.Chmod(cliDir, 0o700)
-		if !journalNativeSourceKept(dir) {
-			t.Fatal("a source whose existence cannot be proven stays")
+		// The source's identity is positively known even while its bytes
+		// are unreadable: that generation stays, nothing else is pinned.
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || !kept["cli-gen"] {
+			t.Fatalf("an identified but unreadable source stays by name: kept=%v keepAll=%v", kept, keepAll)
+		}
+	})
+	t.Run("mixed generations release the unnamed one", func(t *testing.T) {
+		// Two cli-* scratch generations; the only unarchived spool's meta
+		// positively identifies exactly one. That generation stays, the
+		// unrelated one releases.
+		dir, cliDir := build(t)
+		other := filepath.Join(dir, "cli-scratch")
+		if err := os.MkdirAll(other, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeMeta(t, dir, `{"cli":"codex","native_source":"`+cliDir+`"}`)
+		kept, keepAll := journalNativeSourcesKept(dir)
+		if keepAll || !kept["cli-gen"] || kept["cli-scratch"] {
+			t.Fatalf("the identified generation stays and the unrelated one releases: kept=%v keepAll=%v", kept, keepAll)
 		}
 	})
 }

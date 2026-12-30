@@ -367,6 +367,14 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 // the spool and its recorded NativeSource for a later attempt instead of
 // ending the record. A source that no longer exists is an ordinary genuine
 // gap, not a failure.
+//
+// The classification is shared with the capture itself: spoolNativeCapture
+// returns a typed nativeCaptureOutcome whose kind says whether the source
+// may still yield uncaptured bytes — any discovery or copy read failure,
+// whether or not other files were spooled — while an expected absence (a
+// clean discovery that found no allowlisted files, a disabled flag, an
+// unsupported CLI) is final and never pins an empty source. The outcome is
+// never inferred from the diagnostic wording.
 func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) (string, bool) {
 	if meta.NativeSource == "" {
 		return "", false
@@ -392,7 +400,15 @@ func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) (string,
 		Launch: metaIdent(meta),
 	}, nil)
 	if err != nil {
-		return "recovery from the recorded private CLI state directory: " + protocol.Diagnostic(err.Error()), true
+		// A bare error (a hard spool error) cannot prove the source is
+		// spent, so it stays retryable like a read failure; only the
+		// capture's own outcome decides that the source is spent.
+		retryable := true
+		var outcome *nativeCaptureOutcome
+		if errors.As(err, &outcome) {
+			retryable = outcome.retryable()
+		}
+		return "recovery from the recorded private CLI state directory: " + protocol.Diagnostic(err.Error()), retryable
 	}
 	if len(ev.NativeFiles) > 0 {
 		return strconv.Itoa(len(ev.NativeFiles)) + " native session file(s) were recovered from the private CLI state directory that survived the interruption", false

@@ -3,6 +3,7 @@ package team
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -170,6 +171,137 @@ func TestOpenNativeFileRefusesSymlinkSwap(t *testing.T) {
 	if _, err := openNativeFile(files[0]); err == nil {
 		t.Fatal("openNativeFile followed a swapped symlink")
 	}
+}
+
+// TestSpoolNativeCaptureOutcomeClassification: the capture classifies its
+// own outcome by value, never by diagnostic wording — any discovery or copy
+// read failure, even with other files spooled, is retryable, while an
+// expected absence (a clean source with no allowlisted files, a disabled
+// flag, an unsupported CLI) is final. A hard spool error is returned bare,
+// never as a source outcome.
+func TestSpoolNativeCaptureOutcomeClassification(t *testing.T) {
+	classify := func(t *testing.T, err error) *nativeCaptureOutcome {
+		t.Helper()
+		var outcome *nativeCaptureOutcome
+		if !errors.As(err, &outcome) {
+			t.Fatalf("err %v is not a classified nativeCaptureOutcome", err)
+		}
+		return outcome
+	}
+	t.Run("partial copy failure is retryable", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads through permission bits")
+		}
+		state := t.TempDir()
+		nativeWriteFile(t, state, "sessions/a/rollout-ok.jsonl", []byte("{\"ok\":true}\n"))
+		blocked := nativeWriteFile(t, state, "sessions/b/rollout-blocked.jsonl", []byte("{\"blocked\":true}\n"))
+		if err := os.Chmod(blocked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(blocked, 0o600)
+		ev, err := spoolNativeCapture(t.TempDir(), planNativeCapture([]string{"codex", "exec", "-"}, state), nil)
+		outcome := classify(t, err)
+		if !outcome.retryable() || outcome.kind != nativeOutcomeReadFailure {
+			t.Fatalf("a partial capture may still yield uncaptured bytes and is retryable: %+v", outcome)
+		}
+		if len(ev.NativeFiles) != 1 {
+			t.Fatalf("the readable file still spools: %+v", ev.NativeFiles)
+		}
+	})
+	t.Run("discovery failure with a spooled file is retryable", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads through permission bits")
+		}
+		state := t.TempDir()
+		nativeWriteFile(t, state, "sessions/a/rollout-ok.jsonl", []byte("{\"ok\":true}\n"))
+		nativeWriteFile(t, state, "sessions/b/rollout-hidden.jsonl", []byte("{\"hidden\":true}\n"))
+		if err := os.Chmod(filepath.Join(state, "sessions", "b"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(filepath.Join(state, "sessions", "b"), 0o700)
+		ev, err := spoolNativeCapture(t.TempDir(), planNativeCapture([]string{"codex", "exec", "-"}, state), nil)
+		outcome := classify(t, err)
+		if !outcome.retryable() || outcome.kind != nativeOutcomeReadFailure {
+			t.Fatalf("a discovery failure beside a spooled file is retryable: %+v", outcome)
+		}
+		if len(ev.NativeFiles) != 1 {
+			t.Fatalf("the readable file still spools: %+v", ev.NativeFiles)
+		}
+	})
+	t.Run("discovery failure with nothing found is retryable", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads through permission bits")
+		}
+		state := t.TempDir()
+		nativeWriteFile(t, state, "sessions/b/rollout-hidden.jsonl", []byte("{\"hidden\":true}\n"))
+		if err := os.Chmod(filepath.Join(state, "sessions", "b"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(filepath.Join(state, "sessions", "b"), 0o700)
+		_, err := spoolNativeCapture(t.TempDir(), planNativeCapture([]string{"codex", "exec", "-"}, state), nil)
+		outcome := classify(t, err)
+		if !outcome.retryable() {
+			t.Fatalf("a discovery failure is retryable even when nothing was found: %+v", outcome)
+		}
+	})
+	t.Run("every file unreadable is retryable", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads through permission bits")
+		}
+		state := t.TempDir()
+		blocked := nativeWriteFile(t, state, "sessions/a/rollout-only.jsonl", []byte("{\"only\":true}\n"))
+		if err := os.Chmod(blocked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(blocked, 0o600)
+		_, err := spoolNativeCapture(t.TempDir(), planNativeCapture([]string{"codex", "exec", "-"}, state), nil)
+		if !classify(t, err).retryable() {
+			t.Fatal("an unreadable source with the source present is retryable")
+		}
+	})
+	t.Run("expected absence is final", func(t *testing.T) {
+		state := t.TempDir()
+		nativeWriteFile(t, state, "config/unrelated.json", []byte("{}\n"))
+		_, err := spoolNativeCapture(t.TempDir(), planNativeCapture([]string{"codex", "exec", "-"}, state), nil)
+		outcome := classify(t, err)
+		if outcome.retryable() || outcome.kind != nativeOutcomeExpectedMissing {
+			t.Fatalf("a clean source with no allowlisted files must not pin a later attempt: %+v", outcome)
+		}
+	})
+	t.Run("missing state directory is expected absence", func(t *testing.T) {
+		state := filepath.Join(t.TempDir(), "never-created")
+		_, err := spoolNativeCapture(t.TempDir(), planNativeCapture([]string{"codex", "exec", "-"}, state), nil)
+		outcome := classify(t, err)
+		if outcome.retryable() || outcome.kind != nativeOutcomeExpectedMissing {
+			t.Fatalf("a cleanly absent state directory is an expected absence: %+v", outcome)
+		}
+	})
+	t.Run("disabled flag and unsupported CLI are final", func(t *testing.T) {
+		state := t.TempDir()
+		_, err := spoolNativeCapture(t.TempDir(), planNativeCapture([]string{"pi", "--no-session", "-p"}, state), nil)
+		if classify(t, err).retryable() {
+			t.Fatal("a disabled flag is final")
+		}
+		_, err = spoolNativeCapture(t.TempDir(), nativeCapturePlan{}, nil)
+		if classify(t, err).retryable() {
+			t.Fatal("an unsupported CLI is final")
+		}
+	})
+	t.Run("hard spool error stays bare", func(t *testing.T) {
+		state := t.TempDir()
+		nativeWriteFile(t, state, "sessions/a/rollout-ok.jsonl", []byte("{\"ok\":true}\n"))
+		spool := t.TempDir()
+		// A directory at evidence.json makes the evidence write fail: a
+		// spool failure, never a statement about the source.
+		if err := os.Mkdir(filepath.Join(spool, nativeEvidenceName), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, err := spoolNativeCapture(spool, planNativeCapture([]string{"codex", "exec", "-"}, state), nil)
+		var outcome *nativeCaptureOutcome
+		if err == nil || errors.As(err, &outcome) {
+			t.Fatalf("a hard spool error is returned bare, not as a source outcome: %v", err)
+		}
+	})
 }
 
 func TestSpoolNativeCaptureExactBytesAndGaps(t *testing.T) {
@@ -694,5 +826,36 @@ func TestParseCodexTurnAborted(t *testing.T) {
 		if g.Reason == nativeGapTruncatedRecord {
 			t.Fatalf("aborted terminal should not be reported as missing task_complete: %+v", ev.Gaps)
 		}
+	}
+}
+
+// TestSpoolNativeCaptureDiscoveryFailureBesideCopiedFile: a discovery read
+// failure in one directory beside an allowlisted file that copies cleanly
+// is still a real I/O failure — the hidden file's original bytes are
+// captured nowhere — so the capture outcome is retryable even though the
+// copied file rode along with the returned evidence.
+func TestSpoolNativeCaptureDiscoveryFailureBesideCopiedFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads through permission bits")
+	}
+	state := t.TempDir()
+	nativeWriteFile(t, state, "sessions/a/rollout-ok.jsonl", []byte("{\"ok\":true}\n"))
+	nativeWriteFile(t, state, "sessions/locked/rollout-hidden.jsonl", []byte("{\"hidden\":true}\n"))
+	locked := filepath.Join(state, "sessions", "locked")
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(locked, 0o700)
+	d := discoverNativeFilesOutcome(nativeCLICodex, state, nil)
+	if len(d.files) != 1 || d.ioFailures == 0 {
+		t.Fatalf("discovery must report the copied file and the I/O failure: %+v files=%d ioFailures=%d", d.gaps, len(d.files), d.ioFailures)
+	}
+	ev, err := spoolNativeCapture(t.TempDir(), planNativeCapture([]string{"codex", "exec", "-"}, state), nil)
+	var outcome *nativeCaptureOutcome
+	if !errors.As(err, &outcome) || !outcome.retryable() {
+		t.Fatalf("a discovery failure beside a copied file is retryable: %v", err)
+	}
+	if len(ev.NativeFiles) != 1 {
+		t.Fatalf("the readable file still spools: %+v", ev.NativeFiles)
 	}
 }

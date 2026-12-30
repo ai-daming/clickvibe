@@ -341,17 +341,27 @@ func TestJournalReplayDoesNotClobberInterruptedSpool(t *testing.T) {
 	}
 }
 
-// A real harvest failure with the source still on disk — here, the only
-// native session file is unreadable — is not a genuine capture gap: the
-// original bytes are captured nowhere, so the salvage keeps the spool and
-// its recorded NativeSource instead of scrubbing and archiving it. A later
-// attempt after the read failure clears recovers the bytes and ends the
-// record.
+// A real harvest failure with the source still on disk — here, one of the
+// two native session files is unreadable — is not a genuine capture gap
+// even when the other file spools fine: a partial capture means some
+// original bytes are still captured nowhere, so the salvage keeps the
+// spool and its recorded NativeSource instead of scrubbing and archiving
+// it. A later attempt after the read failure clears recovers both files
+// and ends the record with both byte contents verifiable in the store.
 func TestJournalSalvageKeepsSourceForLaterRecovery(t *testing.T) {
 	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	j := &durableJournal{t: tm}
 	state, body := fakeState(t, "codex")
+	// A second allowlisted native session file: its distinct bytes are the
+	// partial-capture witness — the readable file spools while this one
+	// fails, and both must be byte-exact in the store after the recovery.
+	secondRel := "sessions/2026/rollout-2.jsonl"
+	secondBody := []byte("{\"type\":\"event\",\"seq\":2}\n")
+	second := filepath.Join(state, filepath.FromSlash(secondRel))
+	if err := os.WriteFile(second, secondBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	id := ident(16, 1)
 	if err := j.SpoolBegin(id); err != nil {
 		t.Fatal(err)
@@ -360,10 +370,10 @@ func TestJournalSalvageKeepsSourceForLaterRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	sp := filepath.Join(dir, protocol.JournalRoot, dirName(id))
-	// The real read failure: the only allowlisted native session file is
-	// unreadable, so the harvest captures nothing while the source survives.
-	native := filepath.Join(state, "sessions", "2026", "rollout-1.jsonl")
-	if err := os.Chmod(native, 0o000); err != nil {
+	// The real read failure: the second allowlisted native session file is
+	// unreadable, so the harvest captures only the first while the source
+	// survives.
+	if err := os.Chmod(second, 0o000); err != nil {
 		t.Fatal(err)
 	}
 	newDurableJournal(tm)
@@ -390,9 +400,9 @@ func TestJournalSalvageKeepsSourceForLaterRecovery(t *testing.T) {
 	}
 
 	// The later recovery: the read failure cleared, the same spool's
-	// salvage succeeds — the original bytes travel byte-exact and the
+	// salvage succeeds — both original files travel byte-exact and the
 	// record ends in its archive form without the private source.
-	if err := os.Chmod(native, 0o600); err != nil {
+	if err := os.Chmod(second, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	newDurableJournal(tm)
@@ -413,13 +423,126 @@ func TestJournalSalvageKeepsSourceForLaterRecovery(t *testing.T) {
 	if am.NativeSource != "" {
 		t.Fatalf("the archived summary must drop the private source after a successful harvest: %+v", am)
 	}
-	listed := false
+	listed := 0
 	for _, f := range am.Files {
-		if f.Rel == "native/sessions/2026/rollout-1.jsonl" && f.Size == int64(len(body)) {
-			listed = true
+		switch f.Rel {
+		case "native/sessions/2026/rollout-1.jsonl":
+			if f.Size != int64(len(body)) {
+				t.Fatalf("recovered first file size %d, want %d", f.Size, len(body))
+			}
+			got, _ := readPublishedOriginal(t, sink.artifactRoot, f.Digest)
+			if string(got) != string(body) {
+				t.Fatalf("recovered first file bytes differ: %q", got)
+			}
+			listed++
+		case "native/sessions/2026/rollout-2.jsonl":
+			if f.Size != int64(len(secondBody)) {
+				t.Fatalf("recovered second file size %d, want %d", f.Size, len(secondBody))
+			}
+			got, _ := readPublishedOriginal(t, sink.artifactRoot, f.Digest)
+			if string(got) != string(secondBody) {
+				t.Fatalf("recovered second file bytes differ: %q", got)
+			}
+			listed++
 		}
 	}
-	if !listed {
-		t.Fatalf("the recovered native session file must be in the record: %+v", am.Files)
+	if listed != 2 {
+		t.Fatalf("both recovered native session files must be in the record byte-verified: %d of 2: %+v", listed, am.Files)
+	}
+}
+
+// A recorded source that exists but holds no allowlisted native session
+// files is an expected absence, not a stuck I/O failure: the salvage adds
+// the gap and ends the record — the spool is not pinned forever on a
+// source that provably has nothing to yield. The archived summary is the
+// one the archive boundary produces (no NativeSource), and the expected-
+// missing gap is the capture outcome, not the harvest cause text.
+func TestJournalSalvageExpectedMissingSourceEndsRecord(t *testing.T) {
+	t.Parallel()
+	tm, sink, dir := journalTeam(t)
+	j := &durableJournal{t: tm}
+	state := t.TempDir() // no allowlisted native session files at all
+	id := ident(17, 1)
+	if err := j.SpoolBegin(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.SpoolSource(id, []string{"codex"}, state); err != nil {
+		t.Fatal(err)
+	}
+	sp := filepath.Join(dir, protocol.JournalRoot, dirName(id))
+	// The spool itself carries the capture outcome of the expected-absence
+	// salvage: evidence.json names expected-missing and holds no file.
+	newDurableJournal(tm)
+	summary, _ := journalKinds(sink)
+	if len(summary) != 1 {
+		t.Fatalf("an expected-missing source must end the record: %d summaries", len(summary))
+	}
+	if _, err := os.Stat(sp); !os.IsNotExist(err) {
+		t.Fatalf("the ended spool must not stay behind: %v", err)
+	}
+	var am protocol.JournalSummary
+	if err := json.Unmarshal([]byte(summary[0].Text), &am); err != nil {
+		t.Fatal(err)
+	}
+	if am.Outcome != LaunchInterrupted {
+		t.Fatalf("the archived summary names the interruption: %+v", am)
+	}
+	if strings.Contains(summary[0].Text, "native_source") {
+		t.Fatalf("the archived summary must not carry the private source: %s", summary[0].Text)
+	}
+	joined := strings.Join(am.Gaps, " ")
+	if !strings.Contains(joined, "recovery from the recorded private CLI state directory") || !strings.Contains(joined, nativeGapExpectedMissing) {
+		t.Fatalf("the expected-missing capture outcome must be a named gap: %+v", am.Gaps)
+	}
+	if !strings.Contains(joined, "interrupted before its record completed") {
+		t.Fatalf("the interruption gap is named too: %+v", am.Gaps)
+	}
+}
+
+// An empty recorded source is an expected absence through the shared
+// capture outcome: with an allowlisted directory present but no files, the
+// salvage names the expected-missing gap and ends the record — never a
+// read failure, never a pinned spool.
+func TestJournalSalvageEmptyAllowlistedSourceEndsRecord(t *testing.T) {
+	t.Parallel()
+	tm, sink, dir := journalTeam(t)
+	j := &durableJournal{t: tm}
+	state := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(state, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id := ident(18, 1)
+	if err := j.SpoolBegin(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.SpoolSource(id, []string{"codex"}, state); err != nil {
+		t.Fatal(err)
+	}
+	sp := filepath.Join(dir, protocol.JournalRoot, dirName(id))
+	newDurableJournal(tm)
+	summary, originals := journalKinds(sink)
+	if len(summary) != 1 {
+		t.Fatalf("an empty allowlisted source must end the record: %d summaries", len(summary))
+	}
+	if _, err := os.Stat(sp); !os.IsNotExist(err) {
+		t.Fatalf("the ended spool is removed after a clean handoff: %v", err)
+	}
+	// The originals that travel are the spool's own record files (the
+	// recorded meta and the evidence); no native session file is among them.
+	if originals == 0 {
+		t.Fatalf("the record itself still travels")
+	}
+	var am protocol.JournalSummary
+	if err := json.Unmarshal([]byte(summary[0].Text), &am); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(am.Gaps, " ")
+	if !strings.Contains(joined, nativeGapExpectedMissing) {
+		t.Fatalf("the expected-missing capture outcome must be a named gap: %+v", am.Gaps)
+	}
+	for _, g := range am.Gaps {
+		if strings.Contains(g, nativeGapReadError) {
+			t.Fatalf("an empty source is not a read failure: %+v", am.Gaps)
+		}
 	}
 }

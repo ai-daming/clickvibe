@@ -486,15 +486,23 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 		// performs — is evidence, not scratch: it stays until the spool's
 		// own meta no longer names it (harvested and rewritten, archived,
 		// or removed), while tmp/, wt/ and home/ release regardless. The
-		// on-disk meta is the single authority; when the journal listing
-		// was unreadable nothing is proven, so every cli-* stays.
-		keepNative := journalNativeSourceKept(dir) || journalUnreadable
+		// on-disk meta is the single authority, and it is read per
+		// generation: a meta that positively identifies exactly one
+		// generation keeps only that cli-* entry and releases the
+		// unrelated ones. Only proven absence releases: when the journal
+		// listing was unreadable, or a spool's meta is corrupt or
+		// unreadable — unknown metadata may name any generation — every
+		// cli-* stays.
+		keepScratch, keepAll := journalNativeSourcesKept(dir)
+		if journalUnreadable {
+			keepAll = true
+		}
 		for _, de := range inside {
 			if !de.IsDir() || !executionScratchEntry(de.Name()) {
 				continue
 			}
-			if keepNative && strings.HasPrefix(de.Name(), "cli-") {
-				note(fmt.Sprintf("kept cli scratch of %s: an unarchived journal still records its native session source", label))
+			if keepAll || keepScratch[de.Name()] {
+				note(fmt.Sprintf("kept cli scratch %s of %s: an unarchived journal still records its native session source", de.Name(), label))
 				continue
 			}
 			root := filepath.Join(dir, de.Name())
@@ -965,26 +973,32 @@ func journalUnarchived(dir string) (bool, error) {
 	return false, nil
 }
 
-// journalNativeSourceKept reports whether at least one unarchived journal
-// spool in the claim directory still records a native session source that
-// may still hold uncaptured bytes — the private CLI state directory a
-// later handoff attempt's salvage harvests from. Only proven absence
-// releases the cli-* scratch: a spool whose meta no longer names a source
-// (harvested and rewritten into the archive form, archived, removed), or
-// whose recorded source provably no longer exists, is an ordinary genuine
-// capture gap. Any doubt keeps the source as evidence: a journal listing,
-// archived-marker, meta read or parse failure, or an unreadable source is
-// unknown, not absent, and an unreadable or failed harvest needs a later
-// attempt against the original bytes. The on-disk meta is the single
-// authority, exactly what the recovery engine reads.
-func journalNativeSourceKept(dir string) bool {
+// journalNativeSourcesKept reports which of the claim directory's cli-*
+// scratch entries at least one unarchived journal spool still records as a
+// native session source that may hold uncaptured bytes — the private CLI
+// state directory a later handoff attempt's salvage harvests from. The
+// first result maps the generation entries to keep: the top-level cli-*
+// entry a recorded source lives in (its first path component under the
+// claim directory, so a recorded generation that is no longer present pins
+// nothing) or the source's basename when it lives elsewhere; every other
+// cli-* entry releases. Only proven absence releases: a spool whose meta no
+// longer names a source (harvested and
+// rewritten into the archive form, archived, removed), or whose recorded
+// source provably no longer exists, is an ordinary genuine capture gap.
+// Any doubt keeps every cli-* as plausible scratch: the second result
+// reports that, and is set when a journal listing, archived-marker, meta
+// read or parse fails, or a recorded source cannot be proven present —
+// unknown, not absent. The on-disk meta is the single authority, exactly
+// what the recovery engine reads.
+func journalNativeSourcesKept(dir string) (kept map[string]bool, keepAll bool) {
 	entries, err := os.ReadDir(filepath.Join(dir, p.JournalRoot))
 	if errors.Is(err, os.ErrNotExist) {
-		return false
+		return nil, false
 	}
 	if err != nil {
-		return true // unknown, not absent
+		return nil, true // unknown, not absent
 	}
+	kept = map[string]bool{}
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -995,25 +1009,60 @@ func journalNativeSourceKept(dir string) bool {
 			continue // already ended
 		}
 		if !errors.Is(archivedErr, os.ErrNotExist) {
-			return true // unknown, not absent
+			return nil, true // unknown, not absent
 		}
 		b, err := os.ReadFile(filepath.Join(spool, p.JournalMetaName))
 		if errors.Is(err, os.ErrNotExist) {
 			continue // no identity recorded: no source to keep
 		}
 		if err != nil {
-			return true // unknown, not absent
+			return nil, true // unknown, not absent
 		}
 		var meta p.JournalSummary
 		if json.Unmarshal(b, &meta) != nil {
-			return true // unknown metadata keeps the source it may name
+			return nil, true // unknown metadata keeps the scratch it may name
 		}
 		if meta.NativeSource == "" {
 			continue
 		}
-		if _, err := os.Lstat(meta.NativeSource); err == nil || !errors.Is(err, os.ErrNotExist) {
-			return true
+		if _, err := os.Lstat(meta.NativeSource); err == nil {
+			// The meta positively identifies this one generation: keep it,
+			// release every unrelated cli-* entry.
+			if gen, ok := nativeGenerationIn(dir, meta.NativeSource); ok {
+				kept[gen] = true
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, true // a source whose existence cannot be proven stays
 		}
 	}
-	return false
+	return kept, false
+}
+
+// nativeGenerationIn returns the top-level claim entry that names a
+// recorded native session source living inside the claim directory — its
+// first path component, resolver-backed so a symlinked runtime root still
+// matches — so only that cli-* generation is pinned. A source outside the
+// claim is named by its basename; there is no unrelated claim entry to
+// mistake for it.
+func nativeGenerationIn(dir, source string) (string, bool) {
+	source = filepath.Clean(source)
+	bases := []string{dir}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		bases = append(bases, resolved)
+	}
+	for _, base := range bases {
+		if base == "" {
+			continue
+		}
+		rel, err := filepath.Rel(filepath.Clean(base), source)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		first := strings.SplitN(rel, string(filepath.Separator), 2)[0]
+		if strings.HasPrefix(first, "cli-") {
+			return first, true
+		}
+		return "", false // inside the claim, not a cli-* generation
+	}
+	return filepath.Base(source), true
 }
