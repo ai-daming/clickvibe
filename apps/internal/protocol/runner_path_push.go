@@ -74,6 +74,11 @@ type ExpectedPath struct {
 	Path string `json:"path"`
 }
 
+// Validate is the exported form of ExpectedPath's wire validation, so the
+// Server's storage layer and the Runner's downlink consumer share one
+// validation of a configured path.
+func (e ExpectedPath) Validate() error { return e.validate() }
+
 func (e ExpectedPath) validate() error {
 	if !ValidPathKind(e.Kind) {
 		return errCapability("invalid path kind")
@@ -108,6 +113,18 @@ type ExpectedPathConfig struct {
 	// kinds, each kind's entries indexed 0..n-1 in order. An empty list
 	// removes all pushed paths.
 	Paths []ExpectedPath `json:"paths"`
+}
+
+// HeartbeatPathsResponse is the response of the dedicated exec operation
+// "heartbeat-paths". The old Server answers the heartbeat-capabilities
+// request with DisallowUnknownFields, so the path contract rides its own
+// operation instead: the Runner posts its snapshot (with the optional
+// RemotePathReport) there, and the answer carries the Server's current
+// ExpectedPathConfig when the Runner has not yet reported under that
+// revision. An omitted expected_paths field means "no update": the Runner
+// keeps its current pushed configuration.
+type HeartbeatPathsResponse struct {
+	ExpectedPaths *ExpectedPathConfig `json:"expected_paths,omitempty"`
 }
 
 // Validate checks one downlink message's structure.

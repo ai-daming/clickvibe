@@ -131,6 +131,15 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 			// #999 display-name lookup: this strict integration fake serves
 			// an empty member list so labels degrade to tails.
 			fmt.Fprint(w, `{"code":0,"data":{"items":[],"has_more":false}}`)
+		case "/open-apis/im/v1/messages/topic/reactions":
+			// The completion notice now fires at the afterMerge transition, so
+			// the connector's ✅ topic reaction (#624) lands within the test's
+			// lifetime; the strict fake acknowledges the bounded attempt.
+			if r.Method != http.MethodPost {
+				t.Errorf("unexpected method %s for %s", r.Method, r.URL.Path)
+				return
+			}
+			fmt.Fprint(w, `{"code":0}`)
 		default:
 			t.Errorf("unexpected Feishu route %s", r.URL.Path)
 		}
