@@ -47,6 +47,10 @@ func (s *Server) onlinePlatforms() []string {
 // fact is ready (and whose platform matches when explicitly narrowed) may
 // claim; unknown/offline/mismatched Runners never satisfy it, and it never
 // falls back to a non-matching Runner after a preference window.
+func (s *Server) nativeHandoffWindowOver(w *extWait) bool {
+	return !s.now().Before(w.Next.Add(2 * time.Minute))
+}
+
 func (s *Server) preferNative(ctx context.Context, w *extWait) bool {
 	if w == nil || w.Stage != p.WaitStagePlatform {
 		return false
@@ -54,7 +58,7 @@ func (s *Server) preferNative(ctx context.Context, w *extWait) bool {
 	if w.Capability != nil {
 		return !s.claimerMeetsCapability(ctx, *w.Capability, w.Platform)
 	}
-	if w.Platform == "" || !s.now().Before(w.Next.Add(2*time.Minute)) {
+	if w.Platform == "" || s.nativeHandoffWindowOver(w) {
 		return false
 	}
 	current, _ := claimPlatformOf(ctx)

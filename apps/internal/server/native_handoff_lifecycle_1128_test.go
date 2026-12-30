@@ -158,6 +158,90 @@ func TestPlatformHandoffResumeAfterOfflinePause(t *testing.T) {
 	}
 }
 
+
+// The missing online-but-unclaimed timeout path (#1128): the target stays
+// online through fresh heartbeats but never claims, so after the single
+// preference window (one deadline rule, shared with preferNative) elapses
+// the original platform pauses once with the window-elapsed cause — never
+// the offline wording, never the external-fault template — and further
+// claims, heartbeats notwithstanding, neither re-dispatch nor re-render.
+func TestPlatformHandoffOnlineButUnclaimedWindowPausesOnce(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	now := s.now()
+	s.now = func() time.Time { return now }
+	mac := claimContext(t.Context(), "darwin/arm64")
+	armPlatformWait(t, s, &now, "native linux check")
+
+	now = now.Add(waitBackoff(1, "model") + 2*time.Minute + time.Second)
+	beatRunner(t, s, "aaaaaaaaaaaaaaaa", "linux/amd64", now)
+	if job, err := s.Claim(mac); err != nil || job.Claim != "" {
+		t.Fatalf("expired window re-dispatched: %+v %v", job.Claim, err)
+	}
+	d := readDecisionOr(t, t.Context(), pr, "opaque")
+	if d.Hold != "paused" {
+		t.Fatalf("hold %q, want paused", d.Hold)
+	}
+	if !strings.Contains(d.Detail, "优先窗口") || strings.Contains(d.Detail, "离线") {
+		t.Fatalf("window-elapsed cause lost or confused with offline: %s", d.Detail)
+	}
+	if strings.Contains(d.Detail, "自动等待 1 次") {
+		t.Fatalf("pause kept the external-fault template: %s", d.Detail)
+	}
+	if d.Wait == nil || d.Wait.Count != 1 {
+		t.Fatalf("wait %+v, want the single armed platform wait", d.Wait)
+	}
+	// The user-facing item projection carries the same truthful cause.
+	issue := p.Issue{ID: "opaque"}
+	it := s.displayItem(pr.Name, issue, d, lease{})
+	if it.Status != "paused" || !strings.Contains(p.Diagnostic(it.Detail), "优先窗口") ||
+		strings.Contains(p.Diagnostic(it.Detail), "离线") {
+		t.Fatalf("item projection lost the cause: status %q detail %s", it.Status, it.Detail)
+	}
+
+	// Once: fresh heartbeats keep the target online, but the paused issue
+	// neither re-dispatches nor re-renders.
+	detail := d.Detail
+	now = now.Add(time.Minute)
+	beatRunner(t, s, "aaaaaaaaaaaaaaaa", "linux/amd64", now)
+	if job, err := s.Claim(mac); err != nil || job.Claim != "" {
+		t.Fatalf("paused issue re-dispatched: %+v %v", job.Claim, err)
+	}
+	if d2 := readDecisionOr(t, t.Context(), pr, "opaque"); d2.Detail != detail || d2.Wait.Count != 1 {
+		t.Fatalf("pause re-rendered or re-counted: %s count %d", d2.Detail, d2.Wait.Count)
+	}
+}
+
+// A matching target platform that arrives only after the window elapsed
+// still completes the handoff positively with the saved summary through
+// the human resume: the pause gate runs inside each claim scan, so the
+// first (nonmatching) due pass settles the pause and the explicit resume
+// lets the target take the issue.
+func TestPlatformHandoffTargetClaimsAfterWindow(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	now := s.now()
+	s.now = func() time.Time { return now }
+	linux := claimContext(context.WithValue(t.Context(), claimRunnerKey{}, runnerIdentity{id: "aaaaaaaaaaaaaaaa"}), "linux/amd64")
+	mac := claimContext(t.Context(), "darwin/arm64")
+	armPlatformWait(t, s, &now, "native linux check")
+
+	now = now.Add(waitBackoff(1, "model") + 2*time.Minute + time.Second)
+	beatRunner(t, s, "aaaaaaaaaaaaaaaa", "linux/amd64", now)
+	if job, err := s.Claim(mac); err != nil || job.Claim != "" {
+		t.Fatalf("expired window re-dispatched to nonmatching platform: %+v %v", job.Claim, err)
+	}
+	if d := readDecisionOr(t, t.Context(), pr, "opaque"); d.Hold != "paused" || !strings.Contains(d.Detail, "优先窗口") {
+		t.Fatalf("window pause lost: hold %q detail %s", d.Hold, d.Detail)
+	}
+	beatRunner(t, s, "aaaaaaaaaaaaaaaa", "linux/amd64", now)
+	if err := s.Act(t.Context(), p.Action{Project: pr.Name, Issue: "opaque", Action: "resume"}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := s.Claim(linux)
+	if err != nil || job.Claim == "" {
+		t.Fatalf("late target claim lost: %+v %v", job.Claim, err)
+	}
+}
+
 // While the target platform stays online, the due pass keeps the positive
 // handoff: the preference window blocks the original platform and the
 // target claims with the saved handoff summary.
