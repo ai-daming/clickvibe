@@ -137,29 +137,30 @@ if [ "$n" = 1 ]; then
 elif [ "$n" = 2 ]; then
   call %s
 elif [ "$n" = 3 ]; then
+  # The second assignment itself must follow the background edits and the
+  # custom identity deletion: wait for the marker the test writes only
+  # after both landed, never on parallel timing.
+  i=0
+  while [ ! -f %s ]; do
+    i=$((i+1))
+    [ "$i" -gt 300 ] && exit 31
+    sleep 0.2
+  done
   call %s
 else
   call %s
 fi
 `, shellSingleQuote(call("cv_team", map[string]any{})),
 		shellSingleQuote(assign("w1", workerTask1)),
+		shellSingleQuote(marker),
 		shellSingleQuote(assign("w2", workerTask2)),
 		shellSingleQuote(call("cv_no_changes", map[string]any{"summary": "frozen checks finished"}))))
-	// Each custom worker captures the prompt it actually receives, then —
-	// only for the first instance, which starts before the background edits
-	// land — waits for the marker file the test writes after editing the
-	// Server-side catalog.
+	// Each custom worker captures the prompt it actually receives, then
+	// finishes immediately; no member waits on the test.
 	worker := writeProgressTeamModel(t, bin, "worker-frozen", fmt.Sprintf(`
 cat > "$CV_ARTIFACT_DIR/in.md" || exit 21
-i=0
-while [ ! -f %s ]; do
-  i=$((i+1))
-  [ "$i" -gt 300 ] && exit 31
-  sleep 0.2
-done
 call %s
-`, shellSingleQuote(marker),
-		shellSingleQuote(call("cv_done", map[string]any{"summary": "frozen snapshot verified"}))))
+`, shellSingleQuote(call("cv_done", map[string]any{"summary": "frozen snapshot verified"}))))
 	models := p.Models{
 		Lead: []string{lead}, Worker: []string{worker}, Reviewer: []string{"/bin/true"},
 		MaxWorkers: 2, TimeoutSeconds: 90,
@@ -291,9 +292,12 @@ func waitCapturedFile(t *testing.T, runtime, rel string, limit time.Duration) st
 	}
 }
 
+// specialistVersion extracts the specialist definition's content hash from
+// the actual prompt text the Team renders (team/specialist.go section):
+// "(ID <id>, version <hash>)" — not the archived profile event's wording.
 func specialistVersion(t *testing.T, prompt string) string {
 	t.Helper()
-	m := regexp.MustCompile(`specialist ` + regexp.QuoteMeta("frozen-check") + ` version ([^[:space:]]+)`)
+	m := regexp.MustCompile(`\(ID ` + regexp.QuoteMeta("frozen-check") + `, version ([0-9a-f]{16})\)`)
 	got := m.FindStringSubmatch(prompt)
 	if len(got) < 2 {
 		return ""
