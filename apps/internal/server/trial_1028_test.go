@@ -10,6 +10,7 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,11 +82,12 @@ func TestTrialDoesNotWidenWhenTrialIssueCloses(t *testing.T) {
 }
 
 // A second historical issue never joins the pool, before or after the
-// trial closes; a fresh (post-boundary) issue is admitted by the normal
-// rules.
+// trial closes; a configured trial scopes admission to exactly the trial
+// issue, so a fresh issue neither claims nor counts until the trial
+// leaves the configuration.
 func TestSecondHistoricalIssueStaysExcluded(t *testing.T) {
 	t.Parallel()
-	s, f, pr, _ := setup(t, false)
+	s, f, pr, root := setup(t, false)
 	pr.TrialIssueID = "trial"
 	s.projects[pr.Name] = pr
 	boundary := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
@@ -112,11 +114,94 @@ func TestSecondHistoricalIssueStaysExcluded(t *testing.T) {
 	if j, err := s.Claim(t.Context()); err != nil || j.Claim != "" || j.Issue.ID != "" {
 		t.Fatalf("the second historical issue must stay excluded after the trial closed, got %+v, %v", j, err)
 	}
-	// A fresh issue created after the boundary follows the normal rules.
-	f.issues = append(f.issues, p.Issue{ID: "fresh", Title: "fresh", Body: "goal", CreatedAt: boundary.Add(time.Hour)})
-	j, err := s.Claim(t.Context())
-	if err != nil || j.Issue.ID != "fresh" {
-		t.Fatalf("a fresh issue must stay admissible, got %+v, %v", j.Issue, err)
+	// While the trial is configured, admission is scoped to exactly the
+	// trial issue: an otherwise eligible fresh (post-boundary) issue with
+	// the required label neither claims nor counts as available, before or
+	// after the trial closes, goes missing, reopens, or the server restarts
+	// over the same configuration. Only removing the trial from the
+	// configuration admits the same fixture again.
+	fresh := p.Issue{ID: "fresh", Title: "fresh", Body: "goal", CreatedAt: boundary.Add(time.Hour), Labels: []string{"clickvibe"}}
+	records := func() map[string]decision {
+		r, err := scanDecisions(t.Context(), pr, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	checkNoClaim := func(stage string) {
+		t.Helper()
+		if j, err := s.Claim(t.Context()); err != nil || j.Claim != "" || j.Issue.ID != "" {
+			t.Fatalf("%s: a configured trial scopes the pool to the trial issue, got %+v, %v", stage, j.Issue, err)
+		}
+		n, err := s.availableIssueCount(t.Context(), pr.Name, []p.Issue{fresh}, records(), nil)
+		if err != nil {
+			t.Fatalf("%s: available count: %v", stage, err)
+		}
+		if n != 0 {
+			t.Fatalf("%s: the excluded fresh issue must not count as available, got %d", stage, n)
+		}
+	}
+	f.issues = append(f.issues, fresh)
+	checkNoClaim("before the trial closed")
+	// Trial goes missing entirely; the fresh issue still stays out.
+	f.issues = []p.Issue{fresh}
+	checkNoClaim("while the trial is missing")
+	// The trial reopens and the server restarts over the same saved
+	// configuration; the scope never widens across the restart.
+	f.issues = []p.Issue{{ID: "trial", Title: "trial", Body: "goal", CreatedAt: boundary.Add(-time.Hour)}, fresh}
+	restarted, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = restarted
+	checkNoClaim("after the restart")
+	// Removing the configured trial from the project admits the same fresh
+	// fixture by the normal rules.
+	unscoped := pr
+	unscoped.TrialIssueID = ""
+	s, err = New(root, []p.Project{unscoped}, map[string]p.Host{pr.Name: f}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j, err := s.Claim(t.Context()); err != nil || j.Issue.ID != "fresh" {
+		t.Fatalf("without the configured trial the same fresh issue is admissible, got %+v, %v", j.Issue, err)
+	}
+}
+
+// The confirmed trial keeps the ordinary rules: an exclusion label rules
+// the exact trial out too, a blocked dependency parks it, and a positively
+// eligible trial claims. Each stage starts from cleared decision records so
+// one stage's parked position cannot shadow the next.
+func TestTrialKeepsOrdinaryRules(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	pr.TrialIssueID = "trial"
+	s.projects[pr.Name] = pr
+	trial := p.Issue{ID: "trial", Title: "trial", Body: "goal"}
+	f.issues = []p.Issue{trial}
+	clearDecisions := func() {
+		out := gitTest(t, pr.Path, "for-each-ref", "--format=%(refname)", "refs/clickvibe/decisions/")
+		for _, ref := range strings.Split(out, "\n") {
+			if ref != "" {
+				gitTest(t, pr.Path, "update-ref", "-d", ref)
+			}
+		}
+	}
+	f.issues[0].Labels = []string{"clickvibe:ignore"}
+	if j, err := s.Claim(t.Context()); err != nil || j.Claim != "" || j.Issue.ID != "" {
+		t.Fatalf("the trial keeps its exclusion rules, got %+v, %v", j.Issue, err)
+	}
+	clearDecisions()
+	f.issues[0].Labels = nil
+	f.issues[0].Body = "goal\n\ndepends-on: #other"
+	f.issues = append(f.issues, p.Issue{ID: "other", Title: "open dependency", Body: "goal"})
+	if j, err := s.Claim(t.Context()); err != nil || j.Claim != "" || j.Issue.ID != "" {
+		t.Fatalf("the trial keeps its dependency rules, got %+v, %v", j.Issue, err)
+	}
+	clearDecisions()
+	f.issues[0].Body = "goal"
+	if j, err := s.Claim(t.Context()); err != nil || j.Issue.ID != "trial" {
+		t.Fatalf("a positively eligible trial claims, got %+v, %v", j.Issue, err)
 	}
 }
 

@@ -400,6 +400,16 @@ func admits(pr p.Project, i p.Issue) bool {
 	if i.Closed {
 		return false
 	}
+	if pr.TrialIssueID != "" && i.ID != pr.TrialIssueID {
+		return false
+	}
+	// The single confirmed trial (#1028) scopes admission to exactly that
+	// issue: while a trial ID is configured, every other open issue — fresh
+	// or historical — stays out, on claim scan, dispatch, lease recovery,
+	// eligibility and display alike, before and after the trial closes,
+	// goes missing, reopens or the server restarts. Only removing the
+	// trial from the configuration widens the pool. The trial itself still
+	// answers to the label, exclusion and dependency rules below its gate.
 	return exclusionLabel(i) == "" && (pr.RequiredLabel == "" || hasRequiredLabel(pr, i))
 }
 
@@ -442,6 +452,9 @@ func stalledStatus(status string) bool {
 func stallDetail(pr p.Project, i p.Issue, status string) string {
 	switch status {
 	case "blocked":
+		if pr.TrialIssueID != "" && i.ID != pr.TrialIssueID {
+			return p.Diagnostic("项目已确认试单，仅处理指定工单，暂不领取")
+		}
 		if v := exclusionLabel(i); v != "" {
 			return p.Diagnostic("带排除标签 " + v + "，暂不领取")
 		}
