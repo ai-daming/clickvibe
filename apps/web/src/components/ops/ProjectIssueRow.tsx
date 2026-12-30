@@ -31,7 +31,10 @@ import { memberCapsuleText, memberTitle } from './overviewModel'
 //
 // Click contract: the title opens the issue; the member capsules — the
 // avatars — and 查看团队 open only the team dialog. The row itself is never
-// a click target, so both outcomes stay distinct.
+// a click target, so both outcomes stay distinct. A caller may pass
+// onPreview to add a named 预览 button (e.g. the workbench live detail
+// panel); the button stops propagation so it never triggers the row's
+// open action.
 
 function badgeClass(it: Item, phase: ReturnType<typeof displayPhase>): string {
   // #843: an evidence-backed terminal outcome wins over every derived phase —
@@ -100,11 +103,16 @@ export default function ProjectIssueRow({
   now,
   onOpen,
   onOpenTeam,
+  onPreview,
+  previewing = false,
 }: {
   item: Item
   now: number
   onOpen: (project: string, issue: string) => void
   onOpenTeam?: (project: string, issue: string) => void
+  /** Show a named 预览 button that selects the row without leaving the caller. */
+  onPreview?: (project: string, issue: string) => void
+  previewing?: boolean
 }) {
   const issueId = item.issue.id
   // Terminal outcome (#843): the badge shows the evidence-backed state and
@@ -138,6 +146,21 @@ export default function ProjectIssueRow({
       {item.issue.title}
     </button>
   )
+
+  const previewButton = onPreview ? (
+    <button
+      type="button"
+      data-testid={`preview-issue-${item.project}-${issueId}`}
+      aria-pressed={previewing}
+      className="rounded bg-surface px-1.5 py-0.5 text-xs text-accent ring-1 ring-line hover:ring-accent"
+      onClick={(event) => {
+        event.stopPropagation()
+        onPreview(item.project, issueId)
+      }}
+    >
+      {previewing ? '预览中' : '预览'}
+    </button>
+  ) : null
 
   const memberButtons = members.map((m: MemberCapsule, i) =>
     openTeam ? (
@@ -183,19 +206,22 @@ export default function ProjectIssueRow({
 
         {/* 编号 / 标题 */}
         <Cell mobileOrder={2} className="max-md:col-span-2">
-          <span className="flex flex-wrap items-center gap-1 text-xs text-inkMuted">
-            <span className="font-medium text-ink" data-testid="issue-id">
-              #{issueId}
+          <span className="flex flex-wrap items-center gap-1.5">
+            <span className="flex flex-wrap items-center gap-1 text-xs text-inkMuted">
+              <span className="font-medium text-ink" data-testid="issue-id">
+                #{issueId}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span data-testid="issue-project">{item.project}</span>
+              <span
+                className="rounded bg-surface px-1.5 py-0.5 ring-1 ring-line"
+                data-testid="dependency-counts"
+                title={`上游依赖 ${up} 个`}
+              >
+                ↑{up}
+              </span>
             </span>
-            <span aria-hidden="true">·</span>
-            <span data-testid="issue-project">{item.project}</span>
-            <span
-              className="rounded bg-surface px-1.5 py-0.5 ring-1 ring-line"
-              data-testid="dependency-counts"
-              title={`上游依赖 ${up} 个`}
-            >
-              ↑{up}
-            </span>
+            {previewButton}
           </span>
           {titleButton}
         </Cell>

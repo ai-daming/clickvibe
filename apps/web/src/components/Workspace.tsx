@@ -25,6 +25,7 @@ import { itemWaitId } from './chatIssueState'
 import { associatedIssues } from './conversationGroups'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
 import StartPage, { type FirstSends } from './StartPage'
+import WorkbenchHome from './workbench/WorkbenchHome'
 import TicketDetail, { type DiscussionRead, type TicketQuote } from './TicketDetail'
 import ConversationTodos from './team/ConversationTodos'
 import { approvalCandidateKey, type ApprovalHost } from './ApproveButton'
@@ -1389,6 +1390,19 @@ function ProjectDesk({
     if (targetProject === current) openItem(targetProject, targetIssue)
     else onOpenIssue?.(targetProject, targetIssue)
   }
+  // #1084: the workbench home aggregates across projects. A same-project
+  // target follows the existing in-project issue entry; a foreign project
+  // uses the shell jump contract, which lands the workspace on that exact
+  // project+issue.
+  const openFromWorkbench = (project: string, issue: string, tab?: 'body') => {
+    if (project === current) openItem(project, issue, tab)
+    else onOpenIssue?.(project, issue)
+  }
+  const openWorkbenchSession = (project: string, id: string, issueId?: string) => {
+    if (project === current) select(id)
+    else if (issueId) onOpenIssue?.(project, issueId)
+    else scope.select(project)
+  }
   const go = (next: Page) => {
     onFocusConsumed?.()
     setTeamDialog(null)
@@ -1526,6 +1540,16 @@ function ProjectDesk({
           <div className="cv-page">
             {page === 'conversations' ? (
               <ConversationHistory {...conversationList} loaded={showConversations} error={listError} refresh={refreshList} />
+            ) : page === 'workbench' ? (
+              <WorkbenchHome
+                projects={scope.projects}
+                active={active}
+                onOpenIssue={openFromWorkbench}
+                onOpenSession={openWorkbenchSession}
+                onSwitchProject={scope.select}
+                onNewSession={newRequirement}
+                onOpenTodo={() => go('todo')}
+              />
             ) : (
               <ProjectPage
                 key={`${page}:${projectLocate?.nonce ?? 0}`}

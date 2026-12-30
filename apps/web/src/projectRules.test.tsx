@@ -383,7 +383,7 @@ describe('ops runtime rules, failure paths and project switching', () => {
     expect(screen.queryByTestId('project-rules')).toBeNull()
   })
 
-  it('clears old project rules when a locked queue refresh fails and offers retry', async () => {
+  it('keeps the last valid project rules when a locked queue refresh fails and offers retry', async () => {
     const foo = project({
       name: 'foo',
       approval: {
@@ -401,9 +401,11 @@ describe('ops runtime rules, failure paths and project switching', () => {
     expect(await screen.findByText('foo-only/**')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '刷新合并队列' }))
     expect(await screen.findByTestId('runtime-error')).toHaveTextContent('运行态读取失败')
-    expect(screen.queryByText('foo-only/**')).toBeNull()
-    expect(screen.queryByTestId('project-rules')).toBeNull()
-    expect(screen.queryByText('暂无待合并工单')).toBeNull()
+    // Issue #1084: a failed refresh keeps the last valid view (including
+    // its rules) instead of flashing to empty; the error offers a retry.
+    expect(screen.getByText('foo-only/**')).toBeInTheDocument()
+    expect(screen.getByTestId('project-rules')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument()
   })
 })
 

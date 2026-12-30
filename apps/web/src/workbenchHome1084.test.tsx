@@ -1,0 +1,330 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import Workspace from './components/Workspace'
+import { flushInitialLoad, jsonResponse, makeConv, makeItem } from './test/helpers'
+import {
+  pendingStrip,
+  scopedProjects,
+  scopedQueueProjects,
+  sessionRows,
+  teamActivityLines,
+} from './components/workbench/workbenchModel'
+import type { Item } from './api/types'
+
+// Issue #1084 workbench home: the 全部项目/单项目 scope switch, the 待我处理
+// strip, the list/graph/queue issue views with the live detail panel, the
+// Intake multi-session navigation, and the refresh failure contract (last
+// valid snapshot + bounded error + retry).
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  localStorage.clear()
+  window.history.replaceState(null, '', '/')
+})
+
+function item(project: string, id: string, patch: Partial<Item> = {}): Item {
+  return makeItem({
+    project,
+    issue: { id, title: `${project} 工单 ${id}`, body: '' },
+    status: 'running',
+    ...patch,
+  })
+}
+
+function statusPayload(queue: { issue: string; stage: string; drifts: number }[] = []) {
+  return {
+    projects: [{ name: 'demo', base: 'dev', queue }],
+    runners: [],
+    teams: [
+      {
+        project: 'demo',
+        issue: '42',
+        ttl_seconds: 60,
+        waiting: false,
+        started: true,
+        snapshot: {
+          used_seconds: 10,
+          limit_seconds: 100,
+          paused: false,
+          watchdog_seconds: 5,
+          rotate_bytes: 1000,
+          members: [
+            { id: 'lead', role: 'lead', state: 'working', activity: '核对验收项', elapsed_seconds: 30, idle_seconds: 0, tool_active: false, context_bytes: 1, rotations: 0 },
+          ],
+        },
+      },
+    ],
+    channels: { intake: { state: 'connected' }, feishu: { state: 'connected' } },
+    audit_preservation: { pending: 0, complete: true },
+  }
+}
+
+type Routes = Record<string, (path: string) => unknown>
+
+async function openWorkbench(routes: Routes) {
+  const fetchMock = vi.fn(async (path: string) => {
+    const base = path.split('?')[0]
+    const route = routes[base]
+    if (!route) throw new Error('unexpected fetch: ' + path)
+    return jsonResponse(route(path))
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Workspace />)
+  await flushInitialLoad()
+  fireEvent.click(screen.getByRole('button', { name: '工作台' }))
+  await waitFor(() => expect(screen.getByTestId('workbench-home')).toBeTruthy())
+  return fetchMock
+}
+
+const twoProjectRoutes = (extra: Routes = {}): Routes => ({
+  '/api/projects': () => ({ projects: ['demo', 'beta'], model_enabled: true }),
+  '/api/status': () => statusPayload([{ issue: '42', stage: 'verify', drifts: 0 }]),
+  '/api/items': (path: string) => {
+    const project = new URLSearchParams(path.split('?')[1] ?? '').get('project') ?? ''
+    const items = project === 'beta' ? [item('beta', '9')] : [item('demo', '42'), item('demo', '43', { status: 'approval' })]
+    return { items }
+  },
+  '/api/conversations': () => ({
+    conversations: [
+      makeConv({ id: 'c-demo', project: 'demo', messages: [{ id: 'm1', role: 'user', text: '帮我做一个登录页。', at: '' }] }),
+      makeConv({ id: 'c-beta', project: 'beta' }),
+    ],
+  }),
+  ...extra,
+})
+
+describe('workbench home scope switch (#1084)', () => {
+  it('aggregates both projects in 全部项目 and narrows on a single project', async () => {
+    await openWorkbench(twoProjectRoutes())
+    await waitFor(() => expect(screen.getByText('beta 工单 9')).toBeTruthy())
+    // All projects: demo + beta rows and the todo strip across both.
+    expect(screen.getByText('[demo] #43', { exact: false })).toBeTruthy()
+    fireEvent.click(screen.getByTestId('workbench-scope-beta'))
+    await waitFor(() => expect(screen.queryByText('[demo] #43', { exact: false })).toBeNull())
+    expect(screen.getByText('beta 工单 9')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('workbench-scope-all'))
+    await waitFor(() => expect(screen.getByText('[demo] #43', { exact: false })).toBeTruthy())
+    expect(screen.getByText('beta 工单 9')).toBeTruthy()
+  })
+})
+
+describe('workbench 待我处理 strip (#1084)', () => {
+  it('shows pending approval rows and opens the issue through the existing focus contract', async () => {
+    const discussion = {
+      id: 'issue:demo#43',
+      kind: 'development',
+      project: 'demo',
+      issue_id: '43',
+      messages: [],
+      drafts: [],
+      confirms: {},
+      updated_at: '2025-01-01T00:00:00Z',
+      item: item('demo', '43', { status: 'approval' }),
+    }
+    const fetchMock = await openWorkbench(twoProjectRoutes({
+      '/api/issues/discussion': () => discussion,
+      '/api/items/runtime': () => ({ items: [] }),
+    }))
+    await waitFor(() => expect(screen.getByTestId('workbench-todo-demo-43')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('workbench-todo-demo-43'))
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([p]) => String(p).startsWith('/api/issues/discussion'))).toBe(true),
+    )
+  })
+
+  it('the pure model projections stay scoped and bounded', () => {
+    const items = [item('demo', '1', { status: 'approval' }), item('beta', '2'), item('beta', '3', { status: 'approval' })]
+    const strip = pendingStrip([...items, item('demo', '4', { status: 'approval' }), item('demo', '5', { status: 'approval' })])
+    expect(strip.total).toBe(4)
+    expect(strip.entries.length).toBeLessThanOrEqual(4)
+    expect(scopedProjects(['demo', 'beta'], '')).toEqual(['demo', 'beta'])
+    expect(scopedProjects(['demo', 'beta'], 'beta')).toEqual(['beta'])
+    expect(sessionRows([{ ...makeConv({ project: 'beta' }) }], 'demo')).toEqual([])
+    expect(scopedQueueProjects(null, '').length).toBe(0)
+    expect(teamActivityLines(null, 'demo', '42')).toEqual([])
+  })
+})
+
+describe('workbench issue views (#1084)', () => {
+  it('switches list → dependency graph → merge queue, with a live detail panel on the list', async () => {
+    // Seed demo 42's run clock 2s below the next minute so the shared clock's
+    // tick is visible in the graph's 时长 label within a few seconds.
+    const clockItem = item('demo', '42', { run_seconds: 118, run_started_at: new Date().toISOString() })
+    await openWorkbench(twoProjectRoutes({
+      '/api/items': (path: string) => {
+        const project = new URLSearchParams(path.split('?')[1] ?? '').get('project') ?? ''
+        const items = project === 'beta' ? [item('beta', '9')] : [clockItem, item('demo', '43', { status: 'approval' })]
+        return { items }
+      },
+    }))
+    await waitFor(() => expect(screen.getByTestId('workbench-live-detail')).toBeTruthy())
+    // Select the demo row through its named 预览 button: the panel shows the
+    // shared clock and live team activity, and the workbench stays mounted.
+    fireEvent.click(screen.getByTestId('preview-issue-demo-42'))
+    expect(screen.getByTestId('workbench-home')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('workbench-detail-clock').textContent).not.toBe(''))
+    expect(screen.getByTestId('workbench-detail-activity').textContent).toContain('核对验收项')
+    expect(screen.getByTestId('workbench-detail-open')).toBeTruthy()
+    expect(screen.getByTestId('preview-issue-demo-42').getAttribute('aria-pressed')).toBe('true')
+    // Keyboard users reach the same control: focus + Enter selects the row.
+    const user = userEvent.setup()
+    screen.getByTestId('preview-issue-demo-43').focus()
+    await user.keyboard('{Enter}')
+    await waitFor(() =>
+      expect(screen.getByTestId('preview-issue-demo-43').getAttribute('aria-pressed')).toBe('true'),
+    )
+    expect(screen.getByTestId('preview-issue-demo-42').getAttribute('aria-pressed')).toBe('false')
+    expect(screen.getByTestId('workbench-live-detail').textContent).toContain('#43')
+    // Dependency graph over the scoped open items, sharing the same clock.
+    fireEvent.click(screen.getByTestId('workbench-view-graph'))
+    await waitFor(() => expect(screen.getByTestId('dependency-graph')).toBeTruthy())
+    const facts = screen.getByTestId('node-facts-demo#42')
+    const before = facts.textContent
+    await waitFor(() => expect(screen.getByTestId('node-facts-demo#42').textContent).not.toBe(before), { timeout: 4000 })
+    // Merge queue from the runtime snapshot.
+    fireEvent.click(screen.getByTestId('workbench-view-queue'))
+    await waitFor(() => expect(screen.getByTestId('workbench-queue')).toBeTruthy())
+    expect(screen.getByTestId('workbench-queue').textContent).toContain('demo')
+    expect(screen.getByTestId('queue-open-issue-42')).toBeTruthy()
+  })
+
+  it('a row click outside the preview control still opens the full issue and leaves the workbench', async () => {
+    await openWorkbench(twoProjectRoutes())
+    await waitFor(() => expect(screen.getByTestId('preview-issue-demo-42')).toBeTruthy())
+    // The title button keeps its open contract.
+    const opens = screen.getAllByTestId('open-issue')
+    fireEvent.click(opens.find((b) => b.textContent === 'demo 工单 42') as HTMLElement)
+    await waitFor(() => expect(screen.queryByTestId('workbench-home')).toBeNull())
+  })
+})
+
+describe('workbench Intake multi-session navigation (#1084)', () => {
+  it('lists both projects\' sessions in 全部项目, opens a same-project session, and 新建 lands on the desk', async () => {
+    const conv = makeConv({
+      id: 'c-demo',
+      project: 'demo',
+      messages: [{ id: 'm1', role: 'user', text: '帮我做一个登录页。', at: '' }],
+    })
+    const fetchMock = await openWorkbench(twoProjectRoutes({
+      '/api/conversations/c-demo': () => conv,
+    }))
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    await waitFor(() => expect(screen.getByTestId('workbench-session-c-demo')).toBeTruthy())
+    expect(screen.getByTestId('workbench-session-c-beta')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('workbench-session-c-demo'))
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([p]) => String(p).startsWith('/api/conversations/c-demo'))).toBe(true),
+    )
+    // 新建需求讨论 returns to the desk's new-requirement composer. The
+    // home remounts after the desk navigation, so re-enter the Intake tab.
+    fireEvent.click(screen.getByRole('button', { name: '工作台' }))
+    await waitFor(() => expect(screen.getByTestId('workbench-home')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    fireEvent.click(screen.getByTestId('workbench-new-session'))
+    await waitFor(() => expect(screen.getByRole('button', { name: '新建需求' })).toBeTruthy())
+  })
+})
+
+describe('workbench refresh failure contract (#1084)', () => {
+  it('a failed items refresh keeps the last valid rows behind a bounded error, then recovers', async () => {
+    let failItems = false
+    await openWorkbench(twoProjectRoutes({
+      '/api/items': (path: string) => {
+        if (failItems) throw new Error('后端不可用')
+        const project = new URLSearchParams(path.split('?')[1] ?? '').get('project') ?? ''
+        return { items: project === 'beta' ? [item('beta', '9')] : [item('demo', '42')] }
+      },
+    }))
+    await waitFor(() => expect(screen.getByText('demo 工单 42')).toBeTruthy())
+    failItems = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    const error = await screen.findByTestId('workbench-items-error')
+    expect(error.textContent).toContain('上次结果')
+    expect(error.textContent).toContain('demo、beta')
+    // The last valid rows stay on screen, never flashed back to zero.
+    expect(screen.getByText('demo 工单 42')).toBeTruthy()
+    failItems = false
+    fireEvent.click(screen.getByText('重试'))
+    await waitFor(() => expect(screen.queryByTestId('workbench-items-error')).toBeNull())
+    expect(screen.getByText('demo 工单 42')).toBeTruthy()
+  })
+
+  it('a failed status refresh keeps the merge queue cards behind a bounded error, then recovers', async () => {
+    let failStatus = false
+    await openWorkbench(twoProjectRoutes({
+      '/api/status': () => {
+        if (failStatus) throw new Error('运行态不可用')
+        return statusPayload([{ issue: '42', stage: 'verify', drifts: 0 }])
+      },
+    }))
+    await waitFor(() => expect(screen.getByText('beta 工单 9')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('workbench-view-queue'))
+    await waitFor(() => expect(screen.getByTestId('workbench-queue')).toBeTruthy())
+    failStatus = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    const error = await screen.findByTestId('workbench-status-error')
+    expect(error.textContent).toContain('上次快照')
+    expect(error.textContent).toContain('网络异常')
+    // The last valid queue cards stay on screen behind the error.
+    expect(screen.getByTestId('workbench-queue').textContent).toContain('demo')
+    failStatus = false
+    fireEvent.click(screen.getByText('重试'))
+    await waitFor(() => expect(screen.queryByTestId('workbench-status-error')).toBeNull())
+  })
+
+  it('an empty successful conversations read shows the empty state, not the loading text', async () => {
+    await openWorkbench(twoProjectRoutes({ '/api/conversations': () => ({ conversations: [] }) }))
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    await waitFor(() => expect(screen.getByText('当前范围内暂无需求讨论会话，可新建一个。')).toBeTruthy())
+    expect(screen.queryByText('正在读取会话列表…')).toBeNull()
+  })
+
+  it('an initial conversations failure shows the retryable error without a loading label, then recovers', async () => {
+    let failConvs = true
+    await openWorkbench(twoProjectRoutes({
+      '/api/conversations': () => {
+        if (failConvs) throw new Error('会话服务不可用')
+        return {
+          conversations: [
+            makeConv({ id: 'c-demo', project: 'demo', messages: [{ id: 'm1', role: 'user', text: '帮我做一个登录页。', at: '' }] }),
+            makeConv({ id: 'c-beta', project: 'beta' }),
+          ],
+        }
+      },
+    }))
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    const error = await screen.findByTestId('workbench-convs-error')
+    expect(error.textContent).toContain('网络异常')
+    expect(screen.queryByText('正在读取会话列表…')).toBeNull()
+    failConvs = false
+    fireEvent.click(screen.getByText('重试'))
+    await waitFor(() => expect(screen.queryByTestId('workbench-convs-error')).toBeNull())
+    expect(screen.getByTestId('workbench-session-c-demo')).toBeTruthy()
+    expect(screen.getByTestId('workbench-session-c-beta')).toBeTruthy()
+  })
+
+  it('a failed conversations read keeps the Intake error retryable and recovers the sessions', async () => {
+    let failConvs = true
+    await openWorkbench(twoProjectRoutes({
+      '/api/conversations': () => {
+        if (failConvs) throw new Error('会话服务不可用')
+        return {
+          conversations: [
+            makeConv({ id: 'c-demo', project: 'demo', messages: [{ id: 'm1', role: 'user', text: '帮我做一个登录页。', at: '' }] }),
+            makeConv({ id: 'c-beta', project: 'beta' }),
+          ],
+        }
+      },
+    }))
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    const error = await screen.findByTestId('workbench-convs-error')
+    expect(error.textContent).toContain('网络异常')
+    failConvs = false
+    fireEvent.click(screen.getByText('重试'))
+    await waitFor(() => expect(screen.queryByTestId('workbench-convs-error')).toBeNull())
+    expect(screen.getByTestId('workbench-session-c-demo')).toBeTruthy()
+    expect(screen.getByTestId('workbench-session-c-beta')).toBeTruthy()
+  })
+})
