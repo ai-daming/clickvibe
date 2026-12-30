@@ -310,3 +310,29 @@ type conversation struct {
 	Messages             []message
 	Drafts               []draft
 }
+
+// TestModelTempRootPrecedence pins the merged temp-root resolution: the
+// per-runner tempRoot (the #1026 initialization probe root) wins when set;
+// otherwise the per-call work directory is created under modelTempRoot(),
+// which honours the test fixture hook (#1050) instead of raw os.TempDir.
+func TestModelTempRootPrecedence(t *testing.T) {
+	script := writeScript(t, "wd.sh", `cat >/dev/null
+printf '%s' "$PWD"
+`)
+
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	m := &modelRunner{argv: []string{script}, timeout: 10 * time.Second, tempRoot: missing}
+	_, err := m.run(context.Background(), "prompt")
+	if err == nil || !strings.Contains(err.Error(), "临时工作目录") {
+		t.Fatalf("expected temp-directory creation failure under the probe root, got %v", err)
+	}
+
+	m = &modelRunner{argv: []string{script}, timeout: 10 * time.Second}
+	out, err := m.run(context.Background(), "prompt")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if !strings.HasPrefix(out.Question, modelTempRootFixture()) {
+		t.Fatalf("expected workdir under modelTempRoot, got %q", out.Question)
+	}
+}

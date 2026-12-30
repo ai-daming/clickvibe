@@ -1,18 +1,18 @@
-// Package bootstrap defines the minimal shared contracts for the standalone
-// initialization entry (Issue #1023): the ordered component model with an
-// explicit check-versus-prepare and recovery boundary, the durable choice
-// record that lets a re-run recognize a started installation, and the narrow
-// hooks later waves register against.
+// Package bootstrap defines the shared contracts for the standalone
+// initialization entry (Issues #1023, #1026): the ordered component model
+// with an explicit check-versus-prepare and recovery boundary, the durable
+// choice record that lets a re-run recognize a started installation, the
+// environment hooks, and the post-readiness authorization phase that prepares
+// service configuration, verifies access/connection and confirms role tools.
 //
 // Durable state stores only the choices the customer made. Readiness is never
-// persisted: every component is probed live against the current files on each
-// run, so a stale record can never misreport an already prepared step. A run
-// that is interrupted simply runs again; steps that are already prepared are
-// found ready by their probe and skipped, nothing else is stored.
+// persisted: every component, configuration file and authorization result is
+// probed live against the current machine on each run, so a stale record can
+// never misreport an already prepared step. A run that is interrupted simply
+// runs again; steps that are already prepared are found ready by their probe
+// and skipped, nothing else is stored.
 //
-// Environment I/O (platform, space, isolation, hosting client, tool supply)
-// belongs to later waves. This package ships the flow, the choices and the
-// hook registry; a component whose hook is not registered is reported as
+// A component whose hook is not registered is reported as
 // StatusNotImplemented and never as ready.
 package bootstrap
 
@@ -143,7 +143,8 @@ const (
 
 // ModelCLIs are the supported model command-line clients the customer can
 // select when a model CLI is needed (Runner, Intake, or any new installation).
-// Account login and role authorization are outside this Issue (#1026).
+// Account login and the selected role tools are verified by the
+// post-readiness authorization phase (#1026).
 var ModelCLIs = []string{"codex", "claude", "pi"}
 
 // Choices is the durable record: only the decisions needed to resume an

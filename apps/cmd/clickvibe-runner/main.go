@@ -4,10 +4,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
-	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -49,18 +47,7 @@ func run() error {
 	if e != nil {
 		return e
 	}
-	f, e := os.Open(path)
-	if e != nil {
-		return e
-	}
-	var cfg node.Config
-	d := json.NewDecoder(f)
-	d.DisallowUnknownFields()
-	e = d.Decode(&cfg)
-	if e == nil && d.Decode(new(any)) != io.EOF {
-		e = errors.New("unexpected runner configuration content")
-	}
-	f.Close()
+	cfg, e := node.LoadConfig(path)
 	if e != nil {
 		return e
 	}
