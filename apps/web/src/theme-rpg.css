@@ -1,0 +1,258 @@
+/* Issue #1089: 像素风 RPG theme — warm parchment × walnut, stepped pixel
+   bevels, amber highlights. A pure CSS layer over the existing semantic
+   variables: the classic theme stays untouched, and every rule here is
+   scoped under [data-theme='rpg'] on the document root (set by src/theme.ts).
+   Readability invariants: body/log/preview/diff text keeps >= 12px and high
+   contrast; narrow screens and prefers-reduced-motion are handled below. */
+
+:root[data-theme='rpg'] {
+  --cv-surface: #f4e7cb;
+  --cv-surface-raised: #fbf3e2;
+  --cv-ink: #362417;
+  --cv-ink-muted: #6e5239;
+  --cv-line: #cbb082;
+  --cv-accent: #c96f28;
+  --cv-accent-soft: #f3dfb6;
+  --cv-danger: #b52b21;
+  --cv-ok: #246b38;
+}
+
+/* ---- frame: dark walnut top bar + parchment room, stepped bevels ---- */
+[data-theme='rpg'] body {
+  background-color: #ecd9b4;
+  background-image: radial-gradient(#dcc394 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+[data-theme='rpg'] .cv-app {
+  background: transparent;
+}
+[data-theme='rpg'] .cv-brand {
+  background: #3b2618;
+  color: #f6ead2;
+  border-bottom: 3px solid #24160d;
+  box-shadow: inset 0 -2px 0 0 #6b472d;
+}
+[data-theme='rpg'] .cv-brand strong {
+  color: #ffd97d;
+}
+[data-theme='rpg'] .cv-brand .cv-icon {
+  color: #d1ba97;
+}
+[data-theme='rpg'] .cv-brand .cv-icon:hover {
+  background: #523522;
+}
+[data-theme='rpg'] .cv-brand .cv-icon[aria-pressed='true'] {
+  color: #ffd97d;
+  background: #523522;
+  box-shadow: inset 0 2px 0 0 #754e34;
+}
+[data-theme='rpg'] .cv-side {
+  background: #efe0c0;
+  border-right: 3px solid #4a2e1b;
+}
+[data-theme='rpg'] .cv-spaces {
+  background: #2b1c12;
+}
+[data-theme='rpg'] .cv-spaces button {
+  color: #f6ead2;
+  background: #523522;
+  border: 2px solid #24160d;
+  box-shadow: inset 0 2px 0 0 #754e34;
+  border-radius: 2px;
+}
+[data-theme='rpg'] .cv-spaces button:hover {
+  background: #63412b;
+}
+[data-theme='rpg'] .cv-spaces [aria-selected='true'] {
+  background: #e8c374;
+  color: #2b1a0e;
+  box-shadow: inset 0 2px 0 0 #fff2cc, 0 2px 0 0 #1a1009;
+  font-weight: 700;
+}
+[data-theme='rpg'] .cv-nav-divider {
+  background: #6b472d;
+}
+[data-theme='rpg'] .cv-icon,
+[data-theme='rpg'] .cv-link {
+  border-radius: 2px;
+}
+[data-theme='rpg'] .cv-icon:hover,
+[data-theme='rpg'] .cv-link:hover {
+  background: #e9d7b3;
+}
+[data-theme='rpg'] .cv-link[aria-current='true'],
+[data-theme='rpg'] .cv-link[aria-selected='true'] {
+  color: #8c4614;
+  background: #f3dfb6;
+  box-shadow: inset 3px 0 0 #c96f28;
+}
+[data-theme='rpg'] .cv-project,
+[data-theme='rpg'] .cv-composer {
+  border-radius: 2px;
+  border: 2px solid #4a2e1b;
+  box-shadow: inset 0 0 0 2px #d9bf90, inset 0 0 0 4px #fbf3e2, 0 3px 0 0 rgba(18, 11, 7, 0.45);
+}
+[data-theme='rpg'] .cv-project:hover,
+[data-theme='rpg'] .cv-project:focus-within {
+  border-color: #c96f28;
+}
+[data-theme='rpg'] .cv-composer:focus-within {
+  border-color: #c96f28;
+  box-shadow: inset 0 0 0 2px #d9bf90, 0 0 0 3px #f3dfb6;
+}
+[data-theme='rpg'] .cv-primary {
+  border-radius: 2px;
+  border: 2px solid #5c2d0c;
+  box-shadow: inset 0 2px 0 0 #f0a259, 0 2px 0 0 #5c2d0c;
+  font-weight: 700;
+}
+[data-theme='rpg'] .cv-primary:hover {
+  background: #b5631f;
+}
+[data-theme='rpg'] .cv-button {
+  border-radius: 2px;
+  border: 2px solid #7d5736;
+  background: #ebd9b7;
+  color: #3a2618;
+  box-shadow: inset 0 2px 0 0 #faf1dc, 0 2px 0 0 #b89867;
+}
+[data-theme='rpg'] .cv-button:hover {
+  background: #f2e4c7;
+}
+[data-theme='rpg'] .cv-app button:active {
+  transform: translateY(1px);
+}
+
+/* ---- inputs: parchment paper wells ---- */
+[data-theme='rpg'] input,
+[data-theme='rpg'] textarea,
+[data-theme='rpg'] select {
+  background: #fbf4e4;
+  color: #2f1e12;
+  border: 2px solid #9c7a4c;
+  border-radius: 2px;
+}
+
+/* ---- readability floors: never below 12px for dense text ---- */
+[data-theme='rpg'] :is(pre, code, kbd, samp, textarea, input, select) {
+  font-size: max(12px, 1em);
+}
+
+/* ---- 16×16 pixel avatars: present in the DOM everywhere, visible only in
+   the RPG theme (the classic look is unchanged) ---- */
+.cv-pixel-avatar {
+  display: none;
+}
+[data-theme='rpg'] .cv-pixel-avatar {
+  display: inline-flex;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  overflow: hidden;
+  border: 2px solid #4a2e1b;
+  box-shadow: 1px 1px 0 0 #2b1a0e;
+  background: #24160d;
+  vertical-align: -4px;
+}
+[data-theme='rpg'] .cv-pixel-avatar svg {
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+/* ---- wishing turtle (Intake): static in classic, alive only in RPG ---- */
+.cv-wishing-turtle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.cv-turtle-art {
+  width: 64px;
+  height: 40px;
+  image-rendering: pixelated;
+  flex: none;
+}
+.cv-turtle-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.cv-turtle-actions button {
+  flex: none;
+  align-self: flex-start;
+  cursor: pointer;
+  border: 1px solid var(--cv-line);
+  border-radius: 6px;
+  background: var(--cv-surface-raised);
+  padding: 1px 8px;
+  font-size: 12px;
+  color: var(--cv-ink);
+}
+.cv-turtle-actions button:hover {
+  border-color: var(--cv-accent);
+}
+.cv-turtle-actions p {
+  font-size: 12px;
+  color: var(--cv-ink-muted);
+}
+[data-theme='rpg'] .cv-turtle-actions button {
+  border-radius: 2px;
+  border: 2px solid #7d5736;
+  background: #ebd9b7;
+  box-shadow: inset 0 2px 0 0 #faf1dc, 0 2px 0 0 #b89867;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-theme='rpg'] .cv-turtle-eye {
+    transform-origin: center;
+    animation: cv-turtle-blink 4s steps(1, end) infinite;
+  }
+  [data-theme='rpg'] .cv-turtle-bubble {
+    animation: cv-turtle-bubble 2.4s linear infinite;
+  }
+  [data-theme='rpg'] .cv-turtle-shimmer {
+    animation: cv-turtle-shimmer 3.2s linear infinite;
+  }
+  [data-theme='rpg'] .cv-turtle-shimmer-late {
+    animation-delay: 1.6s;
+  }
+  [data-theme='rpg'] .cv-turtle-coin {
+    animation: cv-turtle-coin 0.85s ease-in both;
+  }
+}
+@keyframes cv-turtle-blink {
+  0%, 88%, 100% { transform: scaleY(1); }
+  92%, 96% { transform: scaleY(0.15); }
+}
+@keyframes cv-turtle-bubble {
+  0% { transform: translate(0, 0); opacity: 0; }
+  20% { opacity: 1; }
+  100% { transform: translate(2px, -8px); opacity: 0; }
+}
+@keyframes cv-turtle-shimmer {
+  0%, 100% { transform: translateX(0); opacity: 0.6; }
+  50% { transform: translateX(3px); opacity: 1; }
+}
+@keyframes cv-turtle-coin {
+  0% { transform: translate(0, -10px); opacity: 0; }
+  15% { opacity: 1; }
+  100% { transform: translate(-8px, 12px); opacity: 0.2; }
+}
+
+/* ---- narrow screens: keep the walnut bar and steps usable ---- */
+@media (max-width: 780px) {
+  [data-theme='rpg'] .cv-turtle-art {
+    width: 48px;
+    height: 30px;
+  }
+  [data-theme='rpg'] .cv-wishing-turtle {
+    gap: 6px;
+  }
+}
+@media (max-width: 400px) {
+  .cv-turtle-actions p {
+    display: none;
+  }
+}

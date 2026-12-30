@@ -22,6 +22,7 @@ import {
   updatedCellText,
 } from './projectListModel'
 import { memberCapsuleText, memberTitle } from './overviewModel'
+import PixelAvatar from '../PixelAvatar'
 
 // One project 工单列表 row (issue #842). Wide screens align one row per
 // issue across the columns 状态 / 编号·标题 / 进展或等待原因 / 团队·Runner /
@@ -172,6 +173,7 @@ export default function ProjectIssueRow({
         title={memberTitle(m)}
         onClick={openTeam}
       >
+        <PixelAvatar name={m.id} role={m.roleLabel} />
         {memberCapsuleText(m)}
       </button>
     ) : (
@@ -181,6 +183,7 @@ export default function ProjectIssueRow({
         className="rounded-full bg-surface px-2 py-0.5 text-xs text-ink ring-1 ring-line"
         title={memberTitle(m)}
       >
+        <PixelAvatar name={m.id} role={m.roleLabel} />
         {memberCapsuleText(m)}
       </span>
     ),
