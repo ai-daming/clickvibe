@@ -173,7 +173,8 @@ fi
 	// binds Agent and Role itself.
 	worker := writeProgressTeamModel(t, bin, "worker-frozen", fmt.Sprintf(`
 save() {
-  out=$(mcp "$1") || exit 23
+  cids=$((cids+1))
+  out=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$cids,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP") || exit 23
   printf '%%s' "$out" > "$2" || exit 25
   case "$out" in *'"isError":true'*) echo "$out" >&2; exit 29 ;; esac
 }
@@ -428,13 +429,9 @@ func waitArchivedBoardRead(t *testing.T, root, agent string, limit time.Duration
 	}
 }
 
-// readArtifact reads one file a fake model kept in its private per-member
-// artifacts directory.
+// readArtifact returns the content of one file a fake model kept in its
+// private per-member artifacts directory.
 func readArtifact(t *testing.T, runtime, member, name string) string {
 	t.Helper()
-	b, err := os.ReadFile(waitCapturedFile(t, runtime, filepath.Join("artifacts", member, name), 5*time.Second))
-	if err != nil {
-		t.Fatalf("member %s artifact %s: %v", member, name, err)
-	}
-	return string(b)
+	return waitCapturedFile(t, runtime, filepath.Join("artifacts", member, name), 5*time.Second)
 }
