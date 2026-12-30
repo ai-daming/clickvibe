@@ -93,7 +93,7 @@ func readRegFileLimit(path string, limit int64) ([]byte, error) {
 // registration and refuses anything uncertain, and no other registration
 // is touched. It returns the measured freed bytes, the redacted reason
 // notes, and whether Git refused a removal (a counted failure).
-func (s *Server) removeStaleWorktreeRegistrations(ctx context.Context, pr p.Project, name string, evidence gitEvidenceSet, baseTip, realGitDir string, allow bool) (int64, []string, bool, error) {
+func (s *Server) removeStaleWorktreeRegistrations(ctx context.Context, pr p.Project, name string, evidence gitEvidenceSet, baseTip, realGitDir string, leaseIssues map[string]bool) (int64, []string, bool, error) {
 	admin := filepath.Join(realGitDir, "worktrees")
 	entries, err := os.ReadDir(admin)
 	if err != nil {
@@ -244,7 +244,7 @@ func (s *Server) removeStaleWorktreeRegistrations(ctx context.Context, pr p.Proj
 			kept("no delivered record for the registered origin")
 			continue
 		}
-		if !allow {
+		if leaseIssues[o.Issue] || leaseIssues[ev.issue] {
 			kept("active lease")
 			continue
 		}
