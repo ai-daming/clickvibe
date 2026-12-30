@@ -244,15 +244,27 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Read-only control: on Linux, where the sandbox keeps a read-only view
-	// of the whole filesystem, files outside the granted directories stay
-	// readable. On macOS reads outside the granted paths are denied by
-	// default, so this expectation is Linux-only (#1016).
-	out, errOut, err := runFSBox(t, work, []string{extra}, shRead(outsideFile), "")
+	// The worktree and extra directory stay readable/writable; an
+	// unrelated host directory is denied on the synthetic-root Linux
+	// boundary and remains readable on the macOS write-only boundary.
+	// (The earlier #1016 Linux read-only-host expectation is superseded by
+	// the accepted #1017 synthetic-root isolation: unrelated directories
+	// are neither listed nor readable on Linux.)
+	inside := filepath.Join(work, "existing")
+	if err := os.WriteFile(inside, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, err := runFSBox(t, work, []string{extra}, shRead(inside), "")
+	if err != nil || out != "original" {
+		t.Fatalf("read worktree: out=%q stderr=%q err=%v", out, errOut, err)
+	}
+	out, errOut, err = runFSBox(t, work, []string{extra}, shRead(outsideFile), "")
 	if runtime.GOOS == "linux" {
-		if err != nil || out != "original" {
-			t.Fatalf("read outside: out=%q stderr=%q err=%v", out, errOut, err)
+		if err == nil || out != "" {
+			t.Fatalf("unrelated host file readable on Linux: out=%q stderr=%q err=%v", out, errOut, err)
 		}
+	} else if err != nil || out != "original" {
+		t.Fatalf("read outside: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 
 	// The working directory and the extra directory are writable.

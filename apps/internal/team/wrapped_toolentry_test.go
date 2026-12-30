@@ -11,6 +11,7 @@ package team
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -90,11 +91,23 @@ func TestModelLauncherNodeShebangEmptyPath(t *testing.T) {
 	}
 	cachePath := filepath.Join(t.TempDir(), "tools")
 	root := ensureToolsLayout(t, cachePath)
-	// The managed release's node dispatches to the real host node, so the
-	// fixture runs a real interpreter without any download.
-	script := "#!/bin/sh\nexec " + realNode + " \"$@\"\n"
+	// The managed release's node entry is the real host interpreter copied
+	// into the release tree, so the fixture runs a real interpreter without
+	// any download and without leaving the granted tree: the Linux fsbox
+	// boundary is default-deny (#1017), so a dispatch to an ungranted host
+	// path would fail inside the sandbox.
 	stubProvision(t, func(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		release := writeFakeRelease(t, root, spec, script)
+		release := writeFakeRelease(t, root, spec, "#!/bin/sh\n")
+		bin := filepath.Join(toolenv.BinDir(release), "node")
+		if err := os.Remove(bin); err != nil {
+			t.Fatal(err)
+		}
+		if err := copyFileReal(bin, realNode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
 		return &provision.Installation{Dir: release}, nil
 	})
 	dir := t.TempDir()
@@ -254,4 +267,25 @@ func TestToolReadGrantsContextCarriage(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("toolReadGrants = %v, want %v", got, want)
 	}
+}
+
+// copyFileReal copies src to dst through a streamed copy: the fixture may
+// carry a real interpreter binary, which is far too large for a whole-file
+// read into memory.
+func copyFileReal(dst, src string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }

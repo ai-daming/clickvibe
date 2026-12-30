@@ -1,8 +1,6 @@
 package connector
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -27,13 +25,14 @@ import (
 //     and never sends;
 //   - any other round answers as a plain reply.
 //
-// The full prompt of every invoke is copied to dump (a file under the
-// test's own t.TempDir) for context assertions; the scratch file lives in
-// the same controlled directory and is removed after use.
-func feishuRelayScript(dump string) []string {
+// The full prompt of every invoke is captured into the fixture sink slot
+// (loopback, see fixture_sink_test.go) for context assertions; the scratch
+// file stays in the sandbox's managed TMPDIR and is removed after use.
+// argv[1] is the sink capture URL baked in as a literal.
+func feishuRelayScript(sink *fixtureSink, slot string) []string {
 	return []string{"/bin/sh", "-c", `set -eu
-P=$(mktemp "$(dirname "$1")/p.XXXXXX"); cat > "$P"
-{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+P=$(mktemp); cat > "$P"
+curl -fsS --noproxy '*' --data-binary @"$P" "$1" >/dev/null
 if grep -q '<<<RELAY' "$P"; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_relay","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   printf '已核对转交授权。'
@@ -43,27 +42,27 @@ elif [ "${CLICKVIBE_TOOLS#*cv_ticket_note}" != "$CLICKVIBE_TOOLS" ]; then
 else
   printf '本次没有发送任何工单评论：目标工单或要逐字发送的内容不明确；如需转交请说明目标工单与逐字内容。'
 rm -f "$P"
-fi`, "relay", dump}
+fi`, "tag-relay", sink.captureURL(slot)}
 }
 
 // feishuClarifyScript never sends: even with personal associations and the
 // relay tool injected, a vague message must end as a clarification
 // question, never a guessed public comment.
-func feishuClarifyScript(dump string) []string {
+func feishuClarifyScript(sink *fixtureSink, slot string) []string {
 	return []string{"/bin/sh", "-c", `set -eu
-P=$(mktemp "$(dirname "$1")/p.XXXXXX"); cat > "$P"
-{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+P=$(mktemp); cat > "$P"
+curl -fsS --noproxy '*' --data-binary @"$P" "$1" >/dev/null
 rm -f "$P"
-printf '本次没有发送任何工单评论：你想转交什么内容、发到哪个工单？请直接说明，确认后我再发送。'`, "clarify", dump}
+printf '本次没有发送任何工单评论：你想转交什么内容、发到哪个工单？请直接说明，确认后我再发送。'`, "tag-clarify", sink.captureURL(slot)}
 }
 
 // feishuWrongTargetScript relays with an explicit but wrong issue id
 // (never associated, never disclosed): the tool must refuse and the round
 // must end as a clarification with zero writes.
-func feishuWrongTargetScript(dump string) []string {
+func feishuWrongTargetScript(sink *fixtureSink, slot string) []string {
 	return []string{"/bin/sh", "-c", `set -eu
-P=$(mktemp "$(dirname "$1")/p.XXXXXX"); cat > "$P"
-{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+P=$(mktemp); cat > "$P"
+curl -fsS --noproxy '*' --data-binary @"$P" "$1" >/dev/null
 if grep -q '<<<RELAY' "$P"; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_relay","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   printf '已核对转交授权。'
@@ -73,16 +72,16 @@ elif [ "${CLICKVIBE_TOOLS#*cv_ticket_note}" != "$CLICKVIBE_TOOLS" ]; then
 else
   printf '本次没有发送任何工单评论。'
 rm -f "$P"
-fi`, "wrong", dump}
+fi`, "tag-wrong", sink.captureURL(slot)}
 }
 
 // feishuOmitTargetScript calls cv_ticket_note without an issue while the
 // round has several trusted candidates: the tool must refuse (only a
 // unique target may omit the number) and the round clarifies.
-func feishuOmitTargetScript(dump string) []string {
+func feishuOmitTargetScript(sink *fixtureSink, slot string) []string {
 	return []string{"/bin/sh", "-c", `set -eu
-P=$(mktemp "$(dirname "$1")/p.XXXXXX"); cat > "$P"
-{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+P=$(mktemp); cat > "$P"
+curl -fsS --noproxy '*' --data-binary @"$P" "$1" >/dev/null
 if grep -q '<<<RELAY' "$P"; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_relay","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   printf '已核对转交授权。'
@@ -92,15 +91,15 @@ elif [ "${CLICKVIBE_TOOLS#*cv_ticket_note}" != "$CLICKVIBE_TOOLS" ]; then
 else
   printf '本次没有发送任何工单评论。'
 rm -f "$P"
-fi`, "omit", dump}
+fi`, "tag-omit", sink.captureURL(slot)}
 }
 
 // feishuNamedTargetScript relays to an explicitly named target among
 // several trusted candidates; the verbatim content stays the user's words.
-func feishuNamedTargetScript(dump, issue string) []string {
+func feishuNamedTargetScript(sink *fixtureSink, slot, issue string) []string {
 	return []string{"/bin/sh", "-c", `set -eu
-P=$(mktemp "$(dirname "$1")/p.XXXXXX"); cat > "$P"
-{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+P=$(mktemp); cat > "$P"
+curl -fsS --noproxy '*' --data-binary @"$P" "$1" >/dev/null
 if grep -q '<<<RELAY' "$P"; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_relay","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   printf '已核对转交授权。'
@@ -110,16 +109,16 @@ elif [ "${CLICKVIBE_TOOLS#*cv_ticket_note}" != "$CLICKVIBE_TOOLS" ]; then
 else
   printf '本次没有发送任何工单评论。'
 rm -f "$P"
-fi`, "named", dump, issue}
+fi`, "tag-named", sink.captureURL(slot), issue}
 }
 
 // feishuTargetScript relays to an explicit target id with the verbatim
 // designated text — used for targets that are associated but not (yet)
 // disclosed: the tool must refuse the private target by itself.
-func feishuTargetScript(dump, issue string) []string {
+func feishuTargetScript(sink *fixtureSink, slot, issue string) []string {
 	return []string{"/bin/sh", "-c", `set -eu
-P=$(mktemp "$(dirname "$1")/p.XXXXXX"); cat > "$P"
-{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+P=$(mktemp); cat > "$P"
+curl -fsS --noproxy '*' --data-binary @"$P" "$1" >/dev/null
 if grep -q '<<<RELAY' "$P"; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_relay","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   printf '已核对转交授权。'
@@ -129,7 +128,7 @@ elif [ "${CLICKVIBE_TOOLS#*cv_ticket_note}" != "$CLICKVIBE_TOOLS" ]; then
 else
   printf '本次没有发送任何工单评论。'
 rm -f "$P"
-fi`, "target", dump, issue}
+fi`, "tag-target", sink.captureURL(slot), issue}
 }
 
 // feishuDenyScript makes a real tool attempt with an explicit target, but
@@ -137,10 +136,10 @@ fi`, "target", dump, issue}
 // cv_authorize_relay call): the round must end as the actionable
 // clarification with zero writes — a captured request is never sent
 // without the independent verification.
-func feishuDenyScript(dump, issue string) []string {
+func feishuDenyScript(sink *fixtureSink, slot, issue string) []string {
 	return []string{"/bin/sh", "-c", `set -eu
-P=$(mktemp "$(dirname "$1")/p.XXXXXX"); cat > "$P"
-{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+P=$(mktemp); cat > "$P"
+curl -fsS --noproxy '*' --data-binary @"$P" "$1" >/dev/null
 if grep -q '<<<RELAY' "$P"; then
   printf '该消息没有明确要求把这段内容作为公开评论转交到该工单，可见范围不明确，不予授权。'
 elif [ "${CLICKVIBE_TOOLS#*cv_ticket_note}" != "$CLICKVIBE_TOOLS" ]; then
@@ -149,14 +148,7 @@ elif [ "${CLICKVIBE_TOOLS#*cv_ticket_note}" != "$CLICKVIBE_TOOLS" ]; then
 else
   printf '本次没有发送任何工单评论。'
 rm -f "$P"
-fi`, "deny", dump, issue}
-}
-
-func dumpPath(t *testing.T) string {
-	t.Helper()
-	dir := os.TempDir() + "/relay999fail"
-	_ = os.MkdirAll(dir, 0o755)
-	return filepath.Join(dir, "prompt.txt")
+fi`, "tag-deny", sink.captureURL(slot), issue}
 }
 
 func isIDByte(b byte) bool {
@@ -185,13 +177,10 @@ func roundCardRefsIssueFree(t *testing.T, h *feishuHub) {
 	}
 }
 
-func readDump(t *testing.T, path string) string {
+// readDump returns one prompt capture from the fixture sink.
+func readDump(t *testing.T, sink *fixtureSink, slot string) string {
 	t.Helper()
-	buf, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read model prompt dump %s: %v", path, err)
-	}
-	return string(buf)
+	return sink.get(t, slot)
 }
 
 func deskUserComments(t *testing.T, desk *mockDesk, project, issue string) []protocol.Comment {
@@ -214,7 +203,7 @@ func deskUserComments(t *testing.T, desk *mockDesk, project, issue string) []pro
 // 先澄清」。断言：询价零评论；转交只发指定 HEIC 内容且待办保留；无关联成员
 // 的轮次不注入个人转交工具、零评论；歧义轮先澄清零评论；全程工单操作为零。
 func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
-	dir := t.TempDir()
+	sink := newFixtureSink(t)
 	ft := newFeishuTest(t, "", nil)
 	// 真实飞书对每条回复回传唯一 message_id；替身默认恒定 om_reply 会在
 	// 共享台账里互相覆盖助手回复，这里开启唯一 id 模式复现真实行为。
@@ -265,23 +254,16 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 
 	// 2) 未报工单号的明确转交：目标与公开范围从可信上下文（本轮已关联
 	// 工单 + 用户原话）确定，只发送指定 HEIC 内容，待办保留。
-	dumpRelay := dir + "/prompt-alice-relay.txt"
-	ft.eng.cfg.setModel(t, feishuRelayScript(dumpRelay))
+	ft.eng.cfg.setModel(t, feishuRelayScript(sink, "relay-alice"))
 	gotRelay := send("om_r4", "顺便告诉团队，上传还要支持 HEIC")
 	if !strings.Contains(gotRelay, "转交") {
-		if buf, err := os.ReadFile(dumpRelay); err == nil {
-			s := string(buf)
-			t.Fatalf("relay reply: %q assoc=%v receipt=%v draft=%v promptLen=%d", gotRelay, strings.Contains(s, "已关联以下工单"), strings.Contains(s, "已创建 Issue"), strings.Contains(s, "草稿 v1"), len(s))
-		}
-		t.Fatalf("relay reply: %q (no prompt dump)", gotRelay)
+		s := sink.get(t, "relay-alice")
+		t.Fatalf("relay reply: %q assoc=%v receipt=%v draft=%v promptLen=%d", gotRelay, strings.Contains(s, "已关联以下工单"), strings.Contains(s, "已创建 Issue"), strings.Contains(s, "草稿 v1"), len(s))
 	}
 	cs := deskUserComments(t, ft.desk, "demo", issue)
 	if len(cs) != 1 {
-		if buf, err := os.ReadFile(dumpRelay); err == nil {
-			s := string(buf)
-			t.Fatalf("relay wrote %d user comments: %+v assoc=%v receipt=%v toolenv=see prompt len=%d tail: %.400s", len(cs), cs, strings.Contains(s, "已关联以下工单"), strings.Contains(s, "已创建 Issue"), len(s), s[max(0, len(s)-400):])
-		}
-		t.Fatalf("relay wrote %d user comments: %+v (no dump)", len(cs), cs)
+		s := sink.get(t, "relay-alice")
+		t.Fatalf("relay wrote %d user comments: %+v assoc=%v receipt=%v toolenv=see prompt len=%d tail: %.400s", len(cs), cs, strings.Contains(s, "已关联以下工单"), strings.Contains(s, "已创建 Issue"), len(s), s[max(0, len(s)-400):])
 	}
 	if cs[0].Text != "上传还要支持 HEIC" || !strings.HasPrefix(cs[0].RequestID, noteRequestIDPrefix) {
 		t.Fatalf("relay comment wrong: %+v", cs[0])
@@ -309,8 +291,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 
 	// 3) 无关联成员（ou_b）同话题试图转交：共享话题记忆可见，但个人
 	// 转交工具不注入（原发送者权限），模型只能澄清，零评论。
-	dumpBob := dir + "/prompt-bob-relay.txt"
-	ft.eng.cfg.setModel(t, feishuRelayScript(dumpBob))
+	ft.eng.cfg.setModel(t, feishuRelayScript(sink, "relay-bob"))
 	if s, _ := ft.postEvent(fsMsgBody("evt-om_r5", "om_r5", "om_r1", "oc_rv", "group", "user", fsOIDB, "顺便告诉团队，上传还要支持 HEIC")); s != 200 {
 		t.Fatalf("bob event: %d", s)
 	}
@@ -323,8 +304,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 	assertTodo(2)
 
 	// 4) 目标/内容歧义：即使工具可用，含糊消息只澄清、不猜测发送。
-	dumpAmb := dir + "/prompt-alice-ambiguous.txt"
-	ft.eng.cfg.setModel(t, feishuClarifyScript(dumpAmb))
+	ft.eng.cfg.setModel(t, feishuClarifyScript(sink, "clarify-alice"))
 	if got := send("om_r6", "顺便告诉团队一下"); !strings.Contains(got, "没有发送") {
 		t.Fatalf("ambiguous reply: %q", got)
 	}
@@ -354,8 +334,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 		defer ft.eng.mu.Unlock()
 		return ft.eng.feishuSharedIssueIDsLocked(bot, proj, chat, root)
 	}
-	dumpPrivate := dir + "/prompt-alice-private.txt"
-	ft.eng.cfg.setModel(t, feishuWrongTargetScript(dumpPrivate))
+	ft.eng.cfg.setModel(t, feishuWrongTargetScript(sink, "wrong-alice"))
 	if got := send("om_r7", "顺便告诉团队，demo-2 和相似的 demo-11 也要支持 HEIC，转交给 demo-2"); !strings.Contains(got, "没有发送") {
 		t.Fatalf("private-target relay must clarify, got %q", got)
 	}
@@ -369,15 +348,14 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 		t.Fatalf("demo-2 comments: %+v err=%v", cs, err)
 	}
 	assertTodo(2)
-	privatePrompt := readDump(t, dumpPrivate)
+	privatePrompt := readDump(t, sink, "wrong-alice")
 	if !strings.Contains(privatePrompt, "已关联以下工单（ID 由系统提供，模型不能增删或扩大关联）：#"+issue) ||
 		strings.Contains(privatePrompt, "#demo-2。") {
 		t.Fatalf("private association must stay out of the shared association section")
 	}
 	// 5b) 尝试私有目标：demo-2 确实关联到本成员，但从未在话题内公开——
 	// 即便明确指定 demo-2，工具也必须拒绝，不能依赖任何模型判断。
-	dumpPriv2 := dir + "/prompt-alice-private-demo2.txt"
-	ft.eng.cfg.setModel(t, feishuTargetScript(dumpPriv2, "demo-2"))
+	ft.eng.cfg.setModel(t, feishuTargetScript(sink, "target-alice-demo2", "demo-2"))
 	if got := send("om_r7b", "顺便告诉团队，上传还要支持 HEIC，转交给 demo-2"); !strings.Contains(got, "没有发送") {
 		t.Fatalf("private but associated target must be refused by the tool, got %q", got)
 	}
@@ -408,8 +386,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 	// 6a) 模型错选另一个可信目标：demo-2 现在也是公开可信候选，但原话
 	// 只泛指「团队」，未指名 demo-2——工具可登记，隔离意图核验必须拒绝，
 	// 零写入，不能凭「可信」就发送。
-	dumpMis := dir + "/prompt-alice-mistrusted.txt"
-	ft.eng.cfg.setModel(t, feishuDenyScript(dumpMis, "demo-2"))
+	ft.eng.cfg.setModel(t, feishuDenyScript(sink, "deny-alice-demo2", "demo-2"))
 	if got := send("om_r8a", "顺便告诉团队，上传还要支持 HEIC"); !strings.Contains(got, "没有发送") {
 		t.Fatalf("mis-selected trusted target must end in clarification, got %q", got)
 	}
@@ -420,7 +397,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 		t.Fatalf("demo-2 must stay comment-free after mis-selection: %+v err=%v", cs, err)
 	}
 	assertTodo(2)
-	misPrompt := readDump(t, dumpMis)
+	misPrompt := readDump(t, sink, "deny-alice-demo2")
 	if !strings.Contains(misPrompt, "System-provided trusted target set: #"+issue+"、#demo-2") {
 		t.Fatalf("mis-selected round invoke must carry the full disclosed candidate set")
 	}
@@ -441,8 +418,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 	if saveErr2 != nil {
 		t.Fatalf("drop private demo-2 association: %v", saveErr2)
 	}
-	dumpOmit := dir + "/prompt-alice-omit.txt"
-	ft.eng.cfg.setModel(t, feishuOmitTargetScript(dumpOmit))
+	ft.eng.cfg.setModel(t, feishuOmitTargetScript(sink, "omit-alice"))
 	if got := send("om_r8", "顺便告诉团队，上传还要支持 HEIC"); !strings.Contains(got, "没有发送") {
 		t.Fatalf("multi-candidate omit-number relay must clarify, got %q", got)
 	}
@@ -457,8 +433,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 	// 6c) 可见范围歧义进入隔离核验且零写入：真实尝试调用工具（显式指定
 	// 唯一目标、逐字内容），但原话没有明确的公开转交指令——隔离核验拒绝，
 	// 已登记的请求一条评论都不发。
-	dumpScope := dir + "/prompt-alice-scope-ambiguous.txt"
-	ft.eng.cfg.setModel(t, feishuDenyScript(dumpScope, issue))
+	ft.eng.cfg.setModel(t, feishuDenyScript(sink, "deny-alice-scope", issue))
 	if got := send("om_r8c", "上传还要支持 HEIC，先记着就行"); !strings.Contains(got, "没有发送") {
 		t.Fatalf("scope-ambiguous relay attempt must end in clarification, got %q", got)
 	}
@@ -469,8 +444,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 
 	// 7) 多候选下明确指定可信目标：只发送指定内容到指定工单，另一工单
 	// 零写入，待办保留。
-	dumpNamed := dir + "/prompt-alice-named.txt"
-	ft.eng.cfg.setModel(t, feishuNamedTargetScript(dumpNamed, issue))
+	ft.eng.cfg.setModel(t, feishuNamedTargetScript(sink, "named-alice", issue))
 	if got := send("om_r9", "把「HEIC 反馈也给 demo-2」转交给 "+issue+"，作为公开评论发给团队"); !strings.Contains(got, "转交") {
 		t.Fatalf("named-target relay reply: %q", got)
 	}
@@ -484,7 +458,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 	assertTodo(3)
 	// 隔离意图核验的 invoke 必须携带系统提供的可信候选集，且多候选时
 	// 明确要求原话指名目标。
-	namedPrompt := readDump(t, dumpNamed)
+	namedPrompt := readDump(t, sink, "named-alice")
 	if !strings.Contains(namedPrompt, "System-provided trusted target set: #"+issue+"、#demo-2") ||
 		!strings.Contains(namedPrompt, "the message must name this exact target explicitly") {
 		t.Fatalf("multi-candidate relay invoke must carry the candidate set and the naming requirement")
@@ -493,7 +467,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 	// 模型实际看到的上下文（脚本模型落盘的 prompt）：
 	// 转交轮 —— 发言人边界、共享话题记忆（带发言人尾号）、个人关联工单、
 	// 个人转交工具注入、触发原话；不出现任何原始 open_id。
-	relayPrompt := readDump(t, dumpRelay)
+	relayPrompt := readDump(t, sink, "relay-alice")
 	for _, want := range []string{
 		"本条发言人：成员",
 		"ID 尾号",
@@ -521,7 +495,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 	}
 	// 越权成员轮 —— 有共享话题记忆与发言人边界，但没有个人关联工单，
 	// 也没有个人转交工具：共享入口的个人工具接续以个人关联为界。
-	bobPrompt := readDump(t, dumpBob)
+	bobPrompt := readDump(t, sink, "relay-bob")
 	if !strings.Contains(bobPrompt, "本条发言人：成员") || !strings.Contains(bobPrompt, "登录超时需要修复") {
 		t.Fatalf("shared topic memory must reach the unassociated member's round")
 	}
@@ -530,7 +504,7 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 	}
 	// 歧义轮 —— 含糊消息不构成转交授权（工具是否注入由关联工单决定，
 	// 已由转交轮与越权轮的行为分别证明）。
-	ambPrompt := readDump(t, dumpAmb)
+	ambPrompt := readDump(t, sink, "clarify-alice")
 	if !strings.Contains(ambPrompt, "顺便告诉团队一下") {
 		t.Fatalf("ambiguous round prompt missing trigger words")
 	}

@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -138,8 +137,21 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 	}))
 	defer fs.Close()
 	defer unblock()
-	calls := filepath.Join(t.TempDir(), "invocations")
-	model := fake(t, t.TempDir(), "chat", "echo called >> "+calls+"\n"+`input=$(cat)
+	var invocations atomic.Int32
+	// #1017 the model process runs inside the fsbox boundary: host paths
+	// are not writable, so invocations are recorded through the localhost
+	// test sink that the sandbox's inherited network already authorizes.
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/invoked" {
+			http.NotFound(w, r)
+			return
+		}
+		invocations.Add(1)
+		fmt.Fprint(w, "ok")
+	}))
+	defer sink.Close()
+	script := "curl -fsS --noproxy '*' " + sink.URL + "/invoked >/dev/null\n"
+	model := fake(t, t.TempDir(), "chat", script+`input=$(cat)
 case "$CLICKVIBE_TOOLS" in
  *cv_authorize_issue*) name=cv_authorize_issue; args='{}';;
  *cv_create_issue*)
@@ -461,8 +473,8 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		t.Fatalf("unexpected final progress: %+v", it.Progress)
 	}
 	expectProgress(it.Progress.Pulse)
-	if b, err := os.ReadFile(calls); err != nil || strings.Count(string(b), "called") != 2 {
-		t.Fatal("expected only pre-issue intake and creation verification", err, string(b))
+	if n := invocations.Load(); n != 2 {
+		t.Fatal("expected only pre-issue intake and creation verification", n)
 	}
 	// #958: the delivery summary settles asynchronously on its own
 	// goroutine after the issue closes. Wait for the real

@@ -42,22 +42,23 @@ func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writ
 	}
 	// The launch's selected managed tools (#1021): their validated release
 	// directories or exact host entry files are explicit read grants the
-	// same boundary flow validates; nothing else is derived.
+	// same boundary flow validates; nothing else is derived. They compose
+	// with the #1016-derived launch grants on the same fsbox boundary.
 	readable = append(readable, toolReadGrants(ctx)...)
-	boxed, err := sandboxArgvReadGrants(argv, dir, writable, readable, readOnlyDir)
+	boxed, runArgv, boxedEnv, err := sandboxArgvCommandReadGrantReadOnly(withSandboxTrustedSelection(ctx), argv, dir, writable, readable, env, readOnlyDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}
-	if duplex && isCodexCLI(argv) && !(len(boxed) > len(argv) && slices.Equal(boxed[len(boxed)-len(argv):], argv)) {
+	if duplex && isCodexCLI(runArgv) && !(len(boxed) > len(runArgv) && slices.Equal(boxed[len(boxed)-len(runArgv):], runArgv)) {
 		return nil, nil, fmt.Errorf("filesystem isolation: Codex App Server must run inside the Runner sandbox")
 	}
-	managedCodex(boxed, argv)
+	managedCodex(boxed, runArgv)
 	// Execute the exact file granted on Darwin. Resolving the original
 	// symlink again inside the sandbox would require private path access.
-	if runtime.GOOS == "darwin" && len(readable) > 0 && len(boxed) > len(argv) {
-		boxed[len(boxed)-len(argv)] = readable[0]
+	if runtime.GOOS == "darwin" && len(readable) > 0 && len(boxed) > len(runArgv) {
+		boxed[len(boxed)-len(runArgv)] = readable[0]
 	}
-	cmd := newCommand(ctx, boxed, dir, env)
-	cmd.Env = env
+	cmd := newCommand(ctx, boxed, dir, boxedEnv)
+	cmd.Env = boxedEnv
 	return cmd, func() error { return nil }, nil
 }

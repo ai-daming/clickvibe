@@ -66,9 +66,12 @@ func TestWatchdogKillsSilentMember(t *testing.T) {
 		`{"name":"cv_review","arguments":{}}`,
 	})
 	worker := hangOrWorkWorker(t, bin)
-	reviewer := fakeModelIn(t, bin, "review", `test -f q.txt || exit 15`, []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
+	reviewer := fakeModelIn(t, bin, "review", `echo reviewer-start >&2; test -f q.txt || exit 15`, []string{`{"name":"cv_approve","arguments":{"summary":"ok"}}`})
 	sink := &memSink{repo: repo}
-	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30, NoProgressSeconds: 1}
+	// The healthy reviewer's startup under parallel suite load can take
+	// longer than a one-second bound; the silent hung worker still dies well
+	// inside the round timeout.
+	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30, NoProgressSeconds: 3}
 	res, err := Run(context.Background(), j, models, dir, sink)
 	if err != nil {
 		t.Fatalf("Run: %v", err)

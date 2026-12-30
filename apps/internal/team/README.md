@@ -479,12 +479,23 @@ persistence flags, migration from `--no-session`/`--ephemeral` setups and the
 verification matrix — is described in
 [model-session-capture](../../../docs/design/model-session-capture.md).
 
-## Filesystem write isolation
+## Filesystem isolation
 
 Team runs each model CLI and its subprocesses, fallback `cv_exec`, and project
-checks under the same OS write policy. Linux requires a working
-`/usr/bin/bwrap` (bubblewrap) with user and PID namespaces. macOS requires
-`/usr/bin/sandbox-exec`. Startup errors fail the command without a host retry.
+checks under the same OS boundary. Linux requires a working `/usr/bin/bwrap`
+(bubblewrap) with user and PID namespaces and uses the shared `fsbox`
+synthetic root: only the current work copy, the member's managed writable
+directories (HOME, TMPDIR, `CV_ARTIFACT_DIR`, build/tool caches, private CLI
+state), the selected executables and verified companion installation roots
+from the trusted controlled PATH, the exact profile-link sources recorded by
+CLI provisioning, the trusted private-clone object directories, configured TLS
+trust files and the closed system runtime are visible. Unrelated host
+directories are neither listable nor readable, including through symlinks or
+child processes; `/tmp` is a read-only synthetic directory and the worktree is
+read-only for read-only roles. macOS keeps the write-only Seatbelt profile.
+Startup errors fail the command without a host retry. Missing isolation
+components name the missing binary or permission, the settings to check and
+how to re-run; restoring the condition makes the same entry usable again.
 Members can write in their own checkout, private `TMPDIR` and
 `CV_ARTIFACT_DIR`, and the managed shared Go build and tool caches
 (Go modules, npm, pip, Playwright browsers, pnpm, Yarn, Gradle and Maven).
@@ -493,21 +504,27 @@ the sibling managed tool cache sits alongside it and falls back to member
 scratch when unavailable or unconfigured. Inherited cache environment
 variables stay untouched and out of managed cleanup. Checks have their own
 checkout and scratch.
-This policy permits reads and networking. Use trusted projects and a host
-account scoped to them. It does not isolate secrets, shared cache contents,
-external services or actions over the network.
+Network access remains permitted. Use trusted projects and a host account
+scoped to them. On macOS and Windows the read side is not yet narrowed the
+same way; shared cache contents, external services and network actions stay
+outside the filesystem isolation boundary.
 
 Each clone has local refs, index and objects. It reads existing objects
-through Git alternates. Worker delivery imports the commit range through
-a pack and verifies ancestry. Only Team integrates and publishes the candidate.
-Lead and Reviewer can commit experiments without moving any project refs.
-The pinned checks copy is verified again after approval.
+through the trusted object directory recorded when Team or queue verification
+created the `git clone --shared` copy; a repository-controlled alternates or
+credential reference never becomes a new read grant. Worker delivery imports
+the commit range through a pack and verifies ancestry. Only Team integrates
+and publishes the candidate. Lead and Reviewer can commit experiments without
+moving any project refs, and a preserved earlier Lead workspace stays readable
+read-only. The pinned checks copy is verified again after approval.
 
 The CLI receives the host environment without `CV_*` or `CLICKVIBE_*` values
 before the harness supplies per-turn variables. Codex, Claude Code and Pi get disposable
-CLI state directories, using the configured settings and skills. Pi requires
-a private copy of its credential store for its adjacent lock. Changes to
-per-turn state do not persist back to the host.
+CLI state directories, using the configured settings and skills. Only the
+exact host sources installed by that trusted provisioning step are readable
+in the sandbox; arbitrary links later placed in the mutable state directory
+grant nothing. Pi requires a private copy of its credential store for its
+adjacent lock. Changes to per-turn state do not persist back to the host.
 
 For Codex, `--sandbox runner` in the Runner example delegates write enforcement
 to the outer OS sandbox. The wrapped process uses Codex's `danger-full-access`

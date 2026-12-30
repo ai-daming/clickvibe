@@ -647,6 +647,16 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		}
 	}
 
+	if meta.Tests != nil {
+		// The main check reads the planner's trusted plan file from the
+		// sibling plan directory while its own writable stage is the results
+		// directory; grant the plan directory read-only explicitly.
+		for _, kv := range stageEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok && k == "CV_CHECK_PLAN_PATH" && filepath.IsAbs(v) {
+				ctx = withSandboxReadOnly(ctx, filepath.Dir(v))
+			}
+		}
+	}
 	env, err := t.memberEnv(&member{id: "@checks"})
 	if err != nil {
 		startFailure(err)

@@ -17,7 +17,11 @@ func installCLIState(name, file, path, dest string) error {
 		}
 		return os.WriteFile(dest, data, 0600)
 	}
-	return os.Symlink(path, dest)
+	if err := os.Symlink(path, dest); err != nil {
+		return err
+	}
+	registerCLIStateSource(dest, path)
+	return nil
 }
 
 // captureStateAuthDigest is a no-op outside Windows: the Unix state auth

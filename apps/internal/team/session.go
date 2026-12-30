@@ -1,6 +1,7 @@
 package team
 
 import (
+	"context"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -12,6 +13,29 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// withWorkspaceHistory attaches the trusted read-only grants every managed
+// command of this member may need beyond its current worktree: preserved
+// earlier workspaces (the Lead's previous investigation copies) and their
+// recorded private-clone object directories. They were created by the Team
+// itself, never derived from repository input or a worktree symlink.
+func (s *toolSession) withWorkspaceHistory(ctx context.Context) context.Context {
+	if s.me == nil {
+		return ctx
+	}
+	s.team.mu.Lock()
+	prev := append([]string(nil), s.me.readOnlyWorktrees...)
+	s.team.mu.Unlock()
+	var grants []string
+	for _, p := range prev {
+		if p == "" {
+			continue
+		}
+		grants = append(grants, p)
+		grants = append(grants, trustedCloneObjectDirs(p)...)
+	}
+	return withSandboxReadOnly(ctx, grants...)
+}
 
 func (s *toolSession) handler() modeltools.Handler {
 	if s.handoff != nil {
@@ -60,6 +84,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		return operation{}, "", err
 	}
 	defer ep.Close()
+	launchCtx := withSandboxReadOnly(s.withWorkspaceHistory(s.ctx), endpointArgGrants(s.team.dir, ep.Args)...)
 	lockDir := filepath.Dir(s.team.dir)
 	// Capture has no switch (#705): a legacy configuration that still
 	// carries a persistence-disable flag gets it dropped from the launch
@@ -165,6 +190,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			// the native-session spool; removal happens only when the
 			// spool confirmed the handoff of what it could preserve.
 			if s.team.harvestLaunch(span, state) && !keepState && s.native == nil {
+				forgetCLIStateSources(state)
 				os.RemoveAll(state)
 			}
 		}()
@@ -211,7 +237,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// exec or load under the macOS default-deny read boundary. Nothing
 	// writable is added, and a native argv[0] entry stays granted exactly
 	// as before by the launch's own executable grant.
-	launchCtx := withToolReadGrants(s.ctx, toolResult.Selections, ep.ReadFile)
+	launchCtx = withToolReadGrants(launchCtx, toolResult.Selections, ep.ReadFile)
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in
@@ -245,7 +271,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			return "", dpx.complete(argv, err)
 		}
 		if launch, ok := mapCodexAppArgs(args); ok {
-			out, id, err := s.runCodexApp(launch, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), started)
+			out, id, err := s.runCodexApp(launchCtx, launch, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), started)
 			if !errors.Is(err, errCodexAppProtocol) {
 				threadID = id
 				if err == nil {

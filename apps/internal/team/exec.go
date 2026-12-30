@@ -949,6 +949,8 @@ func (t *team) cleanup(ctx context.Context) {
 		}
 		forgetClone(wt)
 		_ = os.RemoveAll(wt)
+		forgetTrustedClone(wt)
+		forgetCLIStateSources(wt)
 	}
 }
 
@@ -1021,9 +1023,12 @@ func integrate(ctx context.Context, repo, dir, base string, commits []string) (s
 			return "", fmt.Errorf("phase integrate: merge %s: %w %s", short(c), err, redactSecrets(oneLine(out)))
 		}
 	}
-	// Linked scratch worktrees keep HEAD under the source Git directory.
-	defer rememberIntegration(repo, wt)()
-	out, err := privateGit(ctx, wt, "", "rev-parse", "HEAD")
+	// The integration scratch is a linked worktree of the trusted project
+	// repository (its .git file points into repo/.git/worktrees). The
+	// worktree add and merge above are trusted host operations, so the
+	// resulting HEAD is read on the same trusted host side: the sandbox
+	// view of a private clone never covers a repository metadata symlink.
+	out, err := runCmd(ctx, []string{"git", "-C", wt, "rev-parse", "HEAD"}, wt, "")
 	if err != nil {
 		return "", fmt.Errorf("phase integrate-head: %v", err)
 	}
@@ -1045,7 +1050,12 @@ func (t *team) syncLead(ctx context.Context, lead *member, cand string) error {
 		return err
 	}
 	previous := lead.wt
+	t.mu.Lock()
 	lead.wt = wt
+	if previous != "" {
+		lead.readOnlyWorktrees = append(lead.readOnlyWorktrees, previous)
+	}
+	t.mu.Unlock()
 	t.note("lead", "Previous investigation preserved in "+previous+". Continue on the clean candidate.")
 	return nil
 }

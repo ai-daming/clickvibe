@@ -151,33 +151,34 @@ type operation struct {
 }
 
 type member struct {
-	id, role        string
-	task            string
-	progress        []string
-	deleg           int               // this member's delegation round within the run, 1-based; 0 = no delegation (Lead, reviewers)
-	archived        map[string]string // last published digest by shared filename
-	argv            []string
-	prof            *specialist     // professional definition snapshot bound at creation
-	stopped         bool            // withdrawn by the Lead; its inbox is closed
-	mbActive        *sessionMailbox // live session's claim window; set/cleared under mu (#735)
-	running         bool            // inside a formal model session, past the capacity wait
-	wt              string
-	start           string // real base of the member's worktree
-	hist            []string
-	histGen         int         // bumped on every context rotation; a finishing call with an older generation never writes back
-	launchSeq       int         // this member's actual CLI launches across the run, 1-based; guarded by t.mu
-	lastLaunch      launchRef   // latest actual CLI launch, for native tool correlation; guarded by t.mu
-	curLaunch       *launchSpan // the member's in-flight CLI launch; guarded by t.mu
-	curModel        string      // that launch's explicitly named model; cleared with it; guarded by t.mu
-	curProvider     string      // that launch's explicitly named provider; cleared with it; guarded by t.mu
-	sessionNoteDone bool        // the no-session persistence note was already logged once (t.mu)
-	stop            context.CancelFunc
-	item            string          // batch identity (request/position) of the member's current delegation
-	discussionFrom  string          // non-empty only while a worker answers a discussion; protected by t.mu
-	recovered       *workResult     // historical work carried by the current live delegation
-	answerOf        *workResult     // only a clean answer may retain the immediately preceding result; guarded by t.mu
-	syncedBase      string          // #691 delivery and cv_sync baseline: the round base on resume, advanced by cv_sync; guarded by t.mu
-	sync            workerSyncState // #803 incremental progress sync; guarded by t.mu; reset per delegation round
+	id, role          string
+	task              string
+	progress          []string
+	deleg             int               // this member's delegation round within the run, 1-based; 0 = no delegation (Lead, reviewers)
+	archived          map[string]string // last published digest by shared filename
+	argv              []string
+	prof              *specialist     // professional definition snapshot bound at creation
+	stopped           bool            // withdrawn by the Lead; its inbox is closed
+	mbActive          *sessionMailbox // live session's claim window; set/cleared under mu (#735)
+	running           bool            // inside a formal model session, past the capacity wait
+	wt                string
+	readOnlyWorktrees []string // earlier preserved workspaces (Lead) readable read-only
+	start             string   // real base of the member's worktree
+	hist              []string
+	histGen           int         // bumped on every context rotation; a finishing call with an older generation never writes back
+	launchSeq         int         // this member's actual CLI launches across the run, 1-based; guarded by t.mu
+	lastLaunch        launchRef   // latest actual CLI launch, for native tool correlation; guarded by t.mu
+	curLaunch         *launchSpan // the member's in-flight CLI launch; guarded by t.mu
+	curModel          string      // that launch's explicitly named model; cleared with it; guarded by t.mu
+	curProvider       string      // that launch's explicitly named provider; cleared with it; guarded by t.mu
+	sessionNoteDone   bool        // the no-session persistence note was already logged once (t.mu)
+	stop              context.CancelFunc
+	item              string          // batch identity (request/position) of the member's current delegation
+	discussionFrom    string          // non-empty only while a worker answers a discussion; protected by t.mu
+	recovered         *workResult     // historical work carried by the current live delegation
+	answerOf          *workResult     // only a clean answer may retain the immediately preceding result; guarded by t.mu
+	syncedBase        string          // #691 delivery and cv_sync baseline: the round base on resume, advanced by cv_sync; guarded by t.mu
+	sync              workerSyncState // #803 incremental progress sync; guarded by t.mu; reset per delegation round
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
 	// object-only review: every formal handoff of that review must name
@@ -406,6 +407,9 @@ func attachLaunchJournal(t *team) {
 // parent retains the process across hot upgrades, so Run leaves its candidate
 // and sink log in the Runner's claim-local storage.
 func Run(parent context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink, opts ...RunOption) (res protocol.Result, err error) {
+	if err := sandboxPreflight(); err != nil {
+		return protocol.Result{}, err
+	}
 	if sink == nil {
 		return protocol.Result{}, fmt.Errorf("team: nil sink")
 	}

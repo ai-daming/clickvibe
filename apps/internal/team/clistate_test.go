@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -84,6 +85,21 @@ echo "$d"
 }
 
 func TestCodexSandboxSelection(t *testing.T) {
+	// The bare "codex" spelling is looked up in the controlled PATH like any
+	// managed launch, so the fixture must not depend on a host-installed
+	// Codex (hosted runners have none): a controlled local stand-in keeps
+	// the normal resolution mechanism exercised.
+	stub := filepath.Join(t.TempDir(), "codex")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		exe := filepath.Join(filepath.Dir(stub), "codex.exe")
+		if err := os.WriteFile(exe, []byte("@echo off\r\nexit /b 0\r\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", filepath.Dir(stub)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for _, mode := range []string{"runner", "read-only", "workspace-write"} {
 		args := []string{"codex", "exec", "--sandbox", mode, "-"}
 		boxed, err := sandboxArgv(args, t.TempDir(), nil)
