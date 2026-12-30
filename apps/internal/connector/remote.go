@@ -350,7 +350,7 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		if extMsgID != "" {
 			// A channel-delivered event identity (Feishu MsgID) is stable
 			// across re-deliveries: adopt it instead of a fresh local id so
-			// the trigger — and a relay's send identity — stays one event.
+			// the trigger stays one event.
 			msg.ID = extMsgID
 		}
 		appended := e.appendMessageLocked(c, msg)
@@ -961,16 +961,6 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		}
 		turn.Draft = &DraftView{Version: d.Version, Title: d.Title, Body: d.Body, Duplicates: d.Duplicates}
 		turn.Reply = dialog.DraftReplyText(turn.Draft)
-	} else if result.Note != nil && issue.ID == "" {
-		// 受控自然语言转交（#999）：结果处理区里的唯一一次受控评论写入。
-		// 上方的新事件过期检查已把晚于新用户事件的派生结果整轮作废，
-		// 这里只处理仍然新鲜的转交请求；回执不明先对账，不盲目重发。
-		reply, noteErr := e.relayNote(ctx, c, relayTriggerID(q), result.Note)
-		if noteErr != nil {
-			return Turn{}, noteErr
-		}
-		turn.Reply = reply
-		turn.NoteRelay = true
 	} else if issue.ID == "" {
 		if q.Confirm || result.Question == "" && len(result.Files) == 0 {
 			return Turn{}, unavailable
@@ -978,10 +968,10 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		turn.Question, turn.Reply = result.Question, result.Question
 		// Only Intake's explicit provenance marker proves this text is the
 		// round's complete raw model output (#999). A nonempty Question
-		// alone is not proof: replacement/guard/scope/relay notices and an
-		// older Intake that omits the marker leave the shared-topic flag
-		// pending so the next round conservatively rebuilds from the
-		// confirmed-public ledger. Result-hint branches above never set it.
+		// alone is not proof: replacement/guard/scope notices and an older
+		// Intake that omits the marker leave the shared-topic flag pending
+		// so the next round conservatively rebuilds from the confirmed-public
+		// ledger. Result-hint branches above never set it.
 		turn.ModelReply = result.ModelReply && result.Question != ""
 	}
 	if len(result.Files) != len(result.Content) || len(result.Files) > maxAttachments {

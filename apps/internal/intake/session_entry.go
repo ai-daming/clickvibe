@@ -78,7 +78,7 @@ func (m *nativeSessionManager) lockScope(scope string) func() {
 // intent-qualification call. These never ride the conversation's native
 // session: they run once, with their own single-purpose prompt and tool.
 func isolatedIntentKind(kind string) bool {
-	return kind == "work_intent" || kind == "draft_authorize" || kind == "relay_intent" ||
+	return kind == "work_intent" || kind == "draft_authorize" ||
 		kind == "scope_disposition"
 }
 

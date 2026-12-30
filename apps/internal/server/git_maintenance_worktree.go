@@ -91,8 +91,10 @@ func readRegFileLimit(path string, limit int64) ([]byte, error) {
 // into the current baseline, and are unlocked. Removal goes through
 // `git worktree remove --` on that one path: Git re-validates the
 // registration and refuses anything uncertain, and no other registration
-// is touched. It returns the measured freed bytes, the redacted reason
-// notes, and whether Git refused a removal (a counted failure).
+// is touched, and the removal itself is project-idle-only: any live
+// lease on the project defers every registration removal to the idle
+// follow-up round. It returns the measured freed bytes, the redacted
+// reason notes, and whether Git refused a removal (a counted failure).
 func (s *Server) removeStaleWorktreeRegistrations(ctx context.Context, pr p.Project, name string, evidence gitEvidenceSet, baseTip, realGitDir string, allow bool) (int64, []string, bool, error) {
 	admin := filepath.Join(realGitDir, "worktrees")
 	entries, err := os.ReadDir(admin)

@@ -170,9 +170,9 @@ func feishuSessionKeyLocked(c *conversation) string {
 // that generation (Request.SharedRebuild) instead of resuming a session
 // with undisclosed content. The flag is cleared only after a round's full
 // model-output reply is confirmed delivered to the topic (feishu process
-// path; result-hint replies — created/reused issue receipts, drafts,
-// note-relay receipts — never clear it, because they replace the round's
-// actual model output). The flag is stored per TOPIC boundary, not per
+// path; result-hint replies — created/reused issue receipts, drafts —
+// never clear it, because they replace the round's actual model output).
+// The flag is stored per TOPIC boundary, not per
 // conversation — the next speaker usually writes through a different
 // conversation but resumes the same shared session. P2p, Web and legacy
 // conversations without a shared boundary are a no-op. Safe to call from

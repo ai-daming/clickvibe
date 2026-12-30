@@ -36,11 +36,13 @@ func (s *Server) emitTerminalReceipt(ctx context.Context, pr p.Project, i p.Issu
 		return nil
 	}
 	s.receiptPending[key] = true
+	s.notifyBackgroundChanged()
 	s.finishMu.Unlock()
 	unmark := func() {
 		s.finishMu.Lock()
 		delete(s.receiptPending, key)
 		s.finishMu.Unlock()
+		s.notifyBackgroundChanged()
 	}
 	// The close was confirmed on the path that armed the receipt; the item
 	// the receipt travels with renders the settled terminal state, never a

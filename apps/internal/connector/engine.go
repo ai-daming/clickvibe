@@ -59,11 +59,6 @@ type Turn struct {
 	// no valid「开始开发」button right now.
 	ReadyToDevelop bool   `json:"ready_to_develop,omitempty"`
 	DevRound       string `json:"dev_round,omitempty"`
-	// NoteRelay marks a controlled natural-language handoff round (#999):
-	// the model's output became an issue comment, while the topic reply is
-	// only a system receipt. Confirming that receipt does not disclose the
-	// model output, so the shared-topic pending-disclosure flag stays set.
-	NoteRelay bool `json:"note_relay,omitempty"`
 	// ModelReply marks a round whose reply text is the round's raw model
 	// output (an ordinary answer/clarification, delivered verbatim) rather
 	// than a result hint replacing it (#999). Only such a fully confirmed
@@ -428,9 +423,8 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	// Ordinary text in a bound topic is a discussion round, never a desk
 	// comment — including when Intake is down.
 	// The Feishu message id is the event's stable identity: the appended
-	// message carries it so the round's trigger — and a controlled relay's
-	// derived send identity (#999) — stays the same event across retries
-	// and re-deliveries of the same Feishu message.
+	// message carries it so the round's trigger stays the same event across
+	// retries and re-deliveries of the same Feishu message.
 	return e.talkLocked(ctx, conv, talk, atts, ride, ref.MsgID)
 }
 
@@ -446,7 +440,7 @@ type FeishuRef struct {
 	Quote  string // bounded quote annotation; empty when no resolvable quote
 	// MsgID is the delivered im.message id: the accepted message carries it
 	// as its stable identity so a retry of the same send event keeps one
-	// relay request identity (#999). Empty keeps engine-generated ids.
+	// request identity (#999). Empty keeps engine-generated ids.
 	MsgID string
 }
 
@@ -527,7 +521,7 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 		round = rand.Text()
 	}
 	if key != "" {
-		if err := e.armPendingSend(key, fp, id, atts, key, issue); err != nil {
+		if err := e.armPendingSend(key, fp, id, atts); err != nil {
 			return Turn{}, err
 		}
 	}
