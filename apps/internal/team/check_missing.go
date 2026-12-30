@@ -69,7 +69,7 @@ func (t *team) queueEnvMissingResult(ctx context.Context, wt string, job protoco
 	}
 	// The report describes this run's own synthesis: the checkout must
 	// still be exactly that commit and clean.
-	if err := t.verifyCandidate(wt, synth); err != nil {
+	if err := t.verifyCandidate(ctx, wt, synth); err != nil {
 		return protocol.Result{}, false
 	}
 	tree, err := privateGit(ctx, wt, "", "rev-parse", synth+"^{tree}")
@@ -168,7 +168,7 @@ func (t *team) taskEnvMissingResult(parent context.Context, cm *checkMissingErro
 	if confirmed && head == t.job.Head && t.progress != nil {
 		// The lease head only covers the run when nothing new was requested
 		// and the worktree still sits exactly on it, clean.
-		if err := t.verifyCandidate(t.repo, head); err != nil {
+		if err := t.verifyCandidate(parent, t.repo, head); err != nil {
 			head, confirmed = "", false
 		}
 	}

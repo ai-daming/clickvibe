@@ -253,8 +253,25 @@ func (t *team) finishApproval(ctx context.Context, wt, cand string, rec protocol
 		return protocol.Result{}, false, nil
 	}
 	summary := rec.Message
-	if err := t.verifyCandidate(wt, cand); err != nil {
-		return protocol.Result{}, false, t.failf(ctx, "review", "candidate changed during review: %v", err)
+	if err := t.verifyCandidate(ctx, wt, cand); err != nil {
+		var real *candidateChangedError
+		switch {
+		case errors.As(err, &real):
+			return protocol.Result{}, false, t.failf(ctx, "review", "candidate changed during review: %v", err)
+		case protocol.IsTransient(err) && ctx.Err() == nil:
+			// The read-only sandbox died transiently with no candidate change
+			// behind it: record the typed read-class signal — this is the
+			// Team's own sandbox read, not a model-service outage — so the
+			// run unwinds to its single auto-wait exit with the real sandbox
+			// cause, and the approval is never spent on a hard failure that
+			// asks a human to press resume for an outage.
+			t.markExtReadWait(err)
+			return protocol.Result{}, false, err
+		}
+		// A permanent sandbox or git failure is this phase's own defect, not
+		// a candidate change: fail with an explicit phase while the error
+		// keeps whatever typed classification it carried.
+		return protocol.Result{}, false, t.failf(ctx, "review", "candidate verify failed: %v", err)
 	}
 	if t.outstanding() {
 		t.note("lead", fmt.Sprintf("Reviewer approved %s: %s. Other work is active or not integrated. Include it or withdraw it with cv_stop before final review.", short(cand), summary))
