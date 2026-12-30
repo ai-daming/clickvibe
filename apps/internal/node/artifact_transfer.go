@@ -276,3 +276,39 @@ func removePendingArtifact(dir, path string) error {
 	defer func() { tempwrite.Note(tempwrite.Finish(lock, tmp)) }()
 	return os.Rename(path, filepath.Join(tmp, tempwrite.PayloadName))
 }
+
+// permanentRefusal reports a refusal the Server states is final for this
+// entry: the claim is revoked (ErrRevoked), or the event ID collides with
+// a different stored event — the archive endpoint answers the exact 422
+// diagnostic "event ID conflict" and nothing else. Either way retrying
+// can never succeed, so the entry may leave the retry queue. Every other
+// failure — transport errors, 5xx, timeouts, any other diagnostic — stays
+// transient and keeps its entry durably pending.
+func permanentRefusal(err error) bool {
+	if errors.Is(err, ErrRevoked) {
+		return true
+	}
+	var sf *serverFailure
+	if !errors.As(err, &sf) || sf.status != http.StatusUnprocessableEntity {
+		return false
+	}
+	// The send path prefixes its op onto the diagnostic; the exact body
+	// the archive endpoint answers is "event ID conflict" and nothing else.
+	cause := strings.TrimSpace(sf.msg)
+	return cause == "HTTP 422: event ID conflict" ||
+		strings.HasSuffix(cause, ": HTTP 422: event ID conflict")
+}
+
+// retirePendingEntry moves one permanently refused entry out of the retry
+// queue. A plain entry is a single file; a publish entry is a managed
+// directory whose atomic rename keeps a crash from leaving a half-retired
+// publish behind.
+func retirePendingEntry(dir, path string, publish bool) error {
+	if publish {
+		return removePendingArtifact(dir, path)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}

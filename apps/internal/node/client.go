@@ -712,12 +712,14 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 	if e != nil {
 		return e
 	}
-	// A refused entry must not hold the queue: the spool is drained oldest
-	// first, so one archive the Server declines — an old claim's PUT for
-	// evidence it has not registered as pending — would otherwise keep
-	// every later entry undelivered forever. The declined entry stays
-	// durably pending (its content is never written, so it can never be
-	// published as saved) and the refusal is still reported at the end.
+	// A permanently refused entry must not hold the queue, and retrying it
+	// can never succeed: the Server states the refusal is final — the claim
+	// is revoked (ErrRevoked) or the event ID collides with a different
+	// stored event (HTTP 422: event ID conflict). Such an entry leaves the
+	// retry queue with a bounded, redacted diagnostic, so a dead claim's
+	// directory can eventually be reclaimed; every transient error still
+	// keeps its entry durably pending for the next drain. The refusal is
+	// still reported at the end.
 	var refused error
 	for _, f := range files {
 		if !pendingEntry(f.Name()) {
@@ -736,24 +738,33 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 		if err := load(record, &event); err != nil {
 			return err
 		}
+		retire := func(err error) error {
+			// The entry leaves the queue first: a failed removal keeps it
+			// durably pending for the next drain, never silently dropped.
+			if err := retirePendingEntry(c.dir, path, publish); err != nil {
+				return err
+			}
+			c.bgLog.Warn("pending entry retired after permanent server refusal",
+				"entry", filepath.Base(path), "err", c.localFailure(err))
+			refused = errors.Join(refused, c.localFailure(err))
+			return nil
+		}
 		if publish {
 			if err := c.uploadArtifact(ctx, event, path, wait); err != nil {
-				if errors.Is(err, ErrRevoked) {
-					refused = err
+				if permanentRefusal(err) {
+					if err := retire(err); err != nil {
+						return err
+					}
 					continue
 				}
 				return err
 			}
 		}
 		var err = c.send(ctx, "event", event, nil, wait)
-		if errors.Is(err, ErrRevoked) {
-			// A plain event the Server declines (its claim no longer holds,
-			// e.g. a worker-done event rejected by validateWorkerProgressEvent
-			// after a cross-machine takeover) must not block the drain
-			// either: the entry stays durably pending, later evidence
-			// continues, and the refusal is reported at the end — the same
-			// semantics as the declined artifact above.
-			refused = err
+		if permanentRefusal(err) {
+			if err := retire(err); err != nil {
+				return err
+			}
 			continue
 		}
 		if err != nil {
