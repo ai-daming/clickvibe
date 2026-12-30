@@ -1,7 +1,0 @@
-platform: Linux/x86_64, go version go1.27.5 linux/amd64
-commit: f73dc766cd92f492e70a3f0540e0aad9a49d97cb
-command: timeout 90 go test ./internal/connector -run '1106|TestProgressProposalDecisionJoint972OverRealServer' -count=1 (cwd: apps)
-ok  	github.com/ai-daming/clickvibe/apps/internal/connector	1.840s
-exit=0
-
-verbose run (second invocation, same command + -v): 28 === RUN/--- PASS lines, 0 --- FAIL/FAIL lines, final: ok github.com/ai-daming/clickvibe/apps/internal/connector
