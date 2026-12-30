@@ -209,14 +209,17 @@ func newProgressTest(t *testing.T, dataDir string, pf *progressFeishu) *progress
 	return &progressTest{t: t, desk: eng.desk.(*mockDesk), feishu: pf, eng: eng, hub: hub, clock: clock}
 }
 
-// bindConv binds one original (non-reused unless reused) Feishu topic
-// conversation to an issue, exactly like the intake flow does.
+// bindConv binds the issue's dedicated auto topic conversation (#1142) with
+// a known bound root: progress and every execution-time notice land there,
+// never in the original demand topic. The chat and reused parameters keep
+// the helper's shape; the auto identity carries no proposer, so group
+// membership is the permission boundary.
 func (pt *progressTest) bindConv(project, issue, chat, root, openID string, reused bool) *conversation {
 	pt.t.Helper()
 	pt.eng.mu.Lock()
 	defer pt.eng.mu.Unlock()
-	c := fsOwnedConv(pt.eng, fsIdentity(fsChatGrp, chat, root, openID), project, chat)
-	c.Root, c.IssueID, c.Reused = root, issue, reused
+	c := fsOwnedConv(pt.eng, fsAutoUser, project, chat)
+	c.Auto, c.Root, c.IssueID, c.Reused = true, root, issue, reused
 	if err := pt.eng.st.save(); err != nil {
 		pt.t.Fatalf("persist binding: %v", err)
 	}
@@ -896,55 +899,63 @@ func TestFeishuProgressDoesNotHoldLocksDuringSlowHTTP(t *testing.T) {
 	pt.assertNoReq()
 }
 
-// ---- isolation: one card, one original topic, one project, one audience ----
+// ---- isolation: one card, one dedicated topic, one project (#1142) ----
 
 func TestFeishuProgressIsolation(t *testing.T) {
 	pf := newProgressFeishu(t)
 	pt := newProgressTest(t, "", pf)
 
-	// Continuation chat (#999): a reused binding still hosts the progress
-	// card of an associated issue in its own topic.
+	// A reused conversation record is not an execution target (#1142): the
+	// dedicated topic is anchored per issue, and without a resolvable bound
+	// group the hub stays silent instead of writing into a reused topic.
 	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", true)
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
-	if r := pt.waitReq(); r.kind != "post" || r.id != "om_r1" {
-		t.Fatalf("reused binding must host its progress card, got %s %s", r.kind, r.id)
-	}
+	pt.assertNoReq()
 
 	// A foreign project never renders in this hub.
-	pt.emit("other", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
+	pt.bindConv("demo", "demo-0", "oc0", "om_r0", "ou_a", false)
+	pt.emit("other", "demo-0", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
 	pt.assertNoReq()
 
-	// Outside the bound socket chat the hub stays silent.
-	pt.hub.cfg.socketChat = "oc_elsewhere"
-	pt.bindConv("demo", "demo-2", "oc2", "om_r2", "ou_a", false)
-	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
-	pt.assertNoReq()
-	pt.hub.cfg.socketChat = ""
-
-	// An issue with no bound topic returns immediately.
+	// An issue with no Feishu presence has no group to host a dedicated
+	// topic: the hub stays silent.
 	pt.emit("demo", "demo-99", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
 	pt.assertNoReq()
 
-	// Two original bindings for one issue still yield exactly one card, and
-	// once it exists the card-hosting conversation wins every later pick.
-	pt.bindConv("demo", "demo-2", "oc3", "om_r3", "ou_a", false)
+	// The bound group hosts the dedicated topic (#1142): the anchor text
+	// opens there and the progress card gathers in its thread.
+	pt.hub.cfg.socketChat = "oc_elsewhere"
 	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
-	if r := pt.waitReq(); r.kind != "post" {
-		t.Fatalf("expected a single first card, got %s", r.kind)
+	anchor := pt.waitReq()
+	if anchor.kind != "post" || anchor.id != "oc_elsewhere" || anchor.uuid == "" ||
+		strings.Contains(string(anchor.body), "interactive") {
+		t.Fatalf("the dedicated topic must anchor in the bound group, got %s %s %s", anchor.kind, anchor.id, anchor.body)
 	}
+	card := pt.waitReq()
+	if card.kind != "post" || card.id == "oc_elsewhere" || !strings.Contains(string(card.body), "interactive") {
+		t.Fatalf("the progress card must gather under the anchor, got %s %s", card.kind, card.id)
+	}
+	autoRoot := card.id
+	pt.hub.cfg.socketChat = ""
+
+	// The dedicated conversation keeps exactly one card per issue; later
+	// ticks patch that card in place.
 	pt.clock.Add(time.Hour)
 	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "review", Pulse: "y"}, false)
-	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_2" {
-		t.Fatalf("the card-hosting conversation must win, got %s %s", r.kind, r.id)
+	slot := ""
+	pt.eng.mu.Lock()
+	for _, c := range pt.eng.st.st.Convs {
+		if c.Auto && c.IssueID == "demo-2" && c.Root == autoRoot {
+			slot = c.progressCardIDFor("demo-2")
+		}
 	}
-	pt.assertNoReq()
-	if n := pf.posts.Load(); n != 2 {
-		t.Fatalf("one issue maps to one card, posts=%d", n)
+	pt.eng.mu.Unlock()
+	if slot == "" || slot == fsProgressSentinel {
+		t.Fatalf("the card message id must be bound on the dedicated conversation, got %q", slot)
 	}
-
-	// Unknown senders (whitelist boundary) never receive progress cards.
-	pt.hub.cfg.AllowedUsers = []string{"ou_z"}
-	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "approval", Pulse: "z"}, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != slot {
+		t.Fatalf("later ticks must patch the dedicated card in place, got %s %s want patch %s", r.kind, r.id, slot)
+	}
 	pt.assertNoReq()
 }
 

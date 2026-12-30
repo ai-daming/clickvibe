@@ -105,6 +105,7 @@ func TestCardTerminalReceiptReplay1106(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 
 	h.notifyIssue(receipt1106Done(), receipt1106Comment())
@@ -137,6 +138,7 @@ func TestCardPatchFailureFallbackDedup1106(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 	fake.setPatchFailID("om_card1106", true)
 	fake.patchStatus = 400 // a definite rejection, not an unknown outcome
@@ -189,6 +191,7 @@ func TestCardPatchUnknownOutcomeFallbackOnce1106(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 	fake.setPatchFailID("om_card1106", true)
 	fake.patchStatus = 503 // the outcome is unknown
@@ -222,6 +225,7 @@ func TestCardPatchAndNoticeDefiniteFailureRetry1106(t *testing.T) {
 	dir := t.TempDir()
 	h, _ := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 	fake.setPatchFailID("om_card1106", true)
 	fake.patchStatus = 400 // patch: definite rejection
@@ -255,6 +259,7 @@ func TestCardUnknownPatchAndDefiniteNoticeFailureNeverRetries1106(t *testing.T) 
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 	fake.setPatchFailID("om_card1106", true)
 	fake.patchStatus = 503 // patch outcome unknown
@@ -298,6 +303,7 @@ func TestCardTerminalReceiptClaimPersistenceFailureRecovery1106(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 
 	var logMu sync.Mutex
@@ -375,6 +381,7 @@ func TestCardUpdateScopeAndOrdinarySemantics1106(t *testing.T) {
 	dir := t.TempDir()
 	h, _ := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	good := filepath.Join(dir, "connector-state.json")
 	h.eng.mu.Lock()
 	h.eng.st.path = filepath.Join(dir, "missing", "connector-state.json")
@@ -418,6 +425,7 @@ func TestCardTerminalReceiptOriginLifetime1106(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 
 	h.notifyIssue(receipt1106Done(), receipt1106Comment())
@@ -475,6 +483,7 @@ func TestCardFallbackOutcomeLogged1106(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 	fake.setPatchFailID("om_card1106", true)
 	fake.patchStatus = 400 // definite rejection -> fallback notice fires
@@ -554,6 +563,7 @@ func TestApproveCallbackTerminalClaimSuppressesReceipt1106(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 	desk.addItem("demo", approval1106Item())
 
@@ -586,6 +596,7 @@ func TestReceiptTerminalClaimSuppressesApproveCallback1106(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 	desk.addItem("demo", approval1106Item())
 
@@ -607,6 +618,7 @@ func TestApproveCallbackPatchFailureFallbackOnce1106(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 	desk.addItem("demo", approval1106Item())
 	fake.setPatchFailID("om_card1106", true)
@@ -643,6 +655,7 @@ func TestApproveCallbackNonTerminalKeepsBestEffort1106(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newCardHub(t, fake, dir)
 	bindConv(t, h, "oc_g", "om_root", "ou_a", "1106", false)
+	attnAutoBind(t, h, "om_root")
 	seedReceiptClick(t, h, "om_card1106")
 	desk.addItem("demo", approval1106Item())
 	desk.actHook = func(a protocol.Action) {

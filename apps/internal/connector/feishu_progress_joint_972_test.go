@@ -207,6 +207,9 @@ func joint972Wire(t *testing.T, s *server.Server, ef *progressE2EFeishu) (*Handl
 	e.mu.Lock()
 	c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "grp", "root1", "uid"), "grp", "root1")
 	c.IssueID = "7"
+	// #1142: progress and notices target the issue's dedicated auto topic;
+	// pre-bind it so delivery lands on root1 without opening an anchor.
+	c.Auto = true
 	if err := e.st.save(); err != nil {
 		e.mu.Unlock()
 		t.Fatal(err)

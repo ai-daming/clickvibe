@@ -116,6 +116,7 @@ func TestRecommendedOptionQuestionCard1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
 		QuestionID: "q-1065",
 		Result:     &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-1065", Question: "选哪个方案？"}})
@@ -168,6 +169,7 @@ func TestRecommendedOptionLongChoicesReadable1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
 		QuestionID: "q-long",
 		Result:     &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-long", Question: "怎么处理？"}})
@@ -205,6 +207,7 @@ func TestRecommendedOptionDuplicateTextNamesStayUnique1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
 		QuestionID: "q-dup",
 		Result:     &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-dup", Question: "选哪个？"}})
@@ -240,6 +243,7 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
 		QuestionID: "q-1065",
 		Result:     &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-1065", Question: "选哪个方案？"}})
@@ -320,6 +324,7 @@ func TestRecommendedOptionStaleQuestionRefusedWithClearNotice1065(t *testing.T) 
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
 		QuestionID: "q-old",
 		Result:     &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-old", Question: "旧问题？"}})
@@ -397,6 +402,7 @@ func TestRecommendedOptionFreeInputFallback1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
 		QuestionID: "q-1065",
 		Result:     &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-1065", Question: "选哪个方案？"}})
@@ -429,6 +435,7 @@ func TestPersistedNeedsInputQuestionChoices1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input",
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "w-1065", Question: "选哪个方案？"}})
 	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "w-1065",
@@ -552,6 +559,7 @@ func TestPersistedChoicesDiscussionFailureFallsBack1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input",
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "w-fail", Question: "选哪个方案？"}})
 	hd := &discussionFailDesk{mockDesk: desk, err: errors.New("discussion read failed")}
@@ -588,6 +596,7 @@ func TestPersistedChoicesReadbackMovedOn1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input",
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "w-old", Question: "旧问题？"}})
 	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "w-old",
@@ -624,6 +633,7 @@ func TestPersistedNeedsInputWebReplyRefreshesChoices1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input",
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "w-1065", Question: "选哪个方案？"}})
 	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "w-1065",
@@ -761,6 +771,7 @@ func TestOptionClickUnknownOutcomeAsksVerify1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
 		QuestionID: "q-unk",
 		Result:     &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-unk", Question: "选哪个方案？"}})

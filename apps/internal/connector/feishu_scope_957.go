@@ -352,15 +352,14 @@ func (h *feishuHub) notifyScopeCardsAfterRound(chat, root, user string) {
 }
 
 // startCardRetiredLocked reports that the recorded「开始开发」card has left
-// the start-entry role entirely: it was re-claimed as an issue's progress
-// card — the start display's own promise — or journalled as the pending
-// start's recovery card (#954). Such a card is never patched to the expired
+// the start-entry role entirely: it was at some point recorded as an issue's
+// progress-card slot. Such a card is never patched to the expired
 // rendering; the start-entry slot just retires. Caller holds eng.mu.
 func startCardRetiredLocked(c *conversation, slot startCardSlot) bool {
 	if slot.ID == "" {
 		return false
 	}
-	if slot.ID == c.ProgressCardID || slot.ID == c.PendingStartCard {
+	if slot.ID == c.ProgressCardID {
 		return true
 	}
 	for _, id := range c.ProgressCards {

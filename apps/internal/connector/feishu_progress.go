@@ -10,8 +10,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// One progress status card per issue, maintained in the issue's original
-// Feishu topic. The Server serializes ticks per issue and invokes the
+// One progress status card per issue, maintained on the issue's dedicated
+// auto topic (#1142). The Server serializes ticks per issue and invokes the
 // callback outside every lock, so onProgress simply renders one bounded
 // synchronous update: it never holds eng.mu or the delivery lock across a
 // network request and never retries on its own.
@@ -48,12 +48,6 @@ const (
 	fsProgressCardBytes = 30000
 )
 
-// fsProgressHoldWait bounds how long onProgress waits behind the clicked
-// start card's in-flight display patch before it proceeds anyway. It is a
-// variable only so tests can trigger the expiry deterministically; product
-// code never changes it.
-var fsProgressHoldWait = fsNoticeTimeout + fsNoticeTimeout/2
-
 // fsProgressSendKey derives the per-issue stable send key: each issue's
 // progress card is a distinct provider message, so its dedup uuid — and the
 // audit RequestID that records and later recovers the first send — must
@@ -64,78 +58,6 @@ func fsProgressSendKey(root, issue string) string {
 	return "progress-" + root + "/" + issue
 }
 
-// claimStartProgressLocked reserves the issue's progress slot for the card
-// the user actually clicked. It runs inside createGuarded's bind critical
-// section (Engine.StartDevelopment passes the clicked card on the verified
-// start request), in the same critical section that first publishes the
-// confirmed local binding, so an asynchronous Server.started / snapshot
-// onProgress(started=true) can never observe a bound issue with an empty
-// slot and POST a second card into the original topic — however much of the
-// round (statusItem read, remaining saves) still runs after the lock is
-// released. A slot that is already reserved (sentinel or a racing first
-// send) is left untouched. The claim persists with createGuarded's own
-// saveLocked: a failed persist keeps the in-process claim (progress still
-// patches the clicked card) but leaves nothing durable, so a restart falls
-// back to the existing first-send path and the round reports the known
-// created issue together with the persist failure.
-func (e *Engine) claimStartProgressLocked(c *conversation, issue, msgID string) {
-	if issue == "" || msgID == "" || c.progressCardIDFor(issue) != "" {
-		return
-	}
-	c.setProgressCardIDFor(issue, msgID)
-	c.progressAttemptFor(issue).hold = make(chan struct{})
-}
-
-// settleProgressHold closes the clicked start card's progress hold: the
-// callback's own display patch has returned (confirmed, failed or unknown —
-// the bounded PATCH is over), so a waiting onProgress may now send its
-// next same-card write — ordering the progress display after the start
-// display in the ordinary case, and after the returned PATCH in every case.
-// The write right is released with the hold: no later decision consults it.
-// The display outcome itself decides nothing here: an update failure only
-// falls back to the topic notice and never produces a second card, because
-// the slot was claimed for the clicked card regardless of the patch result.
-func (h *feishuHub) settleProgressHold(convID, issue string) {
-	h.eng.mu.Lock()
-	defer h.eng.mu.Unlock()
-	c := h.eng.st.st.Convs[convID]
-	if c == nil {
-		return
-	}
-	pt := c.progressAttemptFor(issue)
-	if pt.hold != nil {
-		close(pt.hold)
-		pt.hold = nil
-	}
-	pt.cardWriteHeld = false
-}
-
-// claimStartCardWrite is the atomic yield-or-write decision for the clicked
-// start card's display. Under the engine lock it either grants the card's
-// write right to the start callback (no expired progress render has claimed
-// it yet — the display PATCH may be dispatched) or reports that the right is
-// already held by an expired progress render, in which case the
-// not-yet-dispatched display yields outright: no display write goes out, the
-// start result is reported by the caller's topic fallback notice, and the
-// progress render is the only writer touching the card in this window
-// (#954). The grant is one decision — check and claim happen in the same
-// critical section, so a progress expiry racing the callback sees exactly one
-// of the two outcomes and no interleaving writer ever exists.
-func (h *feishuHub) claimStartCardWrite(convID, issue string) bool {
-	h.eng.mu.Lock()
-	defer h.eng.mu.Unlock()
-	c := h.eng.st.st.Convs[convID]
-	if c == nil {
-		return false
-	}
-	pt := c.progressAttemptFor(issue)
-	if pt.cardWriteHeld {
-		return false
-	}
-	pt.cardWriteHeld = true
-	return true
-}
-
 // onProgress is the frozen OnProgress callback. Different issues may run
 // concurrently; per-issue order is the Server's contract. Each call performs
 // at most one bounded network step: POST the first card, or PATCH the single
@@ -144,10 +66,26 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	if project != h.cfg.Project || issue == "" {
 		return
 	}
+	// #1142: progress is delivered on the issue's dedicated auto topic, never
+	// in the original demand topic. The anchor step runs under the delivery
+	// lock like every other ensureAutoRoot caller; the per-issue slot and
+	// throttle state below then key on the auto conversation alone.
+	h.delivery.Lock()
+	var cid, root string
+	if c := h.autoTopic(project, issue); c != nil {
+		cid, root = c.ID, c.Root
+	} else if started {
+		cid, root = h.ensureAutoRootConv(project, issue, protocol.Item{Project: project,
+			Issue: protocol.Issue{ID: issue, URL: s.IssueURL}})
+	}
+	h.delivery.Unlock()
+	if cid == "" || root == "" {
+		return
+	}
 	h.eng.mu.Lock()
-	c := h.topicTargetLocked(project, issue)
+	c := h.eng.st.st.Convs[cid]
 	if c == nil || (c.progressCardIDFor(issue) == "" && !started) {
-		// No reachable original topic, or nothing may create the card yet:
+		// No dedicated conversation, or nothing may create the card yet:
 		// never POST before the issue's own started tick. The card slot is
 		// per issue, so a second started issue in the same topic gets its
 		// own card instead of being blocked by (or patching over) the first
@@ -165,7 +103,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	// pulse window while other todos coexist. All of it is per issue, so
 	// two issues' ticks in one topic stay independent.
 	pt := c.progressAttemptFor(issue)
-	last, shown, at, hold := pt.last, pt.shown, pt.at, pt.hold
+	last, shown, at := pt.last, pt.shown, pt.at
 	uncertain := pt.uncertain
 	now := h.eng.st.now()
 	keyShown := s.Stage == shown.Stage && s.NeedsAction == shown.NeedsAction &&
@@ -242,68 +180,6 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		h.acceptProgressFact(cid, issue, s, now)
 		h.refreshScopeGroupsForIssue(cid, issue)
 		return
-	}
-
-	// The clicked「开始开发」callback patches this same card after the claim
-	// (see createGuarded / claimStartProgressLocked and settleProgressHold).
-	// Wait — outside every lock, bounded by fsProgressHoldWait plus, in the
-	// expired-with-dispatched-display case, the start patch's own bounded
-	// budget. In the ordinary case this progress PATCH reaches the provider
-	// after the start display has returned. The budget expiry is one atomic
-	// decision under the lock: if the callback has not yet claimed the
-	// card's write right, progress claims it — the not-yet-dispatched start
-	// display then yields outright (claimStartCardWrite) and progress is the
-	// only writer on the card in this window. If the callback has already
-	// dispatched its display PATCH, progress MUST NOT send its next
-	// same-card write before that bounded PATCH returns: it keeps waiting on
-	// the hold, which the settling callback closes exactly when its display
-	// write has returned (settleProgressHold). No independent compensation
-	// write exists: at most one writer owns the card in the start window,
-	// and the stale start display can never overwrite newer progress.
-	// Locally guaranteed: no second POST ever; the start callback's display
-	// PATCH is dispatched at most once, and every same-card progress write
-	// strictly follows the returned start PATCH when the display went out.
-	// Not locally guaranteed: a start display that yields is replaced by the
-	// topic fallback notice (a different message), and each write's own
-	// outcome — confirmed, failed or unknown — is reported via the audit
-	// attempt as it lands. The boundary between the local return and the
-	// remote application: this code proves only a total local dispatch
-	// order — no same-card write is sent before the previous bounded write
-	// returned. Nothing here claims anything about the order in which the
-	// provider applies requests after they arrived: no locally verifiable
-	// evidence supports treating provider arrival order as a guarantee;
-	// the audit attempts keep each write's outcome for fact-based
-	// reconciliation instead.
-	if hold != nil {
-		timer := time.NewTimer(fsProgressHoldWait)
-		select {
-		case <-hold:
-			timer.Stop()
-		case <-timer.C:
-			h.eng.mu.Lock()
-			waitSettled := false
-			if c := h.eng.st.st.Convs[cid]; c != nil {
-				if pt := c.progressAttemptFor(issue); pt.hold == hold && !pt.cardWriteHeld {
-					// Progress takes the card's write right atomically and
-					// releases the hold: the callback's display will yield
-					// when it reaches its claim (claimStartCardWrite still
-					// sees the held right even without a hold), and later
-					// ticks see no open start window and proceed directly.
-					pt.cardWriteHeld = true
-					close(pt.hold)
-					pt.hold = nil
-				} else if pt.hold == hold {
-					// The display was dispatched (right held by the
-					// callback): wait for the hold — it only closes after
-					// the bounded display PATCH has returned.
-					waitSettled = true
-				}
-			}
-			h.eng.mu.Unlock()
-			if waitSettled {
-				<-hold
-			}
-		}
 	}
 
 	// The single bounded network step runs outside every lock.
@@ -398,12 +274,6 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	}
 	h.finishAttempt(att, f)
 	h.markProgress(cid, issue, s, now)
-	// #954: a confirmed same-card PATCH is itself evidence that this exact
-	// message still carries the issue's card — re-bind a still pre-issue
-	// start ref (yielded display, restart recovery, lost display confirm)
-	// so quoting never keeps the stale pre-issue locator. A failed or
-	// unknown PATCH above records nothing.
-	h.bindStartCardFSRef(cid, project, issue, cardID, true)
 	// The confirmed stage transition patches the start group card's item
 	// line in place (#957): 待领取 → stage → 待拍板/已完成, version-gated,
 	// never a second card, and the per-issue card above stays the only

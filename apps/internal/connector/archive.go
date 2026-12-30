@@ -191,7 +191,6 @@ func (s *store) sweepArchive(waiting map[string]bool) (sealed, failed []string) 
 		// file never keeps an unbounded body copy.
 		c.ArchiveTitle = archiveTitleOf(c.Messages)
 		c.Messages, c.Drafts, c.Pending = nil, nil, nil
-		c.PendingStartCard = ""
 		c.Confirmable = 0
 		sealed = append(sealed, c.ID)
 	}

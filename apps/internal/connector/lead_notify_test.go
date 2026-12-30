@@ -20,7 +20,7 @@ type notifyDesk struct {
 
 func (d *notifyDesk) OnIssueMessage(fn func(protocol.Item, protocol.Comment)) { d.send = fn }
 
-func TestLeadNotifiesBoundFeishuTopic(t *testing.T) {
+func TestLeadNotifiesDedicatedTopicNotDemandTopic(t *testing.T) {
 	f := newFakeFeishu("secret")
 	cfg := FeishuConfig{AppID: "test", AppSecret: f.secret, VerificationToken: "token", BaseURL: f.server(t).URL, AllowedUsers: []string{"uid"}, Project: "demo"}
 	d := &notifyDesk{mockDesk: newMockDesk()}
@@ -32,9 +32,10 @@ func TestLeadNotifiesBoundFeishuTopic(t *testing.T) {
 	if d.send == nil {
 		t.Fatal("Lead comments are not connected to Feishu")
 	}
-	// Continuation chat (#999): a reused binding of the same issue is
-	// notified like the original; a foreign issue's and a removed sender's
-	// topic stay silent.
+	// Demand topics bound to issues keep the weak association (#1142) but
+	// never receive execution notices: the original binding, its reused
+	// continuation (#999), another issue's topic and a removed sender's
+	// topic all stay silent.
 	for _, root := range []string{"original", "reused"} {
 		c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", root, "uid"), "group", root)
 		c.IssueID = "7"
@@ -49,19 +50,24 @@ func TestLeadNotifiesBoundFeishuTopic(t *testing.T) {
 	d.send(it, msg)
 	it.Project = "demo"
 	d.send(it, msg)
-	// One issue maps to one hosting topic: the original binding or, under
-	// continuation chat (#999), the reused binding of the same issue.
-	a, b := f.waitReply(t), f.waitReply(t)
-	host := a.rootID
-	if host != "original" && host != "reused" {
-		t.Fatal("unexpected host topic", a.rootID)
+	// The first notice of the issue anchors exactly one dedicated auto topic
+	// in the demand topic's group (#1142) and the notice gathers there.
+	rootRec := f.waitRoot(t)
+	if rootRec.chat != "group" || !strings.Contains(rootRec.text, "#7") || !strings.Contains(rootRec.text, "已开工") {
+		t.Fatalf("root %+v", rootRec)
 	}
-	if b.rootID != host || !strings.Contains(a.text+b.text, msg.Text) || len(f.replies) != 0 {
-		t.Fatal(a.rootID, b.rootID, len(f.replies))
+	if got := f.waitReply(t); got.rootID != "om_root" || !strings.Contains(got.text, msg.Text) || len(f.replies) != 0 {
+		t.Fatal(got.rootID, len(f.replies))
+	}
+	select {
+	case r := <-f.roots:
+		t.Fatalf("a second topic was anchored: %+v", r)
+	default:
 	}
 	d.send(it, protocol.Comment{Role: "server", Text: "开始干活了", RequestID: "event"})
-	// The server receipt always prefers the original binding's topic.
-	if got := f.waitReply(t); got.rootID != "original" || got.text != "开始干活了" {
+	// The server receipt gathers on the same dedicated topic, never on a
+	// demand topic.
+	if got := f.waitReply(t); got.rootID != "om_root" || got.text != "开始干活了" {
 		t.Fatal(got)
 	}
 }
@@ -103,6 +109,14 @@ func TestCardDeferredApprovalOnlyUpdatesOriginAfterRestart(t *testing.T) {
 	}
 	for chat, h := range hubs {
 		bindConv(t, h, chat, "root-"+chat, "owner", "541", false)
+		// #1142: the notice targets the issue's dedicated auto topic.
+		h.eng.mu.Lock()
+		for _, c := range h.eng.st.st.Convs {
+			if c.Root == "root-"+chat {
+				c.Auto = true
+			}
+		}
+		h.eng.mu.Unlock()
 		if ok, err := h.eng.accept(nil, fsDedupMid+"card-"+chat); err != nil || !ok {
 			t.Fatal(err, ok)
 		}
@@ -188,6 +202,14 @@ func TestSocketCardThroughSDK(t *testing.T) {
 	fake := newCardFake()
 	h.cli.base = fake.server(t).URL
 	bindConv(t, h, "group", "topic", "owner", "541", false)
+	// #1142: the notice targets the issue's dedicated auto topic.
+	h.eng.mu.Lock()
+	for _, c := range h.eng.st.st.Convs {
+		if c.Root == "topic" {
+			c.Auto = true
+		}
+	}
+	h.eng.mu.Unlock()
 	item, err := d.Item(t.Context(), "demo", "541")
 	if err != nil {
 		t.Fatal(err)

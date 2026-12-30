@@ -2,8 +2,8 @@ package connector
 
 // Regression coverage for #954's Web-side skip of a pending action card that
 // lives on a reused topic binding: with Feishu continuation chat on, the
-// reused binding legitimately hosts the issue's card (cardConvLocked and
-// topicTargetLocked both accept it), so captureActionCard must fold it too —
+// reused binding legitimately hosts the issue's card (cardConvLocked accepts
+// it), so captureActionCard must fold it too —
 // by the target issue's actual card ownership, never by binding shape alone.
 // With the capability off the old non-reused-only rule stays in force, and
 // when an original and a reused binding both claim the issue, the original

@@ -79,6 +79,7 @@ func TestActiveQuestionNotificationSendsBoundAnswerCard(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	// The active question lives on the desk item; the plain message must
 	// never touch it.
 	live := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
@@ -140,6 +141,7 @@ func TestActiveQuestionCardCallbackBindsShownQuestion(t *testing.T) {
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-shown",
 			Question: "采用方案 A 还是 B？"}})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	if _, err := h.sendActions(context.Background(), "om_root1", "q-card", item); err != nil {
 		t.Fatal(err)
 	}
@@ -207,6 +209,7 @@ func TestActiveQuestionCardFailureInformsAndDoesNotRetry(t *testing.T) {
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-fail",
 			Question: "选哪个模型？"}})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	if _, err := h.sendActions(context.Background(), "om_root1", "q-fail-card", item); err != nil {
 		t.Fatal(err)
 	}
@@ -255,6 +258,7 @@ func TestActiveQuestionCardUnknownReplyAsksVerifyNotResubmit(t *testing.T) {
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-unk",
 			Question: "选哪个模型？"}})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	if _, err := h.sendActions(context.Background(), "om_root1", "q-unk-card", item); err != nil {
 		t.Fatal(err)
 	}
@@ -300,6 +304,7 @@ func TestPlainMessageDuringActiveQuestionStaysOrdinaryComment(t *testing.T) {
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-live",
 			Question: "选哪个模型？"}})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	attnAutoBind(t, h, "om_root1")
 	ident := fsIdentity(fsChatGrp, "oc_g", "om_root1", "ou_a")
 	// A plain message is a private Intake round (#999): the desk never sees
 	// it, so the active question and its credential stay untouched.

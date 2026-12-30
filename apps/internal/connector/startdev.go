@@ -82,7 +82,6 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round, card str
 	c.busy = true
 	defer func() { close(c.confirming); c.confirming = nil; c.busy = false }()
 	version := c.Confirmable
-	c.progressStartPend = card
 	seq := e.enqueueDecisionFactLocked(c, "start:"+round+":authorized", protocol.IntakeDecision{
 		Action: "start", Actor: user, DraftVersion: version, RequestID: round, Outcome: "authorized",
 	}, time.Time{})
@@ -101,19 +100,10 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round, card str
 		q.Messages = c.Messages[max(0, len(c.Messages)-21):]
 		turn, err = e.roundLocked(ctx, c, q, 0)
 	}
-	// #954: the create path (createGuarded) already claimed the created
-	// issue's progress slot for the clicked card inside the same critical
-	// section that bound the issue — before the binding ever became visible
-	// to a racing Server.started / snapshot onProgress. What remains here is
-	// the reuse path (a duplicate round that adopts an existing issue never
-	// runs createGuarded) and the unconditional clear of any unconsumed
-	// staging, so a later non-start create can never inherit a stale card.
-	// A slot that is already reserved is left untouched.
-	pend := c.progressStartPend
-	c.progressStartPend = ""
-	if turn.Item != nil {
-		e.claimStartProgressLocked(c, turn.Item.Issue.ID, pend)
-	}
+	// The create path (createGuarded) records the created issue's weak
+	// association inside the same critical section that binds it. The
+	// clicked「开始开发」card keeps its own one-shot result display below
+	// (#1142): progress never claims or rewrites it in place.
 	if err != nil {
 		e.recordRefusalLocked(c, "start", version, round, "failed", err)
 		_ = e.saveLocked()

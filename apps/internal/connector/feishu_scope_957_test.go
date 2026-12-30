@@ -706,6 +706,7 @@ func scope957Conv(t *testing.T, h *feishuHub, fake *cardFake, chat string) (stri
 	h.eng.mu.Lock()
 	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, chat, "om_root957", "ou_a"), h.cfg.Project, chat)
 	c.Root = "om_root957"
+	c.Auto = true // #1142: progress targets the dedicated auto topic
 	c.DevRound = "rnd957"
 	c.StartGroups = []StartGroup{group957()}
 	c.associateIssue("101", "https://issue/101", time.Unix(1700000000, 0))

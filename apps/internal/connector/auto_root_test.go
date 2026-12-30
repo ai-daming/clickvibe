@@ -453,9 +453,11 @@ func TestAutoRootMissingMessageIDKeepsRequest(t *testing.T) {
 	}
 }
 
-func TestAutoRootNeverWhenOriginalTopicFiltered(t *testing.T) {
-	// An original Feishu topic binding stays authoritative even when the
-	// notification target filters reject it: no second, auto-opened topic.
+func TestAutoRootOpensDespiteOriginalDemandTopic(t *testing.T) {
+	// #1142: an original demand-topic binding never blocks or hosts the
+	// dedicated topic — not even when its proposer filter would have
+	// rejected the notice. The unified rule opens exactly one auto topic in
+	// the bound group and the demand topics stay silent.
 	f := newFakeFeishu("fs-secret-xyz")
 	d := &notifyDesk{mockDesk: newMockDesk()}
 	_, eng := newSocketHub(t, f, t.TempDir(), d)
@@ -463,19 +465,30 @@ func TestAutoRootNeverWhenOriginalTopicFiltered(t *testing.T) {
 	o := fsOwnedConv(eng, fsIdentity(fsChatGrp, "oc_g", "om_orig", "ou_owner"), "demo", "oc_other")
 	o.Root, o.IssueID = "om_orig", "5"
 	// A second original topic in the bound chat whose proposer is empty is
-	// rejected by the allowed-user filter but must equally block auto-root.
+	// equally not a target; it does not block the anchor either.
 	n := fsOwnedConv(eng, fsIdentity(fsChatGrp, "oc_g", "om_orig2", ""), "demo", "oc_g")
 	n.Root, n.IssueID = "om_orig2", "5"
 	eng.mu.Unlock()
 	it, msg := startComment("e1")
 	d.send(it, msg)
-	select {
-	case r := <-f.roots:
-		t.Fatalf("filtered original topic triggered an auto root: %+v", r)
-	case <-time.After(300 * time.Millisecond):
+	root := f.waitRoot(t)
+	if root.chat != "oc_g" || !strings.Contains(root.text, "#5") {
+		t.Fatalf("root %+v", root)
 	}
-	if c := autoConv(t, eng); c != nil {
-		t.Fatalf("auto conversation created despite original topic: %+v", c)
+	if got := f.waitReply(t); got.rootID != "om_root" {
+		t.Fatalf("reply %+v", got)
+	}
+	// Exactly one auto topic exists for the issue.
+	count := 0
+	eng.mu.Lock()
+	for _, c := range eng.st.st.Convs {
+		if c.Auto && c.IssueID == "5" {
+			count++
+		}
+	}
+	eng.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("exactly one dedicated topic expected, got %d", count)
 	}
 }
 

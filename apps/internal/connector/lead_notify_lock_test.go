@@ -51,8 +51,9 @@ func attnGateToken(t *testing.T, f *attnFake) chan struct{} {
 func TestAskSnapshotWindowHoldsDeliveryLock(t *testing.T) {
 	f := newAttnFake(t)
 	gate := attnGateToken(t, f)
-	h, desk := newAttnHub(t, f, t.TempDir(), nil)
+	h, desk := newAttnHub(t, f, t.TempDir(), []string{attnTestApp})
 	bindConv(t, h, "oc_g", "om_root", attnTestProp, "d1", false)
+	attnAutoBind(t, h, "om_root")
 
 	q := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"}, Status: "running", QuestionID: "q1"}
 	desk.addItem("demo", q)
@@ -91,7 +92,7 @@ func TestAskSnapshotWindowHoldsDeliveryLock(t *testing.T) {
 	// The rolled-back round may still remind once — a redelivery mentions
 	// exactly once and is then consumed.
 	h.notifyIssue(q, comment)
-	if rep := attnWaitReply(t, f); strings.Count(rep, `<at user_id="`+attnTestProp+`"></at>`) != 1 {
+	if rep := attnWaitReply(t, f); strings.Count(rep, `<at user_id="`+attnTestApp+`"></at>`) != 1 {
 		t.Fatalf("the redelivered question must remind exactly once: %s", rep)
 	}
 	h.notifyIssue(q, comment)
@@ -108,8 +109,9 @@ func TestAskSnapshotWindowHoldsDeliveryLock(t *testing.T) {
 func TestActionCardWindowHoldsDeliveryLock(t *testing.T) {
 	f := newAttnFake(t)
 	gate := attnGate(t, f, "evtA/actions")
-	h, desk := newAttnHub(t, f, t.TempDir(), nil)
+	h, desk := newAttnHub(t, f, t.TempDir(), []string{attnTestApp})
 	bindConv(t, h, "oc_g", "om_root", attnTestProp, "d1", false)
+	attnAutoBind(t, h, "om_root")
 
 	base := time.Now()
 	hold := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"}, Status: "needs_input"}
@@ -226,8 +228,9 @@ func attnPollStableMarker(t *testing.T, h *feishuHub, root, issue, forbidden str
 func TestAskCannotCommitWhileSnapshotWindowHoldsDelivery(t *testing.T) {
 	f := newAttnFake(t)
 	gate := attnGate(t, f, "evtA/actions")
-	h, desk := newAttnHub(t, f, t.TempDir(), nil)
+	h, desk := newAttnHub(t, f, t.TempDir(), []string{attnTestApp})
 	bindConv(t, h, "oc_g", "om_root", attnTestProp, "d1", false)
+	attnAutoBind(t, h, "om_root")
 
 	hold := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"}, Status: "needs_input"}
 	desk.addItem("demo", hold)
@@ -274,7 +277,7 @@ func TestAskCannotCommitWhileSnapshotWindowHoldsDelivery(t *testing.T) {
 	close(gate)
 	<-cardDone
 	<-askDone
-	if rep := attnWaitReply(t, f); strings.Count(rep, `<at user_id="`+attnTestProp+`"></at>`) != 1 {
+	if rep := attnWaitReply(t, f); strings.Count(rep, `<at user_id="`+attnTestApp+`"></at>`) != 1 {
 		t.Fatalf("the ask must remind exactly once after the window closes: %s", rep)
 	}
 	if s := attnState(t, h, "om_root", "d1"); s != "question:q1" {
@@ -296,8 +299,9 @@ func TestAskCannotCommitWhileSnapshotWindowHoldsDelivery(t *testing.T) {
 func TestDoneObservationWaitsForSnapshotWindow(t *testing.T) {
 	f := newAttnFake(t)
 	gate := attnGate(t, f, "evtA/actions")
-	h, desk := newAttnHub(t, f, t.TempDir(), nil)
+	h, desk := newAttnHub(t, f, t.TempDir(), []string{attnTestApp})
 	bindConv(t, h, "oc_g", "om_root", attnTestProp, "d1", false)
+	attnAutoBind(t, h, "om_root")
 
 	hold := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"}, Status: "needs_input"}
 	desk.addItem("demo", hold)

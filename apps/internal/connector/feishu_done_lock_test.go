@@ -57,6 +57,7 @@ func TestTerminalCompletionRunsOutsideDeliveryLock(t *testing.T) {
 	h.cli = c
 	cachePatchToken(h.cli)
 	conv := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", "original", "uid"), "group", "original")
+	conv.Auto = true
 	conv.IssueID = "7"
 
 	go d.send(doneItem(), protocol.Comment{Role: "server", Text: "本次执行结束。", RequestID: "finish-lock"})
