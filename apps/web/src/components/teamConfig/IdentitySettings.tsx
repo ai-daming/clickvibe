@@ -458,7 +458,7 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
     // Confirmed discard drops the pending draft from the map too, so
     // recreating an identity with the same name cannot revive the old
     // abandoned input (its id is derived deterministically from the name).
-    const dropped = draftKey(scope, `pending:${pendingNew!.id}`)
+    const dropped = draftKey(scope, `pending:${pendingNew.id}`)
     setDrafts((prev) => {
       if (!prev[dropped]) return prev
       const { [dropped]: _drop, ...rest } = prev
@@ -487,6 +487,11 @@ export default function IdentitySettings({ snippets, snippetsReady }: IdentitySe
       setModalError('按名称生成的标识与现有身份冲突，请换个名称')
       return
     }
+    // An unsaved new identity may already exist (including after a failed
+    // save). Creating a new draft would silently replace it, so reuse the
+    // leavePending confirmation and cleanup before the new draft is made;
+    // declining keeps the old draft and the modal open.
+    if (!leavePending()) return
     setPendingNew({ id, name, role: modalRole })
     setSelectedId(id)
     setModalOpen(false)

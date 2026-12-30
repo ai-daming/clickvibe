@@ -511,4 +511,57 @@ describe('IdentitySettings', () => {
     expect((freshBox as HTMLTextAreaElement).value).toBe('')
     vi.unstubAllGlobals()
   })
+
+  it('keeps the old pending draft when the replace confirmation is declined from the create modal', async () => {
+    const confirm = vi.fn(() => true)
+    vi.stubGlobal('confirm', confirm)
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: '+ 新增身份' }))
+    await user.type(screen.getByRole('dialog', { name: '新增身份' }).querySelector('input')!, '新助手')
+    await user.click(screen.getByRole('button', { name: '创建草稿' }))
+    const promptBox = await screen.findByLabelText(/层 2：专业提示词/)
+    await user.type(promptBox, '旧草稿正文')
+
+    // Reopen the create modal while the first draft is still unsaved.
+    await user.click(screen.getByRole('button', { name: '+ 新增身份' }))
+    const dialog = screen.getByRole('dialog', { name: '新增身份' })
+    await user.type(dialog.querySelector('input')!, '另一个助手')
+
+    // Declining the replacement keeps the old draft and the modal open.
+    confirm.mockReturnValue(false)
+    await user.click(screen.getByRole('button', { name: '创建草稿' }))
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(screen.getByRole('dialog', { name: '新增身份' })).toBeTruthy()
+    expect(within(screen.getByLabelText('身份列表')).getByText('未保存')).toBeTruthy()
+
+    // Cancel the modal; the old draft must still be intact.
+    await user.click(screen.getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('dialog', { name: '新增身份' })).toBeNull()
+    expect(screen.getByDisplayValue('新助手')).toBeTruthy()
+    expect(screen.getByDisplayValue('旧草稿正文')).toBeTruthy()
+    vi.unstubAllGlobals()
+  })
+
+  it('a confirmed same-name replacement from the create modal drops the old draft body', async () => {
+    const confirm = vi.fn(() => true)
+    vi.stubGlobal('confirm', confirm)
+    const user = await renderReady()
+    await user.click(screen.getByRole('button', { name: '+ 新增身份' }))
+    await user.type(screen.getByRole('dialog', { name: '新增身份' }).querySelector('input')!, '同名助手')
+    await user.click(screen.getByRole('button', { name: '创建草稿' }))
+    const promptBox = await screen.findByLabelText(/层 2：专业提示词/)
+    await user.type(promptBox, '被替换的旧正文')
+
+    // Reopen the modal and create the same name again; confirming replaces it.
+    await user.click(screen.getByRole('button', { name: '+ 新增身份' }))
+    const dialog = screen.getByRole('dialog', { name: '新增身份' })
+    await user.type(dialog.querySelector('input')!, '同名助手')
+    await user.click(screen.getByRole('button', { name: '创建草稿' }))
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('dialog', { name: '新增身份' })).toBeNull()
+    const freshBox = await screen.findByLabelText(/层 2：专业提示词/)
+    expect((freshBox as HTMLTextAreaElement).value).toBe('')
+    expect(screen.queryByDisplayValue('被替换的旧正文')).toBeNull()
+    vi.unstubAllGlobals()
+  })
 })
