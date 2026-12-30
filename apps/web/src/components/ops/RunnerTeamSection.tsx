@@ -18,7 +18,7 @@ function groupTeamsByRunner(teams: RuntimeTeam[]): Map<string, RuntimeTeam[]> {
 
 type OpenIssue = RuntimeViewProps['onOpenIssue']
 
-export default function RunnerTeamSection({ status, onOpenIssue }: RuntimeViewProps) {
+export default function RunnerTeamSection({ status, onOpenIssue, onEntryRequest }: RuntimeViewProps) {
   const { runners, teams } = status
   const teamsIncomplete = !!status.incompleteLists?.teams
   const byRunner = groupTeamsByRunner(teams)
@@ -37,7 +37,26 @@ export default function RunnerTeamSection({ status, onOpenIssue }: RuntimeViewPr
         incomplete={!!status.incompleteLists?.project_tasks}
       />
       <section aria-label="Runner 与活跃 Team" className="space-y-2">
-        <h3 className="text-sm font-semibold">Runner 与活跃 Team</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold">Runner 与活跃 Team</h3>
+            {/* Issue #1084: the entry is a pure read-only live view; editing
+                lives in the 系统与管理 entry, reached through the shortcut. */}
+            <p className="text-xs text-inkMuted">
+              纯只读实时状态：每台 Runner 正在跑哪张单、成员实时活动与探针健康；修改路径与模型请进「系统与管理」。
+            </p>
+          </div>
+          {onEntryRequest && (
+            <button
+              type="button"
+              data-testid="runner-config-shortcut"
+              onClick={() => onEntryRequest('system')}
+              className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-surface"
+            >
+              管理 Runner 配置 →
+            </button>
+          )}
+        </div>
       {!runners.length && !teams.length && !status.incompleteLists?.runners && !teamsIncomplete ? (
         <p className="text-sm text-inkMuted">暂无 Runner 上报，当前没有活跃 Team。</p>
       ) : (

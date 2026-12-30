@@ -10,8 +10,9 @@ import { jsonResponse } from './test/helpers'
 // 运行态 view tests (issue #628): GET /api/status with no-store, 10s auto
 // refresh + manual refresh, project config / runner capacity / active team
 // leases / runtime snapshot / merge queue / channel health, malformed and
-// failure paths (redacted errors, old snapshot cleared, retry recovers) and
-// the ops shell integration where the shared alert banner stays visible.
+// failure paths (redacted errors, last valid snapshot retained, retry
+// recovers) and the ops shell integration where the shared alert banner
+// stays visible.
 
 const props: OpsViewProps = {
   projects: ['foo', 'bar'],
@@ -746,7 +747,7 @@ describe('OpsRuntime refresh lifecycle', () => {
 })
 
 describe('OpsRuntime failure paths', () => {
-  it('clears the old snapshot on HTTP failure, shows a redacted error and recovers on retry', async () => {
+  it('keeps the last valid snapshot on HTTP failure, shows a redacted error and recovers on retry', async () => {
     let call = 0
     const fetchMock = vi.fn(async () => {
       call++
@@ -769,14 +770,41 @@ describe('OpsRuntime failure paths', () => {
     expect(alert).not.toHaveTextContent('hunter2')
     expect(alert).not.toHaveTextContent('CV_ADMIN_PASSWORD')
     expect(screen.queryByTestId('runtime-queue-error-scope')).not.toBeInTheDocument()
-    expect(screen.queryByText('runner-a')).not.toBeInTheDocument()
-    expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeInTheDocument()
-    expect(screen.getByTestId('runtime-meta')).not.toHaveTextContent('更新于')
+    // Issue #1084: the refresh failure keeps the last valid snapshot on
+    // screen (no flash-to-zero) and marks the meta stale instead.
+    expect(screen.getByText('runner-a')).toBeInTheDocument()
+    expect(screen.getByTestId('runtime-meta')).toHaveTextContent('更新于')
+    expect(screen.getByTestId('runtime-meta')).toHaveTextContent('刷新失败，显示最近有效数据')
 
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     expect(await screen.findByText('runner-a')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.getByTestId('runtime-meta')).toHaveTextContent('更新于')
+    expect(screen.getByTestId('runtime-meta')).not.toHaveTextContent('刷新失败')
+  })
+
+  it('keeps the last valid snapshot when the refreshed payload is malformed', async () => {
+    vi.useFakeTimers()
+    let call = 0
+    const fetchMock = vi.fn(async () => {
+      call++
+      if (call === 1) return jsonResponse(makeStatus())
+      return jsonResponse('not-a-status-document')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsRuntime {...props} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(screen.getByText('runner-a')).toBeInTheDocument()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('GET /api/status 运行态数据异常，保留最近有效数据')
+    expect(screen.getByText('runner-a')).toBeInTheDocument()
+    expect(screen.getByTestId('runtime-meta')).toHaveTextContent('刷新失败，显示最近有效数据')
   })
 
   it('shows a redacted network error when the request rejects', async () => {
@@ -1498,7 +1526,7 @@ describe('project merge queue (#846)', () => {
       expect(alert).toHaveTextContent(
         mode === 'request-error'
           ? '运行态读取失败：服务暂时不可用，请稍后重试'
-          : '运行态数据异常，已清除旧数据',
+          : '运行态数据异常，未获得有效运行态数据',
       )
       expect(alert).not.toHaveTextContent('hunter2')
       const scope = within(alert).getByTestId('runtime-queue-error-scope')
@@ -1515,7 +1543,7 @@ describe('project merge queue (#846)', () => {
     },
   )
 
-  it('reports a failed project-queue refresh without showing an empty queue, then recovers on retry', async () => {
+  it('reports a failed project-queue refresh while keeping the last valid queue, then recovers on retry', async () => {
     const data = makeStatus()
     let call = 0
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
@@ -1539,9 +1567,10 @@ describe('project merge queue (#846)', () => {
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent('运行态读取失败：服务暂时不可用，请稍后重试')
     expect(alert).not.toHaveTextContent('hunter2')
-    expect(screen.queryByTestId('runtime-queue-row')).toBeNull()
-    expect(screen.queryByText('暂无待合并工单')).toBeNull()
-    expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeVisible()
+    // Issue #1084: the failed refresh keeps the last valid queue rows
+    // visible (no flash-to-empty) and the alert stays actionable.
+    expect(screen.getAllByTestId('runtime-queue-row').length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: '打开工单 foo #12' })).toBeVisible()
 
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
     expect(await screen.findByRole('button', { name: '打开工单 foo #12' })).toBeVisible()

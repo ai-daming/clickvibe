@@ -3,7 +3,7 @@ import { Activity, ChartNoAxesColumn, Database, FolderKanban, List, MessagesSqua
 import { apiGet } from '../../api/client'
 import type { ProjectsResponse } from '../../api/types'
 import type { LogLocate, UsageLocate } from './locate'
-import { OPS_SUBVIEWS, RUNTIME_SUBVIEWS, type BoardScope, type OpsLocateTarget, type OpsSubview, type OpsViewProps, type RuntimeSubview } from './contracts'
+import { OPS_SUBVIEWS, RUNTIME_SUBVIEWS, type BoardScope, type OpsEntry, type OpsLocateTarget, type OpsSubview, type OpsViewProps, type RuntimeSubview } from './contracts'
 import OpsLogs from './OpsLogs'
 import OpsOverview from './OpsOverview'
 import OpsPosts from './OpsPosts'
@@ -48,6 +48,7 @@ export default function OpsArea({
   onNavigate,
   pages,
   entryLabel = '系统与管理',
+  onEntryChange,
 }: {
   onOpenIssue: (project: string, issue: string) => void
   /**
@@ -74,6 +75,11 @@ export default function OpsArea({
   pages?: readonly OpsSubview[]
   /** The top-bar entry owning this mounted ops shell (issue #1081). */
   entryLabel?: string
+  /**
+   * Issue #1084: request a top-bar entry switch (Runner 与 Team → 系统与管理
+   * shortcut). The shell resolves it; optional for direct component use.
+   */
+  onEntryChange?: (entry: OpsEntry) => void
 }) {
   // The first entry is folded into the initial state so the target subview
   // is the first thing ever mounted — no placeholder subview flashes or
@@ -186,6 +192,7 @@ export default function OpsArea({
     onLocate: applyTarget,
     initialLocate: locate,
     initialCollab: collab,
+    onEntryRequest: onEntryChange,
   }
   const View = subview === 'posts' ? null : VIEWS[subview]
   const runtimeSubview = RUNTIME_SUBVIEWS.find((view) => view.id === subview)

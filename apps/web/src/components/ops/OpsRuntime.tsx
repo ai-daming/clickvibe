@@ -41,6 +41,7 @@ export default function OpsRuntime({
   onProjectChange,
   onOpenIssue,
   onLocate,
+  onEntryRequest,
   page = RUNTIME_SUBVIEWS[0],
 }: OpsViewProps & { page?: RuntimeSubview }) {
   const title = lockedProject ? '合并队列' : page.label
@@ -51,6 +52,11 @@ export default function OpsRuntime({
   const [refreshAt, setRefreshAt] = useState<number | null>(null)
   const gen = useRef(0)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Issue #1084: a failed refresh keeps the last valid snapshot on screen
+  // (no flash-to-zero) and marks the meta as stale instead of clearing the
+  // view. The ref mirrors the latest snapshot and its update time so the
+  // async load closure never reads stale state.
+  const lastGood = useRef<{ status: RuntimeStatus; meta: string } | null>(null)
   // Issue #982: only the Runner 与 Team page opts into project_tasks; the
   // query is read at request time through a ref so switching tabs keeps
   // reusing the shared snapshot without an extra status read.
@@ -81,19 +87,38 @@ export default function OpsRuntime({
       if (mine !== gen.current || document.hidden) return
       const next = normalizeStatus(raw)
       if (!next) {
-        setStatus(null)
-        setError('GET /api/status 运行态数据异常，已清除旧数据。')
-        setMeta('未显示运行态数据。')
+        // Malformed payload: keep the last valid snapshot when one exists;
+        // a first failed load has nothing to retain and stays empty.
+        if (lastGood.current) {
+          setError('GET /api/status 运行态数据异常，保留最近有效数据。')
+          setMeta(`${lastGood.current.meta} · 刷新失败，显示最近有效数据`)
+        } else {
+          setStatus(null)
+          setError('GET /api/status 运行态数据异常，未获得有效运行态数据。')
+          setMeta('未显示运行态数据。')
+        }
       } else {
+        const goodMeta = `更新于 ${new Date().toLocaleTimeString()}`
+        lastGood.current = { status: next, meta: goodMeta }
         setStatus(next)
         setError(null)
-        setMeta(`更新于 ${new Date().toLocaleTimeString()}`)
+        setMeta(goodMeta)
       }
     } catch (err) {
       if (mine !== gen.current || document.hidden) return
-      setStatus(null)
-      setError(err instanceof Error ? `运行态读取失败：${err.message}（GET /api/status）` : '运行态读取失败（GET /api/status）')
-      setMeta('未显示运行态数据。')
+      const message = err instanceof Error
+        ? `运行态读取失败：${err.message}（GET /api/status）`
+        : '运行态读取失败（GET /api/status）'
+      // Refresh failure over a known-good snapshot: keep showing it and
+      // mark it stale; only a first-load failure leaves the view empty.
+      if (lastGood.current) {
+        setError(message)
+        setMeta(`${lastGood.current.meta} · 刷新失败，显示最近有效数据`)
+      } else {
+        setStatus(null)
+        setError(message)
+        setMeta('未显示运行态数据。')
+      }
     } finally {
       if (mine === gen.current && !document.hidden) {
         setRefreshAt(Date.now() + REFRESH_MS)
@@ -236,7 +261,7 @@ export default function OpsRuntime({
             队列只表示当前合并顺序；进入工单后点“协作记录”核对交付（已批准、等待合并、实际合入和平台回执），队列中没有记录不等于已合入。
           </p>
         </>
-      ) : <StatusView status={status} project={project} onOpenIssue={onOpenIssue} onLocate={onLocate} />)}
+      ) : <StatusView status={status} project={project} onOpenIssue={onOpenIssue} onLocate={onLocate} onEntryRequest={onEntryRequest} />)}
     </section>
   )
 }

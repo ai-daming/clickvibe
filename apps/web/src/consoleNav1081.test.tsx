@@ -66,6 +66,22 @@ describe('five-entry top bar (#1081)', () => {
     expect(within(screen.getByRole('main', { name: '运维与观察' })).getByText('Runner 与 Team')).toBeInTheDocument()
   })
 
+  it('the read-only Runner view offers a working shortcut to 系统与管理 (#1084)', async () => {
+    stubConsoleFetch()
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(topNav().getByRole('tab', { name: 'Runner 与 Team' }))
+    // The view states its read-only scope and exposes no editing controls;
+    // the shortcut is pure navigation.
+    expect(screen.getByText('纯只读实时状态：每台 Runner 正在跑哪张单、成员实时活动与探针健康；修改路径与模型请进「系统与管理」。')).toBeInTheDocument()
+    await user.click(screen.getByTestId('runner-config-shortcut'))
+    expect(topNav().getByRole('tab', { name: '系统与管理', selected: true })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: '工单总览', selected: true })).toBeTruthy()
+    // Returning keeps the runners entry's own last view (系统总览).
+    await user.click(topNav().getByRole('tab', { name: 'Runner 与 Team' }))
+    expect(screen.getByRole('tab', { name: '系统总览', selected: true })).toBeTruthy()
+  })
+
   it('系统与管理 surfaces the low-frequency views and lands on 工单总览', async () => {
     stubConsoleFetch()
     const user = userEvent.setup()
