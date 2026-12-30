@@ -26,6 +26,7 @@ package node
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -415,40 +416,103 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 		return out
 	}
 	pending := false
-	journal := false
-	for _, de := range inside {
-		if pendingEntry(de.Name()) {
-			pending = true
-			break
-		}
+	if p, err := hasPendingEntry(dir); err != nil {
+		// The directory listing decides, so an I/O failure keeps the claim
+		// instead of silently reading as "no pending".
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "entries of %s unreadable, keeping the directory: %v", label, err)
+		note(out.lastFail)
+		lock.Close()
+		return out
+	} else {
+		pending = p
 	}
 	// An unarchived per-launch journal outlives the team the same way
 	// a pending event does: its native session evidence has not been
 	// confirmed into the issue's original store yet, so the claim —
-	// the only place the bytes exist — stays for a resumption. A
-	// listing failure reads as "unarchived" and keeps the claim.
-	if !pending {
-		j, jerr := journalUnarchived(dir)
-		if jerr != nil {
-			out.failed = true
-			out.lastFail = sweepNote(dir, label, "journal of %s unreadable, keeping the directory: %v", label, jerr)
-			note(out.lastFail)
+	// the only place the bytes exist — stays for a resumption. The
+	// check runs whether or not pending events exist: a stale open
+	// journal spool alongside pending events still needs its handoff
+	// driven — its salvage harvests the native session source before
+	// the scratch release below could take it — and a listing failure
+	// reads as "unarchived" and keeps the claim.
+	journalUnreadable := false
+	journal, jerr := journalUnarchived(dir)
+	if jerr != nil {
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "journal of %s unreadable, keeping the directory: %v", label, jerr)
+		note(out.lastFail)
+		if !pending {
 			lock.Close()
 			return out
 		}
-		pending = j
-		journal = j
+		journalUnreadable = true
+	}
+	// The handoff is driven whether or not pending events already exist:
+	// a stale open journal alongside pending events still needs its
+	// salvage — it harvests the native session source before the scratch
+	// release below could take it. A failed handoff keeps the claim: the
+	// recovery spools its events into the pending store and the spool
+	// stays, so the recomputed facts below hold the directory for the
+	// drain; a successful handoff leaves the claim only as pending as the
+	// recovery events it spooled.
+	if journal {
+		sweepJournalHandoff(c, dir, label, note)
+		// The handoff may have spooled recovery events and may have ended
+		// or kept the spools: re-read the facts from disk instead of
+		// trusting the listing snapshot taken before it ran. Any doubt
+		// keeps the claim.
+		if p, err := hasPendingEntry(dir); err != nil || p {
+			pending = true
+		}
+		if still, err := journalUnarchived(dir); err != nil || still {
+			pending = true
+			journalUnreadable = journalUnreadable || err != nil
+		} else {
+			journal = false
+		}
 	}
 	if pending {
-		// The spool lock is ours, so no live run owns this claim. An
-		// unarchived per-launch journal whose claim died — a
-		// re-dispatch left it behind — is handed off here with the
-		// team's own recovery engine, before anything else: bytes
-		// already on disk only, no CLI ever re-run. The events the
-		// recovery spooled keep the claim for the drain to deliver;
-		// a failed handoff keeps the claim for a later sweep.
-		if journal {
-			sweepJournalHandoff(c, dir, label, note)
+		// The evidence itself — pending events and any journal spools —
+		// keeps the directory for the drain, but the heavy execution-only
+		// scratch around it never serves the archive: release tmp/, wt/,
+		// home/ and cli-*/ now, after the orphan reap and the scene
+		// preservation above have salvaged everything recoverable. Each
+		// entry is attempted independently, so one undeletable path never
+		// blocks the rest of the reclaimable space; the pending evidence
+		// and the spool lock always stay for the drain and the next sweep.
+		// A cli-* generation whose native session source an unarchived
+		// spool still records — the harvest a later handoff attempt
+		// performs — is evidence, not scratch: it stays until the spool's
+		// own meta no longer names it (harvested and rewritten, archived,
+		// or removed), while tmp/, wt/ and home/ release regardless. The
+		// on-disk meta is the single authority; when the journal listing
+		// was unreadable nothing is proven, so every cli-* stays.
+		keepNative := journalNativeSourceKept(dir) || journalUnreadable
+		for _, de := range inside {
+			if !de.IsDir() || !executionScratchEntry(de.Name()) {
+				continue
+			}
+			if keepNative && strings.HasPrefix(de.Name(), "cli-") {
+				note(fmt.Sprintf("kept cli scratch of %s: an unarchived journal still records its native session source", label))
+				continue
+			}
+			root := filepath.Join(dir, de.Name())
+			freed, known := treeSize(root)
+			if err := removeTree(root, remove); err != nil {
+				out.failed = true
+				out.lastFail = sweepNote(dir, label, "release %s of %s: %v", de.Name(), label, err)
+				note(out.lastFail)
+				continue
+			}
+			if !out.reclaimed {
+				out.reclaimed, out.bytes, out.measured = true, 0, true
+			}
+			if known {
+				out.bytes += freed
+			} else {
+				out.measured = false
+			}
 		}
 		// Unarchived events first; the claim stays for the drain. But
 		// interrupted writes of the shared atomic-save mechanism are
@@ -845,6 +909,35 @@ func countRecordLines(data []byte) int {
 	return n
 }
 
+// executionScratchEntry reports whether a top-level claim-directory entry
+// serves only the execution itself — the members' scratch space, private
+// checkouts, home directories and per-CLI state generations — so a dead
+// claim with unarchived pending evidence can release it without losing any
+// archiveable byte. Every other entry is evidence and stays.
+func executionScratchEntry(name string) bool {
+	switch name {
+	case "tmp", "wt", "home":
+		return true
+	}
+	return strings.HasPrefix(name, "cli-")
+}
+
+// hasPendingEntry reports whether the claim directory holds at least one
+// pending event file. A listing failure is reported, so the caller keeps
+// the claim instead of silently reading as "none".
+func hasPendingEntry(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if pendingEntry(e.Name()) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // journalUnarchived reports whether a claim directory still holds at
 // least one per-launch journal spool whose handoff has not reached its
 // end state: a spool directory under journal/ without its archived
@@ -870,4 +963,40 @@ func journalUnarchived(dir string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// journalNativeSourceKept reports whether at least one unarchived journal
+// spool in the claim directory still records a native session source that
+// exists on disk — the private CLI state directory a later handoff
+// attempt's salvage harvests from. A spool whose meta no longer names it
+// (harvested and rewritten into the archive form, archived, removed) or
+// whose recorded source is already gone needs no cli-* scratch, so the
+// caller may release it; a present one is evidence and stays. The on-disk
+// meta is the single authority, exactly what the recovery engine reads.
+func journalNativeSourceKept(dir string) bool {
+	entries, err := os.ReadDir(filepath.Join(dir, p.JournalRoot))
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		spool := filepath.Join(dir, p.JournalRoot, e.Name())
+		if _, err := os.Lstat(filepath.Join(spool, p.JournalArchivedName)); err == nil {
+			continue // already ended
+		}
+		b, err := os.ReadFile(filepath.Join(spool, p.JournalMetaName))
+		if err != nil {
+			continue // no identity recorded: no source to keep
+		}
+		var meta p.JournalSummary
+		if json.Unmarshal(b, &meta) != nil || meta.NativeSource == "" {
+			continue
+		}
+		if _, err := os.Lstat(meta.NativeSource); err == nil {
+			return true
+		}
+	}
+	return false
 }
