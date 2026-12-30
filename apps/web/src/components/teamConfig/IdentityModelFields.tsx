@@ -31,7 +31,7 @@ import {
   validIdentityCLI,
   validIdentityEffort,
   validIdentityModel,
-} from './identityModelFields'
+} from './identityModelShape'
 import {
   aggregateCLIObservations,
   cliKnownUnavailable,

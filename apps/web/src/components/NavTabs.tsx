@@ -17,14 +17,18 @@ const ENTRIES: { id: View; label: string; icon: LucideIcon }[] = [
   { id: 'system', label: OPS_ENTRY_LABELS.system, icon: Server },
 ]
 
-export default function NavTabs({ view, onChange }: { view: View; onChange: (view: View) => void }) {
+export default function NavTabs({ view, onChange, rpg = false }: { view: View; onChange: (view: View) => void; rpg?: boolean }) {
   return (
     <div role="tablist" aria-label="主导航" className="cv-spaces">
       {ENTRIES.flatMap((entry, index) => {
         const Icon = entry.icon
+        // Issue #1089: the pixel RPG theme renames only the board entry's
+        // display label to「酒馆留言板」; the entry id, selection behaviour
+        // and classic-theme label are unchanged.
+        const label = entry.id === 'board' && rpg ? '酒馆留言板' : entry.label
         const tab = (
           <button key={entry.id} role="tab" aria-selected={view === entry.id} onClick={() => onChange(entry.id)}>
-            <Icon size={14} /> {entry.label}
+            <Icon size={14} /> {label}
           </button>
         )
         return index === 3 ? [<span key={`${entry.id}-divider`} className="cv-nav-divider" aria-hidden="true" />, tab] : [tab]
