@@ -100,7 +100,8 @@ Runner 在启动与周期心跳中执行轻量探测，并向 Server 上报结�
    - 检查可执行文件是否存在、版本号；
    - 检查必要认证/配置状态（如 Codex auth、Claude 登录态/凭据、Pi provider 配置）；
    - **沙箱可拉起自检**：在当前 Runner 实际使用的隔离沙箱（macOS `sandbox-exec` / Linux `bwrap` / Windows 隔离）下做极轻量命令自检，避免“宿主机有文件但沙箱禁止执行”（如 #1024 中 Mac 沙箱连挂 3 次 Codex）。
-   - 每个工具上报状态：`available` / `unavailable`（带脱敏单行原因）/ `unknown`。
+   - 每个工具上报状态：`available` / `unavailable`（带脱敏单行原因）/ `unknown`；
+   - 当 CLI 二进制能被沙箱拉起、但自检因缺少运行依赖（如解释器 `node` 不在探针 PATH 中，退出码 127）而失败时，原因上报为 `runtime-missing`，与真正的沙箱拒绝（`sandbox-refused`）区分；该原因仍是 `unavailable`，不静默放行，且绝不携带宿主路径、凭据或原始 stderr 文本（#1132）。
 2. **可用模型清单探测 + 自定义补充路径**
    - 自动读取本机各 CLI 可发现的模型列表（如 Pi 的 provider/models 配置、Codex 的 `models_cache.json` 与配置默认模型、Claude 已知与已配模型），按「Agent CLI 工具 → 该 CLI 下可用模型」两级结构上报；
    - 支持两种方式添加**自定义补充工具路径**（如 `~/tools/jdk-21/bin`、`/opt/custom/bin`）：
