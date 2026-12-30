@@ -76,6 +76,13 @@ type lease struct {
 	// (a revoked/stopped member stays attributable), and a later assertion
 	// can never overwrite an already-bound member's role.
 	Bound map[string]string `json:"bound,omitempty"`
+	// BoundID is the claim's unified identity binding (identity_binding.go):
+	// each agent the Team's profile event proved against this lease's frozen
+	// identity snapshot — same ID, role and content version — maps to the
+	// frozen identity ID it acts under. Persisted with the lease, only
+	// grows, and absent whenever no snapshot or no validated instance
+	// exists, so legacy jobs keep the legacy attribution exactly.
+	BoundID map[string]string `json:"bound_id,omitempty"`
 	// IssuedDigests records the requirement versions this claim actually
 	// received through the issue endpoint, beyond its claim-time Job.Digest.
 	// A progress upload may bind to any of them while this exact live lease

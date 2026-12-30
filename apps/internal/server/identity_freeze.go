@@ -123,6 +123,13 @@ func overlayOrNil(in map[string]p.IdentityOverlay, id string) *p.IdentityOverlay
 // flattens its layer-2 segments into the frozen prompt. skip reports an
 // identity the project has disabled: it simply never enters the snapshot.
 func freezeOneIdentity(identity p.TeamIdentity, overlay *p.IdentityOverlay, projectLocal bool, snippets map[string]p.PromptSnippet) (p.FrozenIdentity, bool, error) {
+	// The freeze resolves the same effective model/tools the admin preview
+	// renders (shared effectiveOverlay): without it, assembleIdentityPreview
+	// would replace the global model wholesale with the raw overlay, so an
+	// effort-only overlay would drop the concrete global CLI and model.
+	if !projectLocal {
+		overlay = effectiveOverlay(identity, overlay)
+	}
 	resp, err := assembleIdentityPreview(identity, overlay, projectLocal, "", snippets)
 	if err != nil {
 		return p.FrozenIdentity{}, false, fmt.Errorf("freeze identity snapshot: %s", Safe(err))

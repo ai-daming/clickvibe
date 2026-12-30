@@ -7,6 +7,10 @@ package server
 // background edits only affect later claims.
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -352,5 +356,125 @@ func TestFreezeRejectsDisabledBaseIdentity1086(t *testing.T) {
 	snap := p.IdentitySnapshot{Identities: []p.FrozenIdentity{{ID: "lead", Name: "L", Role: p.IdentityRoleLead}}}.Freeze()
 	if err := snap.Validate(); err == nil {
 		t.Fatal("snapshot without the base trio validated")
+	}
+}
+
+// TestFreezeOverlayEffortOnlyInheritsConcreteModel1086 pins the shared
+// effective preparation (#1086 follow-up): an effort-only project overlay
+// must keep the global identity's concrete CLI and model — assembleIdentity
+// replaces the model wholesale, so the freeze (like the admin preview) has
+// to resolve the effective model and narrowed tools before assembly. The
+// admin preview and the frozen snapshot must agree byte-for-byte.
+func TestFreezeOverlayEffortOnlyInheritsConcreteModel1086(t *testing.T) {
+	s := freezeFixture(t)
+	if _, err := s.SetProjectOverlay("demo", "go-worker", p.IdentityOverlay{
+		Mode:  p.IdentityOverlayAppend,
+		Model: &p.IdentityModel{Effort: "low"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.freezeIdentitySnapshot("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frozen *p.FrozenIdentity
+	for i := range snap.Identities {
+		if snap.Identities[i].ID == "go-worker" {
+			frozen = &snap.Identities[i]
+		}
+	}
+	if frozen == nil {
+		t.Fatal("snapshot lost go-worker")
+	}
+	if frozen.Model == nil || frozen.Model.CLI != p.IdentityCLICodex || frozen.Model.Model != "gpt-5.2" || frozen.Model.Effort != "low" {
+		t.Fatalf("frozen model %+v, want the global CLI/model with the overlay effort", frozen.Model)
+	}
+	// Tools carry no overlay narrowing here: the global whitelist as stored.
+	if got, want := frozen.Tools, []string{"cv_exec", "cv_team", "cv_talk", "cv_inbox", "cv_done"}; !slices.Equal(got, want) {
+		t.Fatalf("frozen tools %v, want %v", got, want)
+	}
+
+	// The admin preview resolves the very same effective model and tools.
+	body := `{"project":"demo","id":"go-worker"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/identities/preview", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	s.identitiesPreview(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preview status %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp p.IdentityPreviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Model == nil || resp.Model.CLI != frozen.Model.CLI || resp.Model.Model != frozen.Model.Model || resp.Model.Effort != frozen.Model.Effort {
+		t.Fatalf("preview model %+v diverges from frozen %+v", resp.Model, frozen.Model)
+	}
+	if !slices.Equal(resp.Tools, frozen.Tools) {
+		t.Fatalf("preview tools %v diverge from frozen %v", resp.Tools, frozen.Tools)
+	}
+}
+
+// TestFreezeOverlayToolNarrowing1086 pins the narrowing half of the shared
+// preparation: a project overlay may only subtract from the global
+// whitelist, and the frozen snapshot carries the intersection in global
+// order — never the raw overlay list.
+func TestFreezeOverlayToolNarrowing1086(t *testing.T) {
+	s := freezeFixture(t)
+	if _, err := s.SetProjectOverlay("demo", "go-worker", p.IdentityOverlay{
+		Mode:  p.IdentityOverlayAppend,
+		Tools: []string{"cv_inbox", "cv_done", "cv_talk", "cv_team"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.freezeIdentitySnapshot("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range snap.Identities {
+		if id.ID != "go-worker" {
+			continue
+		}
+		// Intersection in global order: cv_exec is subtracted and the
+		// overlay's own scrambled order never leaks through.
+		if got, want := id.Tools, []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"}; !slices.Equal(got, want) {
+			t.Fatalf("frozen tools %v, want the narrowed %v", got, want)
+		}
+		return
+	}
+	t.Fatal("snapshot lost go-worker")
+}
+
+// TestQueueVerifyDispatchIgnoresMalformedIdentityCatalog pins the follow-up
+// boundary: the queue re-verification is a mechanical no-model job and its
+// dispatch must not consult the identity catalog — a hand-broken catalog
+// (here: a disabled canonical worker) still dispatches the verify job, with
+// no snapshot attached, while an ordinary claim keeps failing loudly.
+func TestQueueVerifyDispatchIgnoresMalformedIdentityCatalog1086(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	parkOne(t, s, f, pr)
+	s.identitiesLock()
+	cat, err := s.loadIdentitiesLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled := false
+	next := cloneIdentityCatalog(cat)
+	w := cloneIdentity(next.Global["worker"])
+	w.Enabled = &disabled
+	next.Global["worker"] = w
+	if err := s.saveIdentitiesLocked(next); err != nil {
+		t.Fatal(err)
+	}
+	s.identities.catalog = next
+	s.identitiesUnlock()
+	if _, err := s.freezeIdentitySnapshot(pr.Name); err == nil {
+		t.Fatal("catalog with a disabled base identity must fail the ordinary freeze")
+	}
+	j, err := s.queueTurn(t.Context(), pr, false, false)
+	if err != nil || j.Claim == "" || j.Queue == nil {
+		t.Fatalf("mechanical queue dispatch must ignore the broken catalog: %+v %v", j, err)
+	}
+	if j.IdentitySnapshot != nil {
+		t.Fatal("queue verify job must carry no identity snapshot")
 	}
 }
