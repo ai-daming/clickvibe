@@ -128,7 +128,7 @@ func importEntry(ctx context.Context, pctx *PostReadyContext, term *Terminal, re
 			return *res
 		}
 		preview.trial, preview.trialID = true, issue.ID
-		fmt.Fprintf(term.Out, "Trial issue %s (%s) verified; only this issue will be taken over until it closes.\n", issue.ID, issue.Title)
+		fmt.Fprintf(term.Out, "Trial issue %s (%s) verified; it is the only pre-confirmation issue taken over, and the confirmed scope never widens when it closes.\n", issue.ID, issue.Title)
 	}
 	// Each #1020 suggestion is adopted only on its own explicit confirmation;
 	// declining one never removes or reorders another, and the configured

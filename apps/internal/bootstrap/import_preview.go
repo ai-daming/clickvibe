@@ -178,10 +178,11 @@ type importPreview struct {
 	base       string
 	label      string // adoption label; empty means no label filter
 	enrolledAt string // existing adoption boundary recognized from disk; empty means none
-	// trial is the single-trial takeover: while it is active, the runtime
-	// admits exactly the recorded trial issue and nothing else; it ends
-	// when the trial issue closes. It never sets the project's manual
-	// (branch-wide human merge approval) rule.
+	// trial is the single-trial takeover: the named issue is the only one
+	// created before the confirmation instant that the runtime takes over;
+	// it stays the exact confirmed scope forever — closing it never widens
+	// the scope, and no other historical issue is ever admitted. It never
+	// sets the project's manual (branch-wide human merge approval) rule.
 	trial     bool
 	trialID   string
 	checks    [][]string
@@ -210,7 +211,7 @@ func (p importPreview) render(out io.Writer) {
 		fmt.Fprintf(&b, "  history scope:   issues created before your confirmation are historical and are not taken over\n")
 	}
 	if p.trial {
-		fmt.Fprintf(&b, "  trial scope:     only issue %s is taken over until it closes; the project's own rules then apply again\n", p.trialID)
+		fmt.Fprintf(&b, "  trial scope:     issue %s is the only issue created before your confirmation that is taken over; it keeps the same label, dependency and approval rules, and the confirmed scope never widens when it closes\n", p.trialID)
 	}
 	if len(p.checks) > 0 {
 		fmt.Fprintf(&b, "  existing checks: %s (kept unchanged)\n", renderArgvList(p.checks))
