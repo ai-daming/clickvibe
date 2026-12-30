@@ -217,5 +217,3 @@ func (h *feishuHub) expireStartCard(convID string, slot startCardSlot) error {
 	h.finishAttempt(att, f)
 	return err
 }
-
-

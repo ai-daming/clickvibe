@@ -118,7 +118,7 @@ func TestDemandTopicKeepsWeakBindingOnly(t *testing.T) {
 	// stays silent.
 	h.onProgress("demo", "demo-1", protocol.ProgressSummary{Stage: "审查中"}, true)
 	again := waitChan(t, fake.patches)
-	if again.id != card.msgID || !strings.Contains(again.cardRaw, "审查中") {
+	if again.root != card.msgID || !strings.Contains(again.cardRaw, "审查中") {
 		t.Fatalf("follow-up ticks must patch the dedicated card: %+v", again)
 	}
 	select {

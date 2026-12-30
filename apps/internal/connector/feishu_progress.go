@@ -84,8 +84,9 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	if c := h.autoTopic(project, issue); c != nil {
 		cid, root = c.ID, c.Root
 	} else if start {
-		cid, root = h.ensureAutoRootConv(project, issue, protocol.Item{Project: project,
+		c := h.ensureAutoRootConv(project, issue, protocol.Item{Project: project,
 			Issue: protocol.Issue{ID: issue, URL: s.IssueURL}})
+		cid, root = c.ID, c.Root
 	}
 	h.delivery.Unlock()
 	if cid == "" || root == "" {
