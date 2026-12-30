@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -623,5 +624,186 @@ func TestSweepKeepsDirOnUnverifiableWorktree(t *testing.T) {
 				t.Fatalf("notes must use the redacted claim label: %v", notes)
 			}
 		})
+	}
+}
+
+// TestSweepReleasesHeavyExecutionDirsWhilePendingKeepsClaim: a dead claim
+// with a retryable pending event must release its heavy execution-only
+// scratch (tmp/, wt/, home/, cli-*) immediately — after the orphan reap and
+// the scene preservation — while the pending evidence itself stays for the
+// drain, and the final reclamation follows once the event is archived.
+func TestSweepReleasesHeavyExecutionDirsWhilePendingKeepsClaim(t *testing.T) {
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("61", 24), 2*time.Hour)
+	pending := filepath.Join(dir, "pending-00000000000000000009.json")
+	if err := os.WriteFile(pending, []byte(`{"id":"n9","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	heavy := []string{"tmp/lead/cache", "wt/repo/.git", "home/lead/.claude", "cli-abc123/state"}
+	for _, sub := range heavy {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Evidence that must never be released with the scratch: a salvage
+	// artifact under the journal root and the session record file.
+	journal := filepath.Join(dir, p.JournalRoot, "launch-1")
+	if err := os.MkdirAll(journal, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	salvage := filepath.Join(journal, "scene.diff")
+	if err := os.WriteFile(salvage, []byte("unarchived scene"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	sweepRuntime(c, time.Now(), func(msg string) { notes = append(notes, msg) })
+
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("unarchived pending evidence must keep the claim directory: %v", err)
+	}
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("the pending event must stay for the drain: %v", err)
+	}
+	if _, err := os.Stat(salvage); err != nil {
+		t.Fatalf("journal evidence must stay for the handoff: %v", err)
+	}
+	for _, sub := range heavy {
+		if _, err := os.Stat(filepath.Join(dir, sub)); !os.IsNotExist(err) {
+			t.Fatalf("heavy execution dir %s must be released with pending present: %v", sub, err)
+		}
+	}
+	for _, n := range notes {
+		if strings.Contains(n, "release ") {
+			t.Fatalf("releasing the scratch is not a failure: %v", notes)
+		}
+	}
+
+	// The drain archives the event and the confirmed journal handoff
+	// removes its spool; the next sweep reclaims the rest.
+	if err := os.Remove(pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(dir, p.JournalRoot)); err != nil {
+		t.Fatal(err)
+	}
+	ageDir(t, dir, 2*time.Hour)
+	notes = nil
+	sweepRuntime(c, time.Now(), func(msg string) { notes = append(notes, msg) })
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("once archived, the claim is reclaimed: %v", err)
+	}
+}
+
+// TestSweepBestEffortPartialChildRemoval: one undeletable child must not
+// block the removal of the other children or of another dead claim — the
+// failing claim keeps its spool lock for the next sweep, and the failure is
+// reported as one bounded redacted line.
+func TestSweepBestEffortPartialChildRemoval(t *testing.T) {
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("62", 24), 2*time.Hour)
+	removable := filepath.Join(dir, "wt")
+	if err := os.MkdirAll(removable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(removable, "f"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "unremovable"), []byte("keep failing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	healthy := oldClaim(t, runtime, strings.Repeat("63", 24), 2*time.Hour)
+	live := oldClaim(t, runtime, strings.Repeat("64", 24), 2*time.Hour)
+	held, err := Lock(filepath.Join(live, "spool.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	var calls atomic.Int32
+	sweepRuntimeWith(c, time.Now(), func(msg string) { notes = append(notes, msg) }, func(path string) error {
+		if strings.HasSuffix(path, "unremovable") {
+			calls.Add(1)
+			return os.ErrPermission
+		}
+		return os.RemoveAll(path)
+	})
+	if calls.Load() == 0 {
+		t.Fatal("the injected removal failure was never exercised")
+	}
+	if _, err := os.Stat(removable); !os.IsNotExist(err) {
+		t.Fatalf("the removable child must be released despite the failing one: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "spool.lock")); err != nil {
+		t.Fatalf("a failed child removal must keep the spool lock for the next sweep: %v", err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("a failed child removal must keep the directory: %v", err)
+	}
+	if _, err := os.Stat(healthy); !os.IsNotExist(err) {
+		t.Fatalf("one failing claim must not block another dead claim's reclamation: %v", err)
+	}
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("a live claim holding its spool lock must stay untouched: %v", err)
+	}
+	got := failNotes(notes)
+	if len(got) != 1 {
+		t.Fatalf("want exactly one bounded failure note, got %v", got)
+	}
+	claim := strings.Repeat("62", 24)
+	if strings.Contains(got[0], dir) || strings.Contains(got[0], claim) || !strings.Contains(got[0], "claim#") {
+		t.Fatalf("failure note must be redacted to the claim label: %s", got[0])
+	}
+	if strings.ContainsAny(got[0], "\r\n") || len([]rune(got[0])) > 400 || !strings.Contains(got[0], "permission denied") {
+		t.Fatalf("failure note must stay one bounded line with its cause: %q", got[0])
+	}
+}
+
+// TestSweepPendingScratchReleaseIsBestEffort: while pending evidence keeps
+// the claim, one scratch entry that cannot be removed is reported bounded and
+// redacted, and the other scratch entries are still released.
+func TestSweepPendingScratchReleaseIsBestEffort(t *testing.T) {
+	runtime := t.TempDir()
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+	dir := oldClaim(t, runtime, strings.Repeat("65", 24), 2*time.Hour)
+	pending := filepath.Join(dir, "pending-00000000000000000001.json")
+	if err := os.WriteFile(pending, []byte(`{"id":"n1","kind":"talk"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"tmp/lead/cache", "home/lead/.claude"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ageDir(t, dir, 2*time.Hour)
+	var notes []string
+	sweepRuntimeWith(c, time.Now(), func(msg string) { notes = append(notes, msg) }, func(path string) error {
+		if filepath.Base(path) == "tmp" {
+			return &os.PathError{Op: "remove", Path: path, Err: os.ErrPermission}
+		}
+		return os.RemoveAll(path)
+	})
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("pending evidence must keep the claim: %v", err)
+	}
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatalf("pending evidence must stay: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "home")); !os.IsNotExist(err) {
+		t.Fatalf("the other scratch entry must still be released: %v", err)
+	}
+	got := failNotes(notes)
+	if len(got) != 1 {
+		t.Fatalf("want exactly one bounded failure note, got %v", got)
+	}
+	claim := strings.Repeat("65", 24)
+	if strings.Contains(got[0], dir) || strings.Contains(got[0], claim) || !strings.Contains(got[0], "claim#") || !strings.Contains(got[0], "release tmp") {
+		t.Fatalf("failure note must be redacted and name the scratch entry: %s", got[0])
+	}
+	if strings.ContainsAny(got[0], "\r\n") || len([]rune(got[0])) > 400 {
+		t.Fatalf("failure note must stay one bounded line: %q", got[0])
 	}
 }

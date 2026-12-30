@@ -450,6 +450,35 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 		if journal {
 			sweepJournalHandoff(c, dir, label, note)
 		}
+		// The evidence itself — pending events and any journal spools —
+		// keeps the directory for the drain, but the heavy execution-only
+		// scratch around it never serves the archive: release tmp/, wt/,
+		// home/ and cli-*/ now, after the orphan reap and the scene
+		// preservation above have salvaged everything recoverable. Each
+		// entry is attempted independently, so one undeletable path never
+		// blocks the rest of the reclaimable space; the pending evidence
+		// and the spool lock always stay for the drain and the next sweep.
+		for _, de := range inside {
+			if !de.IsDir() || !executionScratchEntry(de.Name()) {
+				continue
+			}
+			root := filepath.Join(dir, de.Name())
+			freed, known := treeSize(root)
+			if err := removeTree(root, remove); err != nil {
+				out.failed = true
+				out.lastFail = sweepNote(dir, label, "release %s of %s: %v", de.Name(), label, err)
+				note(out.lastFail)
+				continue
+			}
+			if !out.reclaimed {
+				out.reclaimed, out.bytes, out.measured = true, 0, true
+			}
+			if known {
+				out.bytes += freed
+			} else {
+				out.measured = false
+			}
+		}
 		// Unarchived events first; the claim stays for the drain. But
 		// interrupted writes of the shared atomic-save mechanism are
 		// reclaimed here, under the claim's own spool lock: only
@@ -843,6 +872,19 @@ func countRecordLines(data []byte) int {
 		}
 	}
 	return n
+}
+
+// executionScratchEntry reports whether a top-level claim-directory entry
+// serves only the execution itself — the members' scratch space, private
+// checkouts, home directories and per-CLI state generations — so a dead
+// claim with unarchived pending evidence can release it without losing any
+// archiveable byte. Every other entry is evidence and stays.
+func executionScratchEntry(name string) bool {
+	switch name {
+	case "tmp", "wt", "home":
+		return true
+	}
+	return strings.HasPrefix(name, "cli-")
 }
 
 // journalUnarchived reports whether a claim directory still holds at

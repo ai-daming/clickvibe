@@ -531,8 +531,11 @@ func TestSweepKeepsHeldLock(t *testing.T) {
 	}
 }
 
-// TestSweepKeepsPendingEvents: unarchived pending events block the normal
-// cleanup entirely, even though the spool lock is free.
+// TestSweepKeepsPendingEvents: unarchived pending events keep the claim
+// directory for the drain even though the spool lock is free. The heavy
+// execution-only scratch around them — including read-only module caches
+// this user owns — is released immediately, under the claim's own spool
+// lock.
 func TestSweepKeepsPendingEvents(t *testing.T) {
 	runtime := t.TempDir()
 	dir := oldClaim(t, runtime, strings.Repeat("7c", 24), 2*time.Hour)
@@ -540,8 +543,6 @@ func TestSweepKeepsPendingEvents(t *testing.T) {
 	writableAtCleanup(t, dir)
 	must(t, os.WriteFile(filepath.Join(dir, "pending-1.json"), []byte("{}"), 0o600))
 	ageDir(t, dir, 2*time.Hour)
-	mod := filepath.Join(dir, "tmp", "lead", "go-mod", "golang.org", "x", "tools@v0.1.2")
-	intact := modeSnapshot(t, mod)
 
 	notes := runSweep(t, runtime)
 
@@ -551,7 +552,12 @@ func TestSweepKeepsPendingEvents(t *testing.T) {
 	if _, serr := os.Lstat(filepath.Join(dir, "spool.lock")); serr != nil {
 		t.Fatalf("spool lock vanished: %v", serr)
 	}
-	assertModesUnchanged(t, mod, intact)
+	if _, serr := os.Lstat(filepath.Join(dir, "pending-1.json")); serr != nil {
+		t.Fatalf("pending event vanished: %v", serr)
+	}
+	if _, serr := os.Lstat(filepath.Join(dir, "tmp")); !os.IsNotExist(serr) {
+		t.Fatalf("heavy execution scratch must be released with pending present: %v", serr)
+	}
 	if n := failNotes(notes); len(n) > 0 {
 		t.Fatalf("unexpected failure notes: %v", n)
 	}
