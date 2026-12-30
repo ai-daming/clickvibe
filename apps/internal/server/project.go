@@ -38,6 +38,22 @@ func Safe(err error) string {
 	if err == nil {
 		return ""
 	}
+	return p.Diagnostic(safeStripped(err))
+}
+
+// SafeLine keeps the same path stripping and credential redaction as Safe
+// but without any length bound, so a caller that must keep both the head
+// and the tail of a long joined host error bounds it itself with
+// p.ExecutionDiagnosticSummary — never losing the real trailing cause to
+// a fixed window applied first.
+func SafeLine(err error) string {
+	if err == nil {
+		return ""
+	}
+	return p.DiagnosticLine(safeStripped(err))
+}
+
+func safeStripped(err error) string {
 	var pe *fs.PathError
 	if errors.As(err, &pe) {
 		err = fmt.Errorf("%s: %w", pe.Op, pe.Err)
@@ -46,7 +62,7 @@ func Safe(err error) string {
 	if errors.As(err, &le) {
 		err = fmt.Errorf("%s: %w", le.Op, le.Err)
 	}
-	return p.Diagnostic(err.Error())
+	return err.Error()
 }
 func git(ctx context.Context, dir string, input []byte, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -250,6 +266,22 @@ type delivery struct {
 	// identity if a refused publish parks the candidate for re-verification.
 	// An empty PR records known absence, while nil denotes no snapshot.
 	PriorPR *p.PR `json:"prior_pr,omitempty"`
+	// Uncertain marks a delivery hold that s.uncertain placed in needs_input
+	// for human verification (#1117): the write receipt could not be
+	// reconciled automatically, so it is not the automatic first-read
+	// window reconcilingDelivery surfaces. Optional and omitempty so records
+	// persisted before the marker stay readable and are recognized from their
+	// legacy detail evidence.
+	Uncertain bool `json:",omitempty"`
+	// UncertainResolved records that an explicit uncertain marker was
+	// cleared by a confirmed transition, so the legacy detail heuristic
+	// never reclassifies the stale "<stage>: " text after resolution.
+	UncertainResolved bool `json:",omitempty"`
+	// UncertainNotice is the stable notification identifier of the human
+	// verification notice already emitted for this uncertain receipt. It is
+	// persisted before the channel emission and kept while the same uncertain
+	// state remains, so repeated receipt scans never re-notify.
+	UncertainNotice string `json:",omitempty"`
 	// PreMerge records that the pending merge breakpoint precedes any
 	// merge write: a pre-merge read failure parked the delivery in
 	// needs_input while the candidate, review and approval stayed valid.

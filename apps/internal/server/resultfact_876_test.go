@@ -398,7 +398,7 @@ func TestLaterNeedsInputHoldsDoNotExposeStaleResultFact(t *testing.T) {
 		if err := s.uncertain(pr, j.Issue, &d, errors.New("publish response lost")); err == nil {
 			t.Fatal("uncertain must report the unconfirmed write")
 		}
-		assertCleared(t, s, pr, j.Issue.ID, "blocked")
+		assertCleared(t, s, pr, j.Issue.ID, "needs_input")
 	})
 	t.Run("rest gate read refusal", func(t *testing.T) {
 		s, _, pr, j, d := seedFailed(t)
