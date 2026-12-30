@@ -70,11 +70,17 @@ var (
 	ErrSnippetReferenced = fmt.Errorf("%w: snippet is referenced by an identity", p.ErrSnippetInvalid)
 )
 
-// identityCatalog is the on-disk form.
+// identityCatalog is the on-disk form. RunnerDefaults is the Runner-level
+// default model tier of #1082 (§4.2: `项目内具体身份 > 项目兜底 > Runner 级默认 >
+// 全局兜底`): one optional preference per registered Runner ID, keyed by the
+// heartbeat registry's Runner ID. It lives beside the identity layers in this
+// one durable file so the whole resolution order commits atomically through
+// one writer under one lock; no second model store exists.
 type identityCatalog struct {
-	Initialized bool                           `json:"initialized"`
-	Global      map[string]p.TeamIdentity      `json:"global"`
-	Projects    map[string]p.ProjectIdentities `json:"projects"`
+	Initialized    bool                           `json:"initialized"`
+	Global         map[string]p.TeamIdentity      `json:"global"`
+	Projects       map[string]p.ProjectIdentities `json:"projects"`
+	RunnerDefaults map[string]*p.IdentityModel    `json:"runner_defaults,omitempty"`
 }
 
 // identityLibrary is the lazily-loaded in-memory state of the catalog,
@@ -119,6 +125,9 @@ func (s *Server) loadIdentitiesLocked() (identityCatalog, error) {
 	}
 	if cat.Projects == nil {
 		cat.Projects = map[string]p.ProjectIdentities{}
+	}
+	if cat.RunnerDefaults == nil {
+		cat.RunnerDefaults = map[string]*p.IdentityModel{}
 	}
 	if !cat.Initialized {
 		// A catalog without the initialization mark never came from this
@@ -242,16 +251,20 @@ func cloneProjectIdentities(in p.ProjectIdentities) p.ProjectIdentities {
 			out.Overlays[k] = cloneOverlay(o)
 		}
 	}
+	out.Default = in.Default.Clone()
 	return out
 }
 
 func cloneIdentityCatalog(cat identityCatalog) identityCatalog {
-	out := identityCatalog{Initialized: cat.Initialized, Global: make(map[string]p.TeamIdentity, len(cat.Global)), Projects: make(map[string]p.ProjectIdentities, len(cat.Projects))}
+	out := identityCatalog{Initialized: cat.Initialized, Global: make(map[string]p.TeamIdentity, len(cat.Global)), Projects: make(map[string]p.ProjectIdentities, len(cat.Projects)), RunnerDefaults: make(map[string]*p.IdentityModel, len(cat.RunnerDefaults))}
 	for k, v := range cat.Global {
 		out.Global[k] = cloneIdentity(v)
 	}
 	for k, v := range cat.Projects {
 		out.Projects[k] = cloneProjectIdentities(v)
+	}
+	for k, v := range cat.RunnerDefaults {
+		out.RunnerDefaults[k] = v.Clone()
 	}
 	return out
 }

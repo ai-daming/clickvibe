@@ -440,6 +440,26 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.serveTier(w, r)
 			return
 		}
+		if r.URL.Path == modelsConfigPath || strings.HasPrefix(r.URL.Path, modelsConfigPath+"/") {
+			// #1082: the four-tier model configuration management API. Reads
+			// ride the console gate like /api/status; writes require the
+			// verified admin stamp the gate set above and, for a session
+			// caller, the same-origin JSON mutation contract.
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if !consoleBasicOK(r, user, password) {
+					if !sameOriginLogin(r) {
+						http.Error(w, "拒绝跨站请求", http.StatusForbidden)
+						return
+					}
+					if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+						http.Error(w, "请求体必须为 application/json", http.StatusUnsupportedMediaType)
+						return
+					}
+				}
+			}
+			s.serveModelsConfig(w, r)
+			return
+		}
 		if r.URL.Path == "/api/snippets" || strings.HasPrefix(r.URL.Path, "/api/snippets/") {
 			// #1080: the global prompt snippet library management API. Reads
 			// ride the console gate like /api/status; writes require the
