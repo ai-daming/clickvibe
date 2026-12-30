@@ -243,8 +243,8 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 	if _, err := os.Stat(sp); !os.IsNotExist(err) {
 		t.Fatalf("a confirmed spool must be removed: %v", err)
 	}
-	if _, err := os.Stat(meta.NativeSource); err != nil {
-		t.Fatalf("recovery reads the surviving source but never deletes it: %v", err)
+	if _, err := os.Stat(meta.NativeSource); !os.IsNotExist(err) {
+		t.Fatalf("the confirmed handoff releases the cli-* scratch it archived from: %v", err)
 	}
 	events := readEvents(t, eventsB, eventsB2, eventsC)
 	// The Server dedups by standing event ID: a repeat with the same ID and

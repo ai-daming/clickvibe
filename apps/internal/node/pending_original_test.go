@@ -90,14 +90,15 @@ func TestPendingEventConflictFailsLoudly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("log: %v", err)
 	}
-	// The conflict surfaces at the final flush, after Log already kept
-	// the event durably pending.
-	if err := c.flush(context.Background()); err == nil || !strings.Contains(err.Error(), "conflict") {
-		t.Fatalf("conflict not surfaced at flush: %v", err)
+	// Since #1126 the exact "event ID conflict" 422 is a permanent
+	// refusal: the entry leaves the retry queue (already during Log's own
+	// best-effort drain) with a bounded, redacted diagnostic — visible
+	// above as err="HTTP 422" — instead of retrying every minute forever.
+	if err := c.flush(context.Background()); err != nil {
+		t.Fatalf("the spool drained empty at flush, got %v", err)
 	}
-	// The event stays pending for human-visible recovery, never dropped.
 	files, _ := filepath.Glob(filepath.Join(dir, "pending-*.json"))
-	if len(files) != 1 {
-		t.Fatalf("pending spool after conflict: %v", files)
+	if len(files) != 0 {
+		t.Fatalf("pending spool after conflict: %v, want the refused entry retired", files)
 	}
 }
