@@ -1,10 +1,13 @@
 // Atomic registration of the confirmed first project into server.json
-// (Issue #1028). One read-modify-write: the document is re-read immediately
-// before the write so a concurrent change is seen, the confirmed project is
-// appended, and the file is published through the shared atomic write
-// (temporary file + rename in the same directory). An interrupted run leaves
-// the previous server.json intact; a repeated run recognizes the persisted
-// project instead of writing a second entry.
+// (Issue #1028). The confirmed scope is validated with the shared Server
+// project validation, then published through one serialized read-modify-
+// write: an exclusive lock file guards the document, the current document
+// is compared against the confirmed identity and scope immediately before
+// the write, and the file is published through the atomic write (temporary
+// file + rename in the same directory). The confirmed history exclusion
+// (enrollment marker) and the trial record are written into the data
+// directory before the configuration changes, so a failure keeps either
+// the previous configuration with the new boundary or everything unchanged.
 package bootstrap
 
 import (
@@ -13,15 +16,28 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/servercfg"
 )
 
 // updateConfigJSON atomically replaces one configuration file with doc:
-// the new document is written to a temporary file in the same directory and
-// renamed over the target, so an interrupted run leaves either the previous
-// document or the new one — never a partial write.
+// the new document is written to a temporary file in the same directory
+// and renamed over the target, so an interrupted run leaves either the
+// previous document or the new one — never a partial write.
 func updateConfigJSON(ctx context.Context, path string, doc any) error {
+	return writeAtomicJSON(ctx, path, doc, 0o644)
+}
+
+// writeDataRecord atomically replaces one data-directory record with the
+// Server's own record mode.
+func writeDataRecord(ctx context.Context, path string, v any) error {
+	return writeAtomicJSON(ctx, path, v, 0o600)
+}
+
+func writeAtomicJSON(ctx context.Context, path string, doc any, mode os.FileMode) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -35,7 +51,7 @@ func updateConfigJSON(ctx context.Context, path string, doc any) error {
 	}
 	tmp := f.Name()
 	publish := func() error {
-		if err := f.Chmod(0o644); err != nil {
+		if err := f.Chmod(mode); err != nil {
 			return err
 		}
 		if _, err := f.Write(data); err != nil {
@@ -83,25 +99,81 @@ func registerDocument(serverPath string, cfg servercfg.Config) (any, error) {
 
 // registerProject persists the confirmed preview as a new project entry in
 // server.json and re-reads the published document before reporting ready.
-func registerProject(ctx context.Context, serverPath string, preview importPreview) StepResult {
+// confirmedAt is the history exclusion instant: the enrollment boundary
+// records it before the configuration changes.
+func registerProject(ctx context.Context, serverPath, gitDir string, preview importPreview, confirmedAt time.Time) StepResult {
+	pr := preview.project()
+	if res := validateRegistration(ctx, gitDir, pr); res != nil {
+		return *res
+	}
+
+	// Serialize against every other writer of this document: the lock file
+	// sits next to server.json and is held through read, compare and write.
+	unlockConfig, err := acquireFileLock(ctx, serverPath+".lock", 10*time.Second)
+	if err != nil {
+		return StepResult{Status: StatusFailed,
+			Detail:       "the server.json write could not be serialized: " + err.Error(),
+			RecoveryHint: "check that no other process holds the configuration, then re-run this entry; nothing was changed"}
+	}
+	defer unlockConfig.Close()
+
 	cfg, err := servercfg.Load(serverPath)
 	if err != nil {
 		return StepResult{Status: StatusFailed,
 			Detail:       "the existing server.json is kept unchanged but is not usable as-is: " + err.Error(),
 			RecoveryHint: "fix the server.json problem described above, then re-run this entry; nothing was changed"}
 	}
-
-	pr := preview.project()
 	for _, existing := range cfg.Projects {
-		if existing.Name == pr.Name {
-			// A concurrent registration of the same repository wins and is
-			// recognized; a different project under the same name is refused.
-			return StepResult{Status: StatusReady, Project: existing.Name,
-				Detail: "a project with this name is already configured; the existing entry is kept unchanged"}
+		if sameProjectIdentity(existing, pr) || (existing.Name == pr.Name) {
+			// Identity compare first: this repository under another name, or
+			// this name for another repository, is a conflict — never a
+			// silent ready or a clobber.
+			if existing.Name == pr.Name {
+				if !sameProjectIdentity(existing, pr) || !sameProjectScope(existing, pr) {
+					return StepResult{Status: StatusFailed,
+						Detail:       "a configured project already holds the name " + pr.Name + " with a different repository or a different scope",
+						RecoveryHint: "inspect server.json, resolve the conflict, then re-run this entry; nothing was changed"}
+				}
+				return StepResult{Status: StatusReady, Project: existing.Name,
+					Detail: "a project with this name and the same confirmed identity and scope is already configured; the existing entry is kept unchanged"}
+			}
+			return StepResult{Status: StatusFailed,
+				Detail:       "a configured project (" + existing.Name + ") already uses this repository",
+				RecoveryHint: "this entry never configures one repository twice; inspect server.json, then re-run this entry"}
+		}
+		if evalPath(existing.Path) == evalPath(pr.Path) {
+			return StepResult{Status: StatusFailed,
+				Detail:       "a configured project (" + existing.Name + ") already uses the checkout path " + pr.Path,
+				RecoveryHint: "the Server rejects one path in two projects; inspect server.json, then re-run this entry"}
 		}
 	}
-	cfg.Projects = append(cfg.Projects, pr)
 
+	// The confirmed history exclusion and the trial record land in the data
+	// directory before the configuration changes: a failure here keeps the
+	// previous configuration intact, and a written boundary without the
+	// project entry only ever narrows what an already absent project could
+	// claim — the registration rewrites both on the next run.
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return StepResult{Status: StatusFailed,
+			Detail:       "the data directory is not usable: " + err.Error(),
+			RecoveryHint: "check the write permission of the install root, then re-run this entry; nothing was changed"}
+	}
+	if err := writeDataRecord(ctx, filepath.Join(cfg.DataDir, "enrolled-"+enrollmentHash(pr.Name, pr.Path, pr.Repo)),
+		map[string]time.Time{"enrolled_at": confirmedAt.UTC()}); err != nil {
+		return StepResult{Status: StatusFailed,
+			Detail:       "recording the history boundary failed; the previous configuration is kept unchanged: " + err.Error(),
+			RecoveryHint: "check the write permission of the data directory, then re-run this entry"}
+	}
+	if preview.trial {
+		if err := writeDataRecord(ctx, filepath.Join(cfg.DataDir, "trial-"+enrollmentHash(pr.Name, pr.Path, pr.Repo)),
+			map[string]any{"issue_id": preview.trialID, "recorded_at": confirmedAt.UTC()}); err != nil {
+			return StepResult{Status: StatusFailed,
+				Detail:       "recording the trial issue failed; the previous configuration is kept unchanged: " + err.Error(),
+				RecoveryHint: "check the write permission of the data directory, then re-run this entry"}
+		}
+	}
+
+	cfg.Projects = append(cfg.Projects, pr)
 	doc, err := registerDocument(serverPath, cfg)
 	if err != nil {
 		return StepResult{Status: StatusFailed,
@@ -123,12 +195,54 @@ func registerProject(ctx context.Context, serverPath string, preview importPrevi
 			RecoveryHint: "inspect server.json, then re-run this entry; valid configuration already written is kept"}
 	}
 	for _, existing := range published.Projects {
-		if existing.Name == pr.Name {
+		if existing.Name == pr.Name && sameProjectIdentity(existing, pr) && sameProjectScope(existing, pr) {
 			return StepResult{Status: StatusReady, Project: pr.Name,
 				Detail: fmt.Sprintf("project %s registered (%s %s, target branch %s); enrollment happens at the first Server start", pr.Name, pr.Kind, pr.Repo, pr.Base)}
 		}
 	}
 	return StepResult{Status: StatusFailed,
-		Detail:       "the published server.json does not contain the registered project",
+		Detail:       "the published server.json does not contain the registered project with its confirmed scope",
 		RecoveryHint: "re-run this entry; the import re-derives its facts from disk"}
+}
+
+// validateRegistration applies the shared Server project validation — the
+// same base-branch, check and GitHub origin fetch/push rules the Server
+// entry enforces at startup — plus the project identity checks, before
+// anything is written.
+func validateRegistration(ctx context.Context, gitDir string, pr protocol.Project) *StepResult {
+	if pr.Name == "" || pr.Name == "." || pr.Name == ".." || filepath.Base(pr.Name) != pr.Name || strings.HasPrefix(pr.Name, "-") || !filepath.IsAbs(pr.Path) {
+		return &StepResult{Status: StatusFailed,
+			Detail:       "the confirmed project does not satisfy the Server's project rules (plain name, absolute path)",
+			RecoveryHint: "re-run this entry; the import derives the name from the checkout"}
+	}
+	if _, err := accessCommand(ctx, gitDir, "git", "-C", pr.Path, "check-ref-format", "refs/heads/"+pr.Base); err != nil {
+		return &StepResult{Status: StatusFailed,
+			Detail:       "the confirmed target branch is not a valid branch reference: " + err.Error(),
+			RecoveryHint: "check out the branch deliveries should base on, then re-run this entry"}
+	}
+	if err := servercfg.ValidateProject(ctx, pr); err != nil {
+		return &StepResult{Status: StatusFailed,
+			Detail:       "the confirmed project does not pass the Server's own validation: " + err.Error(),
+			RecoveryHint: "check the checkout's origin and base branch, then re-run this entry; nothing was changed"}
+	}
+	return nil
+}
+
+// sameProjectIdentity reports whether two configured entries describe the
+// same repository: the same GitHub owner/name, or the same resolved
+// checkout path.
+func sameProjectIdentity(a, b protocol.Project) bool {
+	if a.Kind == "github" && b.Kind == "github" && strings.EqualFold(strings.TrimSpace(a.Repo), strings.TrimSpace(b.Repo)) {
+		return true
+	}
+	return evalPath(a.Path) != "" && evalPath(a.Path) == evalPath(b.Path)
+}
+
+// sameProjectScope reports whether the existing entry matches the confirmed
+// scope exactly — serialization through JSON makes the comparison total, so
+// any difference in branch, label, checks or any other field is a conflict.
+func sameProjectScope(a, b protocol.Project) bool {
+	ra, erra := json.Marshal(a)
+	rb, errb := json.Marshal(b)
+	return erra == nil && errb == nil && string(ra) == string(rb)
 }

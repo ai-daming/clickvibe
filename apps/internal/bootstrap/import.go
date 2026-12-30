@@ -101,7 +101,7 @@ func importEntry(ctx context.Context, pctx *PostReadyContext, term *Terminal, re
 
 	// Preview, then one explicit confirmation. Nothing is written before it.
 	preview.render(term.Out)
-	trial, err := term.confirm("Limit the takeover to one trial issue (manual approval per claim)?", false)
+	trial, err := term.confirm("Take over through a single trial issue first?", false)
 	if err != nil {
 		if errors.Is(err, ErrCancelled) {
 			return StepResult{Status: StatusFailed,
@@ -111,7 +111,25 @@ func importEntry(ctx context.Context, pctx *PostReadyContext, term *Terminal, re
 		return StepResult{Status: StatusFailed, Detail: "reading the trial-limit answer failed: " + err.Error(),
 			RecoveryHint: "check the console input, then re-run this entry"}
 	}
-	preview.manual = trial
+	if trial {
+		locator, err := term.ask("Trial issue (number, URL or issue ID; create it in the repository first):")
+		if err != nil {
+			if errors.Is(err, ErrCancelled) {
+				return StepResult{Status: StatusFailed,
+					Detail:       "the import was cancelled before confirmation; nothing was changed",
+					RecoveryHint: "re-run this entry to preview the repository again"}
+			}
+			return StepResult{Status: StatusFailed, Detail: "reading the trial issue failed: " + err.Error(),
+				RecoveryHint: "check the console input, then re-run this entry"}
+		}
+		ghDir := verifiedBinDir(pctx.Results, CompHostingTool)
+		issue, res := resolveTrialIssue(ctx, gitDir, ghDir, cfg.DataDir, cand, preview.base, preview.label, locator)
+		if res != nil {
+			return *res
+		}
+		preview.trial, preview.trialID = true, issue.ID
+		fmt.Fprintf(term.Out, "Trial issue %s (%s) verified; only this issue will be taken over until it closes.\n", issue.ID, issue.Title)
+	}
 	// Each #1020 suggestion is adopted only on its own explicit confirmation;
 	// declining one never removes or reorders another, and the configured
 	// checks (none for a new project) are preserved either way.
@@ -145,8 +163,7 @@ func importEntry(ctx context.Context, pctx *PostReadyContext, term *Terminal, re
 			Detail:       "the previewed adoption scope was not confirmed; nothing was changed",
 			RecoveryHint: "re-run this entry to preview the repository again, adjust the repository or its configuration, then confirm"}
 	}
-
-	return registerProject(ctx, serverPath, preview)
+	return registerProject(ctx, serverPath, gitDir, preview, time.Now().UTC())
 }
 
 // repoEntry is one validated repository location for import: the absolute

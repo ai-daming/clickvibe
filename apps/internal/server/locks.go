@@ -35,6 +35,9 @@ type projectLock struct {
 	// enrollment time for genuinely enrolled projects. It never feeds claim
 	// skipping, Prior tracking or paused synthesis.
 	verifiedTime atomic.Pointer[time.Time]
+	// trialID caches the fresh-import single-trial record (#1028): nil is
+	// not loaded yet, "" is no recorded trial.
+	trialID atomic.Pointer[string]
 }
 
 // projectGate is a FIFO, context-cancellable reader/writer gate. The

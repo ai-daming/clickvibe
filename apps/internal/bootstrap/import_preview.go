@@ -134,7 +134,7 @@ func derivePreview(ctx context.Context, gitDir string, cand importCandidate, dat
 	// repository identity is recognized and shown; it is never rewritten.
 	preview.enrolledAt = recognizedBoundary(dataDir, cand.name, cand.entry.checkout, cand.repo)
 	if preview.enrolledAt == "" {
-		fmt.Fprintln(out, "\nNo existing adoption boundary was found for this repository; the first Server start records it and issues created before that instant stay historical.")
+		fmt.Fprintln(out, "\nNo existing adoption boundary was found for this repository; confirming the import records the boundary at the confirmation instant and issues created before it stay historical.")
 	}
 
 	// Check suggestions from the actual entry files (#1020).
@@ -178,10 +178,12 @@ type importPreview struct {
 	base       string
 	label      string // adoption label; empty means no label filter
 	enrolledAt string // existing adoption boundary recognized from disk; empty means none
-	// manual is the trial limit: each claim needs explicit approval, so the
-	// customer starts exactly the one trial issue from the console. It
-	// narrows what runs unattended; it never broadens an admission.
-	manual    bool
+	// trial is the single-trial takeover: while it is active, the runtime
+	// admits exactly the recorded trial issue and nothing else; it ends
+	// when the trial issue closes. It never sets the project's manual
+	// (branch-wide human merge approval) rule.
+	trial     bool
+	trialID   string
 	checks    [][]string
 	suggested []checkSuggestion
 }
@@ -205,7 +207,10 @@ func (p importPreview) render(out io.Writer) {
 	if p.enrolledAt != "" {
 		fmt.Fprintf(&b, "  history scope:   issues created before %s are historical and are not taken over; the existing boundary is kept unchanged\n", p.enrolledAt)
 	} else {
-		fmt.Fprintf(&b, "  history scope:   issues created before the first Server start are historical and are not taken over\n")
+		fmt.Fprintf(&b, "  history scope:   issues created before your confirmation are historical and are not taken over\n")
+	}
+	if p.trial {
+		fmt.Fprintf(&b, "  trial scope:     only issue %s is taken over until it closes; the project's own rules then apply again\n", p.trialID)
 	}
 	if len(p.checks) > 0 {
 		fmt.Fprintf(&b, "  existing checks: %s (kept unchanged)\n", renderArgvList(p.checks))
@@ -221,7 +226,7 @@ func (p importPreview) render(out io.Writer) {
 			}
 		}
 	}
-	fmt.Fprintf(&b, "  approval rules:  independent review, delivery gates and protected paths keep the project defaults; nothing is broadened\n")
+	fmt.Fprintf(&b, "  approval rules:  independent review, delivery gates and protected paths keep the project defaults; no branch-wide manual merge approval is added\n")
 	fmt.Fprintln(out, b.String())
 }
 
@@ -242,7 +247,6 @@ func (pv importPreview) project() protocol.Project {
 		Repo:   pv.repo,
 		Base:   pv.base,
 		Checks: pv.checks,
-		Manual: pv.manual,
 	}
 	if pv.label != "" {
 		pr.RequiredLabel = pv.label

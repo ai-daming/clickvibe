@@ -84,18 +84,43 @@ func TestImportEntryRegistersConfirmedLocalProject(t *testing.T) {
 	}
 }
 
-// The trial limit sets manual approval per claim, so exactly the one trial
-// issue the customer approves is taken over; nothing broadens.
-func TestImportEntryTrialLimitSetsManual(t *testing.T) {
+// The confirmed trial records the exact trial issue: no branch-wide manual
+// approval is registered, the trial record names the issue, and the history
+// boundary lands in the data directory before the configuration changes.
+func TestImportEntryTrialRecordsExactIssue(t *testing.T) {
 	f := newImportFixture(t)
-	res, out := runImport(t, f, f.repo, "y\ny\n")
+	if _, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
+		"-C", f.repo, "remote", "add", "origin", "https://github.com/acme/demo.git"); e != nil {
+		t.Skip("git unusable in this environment")
+	}
+	f.pctx.Results = append(f.pctx.Results, fakeGHResult(t))
+	res, out := runImport(t, f, f.repo, "y\n7\ny\n")
 	if res.Status != StatusReady {
 		t.Fatalf("want ready, got %+v\n%s", res, out)
 	}
 	pr := mustLoadConfig(t, f.serverPath).Projects[0]
-	if !pr.Manual {
-		t.Fatalf("the confirmed trial limit must register manual approval per claim: %+v", pr)
+	if pr.Manual {
+		t.Fatalf("the trial must never register branch-wide manual approval: %+v", pr)
 	}
+	data, err := os.ReadFile(filepath.Join(f.root, "data", "trial-"+enrollmentHash(pr.Name, pr.Path, pr.Repo)))
+	if err != nil || !strings.Contains(string(data), `"issue_id": "7"`) {
+		t.Fatalf("the confirmed trial must record the exact issue (err=%v, data=%q)", err, data)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "data", "enrolled-"+enrollmentHash(pr.Name, pr.Path, pr.Repo))); err != nil {
+		t.Fatalf("the confirmed import must record the history boundary: %v", err)
+	}
+}
+
+// fakeGHResult installs a fake gh executable that answers one issue and
+// reports it as this run's verified hosting tool.
+func fakeGHResult(t *testing.T) CheckResult {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\necho '{\"number\": 7, \"state\": \"open\", \"title\": \"Trial\", \"labels\": [{\"name\": \"clickvibe\"}]}'\n"
+	if err := os.WriteFile(filepath.Join(dir, toolExeName("gh", hostGOOS)), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return CheckResult{Component: CompHostingTool, Status: StatusReady, Resolved: dir}
 }
 
 // A #1020 check suggestion is adopted only on its own confirmation.
