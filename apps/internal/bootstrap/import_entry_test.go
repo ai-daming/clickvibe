@@ -84,9 +84,10 @@ func TestImportEntryRegistersConfirmedLocalProject(t *testing.T) {
 	}
 }
 
-// The confirmed trial records the exact trial issue: no branch-wide manual
-// approval is registered, the trial record names the issue, and the history
-// boundary lands in the data directory before the configuration changes.
+// The confirmed trial records the exact trial issue in the published
+// project entry: no branch-wide manual approval is registered, the entry
+// names the trial, and the history boundary lands in the data directory
+// before the configuration changes. No separate trial record exists.
 func TestImportEntryTrialRecordsExactIssue(t *testing.T) {
 	f := newImportFixture(t)
 	if _, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
@@ -102,9 +103,11 @@ func TestImportEntryTrialRecordsExactIssue(t *testing.T) {
 	if pr.Manual {
 		t.Fatalf("the trial must never register branch-wide manual approval: %+v", pr)
 	}
-	data, err := os.ReadFile(filepath.Join(f.root, "data", "trial-"+enrollmentHash(pr.Name, pr.Path, pr.Repo)))
-	if err != nil || !strings.Contains(string(data), `"issue_id": "7"`) {
-		t.Fatalf("the confirmed trial must record the exact issue (err=%v, data=%q)", err, data)
+	if pr.TrialIssueID != "7" {
+		t.Fatalf("the confirmed trial must record the exact issue in the published entry: %+v", pr)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "data", "trial-"+enrollmentHash(pr.Name, pr.Path, pr.Repo))); !os.IsNotExist(err) {
+		t.Fatalf("no separate trial record may exist; the entry carries the trial (err=%v)", err)
 	}
 	if _, err := os.Stat(filepath.Join(f.root, "data", "enrolled-"+enrollmentHash(pr.Name, pr.Path, pr.Repo))); err != nil {
 		t.Fatalf("the confirmed import must record the history boundary: %v", err)

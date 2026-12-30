@@ -1,8 +1,10 @@
 // Fresh-import single-trial and confirmed-history exclusion at the runtime
-// level (Issue #1028): the trial record admits exactly the recorded issue
-// until it closes, and an enrollment marker written by the import (not by
-// Enroll) excludes historical issues for tagged projects while legacy
-// tagged projects without a marker keep today's behavior.
+// level (Issue #1028): the confirmed trial issue is the exact ID stored in
+// the project's published configuration, it alone may predate the
+// enrollment boundary, and an enrollment marker written by the import (not
+// by Enroll) excludes historical issues for tagged projects while legacy
+// tagged projects without a marker keep today's behavior. The confirmed
+// scope never widens: not on the trial closing, not on a restart.
 package server
 
 import (
@@ -14,62 +16,107 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-func writeTrialRecord(t *testing.T, root string, pr p.Project, id string) {
-	t.Helper()
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	body := `{"issue_id": "` + id + `", "recorded_at": "` + time.Now().UTC().Format(time.RFC3339) + `"}`
-	if err := os.WriteFile(trialPath(root, pr), []byte(body), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// A recorded trial admits exactly the trial issue; another open issue of
-// the same project stays out of the claim pool.
+// A configured trial admits exactly the trial issue; another open issue
+// that predates the enrollment boundary stays out of the claim pool. The
+// trial keeps the tagged project's label rules.
 func TestTrialRecordLimitsClaimToExactIssue(t *testing.T) {
 	t.Parallel()
-	s, f, pr, root := setup(t, false)
-	other := p.Issue{ID: "other", Title: "not the trial", Body: "goal"}
-	trial := p.Issue{ID: "trial", Title: "trial", Body: "goal"}
+	s, f, pr, _ := setup(t, false)
+	pr.TrialIssueID = "trial"
+	s.projects[pr.Name] = pr
+	pr.RequiredLabel = "clickvibe"
+	old := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second)
+	marker := filepath.Join(s.root, "enrolled-"+hash(pr.Name, pr.Path, pr.Repo))
+	if err := os.MkdirAll(s.root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"enrolled_at": "` + old.Add(time.Hour).UTC().Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(marker, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Enroll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	other := p.Issue{ID: "other", Title: "not the trial", Body: "goal", CreatedAt: old, Labels: []string{"clickvibe"}}
+	trial := p.Issue{ID: "trial", Title: "trial", Body: "goal", CreatedAt: old, Labels: []string{"clickvibe"}}
 	f.issues = []p.Issue{other, trial}
-	writeTrialRecord(t, root, pr, "trial")
 	j, err := s.Claim(t.Context())
 	if err != nil || j.Issue.ID != "trial" {
 		t.Fatalf("want the trial issue claimed, got %+v, %v", j.Issue, err)
 	}
 }
 
-// The trial ends when the trial issue closes: the record is removed and
-// the project's own rules apply again.
-func TestTrialEndsWhenTrialIssueCloses(t *testing.T) {
+// The confirmed scope never widens when the trial issue closes: the trial
+// ID stays in the published configuration and the other historical issue
+// stays excluded, across a re-read of the configuration (restart).
+func TestTrialDoesNotWidenWhenTrialIssueCloses(t *testing.T) {
 	t.Parallel()
-	s, f, pr, root := setup(t, false)
-	f.issues = []p.Issue{{ID: "trial", Title: "trial", Body: "goal", Closed: true}, {ID: "other", Title: "next", Body: "goal"}}
-	writeTrialRecord(t, root, pr, "trial")
-	j, err := s.Claim(t.Context())
-	if err != nil || j.Issue.ID != "other" {
-		t.Fatalf("want the next issue claimed after the trial closed, got %+v, %v", j.Issue, err)
+	s, f, pr, _ := setup(t, false)
+	pr.TrialIssueID = "trial"
+	s.projects[pr.Name] = pr
+	old := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second)
+	marker := filepath.Join(s.root, "enrolled-"+hash(pr.Name, pr.Path, pr.Repo))
+	if err := os.MkdirAll(s.root, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(trialPath(root, pr)); !os.IsNotExist(err) {
-		t.Fatal("the closed trial issue must clear the trial record", err)
+	body := `{"enrolled_at": "` + old.Add(time.Hour).UTC().Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(marker, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Enroll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.issues = []p.Issue{{ID: "trial", Title: "trial", Body: "goal", Closed: true, CreatedAt: old}, {ID: "other", Title: "next", Body: "goal", CreatedAt: old}}
+	// The same configuration is reloaded (restart) and re-enrolled.
+	s.projects[pr.Name] = pr
+	if err := s.Enroll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if j, err := s.Claim(t.Context()); err != nil || j.Claim != "" || j.Issue.ID != "" {
+		t.Fatalf("closing the trial issue must never widen the scope to the other historical issue, got %+v, %v", j.Issue, err)
+	}
+	if pr.TrialIssueID != "trial" {
+		t.Fatal("the confirmed trial ID must stay in the published configuration")
 	}
 }
 
-// An unreadable trial record fails the claim transiently; it never widens
-// the scope silently.
-func TestCorruptTrialRecordFailsClaim(t *testing.T) {
+// A second historical issue never joins the pool, before or after the
+// trial closes; a fresh (post-boundary) issue is admitted by the normal
+// rules.
+func TestSecondHistoricalIssueStaysExcluded(t *testing.T) {
 	t.Parallel()
-	s, f, pr, root := setup(t, false)
-	f.issues = []p.Issue{{ID: "1", Title: "work", Body: "goal"}}
-	if err := os.MkdirAll(root, 0o700); err != nil {
+	s, f, pr, _ := setup(t, false)
+	pr.TrialIssueID = "trial"
+	s.projects[pr.Name] = pr
+	boundary := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+	marker := filepath.Join(s.root, "enrolled-"+hash(pr.Name, pr.Path, pr.Repo))
+	if err := os.MkdirAll(s.root, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(trialPath(root, pr), []byte("{}"), 0o600); err != nil {
+	body := `{"enrolled_at": "` + boundary.Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(marker, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if j, err := s.Claim(t.Context()); err == nil || j.Claim != "" {
-		t.Fatalf("a corrupt trial record must fail the claim, got %+v, %v", j, err)
+	if err := s.Enroll(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.issues = []p.Issue{
+		{ID: "trial", Title: "trial", Body: "goal", CreatedAt: boundary.Add(-time.Hour)},
+		{ID: "second", Title: "second old issue", Body: "goal", CreatedAt: boundary.Add(-time.Hour)},
+	}
+	if j, err := s.Claim(t.Context()); err != nil || j.Issue.ID != "trial" {
+		t.Fatalf("want the trial issue, got %+v, %v", j.Issue, err)
+	}
+	// Trial closes; the second historical issue stays out.
+	f.issues[0].Closed = true
+	if j, err := s.Claim(t.Context()); err != nil || j.Claim != "" || j.Issue.ID != "" {
+		t.Fatalf("the second historical issue must stay excluded after the trial closed, got %+v, %v", j, err)
+	}
+	// A fresh issue created after the boundary follows the normal rules.
+	f.issues = append(f.issues, p.Issue{ID: "fresh", Title: "fresh", Body: "goal", CreatedAt: boundary.Add(time.Hour)})
+	j, err := s.Claim(t.Context())
+	if err != nil || j.Issue.ID != "fresh" {
+		t.Fatalf("a fresh issue must stay admissible, got %+v, %v", j.Issue, err)
 	}
 }
 

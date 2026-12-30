@@ -459,7 +459,6 @@ func stallDetail(pr p.Project, i p.Issue, status string) string {
 	return ""
 }
 func (s *Server) eligible(ctx context.Context, pr p.Project, i p.Issue) error {
-	s.settleTrial(pr, i)
 	if !admits(pr, i) {
 		return errors.New("not admitted by project rules")
 	}

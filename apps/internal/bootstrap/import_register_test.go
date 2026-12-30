@@ -142,3 +142,60 @@ func contains(list []string, v string) bool {
 func fakeExtraProject(root string) (out protocol.Project) {
 	return protocol.Project{Name: "extra", Kind: "local", Path: filepath.Join(root, "extra"), Base: "main"}
 }
+
+// An enrollment marker a previous interrupted run already wrote stays
+// authoritative: the registration keeps its recorded instant, never
+// advances the boundary, and publishes the confirmed trial in the project
+// entry itself — no separate trial record exists.
+func TestRegisterKeepsRecordedBoundaryAndPublishesTrialInEntry(t *testing.T) {
+	f := newImportFixture(t)
+	dataDir := filepath.Join(f.root, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dataDir, "enrolled-"+enrollmentHash("repo", f.repo, ""))
+	earlier := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	body := `{"enrolled_at": "` + earlier.Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(marker, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := registerProject(context.Background(), f.serverPath, gitResults(t)[0].Resolved,
+		importPreview{name: "repo", kind: "local", checkout: f.repo, base: "main", trial: true, trialID: "7"},
+		time.Now().UTC())
+	if res.Status != StatusReady {
+		t.Fatalf("want ready, got %+v", res)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != body {
+		t.Fatalf("the recorded boundary must be kept exactly (err=%v, body=%q)", err, data)
+	}
+	pr := mustLoadConfig(t, f.serverPath).Projects[0]
+	if pr.TrialIssueID != "7" {
+		t.Fatalf("the trial must be published in the project entry: %+v", pr)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "trial-"+enrollmentHash(pr.Name, pr.Path, pr.Repo))); !os.IsNotExist(err) {
+		t.Fatalf("no separate trial record may exist (err=%v)", err)
+	}
+}
+
+// A re-registration of the same confirmed identity with a different trial
+// is a scope conflict: the one-trial authorization never widens on a
+// re-run, it is refused.
+func TestRegisterRefusesChangedTrialOnReRun(t *testing.T) {
+	f := newImportFixture(t)
+	res := registerProject(context.Background(), f.serverPath, gitResults(t)[0].Resolved,
+		importPreview{name: "repo", kind: "local", checkout: f.repo, base: "main", trial: true, trialID: "7"},
+		time.Now().UTC())
+	if res.Status != StatusReady {
+		t.Fatalf("want ready, got %+v", res)
+	}
+	before := readServerJSON(t, f.serverPath)
+	res = registerProject(context.Background(), f.serverPath, gitResults(t)[0].Resolved,
+		importPreview{name: "repo", kind: "local", checkout: f.repo, base: "main", trial: true, trialID: "8"},
+		time.Now().UTC())
+	if res.Status != StatusFailed || !strings.Contains(res.Detail, "different scope") {
+		t.Fatalf("a changed trial must be refused, got %+v", res)
+	}
+	if after := readServerJSON(t, f.serverPath); !bytes.Equal(before, after) {
+		t.Fatalf("a refused re-run must not touch server.json")
+	}
+}

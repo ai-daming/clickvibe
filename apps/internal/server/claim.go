@@ -256,11 +256,18 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 	return failures
 }
 
-func claimPages(ctx context.Context, h p.Host, at time.Time, records map[string]decision, now time.Time) iter.Seq2[[]p.Issue, error] {
+func claimPages(ctx context.Context, h p.Host, at time.Time, records map[string]decision, now time.Time, trialID string) iter.Seq2[[]p.Issue, error] {
 	if pager, ok := h.(p.IssuePager); ok {
 		var prior []string
 		if !at.IsZero() {
 			prior = priorIDs(records, now)
+			// The confirmed trial issue (#1028) predates the enrollment
+			// boundary by definition: the host's since-filter would never
+			// list it, so it rides the Prior channel like any other issue
+			// this project explicitly keeps in scope.
+			if trialID != "" {
+				prior = append(prior, trialID)
+			}
 		}
 		return pager.OpenIssues(ctx, at, prior)
 	}
@@ -286,7 +293,7 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 	h := s.hosts[pr.Name]
 	at := s.pl(pr.Name).enrolledAt()
 	open := map[string]bool{}
-	for page, err := range claimPages(ctx, h, at, records, s.now()) {
+	for page, err := range claimPages(ctx, h, at, records, s.now(), pr.TrialIssueID) {
 		if err != nil {
 			return p.Job{}, err
 		}
@@ -294,7 +301,6 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 		// never proves closure: a target may be filtered or on a later page.
 		for _, i := range page {
 			if i.Closed {
-				s.settleTrial(pr, i)
 				open[i.ID] = false
 			} else {
 				open[i.ID] = true
@@ -311,7 +317,9 @@ func (s *Server) selectClaim(ctx context.Context, pr p.Project, records map[stri
 			if expiredOnly && parked[i.ID] == "" {
 				continue
 			}
-			if d.revision == "" && historical(i, at) {
+			// The confirmed trial issue alone may predate the enrollment
+			// boundary (#1028); every other historical issue stays out.
+			if d.revision == "" && historical(i, at) && i.ID != pr.TrialIssueID {
 				continue
 			}
 			if (parked[i.ID] != "") != expiredOnly {
@@ -361,12 +369,7 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	trialOK, err := s.trialAllows(pr, i)
-	if err != nil {
-		unlock()
-		return p.Job{}, err
-	}
-	if !admits(pr, i) || !trialOK || s.issueLeaseKey(pr.Name, i.ID) != expiredKey {
+	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey {
 		unlock()
 		return p.Job{}, nil
 	}
@@ -509,7 +512,10 @@ func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d 
 	if !admits(pr, fresh) {
 		return p.Job{}, s.dropLease(expiredKey)
 	}
-	if d.revision == "" && historical(fresh, at) {
+	// The confirmed trial issue alone may predate the enrollment boundary
+	// (#1028); every other historical issue stays out, before and after the
+	// trial closes — the trial authorization never widens.
+	if d.revision == "" && historical(fresh, at) && fresh.ID != pr.TrialIssueID {
 		return p.Job{}, nil
 	}
 	// A pending body proposal leaves the acceptance basis undecided (#971):

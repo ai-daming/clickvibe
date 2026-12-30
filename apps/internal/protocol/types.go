@@ -181,19 +181,24 @@ func (m Models) Command(role string) []string {
 }
 
 type Project struct {
-	WorkerProfiles    map[string]Profile `json:"worker_profiles,omitempty"`
-	Name              string             `json:"name"`
-	Kind              string             `json:"kind"`           // local or github
-	Path              string             `json:"path,omitempty"` // Server checkout, omitted from execution jobs
-	Repo              string             `json:"repo,omitempty"` // GitHub owner/name
-	Base              string             `json:"base"`
-	Checks            [][]string         `json:"checks"`                   // argv, run on the candidate
-	AllNewIssues      bool               `json:"all_new_issues,omitempty"` // GitHub: accept issues created after enrollment without a label
-	RequiredLabel     string             `json:"required_label,omitempty"`
-	Manual            bool               `json:"manual,omitempty"`
-	ProtectedPaths    []string           `json:"protected_paths,omitempty"`
-	ProtectedBranches []string           `json:"protected_branches,omitempty"`
-	RequireSpec       bool               `json:"require_spec,omitempty"`
+	WorkerProfiles map[string]Profile `json:"worker_profiles,omitempty"`
+	Name           string             `json:"name"`
+	Kind           string             `json:"kind"`           // local or github
+	Path           string             `json:"path,omitempty"` // Server checkout, omitted from execution jobs
+	Repo           string             `json:"repo,omitempty"` // GitHub owner/name
+	Base           string             `json:"base"`
+	Checks         [][]string         `json:"checks"`                   // argv, run on the candidate
+	AllNewIssues   bool               `json:"all_new_issues,omitempty"` // GitHub: accept issues created after enrollment without a label
+	// TrialIssueID (#1028) is the one existing issue the import explicitly
+	// verified and confirmed; it alone may predate the enrollment boundary.
+	// It is published with the project entry's atomic scope, is never
+	// cleared or widened at runtime, and never sets the manual rule.
+	TrialIssueID      string   `json:"trial_issue_id,omitempty"`
+	RequiredLabel     string   `json:"required_label,omitempty"`
+	Manual            bool     `json:"manual,omitempty"`
+	ProtectedPaths    []string `json:"protected_paths,omitempty"`
+	ProtectedBranches []string `json:"protected_branches,omitempty"`
+	RequireSpec       bool     `json:"require_spec,omitempty"`
 	// Guardrails overrides the job-level unattended-run hard-stop
 	// thresholds for this project; nil keeps the node-level configuration
 	// and the safe defaults. A pointer keeps the projection (and the lease

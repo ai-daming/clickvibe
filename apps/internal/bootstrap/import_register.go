@@ -100,9 +100,15 @@ func registerDocument(serverPath string, cfg servercfg.Config) (any, error) {
 // registerProject persists the confirmed preview as a new project entry in
 // server.json and re-reads the published document before reporting ready.
 // confirmedAt is the history exclusion instant: the enrollment boundary
-// records it before the configuration changes.
+// records it before the configuration changes. An enrollment marker a
+// previous interrupted run already wrote is kept: its recorded instant
+// stays the boundary, so a re-run never advances (narrows) the exclusion
+// and the split state resolves into exactly one published scope.
 func registerProject(ctx context.Context, serverPath, gitDir string, preview importPreview, confirmedAt time.Time) StepResult {
 	pr := preview.project()
+	if preview.trial {
+		pr.TrialIssueID = preview.trialID
+	}
 	if res := validateRegistration(ctx, gitDir, pr); res != nil {
 		return *res
 	}
@@ -148,29 +154,41 @@ func registerProject(ctx context.Context, serverPath, gitDir string, preview imp
 		}
 	}
 
-	// The confirmed history exclusion and the trial record land in the data
-	// directory before the configuration changes: a failure here keeps the
-	// previous configuration intact, and a written boundary without the
-	// project entry only ever narrows what an already absent project could
-	// claim — the registration rewrites both on the next run.
+	// The confirmed history exclusion lands in the data directory before
+	// the configuration changes: a failure here keeps the previous
+	// configuration intact, and a written boundary without the project
+	// entry only ever narrows what an already absent project could claim —
+	// the registration keeps its recorded instant and rewrites the entry on
+	// the next run. The trial issue lives in the project entry itself, so
+	// it is published with the same atomic scope and never needs a second
+	// record.
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return StepResult{Status: StatusFailed,
 			Detail:       "the data directory is not usable: " + err.Error(),
 			RecoveryHint: "check the write permission of the install root, then re-run this entry; nothing was changed"}
 	}
-	if err := writeDataRecord(ctx, filepath.Join(cfg.DataDir, "enrolled-"+enrollmentHash(pr.Name, pr.Path, pr.Repo)),
+	marker := filepath.Join(cfg.DataDir, "enrolled-"+enrollmentHash(pr.Name, pr.Path, pr.Repo))
+	if data, err := os.ReadFile(marker); err == nil {
+		var m struct {
+			At time.Time `json:"enrolled_at"`
+		}
+		if json.Unmarshal(data, &m) != nil || m.At.IsZero() {
+			return StepResult{Status: StatusFailed,
+				Detail:       "an unreadable enrollment marker already records this repository's history boundary",
+				RecoveryHint: "inspect the marker in the data directory, resolve it, then re-run this entry; nothing was changed"}
+		}
+		// A marker from an interrupted registration stays authoritative: keep
+		// its recorded instant, never rewrite the boundary on a re-run.
+		confirmedAt = m.At.UTC()
+	} else if !os.IsNotExist(err) {
+		return StepResult{Status: StatusFailed,
+			Detail:       "the enrollment marker could not be read: " + err.Error(),
+			RecoveryHint: "check the read permission of the data directory, then re-run this entry; nothing was changed"}
+	} else if err := writeDataRecord(ctx, marker,
 		map[string]time.Time{"enrolled_at": confirmedAt.UTC()}); err != nil {
 		return StepResult{Status: StatusFailed,
 			Detail:       "recording the history boundary failed; the previous configuration is kept unchanged: " + err.Error(),
 			RecoveryHint: "check the write permission of the data directory, then re-run this entry"}
-	}
-	if preview.trial {
-		if err := writeDataRecord(ctx, filepath.Join(cfg.DataDir, "trial-"+enrollmentHash(pr.Name, pr.Path, pr.Repo)),
-			map[string]any{"issue_id": preview.trialID, "recorded_at": confirmedAt.UTC()}); err != nil {
-			return StepResult{Status: StatusFailed,
-				Detail:       "recording the trial issue failed; the previous configuration is kept unchanged: " + err.Error(),
-				RecoveryHint: "check the write permission of the data directory, then re-run this entry"}
-		}
 	}
 
 	cfg.Projects = append(cfg.Projects, pr)
