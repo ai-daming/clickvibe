@@ -442,10 +442,12 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 		out.failed = true
 		out.lastFail = sweepNote(dir, label, "journal of %s unreadable, keeping the directory: %v", label, jerr)
 		note(out.lastFail)
-		if !pending {
-			lock.Close()
-			return out
-		}
+		// An unverifiable journal listing keeps the claim — its spools may
+		// still exist — but not having any pending event does not excuse
+		// the heavy execution-only scratch below: after all fences above
+		// have run, the same proven release of tmp/, wt/ and home/ applies,
+		// with the keep-all-CLI behavior covering the cli-* generations an
+		// unreadable listing can no longer be judged against.
 		journalUnreadable = true
 	}
 	// The handoff is driven whether or not pending events already exist:
@@ -472,7 +474,7 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 			journal = false
 		}
 	}
-	if pending {
+	if pending || journalUnreadable {
 		// The evidence itself — pending events and any journal spools —
 		// keeps the directory for the drain, but the heavy execution-only
 		// scratch around it never serves the archive: release tmp/, wt/,
@@ -535,7 +537,7 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 			note(sweepNote(dir, label, "%s", msg))
 		})
 		lock.Close()
-		return out // unarchived events or native journal first; a later sweep reclaims the rest
+		return out // unarchived events, an unverifiable journal or native journal first; a later sweep reclaims the rest
 	}
 	// Local outputs are evidence until every one is proven to have the
 	// same content readable in the issue's existing persistent artifact
