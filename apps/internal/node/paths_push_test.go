@@ -298,9 +298,10 @@ func teamSandboxUsableForTest(t *testing.T) bool {
 	return sandboxBoundaryUsable()
 }
 
-// A resend of an equal or older revision is a no-op: identical content
-// never re-probes or overwrites; different content under the same revision
-// is an authoritative replacement that withdraws and re-probes whole.
+// A resend of an equal or older revision is strictly idempotent: identical
+// content never re-probes or overwrites, and different content under the
+// same — never reused — revision is fixed-rejected, keeping the current
+// configuration and its published results atomically associated.
 func TestPathsConfigResendNeverRewrites(t *testing.T) {
 	c := NewClient("http://test.invalid", "tok", "", t.TempDir())
 	rev5 := &p.ExpectedPathConfig{Revision: 5, Paths: []p.ExpectedPath{}}
@@ -319,23 +320,22 @@ func TestPathsConfigResendNeverRewrites(t *testing.T) {
 		t.Fatalf("a stale or equal resend re-probed or overwrote the published pass: %+v", res)
 	}
 
-	// An equal revision with different paths is an authoritative
-	// replacement: the old observations are withdrawn, the replacement is
-	// probed for real, and the new results publish under the revision.
-	replaced := &p.ExpectedPathConfig{Revision: 5, Paths: []p.ExpectedPath{{Kind: p.PathKindToolchain, Index: 0, Path: "relative/nope"}}}
-	c.applyExpectedConfig(replaced)
-	if cur := c.pathsCfg.Load(); cur != replaced {
-		t.Fatalf("the replacement never landed: %+v", c.pathsCfg.Load())
+	// An equal revision with different content is a Server-side defect and
+	// is fixed-rejected: the current configuration and its published results
+	// stay exactly as they are — no withdrawal, no re-probe, no overwrite.
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 5, Paths: []p.ExpectedPath{{Kind: p.PathKindToolchain, Index: 0, Path: "relative/nope"}}})
+	time.Sleep(200 * time.Millisecond) // a wrongly started re-probe would have concluded here
+	if cur := c.pathsCfg.Load(); cur != rev5 || len(cur.Paths) != 0 {
+		t.Fatalf("a conflicting same-revision resend must be rejected: %+v", c.pathsCfg.Load())
 	}
-	results := waitPathsReported(t, c, 5)
-	if len(results) != 1 || results[0].Reason != p.CLIReasonPathInvalid {
-		t.Fatalf("the replacement probe reported %+v, want the new path's observation", results)
+	if res := c.pathsProbe.Load(); res != guard {
+		t.Fatalf("the conflicting resend must not touch the published pass: %+v", res)
 	}
 
 	// And an invalid downlink is ignored whole: it never displaces the
 	// current configuration.
 	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 6, Paths: nil})
-	if cur := c.pathsCfg.Load(); cur != replaced {
+	if cur := c.pathsCfg.Load(); cur != rev5 {
 		t.Fatalf("a malformed downlink must be ignored: %+v", c.pathsCfg.Load())
 	}
 }
@@ -409,5 +409,116 @@ func TestReportLoopReportsProbedRevisionPromptly(t *testing.T) {
 	}
 	if elapsed := time.Since(began); elapsed > heartbeatInterval {
 		t.Fatalf("the report waited %v, not one prompt beat", elapsed)
+	}
+}
+
+// A CLI only the pushed paths resolve updates the heartbeat capability
+// block the Server receives: its full availability/version state replaces
+// the stale local not-found, while the local CustomPaths and the remote
+// RemotePaths keep their own independent indexes. When a later revision
+// removes the pushed list, the remote contribution disappears and the
+// local observation stands again.
+func TestRemoteOnlyCLIUpdatesCapabilityBlock(t *testing.T) {
+	cliFile := t.TempDir() + "/pi"
+	scriptFixture(t, cliFile, `echo "pi 0.2 pushed"`)
+	previousPATH := os.Getenv("PATH")
+	t.Setenv("PATH", t.TempDir()) // no local install anywhere on PATH
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	defer func() { os.Setenv("PATH", previousPATH) }()
+
+	localTool := t.TempDir()
+	scriptFixture(t, localTool+"/make", `echo "make 4.4 local"`)
+	c := NewClient("http://test.invalid", "tok", "", t.TempDir())
+	c.setRunner(probeConfig(t, []string{localTool}, nil))
+	// The local pass's latest result: pi is not found locally, the local
+	// toolchain declaration is observed on its own list.
+	c.cliProbe.Store(&cliProbeResult{
+		tools: []p.CLIToolObservation{{Name: p.CLIToolPi, State: p.ObservationUnavailable, Reason: p.CLIReasonNotFound}},
+		paths: []p.PathObservation{{Kind: p.PathKindToolchain, Index: 0, State: p.ObservationAvailable,
+			Tools: []p.PathTool{{Name: "make", Version: "make 4.4 local"}}}},
+	})
+
+	rev1 := &p.ExpectedPathConfig{Revision: 1, Paths: []p.ExpectedPath{{Kind: p.PathKindCLI, Index: 0, Path: cliFile}}}
+	c.applyExpectedConfig(rev1)
+	waitPathsReported(t, c, 1)
+
+	caps := c.probeBaseCapabilities(context.Background())
+	var pi *p.CLIToolObservation
+	for i := range caps.CLITools {
+		if caps.CLITools[i].Name == p.CLIToolPi {
+			pi = &caps.CLITools[i]
+		}
+	}
+	if pi == nil || pi.State != p.ObservationAvailable {
+		t.Fatalf("remote-only pi missing from the capability block: %+v", caps.CLITools)
+	}
+	if pi.Auth == nil {
+		t.Fatalf("the remote observation must carry the CLI→model auth state: %+v", pi)
+	}
+	if teamSandboxUsableForTest(t) && !strings.Contains(pi.Version, "pi 0.2 pushed") {
+		t.Fatalf("pi version = %q, want the pushed executable's own sandboxed version", pi.Version)
+	}
+	// The local list stays on its own index; the remote report keeps its.
+	if len(caps.CustomPaths) != 1 || caps.CustomPaths[0].Tools[0].Version != "make 4.4 local" {
+		t.Fatalf("local CustomPaths must stay independent: %+v", caps.CustomPaths)
+	}
+	if snap := c.pathsSnapshot(p.RunnerSnapshot{}); snap.RemotePaths == nil || len(snap.RemotePaths.Results) != 1 ||
+		snap.RemotePaths.Results[0].Kind != p.PathKindCLI || snap.RemotePaths.Results[0].Index != 0 {
+		t.Fatalf("remote RemotePaths must stay independent: %+v", snap.RemotePaths)
+	}
+
+	// Removal: the next revision empties the pushed list, and the merged
+	// capability block falls back to the local observation whole.
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 2, Paths: []p.ExpectedPath{}})
+	waitPathsReported(t, c, 2)
+	caps = c.probeBaseCapabilities(context.Background())
+	for _, o := range caps.CLITools {
+		if o.Name == p.CLIToolPi && o.State == p.ObservationAvailable {
+			t.Fatalf("the removed pushed CLI must vanish from the capability block: %+v", caps.CLITools)
+		}
+	}
+}
+
+// The merge keeps local path priority: a CLI the local pass observed
+// available keeps its local observation and local model catalog even when
+// the pushed paths also name it; a remote-only CLI contributes both its
+// tool observation and its model list.
+func TestRemoteMergeKeepsLocalAvailableCLI(t *testing.T) {
+	c := NewClient("http://test.invalid", "tok", "", t.TempDir())
+	c.setRunner(probeConfig(t, nil, nil))
+	c.cliProbe.Store(&cliProbeResult{
+		tools:  []p.CLIToolObservation{{Name: p.CLIToolPi, State: p.ObservationAvailable, Version: "pi local"}},
+		models: []p.CLIModels{{CLI: p.CLIToolPi, Models: []string{"local/model"}}},
+	})
+	c.pathsCfg.Store(&p.ExpectedPathConfig{Revision: 3, Paths: []p.ExpectedPath{
+		{Kind: p.PathKindCLI, Index: 0, Path: "/tmp/gone"},
+	}})
+	c.pathsProbe.Store(&pathsProbeResult{revision: 3,
+		tools: []p.CLIToolObservation{
+			{Name: p.CLIToolPi, State: p.ObservationAvailable, Version: "pi pushed"},
+			{Name: p.CLIToolCodex, State: p.ObservationAvailable, Version: "codex pushed"},
+		},
+		models: []p.CLIModels{{CLI: p.CLIToolCodex, Models: []string{"pushed/model"}}},
+	})
+
+	caps := c.probeBaseCapabilities(context.Background())
+	byName := map[string]p.CLIToolObservation{}
+	for _, o := range caps.CLITools {
+		byName[o.Name] = o
+	}
+	if byName[p.CLIToolPi].Version != "pi local" {
+		t.Fatalf("local priority broken: %+v", byName[p.CLIToolPi])
+	}
+	if byName[p.CLIToolCodex].Version != "codex pushed" {
+		t.Fatalf("remote-only codex never merged: %+v", byName[p.CLIToolCodex])
+	}
+	var codexModels []string
+	for _, m := range caps.ModelCatalog {
+		if m.CLI == p.CLIToolCodex {
+			codexModels = m.Models
+		}
+	}
+	if len(codexModels) != 1 || codexModels[0] != "pushed/model" {
+		t.Fatalf("remote-only codex model catalog never merged: %+v", caps.ModelCatalog)
 	}
 }

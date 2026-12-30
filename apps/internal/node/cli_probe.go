@@ -148,7 +148,8 @@ func cliProbeLoop(ctx context.Context, c *Client, cfg Config) {
 // observations from those same results, then run the metadata hook.
 func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 	home, _ := os.UserHomeDir()
-	toolchainObs := probeToolchainDecls(ctx, cfg.declaredProbePaths(p.PathKindToolchain), home)
+	tcDecls := cfg.declaredProbePaths(p.PathKindToolchain)
+	toolchainObs := probeToolchainDecls(ctx, tcDecls, home, nil)
 	plans := planCLIDecls(cfg.declaredProbePaths(p.PathKindCLI), home)
 
 	// Distinct executable paths to self-check: every declaration's resolved
@@ -197,7 +198,10 @@ func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 		}
 	}
 
-	versionProbes := probeExecutables(ctx, execs)
+	// Every resolved local toolchain directory rides the probe PATH, so a
+	// probed CLI and every dev-tool version run keep working when they
+	// reach for a tool installed in another declared toolchain directory.
+	versionProbes := probeExecutables(ctx, execs, resolvedToolchainDirs(tcDecls, home))
 
 	// Per-declaration path observations, correlated by kind and index.
 	paths := make([]p.PathObservation, 0, len(toolchainObs)+len(plans))
@@ -260,22 +264,6 @@ func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 	return res
 }
 
-// probeCLIDecls probes one list of declared cli_paths in declaration order:
-// each declaration resolves to the concrete executables it names, every
-// distinct executable is self-checked once in the sandbox, and the declared
-// path itself never travels. It backs both the local configuration pass and
-// the #1082 Server-pushed remote pass.
-func probeCLIDecls(ctx context.Context, decls []string, home string) []p.PathObservation {
-	plans := planCLIDecls(decls, home)
-	execs := map[string]bool{}
-	for _, pl := range plans {
-		for _, c := range pl.execs {
-			execs[c.exe] = true
-		}
-	}
-	return cliPathObservations(plans, probeExecutables(ctx, execs))
-}
-
 // cliPathObservations turns the planned cli_paths declarations and the
 // per-executable sandbox version probes into the path observations: each
 // declaration reports the tools it resolved to, and every PathTool.Version
@@ -326,7 +314,7 @@ type sandboxVersionProbe struct {
 
 // probeExecutables runs the sandboxed `--version` self-check once per
 // distinct executable path, concurrently and bounded by the pass context.
-func probeExecutables(ctx context.Context, execs map[string]bool) map[string]*sandboxVersionProbe {
+func probeExecutables(ctx context.Context, execs map[string]bool, pathDirs []string) map[string]*sandboxVersionProbe {
 	out := make(map[string]*sandboxVersionProbe, len(execs))
 	var mu sync.Mutex
 	sem := make(chan struct{}, cliProbeParallel)
@@ -337,7 +325,7 @@ func probeExecutables(ctx context.Context, execs map[string]bool) map[string]*sa
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			vp := probeSandboxVersion(ctx, exe)
+			vp := probeSandboxVersion(ctx, exe, pathDirs)
 			mu.Lock()
 			out[exe] = vp
 			mu.Unlock()
@@ -354,14 +342,14 @@ func probeExecutables(ctx context.Context, execs map[string]bool) map[string]*sa
 // version comes from that same sandboxed run, and a host-side direct run
 // never substitutes for the sandbox self-check (it would both contradict the
 // sandbox verdict and execute the binary unconfined).
-func probeSandboxVersion(ctx context.Context, exe string) *sandboxVersionProbe {
+func probeSandboxVersion(ctx context.Context, exe string, pathDirs []string) *sandboxVersionProbe {
 	unknown := &sandboxVersionProbe{state: p.ObservationUnknown, reason: p.CapabilityReasonProbeFailed}
 	scratch, err := os.MkdirTemp("", "cvcliprobe-")
 	if err != nil {
 		return unknown
 	}
 	defer os.RemoveAll(scratch)
-	env := probeEnv(scratch, exe)
+	env := probeEnvWithDirs(scratch, exe, pathDirs)
 
 	// The same verified native launch grants the real model launch carries
 	// for this argv (#1016, #1023): the exact executable file, its verified
@@ -668,8 +656,12 @@ func cliExecutablesInDir(dir string) []cliExecutable {
 //
 // A tool version run that hits the probe bound makes the declaration report
 // unavailable/timeout: the path cannot be concluded within the bound.
-func probeToolchainDecls(ctx context.Context, decls []string, home string) []p.PathObservation {
+func probeToolchainDecls(ctx context.Context, decls []string, home string, extraPathDirs []string) []p.PathObservation {
 	var out []p.PathObservation
+	// The pass's own toolchain directories plus any caller-supplied ones
+	// ride the PATH of every dev-tool version run, so a tool that reaches
+	// for a sibling tool in another declared directory still works.
+	toolPathDirs := dedupePaths(append(resolvedToolchainDirs(decls, home), extraPathDirs...))
 	for i, decl := range decls {
 		obs := p.PathObservation{Kind: p.PathKindToolchain, Index: i}
 		resolved, err := ResolveDeclaredPath(decl, home)
@@ -703,7 +695,7 @@ func probeToolchainDecls(ctx context.Context, decls []string, home string) []p.P
 			out = append(out, obs)
 			continue
 		}
-		env := probeEnv(scratch, filepath.Join(resolved, found[0].name))
+		env := probeEnvWithDirs(scratch, filepath.Join(resolved, found[0].name), toolPathDirs)
 		sem := make(chan struct{}, cliProbeParallel)
 		var wg sync.WaitGroup
 		var mu sync.Mutex
@@ -761,12 +753,55 @@ func versionFromOutput(stdout, stderr string) string {
 // plus the standard system paths, and a probe-local HOME/TMPDIR, so no
 // ambient credential or identity file reaches a probed command.
 func probeEnv(scratch, exe string) []string {
+	return probeEnvWithDirs(scratch, exe, nil)
+}
+
+// probeEnvWithDirs is probeEnv with extra toolchain directories appended to
+// the PATH (after the probed executable's own directory, before the system
+// paths), so the declared toolchain paths stay connected as probe input: a
+// version run that invokes a sibling tool from another declared directory
+// resolves it instead of failing on a stripped PATH.
+func probeEnvWithDirs(scratch, exe string, pathDirs []string) []string {
 	return []string{
-		"PATH=" + filepath.Dir(exe) + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin",
+		"PATH=" + filepath.Dir(exe) + string(os.PathListSeparator) + strings.Join(dedupePaths(pathDirs), string(os.PathListSeparator)) + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin",
 		"HOME=" + scratch,
 		"TMPDIR=" + scratch,
 		"LANG=C",
 	}
+}
+
+// resolvedToolchainDirs resolves the declared toolchain paths that name an
+// existing directory, in declaration order. These are the directories the
+// probe PATH carries as its connectivity input; invalid or missing
+// declarations contribute nothing (their own observation reports why).
+func resolvedToolchainDirs(decls []string, home string) []string {
+	var out []string
+	for _, decl := range decls {
+		resolved, err := ResolveDeclaredPath(decl, home)
+		if err != nil {
+			continue
+		}
+		if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
+			out = append(out, resolved)
+		}
+	}
+	return out
+}
+
+// dedupePaths drops duplicate directories while keeping the order.
+func dedupePaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(paths))
+	seen := map[string]bool{}
+	for _, p := range paths {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // boundedCommand runs one probe command under its own tight bound, waiting

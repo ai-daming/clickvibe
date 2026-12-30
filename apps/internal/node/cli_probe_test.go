@@ -543,7 +543,7 @@ echo "javac 21.0.1"`)
 	// An unsupported entry is never reported.
 	scriptFixture(t, filepath.Join(dir, "my-tool"), `echo "my-tool 1.0"`)
 
-	res := probeToolchainDecls(context.Background(), probeConfig(t, []string{dir}, nil).declaredProbePaths(p.PathKindToolchain), t.TempDir())
+	res := probeToolchainDecls(context.Background(), probeConfig(t, []string{dir}, nil).declaredProbePaths(p.PathKindToolchain), t.TempDir(), nil)
 	if len(res) != 1 {
 		t.Fatalf("toolchain observations = %+v, want one", res)
 	}
@@ -574,7 +574,7 @@ func TestToolchainPathToolEdgeCases(t *testing.T) {
 	scriptFixture(t, filepath.Join(dir, "git"), `echo "/usr/bin/git"`)
 	// A tool that refuses its version argv: name only.
 	scriptFixture(t, filepath.Join(dir, "make"), `exit 3`)
-	res := probeToolchainDecls(context.Background(), probeConfig(t, []string{dir}, nil).declaredProbePaths(p.PathKindToolchain), t.TempDir())
+	res := probeToolchainDecls(context.Background(), probeConfig(t, []string{dir}, nil).declaredProbePaths(p.PathKindToolchain), t.TempDir(), nil)
 	if len(res) != 1 || res[0].State != p.ObservationAvailable || len(res[0].Tools) != 2 {
 		t.Fatalf("toolchain = %+v, want available with git and make", res)
 	}
@@ -595,7 +595,7 @@ func TestToolchainPathTimeout(t *testing.T) {
 	scriptFixture(t, filepath.Join(dir, "go"), `sleep 30`)
 	scriptFixture(t, filepath.Join(dir, "git"), `echo "git version 2.40"`)
 	start := time.Now()
-	res := probeToolchainDecls(context.Background(), probeConfig(t, []string{dir}, nil).declaredProbePaths(p.PathKindToolchain), t.TempDir())
+	res := probeToolchainDecls(context.Background(), probeConfig(t, []string{dir}, nil).declaredProbePaths(p.PathKindToolchain), t.TempDir(), nil)
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("the toolchain probe waited %v for a hung tool", elapsed)
 	}
@@ -1015,5 +1015,31 @@ func TestServeProbeDoesNotDelayHeartbeatOrClaim(t *testing.T) {
 				t.Fatalf("a hung toolchain tool reported a version: %+v", tool)
 			}
 		}
+	}
+}
+
+// Toolchain PATH connectivity: every resolved toolchain directory of the
+// pass rides the PATH of every dev-tool version run, so a tool that
+// invokes a sibling tool installed in another declared directory resolves
+// it instead of failing on a stripped PATH. `mvn` here probes through the
+// `java` installed in a second directory.
+func TestToolchainDirsConnectedThroughProbePATH(t *testing.T) {
+	javaDir := t.TempDir()
+	scriptFixture(t, filepath.Join(javaDir, "java"), `echo "java 21"`)
+	mvnDir := t.TempDir()
+	scriptFixture(t, filepath.Join(mvnDir, "mvn"), `if java -version >/dev/null 2>&1; then echo "maven 3.9-jdk"; else echo "maven 3.9"; fi`)
+
+	res := probeToolchainDecls(context.Background(), []string{javaDir, mvnDir}, t.TempDir(), nil)
+	if len(res) != 2 {
+		t.Fatalf("toolchain observations = %+v, want both directories", res)
+	}
+	var mvn string
+	for _, o := range res[1].Tools {
+		if o.Name == "mvn" {
+			mvn = o.Version
+		}
+	}
+	if mvn != "maven 3.9-jdk" {
+		t.Fatalf("mvn version = %q, want the PATH-connected jdk variant (toolchain[1]=%+v)", mvn, res[1])
 	}
 }
