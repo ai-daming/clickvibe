@@ -224,3 +224,54 @@ it('answers a paused ticket, leaves a ticket note, and keeps a plain follow-up p
     app?.unmount()
   }
 })
+
+// Cold-mount acceptance for a missing session: a real browser entry at
+// /projects/example/chats/missing must open the conversation directly from
+// the semantic chat URL, hit the real HTTP handler's 404, keep the exact
+// pathname (no silent rewrite), surface the exact session read error with
+// a retryable action — and the retry must re-read the same conversation
+// over the same real HTTP route.
+it('cold-mounts a missing chat, keeps the address, and offers the retryable session read error', async () => {
+  const origin = process.env.WORKBENCH_SERVER!
+  const realFetch = globalThis.fetch
+  const timeout = { timeout: 8000 }
+  const missingChatPath = '/projects/example/chats/missing'
+  const missingReads: number[] = []
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers)
+    headers.set('Authorization', 'Basic ' + btoa('admin:pw'))
+    // Bridge jsdom's signal to the native signal required by Node fetch.
+    const controller = transferableAbortController()
+    init.signal?.addEventListener('abort', () => controller.abort(init.signal?.reason), { once: true })
+    const res = await realFetch(origin + path, { ...init, headers, signal: controller.signal })
+    if (path === '/api/conversations/missing') missingReads.push(res.status)
+    // Pure passthrough: even non-ok responses reach the product's real
+    // error classification instead of the harness recording a failure.
+    return res
+  })
+  const previousPath = window.location.pathname
+  window.history.pushState({}, '', missingChatPath)
+  let app: ReturnType<typeof render> | undefined
+  try {
+    app = render(<App />)
+    await waitFor(() => {
+      const alert = screen.getAllByRole('alert').find((a) => a.textContent.includes('读取 example 的会话失败'))
+      expect(alert).toBeDefined()
+      // The exact session read error for the real 403 (the Server answers
+      // a missing conversation with existence-redacting 403, never 404).
+      expect(alert!).toHaveTextContent('读取 example 的会话失败：没有执行此操作的权限')
+      expect(within(alert!).getByRole('button', { name: '重试读取' })).toBeTruthy()
+    }, timeout)
+    // The original pathname is preserved — never silently rewritten.
+    expect(window.location.pathname).toBe(missingChatPath)
+    // The retry action re-reads the same conversation over real HTTP.
+    expect(missingReads).toEqual([403])
+    await userEvent.setup().click(screen.getAllByRole('alert').find((a) => a.textContent.includes('读取 example 的会话失败'))!.querySelector('button')!)
+    await waitFor(() => expect(missingReads).toEqual([403, 403]), timeout)
+    expect(window.location.pathname).toBe(missingChatPath)
+  } finally {
+    vi.unstubAllGlobals()
+    app?.unmount()
+    window.history.pushState({}, '', previousPath)
+  }
+})
