@@ -161,6 +161,11 @@ func TestChecksWaitPausesAfterPollingBudget(t *testing.T) {
 	if !strings.Contains(d.Detail, "人工") || !strings.Contains(d.Detail, "checks: pending") {
 		t.Fatalf("the pause keeps the CI-wait cause and names the human handoff: %q", d.Detail)
 	}
+	// #1162: the exhausted CI budget reads as a long-running CI timeout,
+	// distinct from an exhausted external-read fault budget.
+	if !strings.Contains(d.Detail, "托管 CI 检查已连续查询") || strings.Contains(d.Detail, "自动等待") {
+		t.Fatalf("the CI timeout names the long-running CI cause: %q", d.Detail)
+	}
 	if f.merges != 0 {
 		t.Fatalf("nothing merged while CI stayed pending: %+v", f)
 	}
