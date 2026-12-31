@@ -8,6 +8,7 @@ import { jsonResponse, makeConv, makeItem } from './test/helpers'
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
+  window.history.replaceState(null, '', '/')
   resetPendingWritesForTest()
 })
 
@@ -114,12 +115,27 @@ it.each([200, 503])('does not offer a composer when no project can be selected (
   expect(screen.queryByLabelText('需求描述')).toBeNull()
 })
 
-it('requires an explicit choice if the previously selected project has disappeared', async () => {
+it('falls back from the root to the first directory project when the remembered one is gone', async () => {
+  // The remembered selection is not an address (#1135): the root lands on
+  // the first current project instead of demanding an explicit choice.
   localStorage.setItem('cv-workbench-project', 'removed')
+  const user = userEvent.setup()
+  setup()
+  await waitFor(() => expect(screen.getByLabelText('选择项目')).toHaveValue('alpha'))
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(window.location.pathname).toBe('/projects/alpha')
+  await user.type(screen.getByLabelText('需求描述'), '直接新建')
+  expect(await screen.findByText('在 alpha 新建需求')).toBeVisible()
+})
+
+it('requires re-entry when an explicit link names a project the directory dropped', async () => {
+  localStorage.setItem('cv-workbench-project', 'removed')
+  window.history.replaceState(null, '', '/projects/removed')
   const user = userEvent.setup()
   setup()
   expect(await screen.findByRole('alert')).toHaveTextContent('原项目已不可用')
   expect(screen.queryByLabelText('需求描述')).toBeNull()
+  expect(window.location.pathname).toBe('/projects/removed')
   await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
   expect(await screen.findByText('在 beta 新建需求')).toBeVisible()
 })

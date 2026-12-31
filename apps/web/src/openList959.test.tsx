@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { useState } from 'react'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ProjectPage from './components/ProjectPage'
@@ -160,6 +161,27 @@ describe('sortOpenItems (#959 model)', () => {
   })
 })
 
+// #1135: the 工单列表 route owns the list/graph view; the fixture mirrors
+// that contract with a controlled view so the toggle is a real view report.
+function IssuesListFixture({ items, ...props }: { items: Item[] } & Record<string, unknown>) {
+  const [view, setView] = useState<'list' | 'graph'>('list')
+  return (
+    <ProjectPage
+      page="list"
+      scope={scopeOf()}
+      items={items}
+      error={null}
+      stale={false}
+      loading={false}
+      refresh={() => {}}
+      openIssue={vi.fn()}
+      view={view}
+      onViewChange={setView}
+      {...props}
+    />
+  )
+}
+
 describe('project 工单列表 order (#959)', () => {
   const demo = [
     item('demo', '1', 'paused', '2025-01-01T00:00:00Z'),
@@ -169,20 +191,10 @@ describe('project 工单列表 order (#959)', () => {
     item('demo', '5', 'approval', '2025-01-05T00:00:00Z'),
   ]
 
+  // #1135: the 工单列表 route owns the list/graph view; the fixture mirrors
+  // that contract with a controlled view so the toggle is a real view report.
   function renderList(items: Item[], props: Partial<Parameters<typeof ProjectPage>[0]> = {}) {
-    return render(
-      <ProjectPage
-        page="list"
-        scope={scopeOf()}
-        items={items}
-        error={null}
-        stale={false}
-        loading={false}
-        refresh={() => {}}
-        openIssue={vi.fn()}
-        {...props}
-      />,
-    )
+    return render(<IssuesListFixture items={items} {...props} />)
   }
 
   it('renders the five tiers in priority order from creation-oldest input', () => {

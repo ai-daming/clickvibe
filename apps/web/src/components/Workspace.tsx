@@ -15,7 +15,7 @@ import ProjectPage from './ProjectPage'
 import { normalizeConvView } from '../lib/derive'
 import { todoTotal } from './todoModel'
 import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
-import { navigationType, readConfigReturn, writeConfigReturn, type ConfigReturnOrigin } from '../workbenchNav'
+import { buildConsoleRoute, type ProjectRoute } from '../consoleRoute'
 import { openItems } from './ops/dependencyGraphModel'
 import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas, { type CanvasTeamProps } from './Canvas'
@@ -46,6 +46,13 @@ import type { TeamMemberKey } from './team/contracts'
 // (including history); the related requirements conversation stays a pure
 // Intake view and is never turned into the ticket's execution shell (#1145).
 // onFocusConsumed lets App clear the request.
+//
+// #1135 wave 2: the address is the single position authority. The shell
+// (App) parses location into `route` and pushes what this component reports
+// through `onProjectNavigate`; `onResolveRoot` names the landing project
+// once the directory loads while active on the root address. There is no
+// local address bookkeeping left: no deep-link channel, no workbench-link
+// reporting and no history-entry state marker.
 
 interface WorkspaceProps {
   onNavigate?: () => void
@@ -55,14 +62,14 @@ interface WorkspaceProps {
   onFocusConsumed?: () => void
   /** Issue #646: forward the replay's cross-entry locates to the shell. */
   onLocate?: (target: OpsLocateTarget) => void
-  /** Issue #841: open another project's issue from the shared team dialog. */
-  onOpenIssue?: (project: string, issue: string) => void
-  /** Issue #946: initial project named by a shared /?project=X link. */
-  initialProject?: string
-  /** Issue #946: one-shot project-only deep-link request (popstate). */
-  deepLink?: { project: string; nonce: number; hold?: boolean }
-  /** Issue #946: report the settled project+issue selection for the address bar. */
-  onWorkbenchLink?: (sel: { project: string; issue: string | null }) => void
+  /** #1135: the current project route. Undefined means the root address:
+   * the desk keeps its business state until the shell lands on a project. */
+  route?: ProjectRoute
+  /** #1135: explicit navigation inside the workbench; the shell owns the address. */
+  onProjectNavigate?: (route: ProjectRoute) => void
+  /** #1135: fired once the project directory loaded while active on the
+   *  root address; the shell then lands the resolved project. */
+  onResolveRoot?: (project: string) => void
 }
 
 function discussionConvId(project: string, issue: string): string {
@@ -98,32 +105,67 @@ function discussionError(err: unknown, project: string, issue: string) {
   return err instanceof Error ? `${scope}：${err.message}` : scope
 }
 
-// #847/#946 F1: the rules-page origin persistence lives in the history
-// entry state (workbenchNav.ts) — see that module for the browser facts
-// and the restore rules. Workspace only reads and writes through it.
+// #847: the rules-page origin lives in Workspace memory only now — the
+// address itself is the route contract's authority, so a refresh of the
+// config page keeps the config address and the 返回工单 entry is offered
+// only for the live session that opened the rules page from a ticket.
+
+/** The ProjectNav page a project route renders. `null` = the root address
+ *  before the shell has landed on a project (local fallback state). */
+export function navPageOfRoute(route: ProjectRoute | undefined): Page | null {
+  if (!route) return null
+  switch (route.page) {
+    case 'home': return 'desk'
+    case 'workbench': return 'workbench'
+    case 'chats': return 'conversations'
+    case 'issues': return 'list'
+    case 'chat':
+    case 'issue': return 'desk'
+    default: return route.page
+  }
+}
+
+function pageRoute(page: Page, project: string): ProjectRoute {
+  switch (page) {
+    case 'desk': return { kind: 'project', project, page: 'home' }
+    case 'workbench': return { kind: 'project', project, page: 'workbench' }
+    case 'conversations': return { kind: 'project', project, page: 'chats' }
+    case 'list': return { kind: 'project', project, page: 'issues', view: 'list' }
+    default: return { kind: 'project', project, page }
+  }
+}
 
 export default function Workspace(props: WorkspaceProps) {
-  const state = useProjectScope(props.focusIssue, props.initialProject)
+  // Controlled-with-default route: the shell's route is the authority; a
+  // host that reports no route (direct embeds, tests, the root state before
+  // landing) keeps the last locally reported route so the component stays
+  // a self-contained workbench.
+  const [localRoute, setLocalRoute] = useState<ProjectRoute>()
+  const route = props.route ?? localRoute
+  const state = useProjectScope(props.focusIssue, route?.project)
   // Approval recovery (request identity, failed-readback lock and in-flight
   // state) outlives the per-project ProjectDesk remount, keyed by candidate.
   const approvalHost = useApprovalHost()
-  // Keep the page and each project's recent visits across project switches.
-  // #946/#847: the rules-page origin is bound to the history entry it was
-  // saved from. It restores the rules page only on a genuine reload of, or
-  // history return to, that entry: an explicit open of a link — including
-  // a same-address one, which Chromium reports as a "navigate" with the
-  // old entry's state still attached — is the user's intent, so the stale
-  // marker is cleared and the desk lands. The origin never rewrites a
-  // shared address or resurrects after navigation.
-  const initialReturn = readConfigReturn()
-  const initialNavType = useRef(navigationType()).current
-  const restoreConfig =
-    initialNavType !== 'navigate' &&
-    !!initialReturn &&
-    !props.deepLink?.project &&
-    (!props.focusIssue ||
-      (props.focusIssue.project === initialReturn.project && props.focusIssue.issue === initialReturn.issue))
-  const [page, setPage] = useState<Page>(() => (restoreConfig ? 'config' : 'desk'))
+  // The route names the rendered page. Without any route (the root address
+  // before landing) the desk keeps a local fallback page so its business
+  // state survives being hidden.
+  const [fallbackPage] = useState<Page>('desk')
+  const page = navPageOfRoute(route) ?? fallbackPage
+  // #1135: every navigation inside the workbench is a route report.
+  // #1135/#1145: a user-reported issue navigation is a re-entry intent even
+  // when the address is unchanged (re-clicking the same ticket must re-open
+  // its standalone page), while list-refresh effect reruns are not. The
+  // desk compares this sequence to the last applied issue route.
+  const issueNavSeq = useRef(0)
+  const navigate = useCallback(
+    (next: ProjectRoute) => {
+      if (next.kind === 'project' && next.page === 'issue') issueNavSeq.current++
+      setLocalRoute(next)
+      props.onProjectNavigate?.(next)
+      props.onNavigate?.()
+    },
+    [props.onProjectNavigate, props.onNavigate],
+  )
   // Body-decision recovery lives for this Workspace lifetime, keyed by
   // project + issue, so switching tickets or projects keeps an unknown
   // write scoped to its ticket without browser persistence.
@@ -135,78 +177,45 @@ export default function Workspace(props: WorkspaceProps) {
   const startDetailRead = useCallback(() => ++detailReadSeq.current, [])
   const detailReadStarted = useCallback(() => detailReadSeq.current, [])
   const [recent, setRecent] = useState(() => new Map<string, string[]>())
-  // #946: a project-only popstate target selects that project exactly once.
-  // The applied nonce is remembered so later project switches by the user
-  // are never overridden by the stale request.
-  const appliedDeepLink = useRef(0)
-  // #946/#847 F1: a popstate back to the original root entry holds the
-  // address sync so the popped / keeps its entry — a project-only push
-  // here would drop the forward history. Any explicit user navigation
-  // (project select, rules page, conversation open) releases the hold.
-  const [rootHold, setRootHold] = useState(0)
-  const releaseRootHold = useCallback(() => setRootHold(0), [])
+  // #1135: root landing. The resolved project is reported once per project
+  // while active on the root address; the shell then lands /projects/<p>.
+  const resolvedRoot = useRef<string | null>(null)
   useEffect(() => {
-    const link = props.deepLink
-    if (!link || link.nonce <= appliedDeepLink.current) return
-    appliedDeepLink.current = link.nonce
-    if (!link.project) {
-      // An issue focus popstate leaves the deep link alone; only a real
-      // root popstate (hold) owns the empty-project request.
-      if (link.hold) setRootHold(link.nonce)
-      return
-    }
-    setRootHold(0)
-    if (props.focusIssue?.project) return
-    if (!state.projects.length || !state.projects.includes(link.project)) return
-    if (state.project !== link.project) state.select(link.project)
+    if (props.active === false || props.route) return
+    if (!state.directory || !state.projects.length || !state.project) return
+    if (resolvedRoot.current === state.project) return
+    resolvedRoot.current = state.project
+    props.onResolveRoot?.(state.project)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.deepLink, props.focusIssue?.project, rootHold, state.projects, state.project])
-  // #946/#847 F1: history returned onto the very entry the rules page was
-  // opened from — the rules page comes back on that entry's address, and
-  // the origin is re-bound so a following refresh keeps it.
-  const restoredOrigin = props.focusIssue?.restoreConfig
+  }, [props.active, props.route, props.onResolveRoot, state.directory, state.project, state.projects.length])
+  // A focus naming another project is a cross-project jump: land that
+  // project's issue route first. The desk of the landed project then
+  // applies the same route and consumes the focus.
   useEffect(() => {
-    if (!restoredOrigin) return
-    setRootHold(0)
-    setConfigReturn(restoredOrigin)
-    setPage('config')
-    props.onFocusConsumed?.()
+    const focus = props.focusIssue
+    if (!focus || (route && route.project === focus.project)) return
+    navigate({ kind: 'project', project: focus.project, page: 'issue', issueId: focus.issue })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [restoredOrigin])
-  // A fresh in-app or history focus always wins over the root hold: the
-  // address it resolves to must reach the bar.
-  useEffect(() => {
-    if (props.focusIssue && rootHold) setRootHold(0)
-  }, [props.focusIssue, rootHold])
-  // #946/#847 F1: an explicit same-address open arrives as a "navigate"
-  // load with the old entry's state still attached (Chromium keeps it).
-  // The stale marker is cleared so the tab's next reload stays on the
-  // issue page instead of resurrecting the rules page.
-  const wipedNavigateOrigin = useRef(false)
-  useEffect(() => {
-    if (initialNavType !== 'navigate' || wipedNavigateOrigin.current) return
-    wipedNavigateOrigin.current = true
-    if (initialReturn) setConfigReturn(null)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [props.focusIssue, route])
   // #847: the project rules page remembers the approval card it was opened
-  // from, so 返回工单 leads back to the exact issue across the project switch
-  // and across a refresh of the same tab. The stored origin is cleared on
-  // any navigation away; a missing candidate falls back without opening
-  // another issue.
-  const [configReturn, setConfigReturnRaw] = useState<ConfigReturnOrigin | null>(() => initialReturn)
-  const setConfigReturn = useCallback((value: ConfigReturnOrigin | null) => {
-    writeConfigReturn(value)
-    setConfigReturnRaw(value)
-  }, [])
+  // from, so 返回工单 leads back to the exact issue for this live session.
+  // The origin is memory only — the address is the route contract's
+  // authority — so a refresh of the config address keeps the config page
+  // without resurrecting a ticket entry. Any other navigation clears it.
+  const [configReturn, setConfigReturn] = useState<{ project: string; issue: string } | null>(null)
+  // Page changes are routes.
+  const setPage = useCallback(
+    (next: Page) => {
+      navigate(pageRoute(next, state.project))
+    },
+    [navigate, state.project],
+  )
   const openProjectRules = useCallback(
     (project: string, issue: string) => {
-      releaseRootHold()
       setConfigReturn({ project, issue })
-      if (project && project !== state.project) state.select(project)
       setPage('config')
     },
-    [state, setConfigReturn, releaseRootHold],
+    [setPage],
   )
   // The composer unmounts on navigation. Keep unresolved first sends for this workbench.
   const [firstSends] = useState<FirstSends>(() => new Map())
@@ -221,9 +230,19 @@ export default function Workspace(props: WorkspaceProps) {
   const scope = {
     ...state,
     select: (project: string) => {
+      if (project === state.project) return
       props.onFocusConsumed?.()
-      state.select(project)
-      props.onNavigate?.()
+      // Switching projects keeps the observed page (待办、工单列表与其
+      // list/graph 视图、配置、日志、用量、存储 …) so a project switch from
+      // an observation page stays on that page for the new project; only
+      // identity-scoped addresses (chat/issue ids name one project's
+      // records) cannot cross projects and land on the new home instead.
+      const dest: ProjectRoute = !route || route.page === 'chat' || route.page === 'issue'
+        ? { kind: 'project', project, page: 'home' }
+        : route.page === 'issues'
+          ? { kind: 'project', project, page: 'issues', view: route.view }
+          : { kind: 'project', project, page: route.page }
+      navigate(dest)
     },
   }
   if (!scope.project)
@@ -266,10 +285,10 @@ export default function Workspace(props: WorkspaceProps) {
       approvalHost={approvalHost}
       configReturn={configReturn}
       onClearConfigReturn={() => setConfigReturn(null)}
-      rootHold={rootHold}
-      onReleaseRootHold={releaseRootHold}
-      onWorkbenchLink={props.onWorkbenchLink}
       onOpenProjectRules={openProjectRules}
+      route={route}
+      navigateTo={navigate}
+      issueNavSeq={issueNavSeq}
       {...props}
     />
   )
@@ -285,9 +304,10 @@ function ProjectDesk({
   focusIssue,
   onFocusConsumed,
   onLocate,
-  onOpenIssue,
+  route,
+  navigateTo,
+  issueNavSeq,
   active = true,
-  onNavigate,
   onReturnToSystem,
   approvalHost,
   recentIds,
@@ -296,10 +316,6 @@ function ProjectDesk({
   configReturn,
   onClearConfigReturn,
   onOpenProjectRules,
-  onWorkbenchLink,
-  deepLink,
-  rootHold,
-  onReleaseRootHold,
 }: WorkspaceProps & {
   scope: ProjectScope
   page: Page
@@ -314,10 +330,10 @@ function ProjectDesk({
   configReturn: { project: string; issue: string } | null
   onClearConfigReturn: () => void
   onOpenProjectRules: (project: string, issue: string) => void
-  onWorkbenchLink?: (sel: { project: string; issue: string | null }) => void
-  deepLink?: { project: string; nonce: number; hold?: boolean }
-  rootHold: number
-  onReleaseRootHold: () => void
+  /** The resolved navigation reporter (controlled route or local default). */
+  navigateTo: (route: ProjectRoute) => void
+  /** #1135/#1145: bumped on every user-reported issue navigation. */
+  issueNavSeq: { current: number }
 }) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
@@ -434,14 +450,6 @@ function ProjectDesk({
   // refresh and recovery re-read /api/issues/discussion instead of treating
   // it as a requirements conversation.
   const [issueTarget, setIssueTarget] = useState<{ project: string; issue: string; conversationId?: string } | null>(null)
-  // #953: a real direct/legacy ticket entry that landed on a conversation via
-  // a server-verified association (#952) rather than the conversation's own
-  // issue_id. The workbench link keeps naming the exact ticket the entry
-  // named — the displayed conversation's bound issue must not rewrite the
-  // address while this ticket's standalone detail is what the user opened.
-  // Cleared by any other selection, a group click, a new requirement or a
-  // non-associated focus, so it never outlives the entry that set it.
-  const [focusedTicket, setFocusedTicket] = useState<{ project: string; issue: string } | null>(null)
   // #839: a proposal row asks for the issue pane's body tab. Bound to the
   // conversation it was opened for and cleared by ordinary selection.
   const [bodyTabHint, setBodyTabHint] = useState<{ project: string; issue: string; nonce: number } | null>(null)
@@ -753,10 +761,6 @@ function ProjectDesk({
 
   const openConv = useCallback(
     async (id: string, checking = false): Promise<ConvView | false | undefined> => {
-      // Opening a conversation is the user's (or a resolved link's) real
-      // navigation: release the popped-root address hold so the desk can
-      // sync the new address again.
-      onReleaseRootHold()
       const mine = ++convGen.current
       beginSelection(id)
       try {
@@ -813,7 +817,7 @@ function ProjectDesk({
         if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [current, beginSelection, refreshItems, refreshList, rememberConversation, onReleaseRootHold],
+    [current, beginSelection, refreshItems, refreshList, rememberConversation],
   )
 
   const readIntakeSnapshotRef = useRef<(id: string) => Promise<ConvView | undefined>>(async () => undefined)
@@ -827,7 +831,7 @@ function ProjectDesk({
   // so the standalone ChatPane/Canvas opens immediately and messages are
   // delivered by project+issue — never through a requirements conversation.
   const openIssueDiscussion = useCallback(
-    async (project: string, issue: string): Promise<boolean | undefined> => {
+    async (project: string, issue: string, sourceHint?: string): Promise<boolean | undefined> => {
       const mine = ++convGen.current
       // The server assigns a conversation ID on the first send. Keep the view
       // keyed by the issue throughout so that assigning the ID keeps the draft.
@@ -857,8 +861,11 @@ function ProjectDesk({
         // #953/#1145: remember the server-verified backing conversation (if
         // any) so the ticket detail can still navigate back to the original
         // requirements conversation for a quote, while the work page itself
-        // stays keyed by exact (project, issue).
-        const sourceConversationId = typeof d.id === 'string' && d.id && !d.id.startsWith('issue:') ? d.id : undefined
+        // stays keyed by exact (project, issue). When the discussion
+        // snapshot carries no conversation id, the conversation list's own
+        // #952 verified association (the entry that named this ticket)
+        // supplies the quote-back source.
+        const sourceConversationId = typeof d.id === 'string' && d.id && !d.id.startsWith('issue:') ? d.id : sourceHint
         setIssueTarget({ project, issue, conversationId: sourceConversationId })
         // #953: a snapshot without a server-assigned conversation id is the
         // legacy source-less direct entry — its synthetic view has no
@@ -902,6 +909,28 @@ function ProjectDesk({
     [beginSelection, startProjectDetailRead, applyDetail, noteDetailFailure],
   )
 
+  // #1135: the route is the position authority. When a route names a chat
+  // or an issue, the desk applies it exactly once per address; user
+  // selections report routes upward instead of writing local page state.
+  // Applying a route is a local open: a failed conversation or discussion
+  // read keeps the address and surfaces the error (missing or forbidden
+  // ids never bounce anywhere).
+  const routeKey = route ? buildConsoleRoute(route) : ''
+  // The conversation and issue addresses stay separated (#1135/#1145): an
+  // explicit /issues/:id route keeps naming the issue — never a chat
+  // rewrite. Under #1145 the issue address is the standalone (project,
+  // issue) ticket work page: even when a requirements conversation is
+  // linked to the ticket (#952 association or bound issue_id), it is never
+  // reused as the execution shell — it stays a pure requirements
+  // discussion, reachable from the work page's quote-back detail. A list
+  // read still in flight delays the application; a failed list read never
+  // concludes anything about the address. The marker covers exactly one
+  // application of the issue address: leaving it (any other route) clears
+  // it, so a later return to the same address re-applies against the
+  // desk's current selection instead of being deduped forever.
+  const appliedRoute = useRef('')
+  const appliedIssueRoute = useRef('')
+  const appliedIssueNav = useRef(0)
   // #1145: a pending standalone ticket write checks its outcome by
   // re-reading that exact (project, issue) discussion instead of a
   // conversation endpoint, and returns the snapshot object the desk
@@ -922,61 +951,65 @@ function ProjectDesk({
     return result === false ? undefined : result
   }
 
-  // Issue #946: mirror the settled selection into the address bar. The
-  // reported issue is the one the user is actually looking at: the direct
-  // issue target, or the bound issue of the displayed conversation. An
-  // in-flight detail read (selection made, snapshot not yet shown) waits —
-  // it must not publish a project-only address for a link about to name an
-  // issue. A failed or restricted read still reports the requested target:
-  // the link keeps naming the exact resource the user cannot open, and the
-  // visible error explains why. A pending focusIssue (shared project+issue
-  // link, ops jump) owns the next address; syncing before it resolves would
-  // briefly overwrite the target with a project-only one.
-  const linkIssue = issueTarget
-    ? issueTarget.issue
-    : focusedTicket && focusedTicket.project === current
-      ? focusedTicket.issue
-      : selectedId && conv
-      ? conv.issue_id || null
-      : page === 'config' && configReturn && configReturn.project === current
-        ? configReturn.issue
-        : null
-  const linkLoading = !issueTarget && !!selectedId && !conv
-  // #946: a project-only popstate onto the already-mounted desk must leave
-  // the project page, not keep showing the previous issue. The desk owns
-  // its selection, so it consumes the same deepLink the workspace used and
-  // clears the displayed issue/requirements entry exactly once (same
-  // reset as 新建需求, including killing in-flight detail reads).
-  // Until the link is consumed, the address sync below holds off: a stale
-  // in-flight read must never publish an issue address over the popped
-  // project-only one.
-  const appliedDeskLink = useRef(0)
-  const deskLinkPending = !!deepLink && deepLink.nonce > appliedDeskLink.current
   useEffect(() => {
-    if (!deepLink || deepLink.nonce <= appliedDeskLink.current) return
-    appliedDeskLink.current = deepLink.nonce
-    // A project-only address — an explicit link or a popstate — is real
-    // navigation: the restored rules page follows the address, and the
-    // origin is cleared so it cannot revive later.
-    onClearConfigReturn()
-    if (page === 'config') setPage('desk')
-    // #946/#847 F1: a popstate back to the original root entry resets the
-    // desk selection but keeps the address as it is: the workspace holds
-    // the sync, so the popped / keeps its entry and the forward history.
-    if (deepLink.hold) {
-      if (selectedIdRef.current || issueTarget) newRequirement()
+    if (!route || route.project !== current) return
+    if (route.page === 'chat') {
+      appliedIssueRoute.current = ''
+      // The desk's displayed conversation is the application's target: a
+      // history return to the address after the selection moved (home
+      // reset, another chat) re-applies the open exactly once.
+      if (selectedIdRef.current === route.chatId) return
+      if (appliedRoute.current === routeKey) return // open already fired for this address
+      appliedRoute.current = routeKey
+      setProjectLocate(null)
+      setBodyTabHint(null)
+      setTicketDetail(null)
+      setDetails(false)
+      if (pendingQuoteFor !== route.chatId) {
+        setPendingQuote(null)
+        setPendingQuoteFor('')
+      }
+      void openConv(route.chatId)
       return
     }
-    if (deepLink.project !== current || focusIssue?.project) return
+if (route.page !== 'issue') {
+      appliedIssueRoute.current = ''
+      return
+    }
+    if (!listLoaded) return // wait for the list: a failed read never applies the address
+    // #1145: the application is the standalone ticket work page for the
+    // exact (project, issue) address, whatever conversations link to it.
+    // The conversation list's verified association still names the
+    // quote-back source (#952/#1145) for the page's ticket detail.
+    const linked = convs.find((c) => c.issue_id === route.issueId) ??
+      convs.find((c) => associatedIssues(c).includes(route.issueId))
+    const standaloneShown = !!issueTargetRef.current &&
+      issueTargetRef.current.project === current &&
+      issueTargetRef.current.issue === route.issueId
+    if (
+      appliedIssueRoute.current === routeKey &&
+      appliedIssueNav.current === issueNavSeq.current &&
+      standaloneShown
+    )
+      return
+    appliedIssueRoute.current = routeKey
+    appliedIssueNav.current = issueNavSeq.current
+    appliedRoute.current = routeKey
+    setProjectLocate(null)
+    // bodyTabHint is already scoped to its exact project+issue conversation;
+    // the openItem that navigated here may have just set it (工单正文直达),
+    // so it survives the route application.
+    setDeskNotice(null)
+    void openIssueDiscussion(current, route.issueId, linked?.id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route, routeKey, current, convs, listLoaded])
+  // The home route is the empty desk: a route back to 新建需求 disposes the
+  // old selection exactly like the explicit button, killing in-flight reads.
+  useEffect(() => {
+    if (!route || route.project !== current || route.page !== 'home') return
     if (selectedIdRef.current || issueTarget) newRequirement()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deepLink, current, focusIssue?.project, page, setPage, onClearConfigReturn])
-  useEffect(() => {
-    // #946/#847 F1: while the popped root entry holds the address, the
-    // desk must not push a project-only address over it.
-    if (focusIssue || linkLoading || deskLinkPending || rootHold) return
-    onWorkbenchLink?.({ project: current, issue: linkIssue })
-  }, [focusIssue, linkLoading, deskLinkPending, rootHold, linkIssue, current, onWorkbenchLink])
+  }, [route?.page, route?.project, current])
 
   const select = useCallback(
     (id: string, preserveQuote = false) => {
@@ -991,14 +1024,15 @@ function ProjectDesk({
         setPendingQuote(null)
         setPendingQuoteFor('')
       }
-      setFocusedTicket(null)
       onFocusConsumed?.()
-      void openConv(id)
-      setPage('desk')
+      navigateTo({ kind: 'project', project: current, page: 'chat', chatId: id })
       setDetails(false)
-      onNavigate?.()
+      // The route effect owns the open; apply it directly too so the
+      // conversation starts loading in the same tick. Clicking the already
+      // displayed conversation still re-reads it.
+      void openConv(id)
     },
-    [openConv, onNavigate, onFocusConsumed, pendingQuoteFor],
+    [openConv, navigateTo, onFocusConsumed, current, pendingQuoteFor],
   )
 
   // Project observation keeps issue/member/call locates inside the current
@@ -1019,9 +1053,8 @@ function ProjectDesk({
       }
       setProjectLocate({ locate: target.locate, nonce: ++locateNonce.current })
       setPage(target.view)
-      onNavigate?.()
     },
-    [current, onLocate, onNavigate],
+    [current, onLocate, setPage],
   )
 
   const refreshSelected = useCallback(
@@ -1056,7 +1089,6 @@ function ProjectDesk({
     setConv(null)
     publishedIssueRef.current = null
     setIssueTarget(null)
-    setFocusedTicket(null)
     setIssueDiscussion(null)
     setBodyTabHint(null)
     setDeskNotice(null)
@@ -1067,7 +1099,6 @@ function ProjectDesk({
     setDetailFailure(null)
     setError(null)
     setDetails(false)
-    setPage('desk')
   }, [approvalHost])
 
   const onCreated = useCallback(
@@ -1085,17 +1116,20 @@ function ProjectDesk({
         return
       }
       // A turn receipt identifies the conversation. The first snapshot
-      // determines which composer can be shown.
+      // determines which composer can be shown. The first send writes the
+      // conversation's chat path (#1135): report the route and open.
+      navigateTo({ kind: 'project', project: current, page: 'chat', chatId: turn.conversation_id })
       void openConv(turn.conversation_id)
       void refreshList()
     },
-    [openConv, refreshList, current],
+    [openConv, refreshList, current, navigateTo],
   )
 
-  // The ops jump: once the conversation list is known, open the matching
-  // conversation, or open the project+issue development dialog directly when
-  // no related session exists. A failed list read never concludes "no
-  // session" — the request stays pending and is retried on the next load.
+  // The ops jump (#841/#946): a focus request is a navigation to the
+  // issue route. The route effect above owns the application — the
+  // standalone (project, issue) ticket work page (#1145) — and a failed
+  // list read never applies the address; the request stays applied until
+  // the list lands.
   useEffect(() => {
     if (!focusIssue || focusIssue.project !== current) return
     const sameFocus =
@@ -1104,48 +1138,13 @@ function ProjectDesk({
       appliedFocus.current.issue === focusIssue.issue &&
       appliedFocus.current.nonce === focusIssue.nonce
     if (sameFocus) return
-    // #946/#847 F1: history returned onto the rules origin entry. The
-    // workspace-level restore effect owns the page switch and origin
-    // re-bind; this desk only steps aside without touching either.
-    if (focusIssue.restoreConfig) {
-      appliedFocus.current = focusIssue
-      onFocusConsumed?.()
-      return
-    }
-    // #847/#946: a refreshed tab whose URL names the same issue the stored
-    // rules-page origin came from stays on the rules page; the focus request
-    // is consumed without switching to the desk. Any later focus request is
-    // real navigation (popstate forward, ops jump) and wins over the stored
-    // origin — including a matching target, which lands on the issue.
-    if (
-      page === 'config' &&
-      focusIssue.nonce === 1 &&
-      configReturn &&
-      configReturn.project === focusIssue.project &&
-      configReturn.issue === focusIssue.issue
-    ) {
-      appliedFocus.current = focusIssue
-      onFocusConsumed?.()
-      return
-    }
-    if (page === 'config') onClearConfigReturn()
-    setProjectLocate(null)
-    setBodyTabHint(null)
-    // #1145: every exact (project, issue) ticket entry — ops jump, workbench
-    // link, deep link — lands on the standalone ticket work page, never on
-    // a requirements conversation turned into a dev-mode shell. The related
-    // conversation stays a pure requirements discussion; the standalone
-    // page's own detail entry keeps the quote-back source.
-    if (listLoaded) {
-      appliedFocus.current = focusIssue
-      setTeamDialog(null)
-      setFocusedTicket({ project: focusIssue.project, issue: focusIssue.issue })
-      void openIssueDiscussion(focusIssue.project, focusIssue.issue)
-      setPage('desk')
-      setDetails(false)
-      onFocusConsumed?.()
-    }
-  }, [focusIssue, current, convs, listLoaded, openIssueDiscussion, onFocusConsumed, page, configReturn, onClearConfigReturn])
+    appliedFocus.current = focusIssue
+    setTeamDialog(null)
+    setDetails(false)
+    onFocusConsumed?.()
+    navigateTo({ kind: 'project', project: current, page: 'issue', issueId: focusIssue.issue })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusIssue, current])
 
   useEffect(() => {
     if (!active) return
@@ -1324,21 +1323,12 @@ function ProjectDesk({
   const notice = approvalMessage ?? detailError ?? discussionReadError
 
   const openItem = (target: string, id: string, tab?: 'body') => {
-    if (target !== current) return
-    setProjectLocate(null)
-    setTeamDialog(null)
-    const hint = tab === 'body' ? { project: target, issue: id, nonce: ++bodyTabNonce.current } : null
-    // #1145: every ticket entry opens the exact (project, issue) standalone
-    // ticket work page; requirements conversations are never reused as the
-    // ticket's execution shell. The address keeps naming the ticket.
-    setDeskNotice(null)
-    setBodyTabHint(hint)
-    setPage('desk')
-    setDetails(false)
-    setFocusedTicket({ project: current, issue: id })
-    // #1145: the entry lands on the standalone ticket work page itself; its
-    // ticket detail (with the quote-back conversation) opens from the rail.
-    void openIssueDiscussion(current, id)
+    // An explicit ticket entry is a navigation (#1135): same project refines
+    // to the issue route, a foreign project jumps to that project's issue
+    // route. The route effect owns the resolution (linked conversation,
+    // overlay or direct development dialog).
+    if (tab === 'body' && target === current) setBodyTabHint({ project: target, issue: id, nonce: ++bodyTabNonce.current })
+    navigateTo({ kind: 'project', project: target, page: 'issue', issueId: id })
   }
   const openTeam = (target: string, id: string, member?: TeamMemberKey | null, fromGraph?: boolean) => {
     if (!target || !id || target !== current) return
@@ -1390,21 +1380,18 @@ function ProjectDesk({
   }, [])
   const openIssueFromTeam = (targetProject: string, targetIssue: string) => {
     setTeamDialog(null)
-    if (targetProject === current) openItem(targetProject, targetIssue)
-    else onOpenIssue?.(targetProject, targetIssue)
+    openItem(targetProject, targetIssue)
   }
   // #1084: the workbench home aggregates across projects. A same-project
   // target follows the existing in-project issue entry; a foreign project
-  // uses the shell jump contract, which lands the workspace on that exact
-  // project+issue.
+  // jumps through the route contract, which lands the workspace on that
+  // exact project+issue.
   const openFromWorkbench = (project: string, issue: string, tab?: 'body') => {
-    if (project === current) openItem(project, issue, tab)
-    else onOpenIssue?.(project, issue)
+    openItem(project, issue, tab)
   }
-  const openWorkbenchSession = (project: string, id: string, issueId?: string) => {
+  const openWorkbenchSession = (project: string, id: string) => {
     if (project === current) select(id)
-    else if (issueId) onOpenIssue?.(project, issueId)
-    else scope.select(project)
+    else navigateTo({ kind: 'project', project, page: 'chat', chatId: id })
   }
   const go = (next: Page) => {
     onFocusConsumed?.()
@@ -1412,9 +1399,12 @@ function ProjectDesk({
     setDetails(false)
     setProjectLocate(null)
     onClearConfigReturn()
-    if (next === 'desk') newRequirement()
-    else setPage(next)
-    onNavigate?.()
+    if (next === 'desk') {
+      // 新建需求 is the home route: the route effect disposes the old
+      // selection; also apply it directly so the desk is immediate.
+      setPage('desk')
+      newRequirement()
+    } else setPage(next)
   }
   const search = useCallback(() => {
     onFocusConsumed?.()
@@ -1422,9 +1412,8 @@ function ProjectDesk({
     setDetails(false)
     setProjectLocate(null)
     setPage('list')
-    onNavigate?.()
     requestAnimationFrame(() => document.querySelector<HTMLInputElement>('input[aria-label="搜索当前项目工单"]')?.focus())
-  }, [onNavigate, onFocusConsumed])
+  }, [setPage, onFocusConsumed])
   useEffect(() => {
     if (!active) return
     const shortcut = (event: KeyboardEvent) => {
@@ -1453,15 +1442,12 @@ function ProjectDesk({
     conversations: convs,
     itemOf,
     // #1145: a standalone ticket entry still highlights the conversation
-    // row it came from (the exact project+issue's related conversation),
-    // so the sidebar keeps pointing at the entry the user opened.
+    // row it came from (the server-verified source conversation of the
+    // exact project+issue), so the sidebar keeps pointing at the entry the
+    // user opened. A source-less legacy entry highlights nothing.
     selectedId: desk
-      ? (focusedTicket && focusedTicket.project === current
-        ? convs.find(
-            (c) =>
-              c.issue_id === focusedTicket.issue ||
-              (c.project === focusedTicket.project && associatedIssues(c).includes(focusedTicket.issue)),
-          )?.id ?? selectedId
+      ? (issueTarget?.conversationId
+        ? convs.find((c) => c.id === issueTarget.conversationId)?.id ?? selectedId
         : selectedId)
       : null,
     onSelect: select,
@@ -1558,7 +1544,7 @@ function ProjectDesk({
                 onOpenIssue={openFromWorkbench}
                 onOpenSession={openWorkbenchSession}
                 onSwitchProject={scope.select}
-                onNewSession={newRequirement}
+                onNewSession={() => go('desk')}
                 onOpenTodo={() => go('todo')}
               />
             ) : (
@@ -1574,13 +1560,13 @@ function ProjectDesk({
                 runtimeStale={runtimeHadResult}
                 refresh={() => void refreshItems()}
                 openIssue={openItem}
+                view={route?.page === 'issues' ? route.view : 'list'}
+                onViewChange={(view) => navigateTo({ kind: 'project', project: current, page: 'issues', view })}
                 configReturn={configReturn}
                 onClearConfigReturn={onClearConfigReturn}
                 onReturnToIssue={(project, issue) => {
                   onClearConfigReturn()
-                  setPage('desk')
-                  if (project === current) openItem(project, issue)
-                  else onOpenIssue?.(project, issue)
+                  openItem(project, issue)
                 }}
                 onOpenTeam={(target, id) => openTeam(target, id)}
                 onGraphOpenTeam={(target, id) => openTeam(target, id, undefined, true)}

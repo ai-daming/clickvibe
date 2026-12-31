@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
-import { jsonResponse, makeConv, makeItem } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem } from './test/helpers'
 import type { Item } from './api/types'
 
 // Issue #1081 follow-up: the existing project rules view used to be owned
@@ -341,10 +341,10 @@ describe('issue-context rules navigation keeps its workbench flow', () => {
   it('the approval-card entry still opens the workbench rules page and returns to the exact issue', async () => {
     stubConsoleFetch({ items: [approvalItem()], status: demoStatus })
     const user = userEvent.setup()
-    // #1145: the approval card lives on the exact (project, issue)
-    // standalone ticket work page.
-    window.history.replaceState(null, '', '/?project=demo&issue=42')
+    // #1145: the desk item entry is an issue navigation; the exact
+    // (project, issue) standalone ticket work page hosts the approval card.
     render(<App />)
+    await user.click(await openFixtureButton('在独立工单页打开 42'))
     const entry = await screen.findByTestId('open-project-rules', {}, { timeout: 4000 })
     await user.click(entry)
 
@@ -357,7 +357,8 @@ describe('issue-context rules navigation keeps its workbench flow', () => {
     await user.click(within(config).getByTestId('config-return-issue'))
     await waitFor(() => expect(screen.queryByTestId('project-config')).toBeNull())
     expect(await screen.findByTestId('open-project-rules')).toBeInTheDocument()
-    expect(window.location.search).toContain('project=demo')
-    expect(window.location.search).toContain('issue=42')
+    // #1135: the return is a navigation to the entry issue's own path —
+    // the issue address is kept, never rewritten into the chat address.
+    expect(window.location.pathname).toBe('/projects/demo/issues/42')
   })
 })

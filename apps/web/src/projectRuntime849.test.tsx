@@ -114,14 +114,32 @@ it('routes the same number from workload and queue by project and restores the p
   expect(await screen.findByLabelText('需求讨论输入框')).toBeInTheDocument()
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('beta')
   expect(within(screen.getByTestId('workspace')).getByText('#42 beta 的工作台工单')).toBeInTheDocument()
+  // #1135: the address bar carries the exact position — the ops team jump
+  // opens the issue address; the #953 direct entry displays the bound
+  // conversation over it without rewriting the address.
+  expect(window.location.pathname + window.location.search).toBe('/projects/beta/issues/42')
 
   await user.click(screen.getByRole('button', { name: '返回系统与管理' }))
   expect(screen.getByRole('tab', { name: '项目运行状态', selected: true })).toBeInTheDocument()
+  // The explicit return lands on the actual source subview and filter, in
+  // the URL as well as on screen.
+  expect(window.location.pathname + window.location.search).toBe('/system/project-runtime?project=beta')
   const restoredFilter = await screen.findByLabelText('系统项目筛选')
   expect(restoredFilter).toHaveValue('beta')
   await user.selectOptions(restoredFilter, 'alpha')
+  const historyDepth = window.history.length
   await user.click(screen.getByRole('tab', { name: '工作台' }))
+  // Top-bar workbench return goes to the last visited project address: the
+  // same bound beta conversation, not a reconstructed home page.
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('beta')
+  expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
+  expect(window.location.pathname + window.location.search).toBe('/projects/beta/issues/42')
+  expect(window.history.length).toBe(historyDepth + 1)
+  // Returning while the address is already current pushes nothing: the
+  // duplicate navigation is dropped entirely.
+  await user.click(screen.getByRole('tab', { name: '工作台' }))
+  expect(window.location.pathname + window.location.search).toBe('/projects/beta/issues/42')
+  expect(window.history.length).toBe(historyDepth + 1)
   await user.type(screen.getByLabelText('需求讨论输入框'), '发给 beta 的工单')
   await user.click(screen.getByRole('button', { name: '发送' }))
   // #1145: the standalone ticket page sends on the exact (project, issue)
@@ -174,6 +192,10 @@ it.each(['Runner 与 Team', '工作台'])('keeps readable queue rows at their or
 
 it.each(['Runner 与 Team', '工作台'])('distinguishes an unreadable queue from a verified empty queue in %s', async (area) => {
   const openQueue = async (queue: unknown[]) => {
+    // Each openQueue is an independent cold open: reset the shared jsdom
+    // address before rendering (the mid-test cleanup above does not run
+    // the file-level afterEach that normally resets it).
+    window.history.replaceState(null, '', '/')
     stubFetch({ ...status, teams: [], projects: [{ ...status.projects[0], queue }] })
     const user = userEvent.setup()
     render(<App />)
