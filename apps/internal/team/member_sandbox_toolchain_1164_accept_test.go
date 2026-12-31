@@ -23,6 +23,8 @@ package team
 // kept in $CV_ARTIFACT_DIR/acceptance/ outside the checkout.
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +32,91 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
+
+// Test1164OfficialJDKMemberLaunch uses the same opt-in as the provision
+// package's live official-source tests. Only the model CLI is replaced.
+func Test1164OfficialJDKMemberLaunch(t *testing.T) {
+	if os.Getenv("CV_TOOL_SUPPLY_NET") != "1" {
+		t.Skip("official-network acceptance requires CV_TOOL_SUPPLY_NET=1")
+	}
+	cachePath := filepath.Join(t.TempDir(), "tools")
+	root := ensureToolsLayout(t, cachePath)
+	// Some official archive directories are published without owner write
+	// permission. Restore it after both sandbox launches for TempDir cleanup.
+	t.Cleanup(func() {
+		if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || !entry.IsDir() {
+				return err
+			}
+			return os.Chmod(path, 0o700)
+		}); err != nil {
+			t.Errorf("prepare isolated tool cache for cleanup: %v", err)
+		}
+	})
+	platformDir := filepath.Dir(toolenv.HostDir(root, toolenv.Spec{Tool: toolenv.JDK, Version: "21"}))
+	if _, err := os.Stat(platformDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected an empty JDK cache, stat error = %v", err)
+	}
+	tm, sink := cv1164Team(t, cachePath)
+	tm.job.Project.Checks = [][]string{{"git", "diff", "--check"}}
+	bin := cv1164ModelCLI(t, `set -e
+echo "home=$JAVA_HOME"
+test "$(command -v java)" = "$JAVA_HOME/bin/java"
+test "$(command -v javac)" = "$JAVA_HOME/bin/javac"
+java -version
+javac -version
+javac -d "$CV_ARTIFACT_DIR" Main.java
+java -cp "$CV_ARTIFACT_DIR" Main
+if [ "$1" = rev ]; then
+  sentinel="$JAVA_HOME/cv1164-reuse-marker"
+  test "$(cat "$sentinel")" = original
+  if { printf changed > "$sentinel"; } 2> "$CV_ARTIFACT_DIR/write-error"; then
+    exit 1
+  fi
+  grep -Eq 'Operation not permitted|Read-only file system' "$CV_ARTIFACT_DIR/write-error"
+  echo 'cached release readable and read-only'
+fi
+echo 'completed'`)
+	var release, marker string
+	for _, id := range []string{"w1", "rev"} {
+		wt := t.TempDir()
+		writeGitOnlyChecksWorktree(t, wt)
+		if err := os.WriteFile(filepath.Join(wt, "Main.java"), []byte(`class Main {
+  public static void main(String[] args) { System.out.println("compiled and ran"); }
+}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := cv1164Run(t, tm, id, bin, wt); err != nil {
+			t.Fatalf("%s member launch: %v; notes: %v", id, err, cv1164Notes(sink))
+		}
+		report := cv1164Report(t, tm, id)
+		t.Logf("%s member report:\n%s", id, report)
+		for _, want := range []string{`version "21.`, "javac 21.", "compiled and ran\n", "completed\n"} {
+			if !strings.Contains(report, want) {
+				t.Fatalf("%s member did not report %q", id, want)
+			}
+		}
+		home := fieldValue(report, "home")
+		if id == "w1" {
+			manifest, err := toolenv.ReadManifest(home)
+			if err != nil || manifest.Tool != toolenv.JDK || home != toolenv.HostDir(root, toolenv.Spec{Tool: toolenv.JDK, Version: manifest.Version}) {
+				t.Fatalf("expected a published managed JDK at %q, got %+v, %v", home, manifest, err)
+			}
+			release = home
+			marker = filepath.Join(release, "cv1164-reuse-marker")
+			if err := os.WriteFile(marker, []byte("original"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if home != release || !strings.Contains(report, "cached release readable and read-only\n") {
+			t.Fatalf("reviewer did not reuse the same read-only JDK release %q", release)
+		}
+		if got, err := os.ReadFile(marker); err != nil || string(got) != "original" {
+			t.Fatalf("host marker changed: contents %q, error %v", got, err)
+		}
+	}
+}
 
 // Test1164SandboxedMemberLaunchKeepsManagedReleaseReadOnly launches a
 // member through the real entry in the git-only-checks repository and

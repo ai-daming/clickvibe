@@ -261,12 +261,8 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// exec or load under the macOS default-deny read boundary. Nothing
 	// writable is added, and a native argv[0] entry stays granted exactly
 	// as before by the launch's own executable grant.
-	// The member's declared-toolchain selections join the launch's own
-	// selected tools as explicit read grants (#1164): on macOS the exact
-	// release directories (the complete JDK root included) stay readable,
-	// on Linux the PATH-derived derivation mounts each verified companion
-	// root read-only.
-	launchCtx = withToolReadGrants(launchCtx, append(append([]execprep.Selection{}, toolResult.Selections...), memberSels...), ep.ReadFile)
+	launchCtx = withToolReadGrants(launchCtx, toolResult.Selections, ep.ReadFile)
+	launchCtx = withMemberToolReadGrants(launchCtx, memberSels)
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in

@@ -51,11 +51,15 @@ func TestExecEnvReusesLaunchAssembly(t *testing.T) {
 
 	// The launch's selections travel as explicit read grants on the exec
 	// context, composing with the command's own selections.
-	execCtx := withToolReadGrants(s.withWorkspaceHistory(t.Context()), s.memberLaunchSels)
+	execCtx := withMemberToolReadGrants(s.withWorkspaceHistory(t.Context()), s.memberLaunchSels)
 	grants := toolReadGrants(execCtx)
+	mounts := sandboxReadOnlyFromContext(execCtx)
 	for _, want := range []string{"/managed/jdk", "/managed/python"} {
 		if !slices.Contains(grants, want) {
 			t.Fatalf("exec context grants miss selected release %s: %v", want, grants)
+		}
+		if !slices.Contains(mounts, want) {
+			t.Fatalf("exec context exact mounts miss selected release %s: %v", want, mounts)
 		}
 	}
 

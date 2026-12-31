@@ -14,8 +14,8 @@ package team
 // consumed by the same explicit read-grant flow the boundary already
 // validates (normalizeSandboxReadPath), so a symlinked entry resolves to
 // its exact real file and non-directories are refused the same way as any
-// other read-grant entry. On Linux the boundary grants reads ambiently and
-// the entries are ignored, so the behavior is unchanged there.
+// other read-grant entry. Linux validates that list and mounts only paths
+// passed through its trusted read-only grant channel.
 
 import (
 	"context"
@@ -65,4 +65,19 @@ func withToolReadGrants(ctx context.Context, sels []execprep.Selection, files ..
 func toolReadGrants(ctx context.Context) []string {
 	grants, _ := ctx.Value(toolReadGrantsKey{}).([]string)
 	return grants
+}
+
+// withMemberToolReadGrants makes each selected managed release visible in
+// both member launch paths. Linux needs the complete release as an exact
+// read-only mount in its synthetic root. The ordinary read-grant list also
+// carries exact host entries and remains the source of grants on macOS.
+func withMemberToolReadGrants(ctx context.Context, sels []execprep.Selection) context.Context {
+	ctx = withToolReadGrants(ctx, sels)
+	var releases []string
+	for _, sel := range sels {
+		if sel.Release != "" {
+			releases = append(releases, sel.Release)
+		}
+	}
+	return withSandboxReadOnly(ctx, releases...)
 }
