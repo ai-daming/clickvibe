@@ -1,17 +1,14 @@
 import type { ConvView, Item, ProjectStatusView } from '../../api/types'
 import { convTitle } from '../../lib/derive'
 import { todoEntries, type TodoEntry } from '../todoModel'
+import { parseGraphRef } from '../ops/dependencyGraphModel'
 import type { RuntimeStatus, RuntimeTeam } from '../ops/runtimeModel'
 
-// Issue #1084: the workbench home aggregates「全部项目 / 单项目」scope,
-// the 待我处理 action strip, the 工单与依赖 views and the Intake
-// multi-session navigation. This module is the pure projection shared by
-// the component and its tests — no fetches, no React.
-
-/** '' is the 全部项目 scope; a project name narrows to that project. */
-export function scopedProjects(projects: string[], scope: string): string[] {
-  return scope ? projects.filter((p) => p === scope) : [...projects]
-}
+// Issue #1084 / #1136: the workbench home is bound to the sidebar's
+// currently selected project only. This module is the pure projection
+// shared by the component and its tests — no fetches, no React.
+// Every projection filters strictly on that project: an unknown or empty
+// project yields empty rows, never a fallback to all projects.
 
 export const WORKBENCH_STRIP_LIMIT = 4
 
@@ -27,17 +24,17 @@ export interface WorkbenchSessionRow {
   project: string
 }
 
-/** Intake multi-session rows for the current scope, newest first as returned. */
+/** Intake rows for the selected project only; empty scope yields none. */
 export function sessionRows(convs: ConvView[], scope: string): WorkbenchSessionRow[] {
   return convs
-    .filter((c) => !scope || c.project === scope)
+    .filter((c) => c.project === scope)
     .map((c) => ({ conv: c, title: convTitle(c), project: c.project }))
 }
 
-/** Merge queue projects for the scope; null/failed reads render no cards. */
+/** Merge queue cards of the selected project; empty scope yields none. */
 export function scopedQueueProjects(status: RuntimeStatus | null, scope: string): ProjectStatusView[] {
-  if (!status) return []
-  return scope ? status.projects.filter((p) => p.name === scope) : status.projects
+  if (!status || !scope) return []
+  return status.projects.filter((p) => p.name === scope)
 }
 
 export function teamQueueCount(status: RuntimeStatus | null, project: string): number {
@@ -66,6 +63,35 @@ function snapshotMembers(team: RuntimeTeam | undefined): { role: string; state: 
 /** The dependency titles a row waits on, from the open list's blocked_by. */
 export function upstreamKeys(item: Item): string[] {
   return (item.blocked_by ?? []).filter((key) => typeof key === 'string' && key.trim())
+}
+
+/** Drop dependency references owned by another project, keeping same-project
+ *  references (and unparseable entries, so unknown dependency details stay
+ *  explicit) with their original blocking/waiting field. */
+function projectRefs(refs: string[] | undefined, project: string): string[] | undefined {
+  if (!Array.isArray(refs)) return refs
+  const kept = refs.filter((ref) => {
+    const parsed = typeof ref === 'string' ? parseGraphRef(ref) : null
+    return parsed === null || parsed.project === project
+  })
+  return kept.length === refs.length ? refs : kept
+}
+
+/** The workbench dependency boundary: every item and every dependency slot
+ *  belongs to the sidebar's current project. Cross-project references never
+ *  reach the shared dependency graph or the workbench detail panel; the
+ *  shared graph's own off-scope rendering stays unchanged for its other
+ *  entries. */
+export function scopeWorkbenchItems(items: Item[], project: string): Item[] {
+  if (!project) return []
+  return items
+    .filter((it) => it.project === project)
+    .map((it) => {
+      const blocked_by = projectRefs(it.blocked_by, project)
+      const waiting_for = projectRefs(it.waiting_for, project)
+      if (blocked_by === it.blocked_by && waiting_for === it.waiting_for) return it
+      return { ...it, blocked_by, waiting_for }
+    })
 }
 
 export function workbenchItemKey(item: Item): string {
