@@ -30,6 +30,7 @@ func decodedDotSegment(d string) bool {
 
 // consoleProjectSections are the single-section pages under /projects/<p>.
 var consoleProjectSections = map[string]bool{
+	"workbench": true,
 	"chats": true, "issues": true, "todo": true, "queue": true,
 	"config": true, "logs": true, "usage": true, "storage": true,
 }
@@ -39,6 +40,7 @@ var consoleSystemSections = map[string]bool{
 	"overview": true, "runtime": true, "runner-team": true,
 	"project-runtime": true, "channels": true, "audit": true,
 	"posts": true, "logs": true, "storage": true, "usage": true,
+	"runner-config": true, "rules": true,
 }
 
 // IsPagePath reports whether u is a known Web Console frontend page route

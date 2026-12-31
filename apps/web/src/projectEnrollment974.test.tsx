@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { useState } from 'react'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ProjectPage from './components/ProjectPage'
@@ -26,8 +27,11 @@ function scopeOf(project = 'demo') {
   return { project } as never
 }
 
-function renderList(items: Item[], props: Record<string, unknown> = {}) {
-  return render(
+// #1135: the 工单列表 route owns the list/graph view; the fixture mirrors
+// that contract with a controlled view so the toggle is a real view report.
+function IssuesListFixture({ items, ...props }: { items: Item[] } & Record<string, unknown>) {
+  const [view, setView] = useState<'list' | 'graph'>('list')
+  return (
     <ProjectPage
       page="list"
       scope={scopeOf()}
@@ -37,9 +41,15 @@ function renderList(items: Item[], props: Record<string, unknown> = {}) {
       loading={false}
       refresh={() => {}}
       openIssue={vi.fn()}
+      view={view}
+      onViewChange={setView}
       {...props}
-    />,
+    />
   )
+}
+
+function renderList(items: Item[], props: Record<string, unknown> = {}) {
+  return render(<IssuesListFixture items={items} {...props} />)
 }
 
 function openItem(id: string, pre = false): Item {

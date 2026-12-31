@@ -92,11 +92,22 @@ it('top-bar toggle switches the theme, persists it and keeps route & draft', asy
   // RPG renames only the board entry's display label.
   expect(screen.getByRole('tab', { name: '酒馆留言板' })).toBeInTheDocument()
 
-  // Route and draft survive the switch untouched.
+  // Route and draft survive the switch untouched — in the address bar as
+  // well as on screen (#1135): the top-bar workbench return re-lands on the
+  // last visited conversation address without pushing a new entry.
+  const beforeLeave = window.location.pathname + window.location.search
   await user.click(screen.getByRole('tab', { name: '系统与管理' }))
   expect(screen.getByLabelText('运维与观察')).toBeInTheDocument()
+  const historyDepth = window.history.length
   await user.click(screen.getByRole('tab', { name: '工作台' }))
   expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toHaveValue('未保存的草稿内容')
+  // #1135: the top-bar workbench return re-lands on the last visited
+  // conversation address (one push for the real move), and returning while
+  // the address is already current pushes nothing.
+  expect(window.location.pathname + window.location.search).toBe(beforeLeave)
+  expect(window.history.length).toBe(historyDepth + 1)
+  await user.click(screen.getByRole('tab', { name: '工作台' }))
+  expect(window.history.length).toBe(historyDepth + 1)
 
   await user.click(toggle)
   expect(document.documentElement.dataset.theme).toBe('classic')
