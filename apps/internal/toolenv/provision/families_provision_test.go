@@ -26,12 +26,27 @@ type fixtureFile struct {
 	name string
 	body string
 	mode int64
+	// link non-empty turns the entry into a tar symlink with this
+	// Linkname (body is ignored).
+	link string
+	// dir turns the entry into a tar directory entry.
+	dir bool
 }
 
 func fixtureArchive(t *testing.T, wrapper string, files ...fixtureFile) []byte {
 	t.Helper()
 	var entries []any
 	for _, f := range files {
+		if f.dir {
+			entries = append(entries, &tar.Header{Name: wrapper + "/" + f.name + "/", Typeflag: tar.TypeDir, Mode: 0o755}, "")
+			continue
+		}
+		if f.link != "" {
+			entries = append(entries,
+				&tar.Header{Name: wrapper + "/" + f.name, Typeflag: tar.TypeSymlink, Linkname: f.link, Mode: 0o777},
+				"")
+			continue
+		}
 		mode := f.mode
 		if mode == 0 {
 			mode = 0o644

@@ -91,30 +91,45 @@ func openLockFile(path string) (*os.File, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("inspect lock directory %s: %w", dir, err)
 	}
-	root, err := os.OpenRoot(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("prepare lock directory: %w", err)
-		}
-		if root, err = os.OpenRoot(dir); err != nil {
+	// Concurrent first publishers of one release race on creating the
+	// same lock name through independent os.Root handles: the freshly
+	// created name can be observed as a transient ENOENT, and an
+	// immediate retry against a freshly opened root always succeeds.
+	// Retry only while the lock directory remains a real directory; any
+	// other error, or a directory that turned into something else, is
+	// reported as-is.
+	for attempt := 0; ; attempt++ {
+		root, err := os.OpenRoot(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("prepare lock directory: %w", err)
+			}
+			if root, err = os.OpenRoot(dir); err != nil {
+				return nil, fmt.Errorf("open lock directory %s: %w", dir, err)
+			}
+		} else if err != nil {
 			return nil, fmt.Errorf("open lock directory %s: %w", dir, err)
 		}
-	} else if err != nil {
-		return nil, fmt.Errorf("open lock directory %s: %w", dir, err)
+		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
+		if err == nil {
+			root.Close()
+			fi, err := f.Stat()
+			if err != nil {
+				f.Close()
+				return nil, err
+			}
+			if !fi.Mode().IsRegular() {
+				f.Close()
+				return nil, fmt.Errorf("release lock %s is not a regular file, refusing", path)
+			}
+			return f, nil
+		}
+		root.Close()
+		if attempt >= 2 || !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		if fi, lerr := os.Lstat(dir); lerr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return nil, err
+		}
 	}
-	defer root.Close()
-	f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		f.Close()
-		return nil, fmt.Errorf("release lock %s is not a regular file, refusing", path)
-	}
-	return f, nil
 }

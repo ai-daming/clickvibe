@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
@@ -80,6 +81,113 @@ func Test1164MacOSRootBinArchiveStillProvisioned(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(inst.Dir, "bin", "javac")); err != nil {
 		t.Fatalf("bin-at-root release lost canonical bin/javac: %v", err)
+	}
+}
+
+func Test1164MacOSHomeOfficialLinkShapesStayPromotable(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("guards the darwin promotion against breaking the official macOS archive's real link shapes")
+	}
+	version := "21.0.13.1+2"
+	files := append(macosHomeFixtureFiles(t, version),
+		// A relative file link inside the JDK home, resolving to a sibling
+		// file: must be promoted intact.
+		fixtureFile{name: "Contents/Home/lib/libjli.dylib", body: "jli"},
+		fixtureFile{name: "Contents/Home/lib/jli.dylib", link: "libjli.dylib"},
+		// The official archive also carries Contents/MacOS/libjli.dylib ->
+		// ../Home/lib/libjli.dylib, one level above Contents/Home and
+		// anchored at the staged Contents root: dropped with Contents by
+		// the normalization, never promoted.
+		fixtureFile{name: "Contents/MacOS", dir: true},
+		fixtureFile{name: "Contents/MacOS/libjli.dylib", link: "../Home/lib/libjli.dylib"},
+	)
+	src := jdkFixtureSourceWithFiles(t, version, files...)
+	layout := newToolsLayout(t)
+	pinFamilySeams(t, map[string]distSource{"jdk/" + version: src}, nil)
+
+	inst, err := Acquire(t.Context(), layout, toolenv.Spec{Tool: toolenv.JDK, Version: version})
+	if err != nil {
+		t.Fatalf("acquire macOS JDK with official link shapes: %v", err)
+	}
+	got, err := os.Readlink(filepath.Join(inst.Dir, "lib", "jli.dylib"))
+	if err != nil {
+		t.Fatalf("promoted link lost: %v", err)
+	}
+	if got != "libjli.dylib" {
+		t.Fatalf("promoted link target = %q, want sibling libjli.dylib", got)
+	}
+	if fi, err := os.Lstat(filepath.Join(inst.Dir, "lib", "libjli.dylib")); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("promoted link target not a regular file: err=%v mode=%v", err, fi.Mode())
+	}
+	if _, err := os.Lstat(filepath.Join(inst.Dir, "Contents")); !os.IsNotExist(err) {
+		t.Fatalf("Contents directory (and its above-home links) survived promotion: %v", err)
+	}
+}
+
+func Test1164MacOSHomeLinkEscapingPromotedRootRefused(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only: the promotion changes the effective link root only for the Contents/Home layout")
+	}
+	version := "21.0.13.1+2"
+	files := append(macosHomeFixtureFiles(t, version),
+		fixtureFile{name: "Contents/Home/lib/libjli.dylib", body: "jli"},
+		// Resolves inside the staged Contents tree (old extraction anchor),
+		// but after promoting lib/ two levels up it resolves outside the
+		// release root: the promotion must re-anchor the check and refuse.
+		fixtureFile{name: "Contents/Home/lib/escape", link: "../../MacOS/libjli.dylib"},
+		fixtureFile{name: "Contents/MacOS/libjli.dylib", body: "jli"},
+	)
+	src := jdkFixtureSourceWithFiles(t, version, files...)
+	layout := newToolsLayout(t)
+	pinFamilySeams(t, map[string]distSource{"jdk/" + version: src}, nil)
+
+	_, err := Acquire(t.Context(), layout, toolenv.Spec{Tool: toolenv.JDK, Version: version})
+	if err == nil {
+		t.Fatal("acquire must refuse a Contents/Home link that escapes the promoted release root")
+	}
+	if !strings.Contains(err.Error(), "outside Contents/Home") {
+		t.Fatalf("refusal must name the promotion root boundary, got %v", err)
+	}
+	published := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.JDK, Version: version})
+	if _, err := os.Lstat(published); !os.IsNotExist(err) {
+		t.Fatalf("refused distribution must not publish a release, found %s", published)
+	}
+}
+
+func Test1164MacOSHomeDirectorySymlinkRefused(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only promotion boundary")
+	}
+	version := "21.0.13.1+2"
+	files := append(macosHomeFixtureFiles(t, version),
+		fixtureFile{name: "Contents/Home/lib/bindir", link: "../bin"},
+	)
+	src := jdkFixtureSourceWithFiles(t, version, files...)
+	layout := newToolsLayout(t)
+	pinFamilySeams(t, map[string]distSource{"jdk/" + version: src}, nil)
+
+	_, err := Acquire(t.Context(), layout, toolenv.Spec{Tool: toolenv.JDK, Version: version})
+	if err == nil || !strings.Contains(err.Error(), "points at a directory") {
+		t.Fatalf("acquire must refuse a promoted directory symlink, got %v", err)
+	}
+}
+
+func Test1164MacOSHomePromotionCollisionRefused(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only promotion boundary")
+	}
+	version := "21.0.5+11"
+	// An archive that already carries bin/ at the stripped root AND the
+	// Contents/Home layout: promoting Home/bin would overwrite the staged
+	// bin, so the promotion must refuse instead of merging the two homes.
+	files := append(jdkFixtureFiles(t, version), macosHomeFixtureFiles(t, version)...)
+	src := jdkFixtureSourceWithFiles(t, version, files...)
+	layout := newToolsLayout(t)
+	pinFamilySeams(t, map[string]distSource{"jdk/" + version: src}, nil)
+
+	_, err := Acquire(t.Context(), layout, toolenv.Spec{Tool: toolenv.JDK, Version: version})
+	if err == nil || !strings.Contains(err.Error(), "collides with an existing staged entry") {
+		t.Fatalf("acquire must refuse a promotion colliding with existing staged entries, got %v", err)
 	}
 }
 
