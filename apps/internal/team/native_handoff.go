@@ -32,13 +32,22 @@ func (t *team) refreshPlatforms(ctx context.Context, previous []string) ([]strin
 	return current, true
 }
 
+// The platform list is an online-platform observation kept for native
+// migration — it may come from the job list or a refreshed live result and
+// can be legitimately empty — deduplicated and possibly including this
+// Runner's own platform, so a platform appearing there is availability
+// information, never proof that a second, independent Runner of the same
+// platform is online. The text must not push the Lead into a doomed
+// same-platform platform-verify against this machine, and it must not
+// forbid the call when a live discovery confirms an independent
+// same-platform Runner.
 func nativeOptions(observed []string) string {
 	current := runtime.GOOS + "/" + runtime.GOARCH
 	platforms := strings.Join(observed, ", ")
 	if platforms == "" {
 		platforms = "unknown"
 	}
-	return "Native execution here: " + current + ". Observed online Runner platforms: " + platforms + ". This is availability information only. Credentials, desktop, VM images and permission remain unproven. Reuse scoped observations and earlier work. A sandbox denial does not establish host absence. Check authorized alternatives before asking. " +
+	return "Native execution here: " + current + ". Online-platform observation (kept for native migration; deduplicated; may include this Runner's own platform): " + platforms + ". This observation cannot prove an independent second Runner of the same platform is online: do not start cv_platform_verify for this Runner's own platform from this observation alone, and do not treat the observation as forbidding the call when live discovery confirms an independent same-platform Runner. This is availability information only. Credentials, desktop, VM images and permission remain unproven. Reuse scoped observations and earlier work. A sandbox denial does not establish host absence. Check authorized alternatives before asking. " +
 		"Use cv_platform_verify for isolated commands on a matching authorized Runner. If a required check needs a different native Team environment and that environment is available and authorized, save work and use cv_wait with platform and summary. " +
 		"When no matching authorized environment is available, record the untested items, post-deployment checks and residual risks. Complete the project test plan's mandatory checks and continue with required checks available on this Runner, in authorized environments and in hosted CI. " +
 		"ClickVibe assumes no device acceptance environment by default. If the user explicitly required pre-merge on-device testing and provided a usable environment, treat the missing evidence from that environment as a normal verification gap. " +
