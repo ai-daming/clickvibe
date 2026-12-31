@@ -280,3 +280,8 @@ func expectedSandboxPath(clean string) (string, error) {
 	}
 	return filepath.Clean(clean), nil
 }
+
+// expandSandboxAlias: macOS resolves its aliases through expectedSandboxPath.
+func expandSandboxAlias(clean string) (string, error) {
+	return clean, nil
+}
