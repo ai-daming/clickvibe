@@ -74,6 +74,72 @@ func TestWindowsSandboxShortPathAliasAccepted(t *testing.T) {
 	}
 }
 
+// The same 8.3 alias must pass when it arrives only through the explicit
+// writable argument, with an ordinary long working directory, so the alias
+// handling is proven independently of the working dir input.
+func TestWindowsSandboxShortPathAliasWritableArgAccepted(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "grant-long-name-dir")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatalf("mkdir grant directory: %v", err)
+	}
+	short := windowsShortPath(t, real)
+
+	layout, err := sandboxPaths([]string{"tool"}, base, []string{short})
+	if err != nil {
+		t.Fatalf("sandboxPaths must accept an 8.3 short path passed only as a writable root, got %v", err)
+	}
+	if len(layout.writable) == 0 || layout.writable[0] != filepath.Clean(real) {
+		t.Fatalf("sandbox writable = %v, want [%q]", layout.writable, filepath.Clean(real))
+	}
+}
+
+// A reparse point named only through the explicit writable argument must be
+// refused even though the working directory is an ordinary directory.
+func TestWindowsSandboxReparseWritableArgRejected(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "real-target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	junction := filepath.Join(t.TempDir(), "junction-grant")
+	makeJunction(t, junction, target)
+	work := filepath.Join(t.TempDir(), "ordinary-work")
+	if err := os.Mkdir(work, 0o700); err != nil {
+		t.Fatalf("mkdir ordinary work dir: %v", err)
+	}
+
+	_, err := sandboxPaths([]string{"tool"}, work, []string{junction})
+	if err == nil {
+		t.Fatal("sandboxPaths must reject a junction passed only as a writable root, got nil error")
+	}
+	if !strings.Contains(err.Error(), "resolves through symlink") {
+		t.Errorf("junction writable-root rejection must name the reparse resolution, got %v", err)
+	}
+}
+
+// A missing path must fail closed deterministically before any Stat or
+// symlink resolution, without depending on junctions, symlinks or the
+// volume's 8.3 name generation.
+func TestWindowsSandboxMissingPathFailClosed(t *testing.T) {
+	base := t.TempDir()
+	missing := filepath.Join(base, "does-not-exist")
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("fixture path must be missing before the call, stat err %v", err)
+	}
+
+	if _, err := sandboxPaths([]string{"tool"}, missing, nil); err == nil {
+		t.Fatal("sandboxPaths must fail closed for a missing sandbox dir, got nil error")
+	} else if !strings.Contains(err.Error(), "sandbox path") {
+		t.Errorf("missing sandbox dir must fail closed at the component lookup, got %v", err)
+	}
+	if _, err := sandboxPaths([]string{"tool"}, base, []string{missing}); err == nil {
+		t.Fatal("sandboxPaths must fail closed for a missing writable root, got nil error")
+	} else if !strings.Contains(err.Error(), "sandbox path") {
+		t.Errorf("missing writable root must fail closed at the component lookup, got %v", err)
+	}
+}
+
 func TestWindowsSandboxReparseRootRejected(t *testing.T) {
 	base := t.TempDir()
 	target := filepath.Join(base, "real-target")
