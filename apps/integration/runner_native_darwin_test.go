@@ -127,9 +127,11 @@ func verifyRunnerNativeExit(t *testing.T, binary string, once bool) {
 	}()
 
 	model := append(fake(t, t.TempDir(), "native-lead", `cat >/dev/null
-# Exercise writes from a child of the model CLI.
+# Exercise writes from a child of the model CLI. macOS native read
+# isolation denies reading outside the sandbox's authorized paths, so
+# the sentinels are never read here; write denial is proven inside the
+# sandbox and their intact content is re-checked from the host below.
 for path do
-    test "$(cat "$path")" = 'keep this fixture'
     if /bin/sh -c 'printf overwrite > "$1"' sh "$path" 2>/dev/null; then
         echo 'protected write unexpectedly succeeded' >&2
         exit 21
@@ -215,6 +217,12 @@ printf 'native model stdout fixture\n'
 	}
 	if len(claim) != 48 || strings.Trim(claim, "0123456789abcdef") != "" || claim == nativeHeld || claim == nativeFresh {
 		t.Fatal("result did not report a fixture claim")
+	}
+	// Host-side sentinel integrity: the model's in-sandbox write attempts
+	// are done by the time the result arrives, so every witness still
+	// holds its original bytes.
+	for _, path := range protected {
+		nativeRead(t, path, nativeKeep)
 	}
 	session := p.RunSession(claim)
 	dir := filepath.Join(runtime, claim)
