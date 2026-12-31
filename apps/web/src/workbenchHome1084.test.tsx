@@ -172,6 +172,52 @@ describe('workbench single-project scope (#1136)', () => {
     expect(screen.queryByTestId('workbench-session-c-beta')).toBeNull()
   })
 
+  it('drops cross-project dependency references in the workbench graph and detail while keeping same-project waits', async () => {
+    await openWorkbench(twoProjectRoutes({
+      '/api/items': (path: string) => {
+        const project = new URLSearchParams(path.split('?')[1] ?? '').get('project') ?? ''
+        const items = project === 'beta'
+          ? [item('beta', '9', { status: 'approval', blocked_by: ['demo#42'], waiting_for: ['demo#42'] })]
+          : [
+              item('demo', '43'),
+              item('demo', '42', {
+                blocked_by: ['beta#9', 'demo#43'],
+                waiting_for: ['beta#9', 'demo#43'],
+              }),
+            ]
+        return { items }
+      },
+    }))
+    await waitFor(() => expect(screen.getByText('demo 工单 42')).toBeTruthy())
+    // The workbench list preview detail consumes the same scoped boundary:
+    // same-project dependencies stay, the other project's reference is gone.
+    fireEvent.click(screen.getByTestId('preview-issue-demo-42'))
+    const previewDetail = screen.getByTestId('workbench-detail-deps')
+    expect(previewDetail.textContent).toContain('demo#43')
+    expect(previewDetail.textContent).not.toContain('beta#9')
+    // Graph: the same-project waiting edge survives; the cross-project ref
+    // produces no external entry, project tag or wait count.
+    fireEvent.click(screen.getByTestId('workbench-view-graph'))
+    await waitFor(() => expect(screen.getByTestId('dependency-graph')).toBeTruthy())
+    const edge = document.querySelector('[data-edge-from="demo#43"][data-edge-to="demo#42"]')
+    expect(edge).toBeTruthy()
+    expect(edge?.getAttribute('data-edge-waiting')).toBe('true')
+    expect(screen.getByTestId('graph-node-demo#42').textContent).toContain('等待 1 项')
+    fireEvent.click(screen.getByTestId('graph-node-demo#42'))
+    const panel = screen.getByTestId('graph-detail')
+    expect(panel.textContent).not.toContain('beta')
+    expect(panel.textContent).not.toContain('外部引用')
+    expect(screen.queryByTestId('detail-external-beta#9')).toBeNull()
+    expect(screen.getByTestId('detail-upstream').textContent).toContain('上游（1）')
+    expect(screen.getByTestId('detail-upstream').textContent).toContain('demo#43')
+    expect(screen.getByTestId('detail-upstream').textContent).toContain('实际等待')
+    expect(screen.getByTestId('detail-waiting').textContent).toContain('demo#43')
+    expect(screen.getByTestId('detail-waiting').textContent).not.toContain('beta#9')
+    fireEvent.click(screen.getByTestId('graph-node-demo#43'))
+    expect(screen.getByTestId('detail-downstream').textContent).toContain('下游（1）')
+    expect(screen.getByTestId('detail-downstream').textContent).toContain('demo#42')
+  })
+
   it('an empty current project renders empty rows and an empty queue, never other projects', async () => {
     await openWorkbench(twoProjectRoutes())
     // Switch the sidebar project to beta (which has no open items).

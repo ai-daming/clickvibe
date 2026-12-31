@@ -114,8 +114,8 @@ it('answers a paused ticket, leaves a ticket note, and keeps a plain follow-up p
   // chat page through the conversation list's ticket record — the same
   // navigation this fixture follows.
   const openTicketPage = async () => {
-    const side = within(screen.getByRole('complementary', { name: '会话列表' }))
-    const record = side.getByRole('button', { name: /在独立工单页打开 / })
+    const side = within(await screen.findByRole('complementary', { name: '会话列表' }, timeout))
+    const record = await side.findByRole('button', { name: /在独立工单页打开 / }, timeout)
     await user.click(record)
     await waitFor(() => expect(window.location.pathname).toMatch(/^\/projects\/example\/issues\/[^/]+$/), timeout)
     ticketPath = window.location.pathname

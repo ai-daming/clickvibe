@@ -10,6 +10,7 @@ import LiveIssueDetail from './LiveIssueDetail'
 import { useWorkbenchData } from './useWorkbenchData'
 import {
   pendingStrip,
+  scopeWorkbenchItems,
   scopedQueueProjects,
   sessionRows,
   teamQueueCount,
@@ -58,11 +59,12 @@ export default function WorkbenchHome({
   const data = useWorkbenchData({ project, active })
   const clockActive = active && area === 'issues' && view !== 'queue'
   const now = useRunClock(clockActive)
-  const strip = useMemo(() => pendingStrip(data.items), [data.items])
+  const items = useMemo(() => scopeWorkbenchItems(data.items, project), [data.items, project])
+  const strip = useMemo(() => pendingStrip(items), [items])
   const sessions = useMemo(() => sessionRows(data.convs, project), [data.convs, project])
   const queueProjects = useMemo(() => scopedQueueProjects(data.status, project), [data.status, project])
   const selectedItem =
-    (selected ? data.items.find((it) => workbenchItemKey(it) === selected) : undefined) ?? null
+    (selected ? items.find((it) => workbenchItemKey(it) === selected) : undefined) ?? null
   const refreshAll = () => {
     data.refreshItems()
     data.refreshConvs()
@@ -168,7 +170,7 @@ export default function WorkbenchHome({
                 </button>
               ))}
             </div>
-            <span className="text-xs text-inkMuted">共 {data.items.length} 张工单 · 累计计时统一（#1070）</span>
+            <span className="text-xs text-inkMuted">共 {items.length} 张工单 · 累计计时统一（#1070）</span>
             <button
               type="button"
               className="cv-button ml-auto inline-flex items-center gap-1.5"
@@ -196,13 +198,13 @@ export default function WorkbenchHome({
           {view === 'list' ? (
             <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
               <div className="min-w-0">
-                {data.items.length === 0 && !data.itemsError ? (
+                {items.length === 0 && !data.itemsError ? (
                   <p role="status" className="text-sm text-inkMuted">
                     {data.itemsLoading ? '正在加载工单…' : '当前项目暂无开放工单'}
                   </p>
                 ) : (
                   <ul className="space-y-2" aria-label="工单列表">
-                    {data.items.map((it) => (
+                    {items.map((it) => (
                       <li
                         key={workbenchItemKey(it)}
                         className={`rounded-xl bg-surfaceRaised ring-1 ${
@@ -227,7 +229,7 @@ export default function WorkbenchHome({
             </div>
           ) : view === 'graph' ? (
             <DependencyGraph
-              items={data.items}
+              items={items}
               error={data.itemsError}
               stale={data.itemsStale}
               loading={data.itemsLoading}
