@@ -27,6 +27,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // Test1164SandboxedMemberLaunchKeepsManagedReleaseReadOnly launches a
@@ -65,7 +67,7 @@ func Test1164SandboxedMemberLaunchKeepsManagedReleaseReadOnly(t *testing.T) {
 	bin := cv1164ModelCLI(t,
 		`echo "path0=${PATH%%:*}"`+"\n"+
 			"if [ -f \""+sentinel+"\" ]; then echo \"read=$(cat "+sentinel+")\"; else echo \"read=MISSING\"; fi\n"+
-			"if printf tampered > \""+sentinel+"\" 2> \"$CV_ARTIFACT_DIR/cv1164-write-err.txt\"; then echo \"write=OK\"; else echo \"write=DENIED\"; fi\n")
+			"if { printf tampered > \""+sentinel+"\"; } 2> \"$CV_ARTIFACT_DIR/cv1164-write-err.txt\"; then echo \"write=OK\"; else echo \"write=DENIED\"; fi\n")
 	if err := cv1164Run(t, tm, "w1", bin, wt); err != nil {
 		if isSandboxDenied(err) {
 			t.Fatalf("host denies the platform sandbox (%v): real isolation NOT exercised here — project premise: hard failure, never a pass or a skip; keep the run log in $CV_ARTIFACT_DIR/acceptance", err)
@@ -85,7 +87,9 @@ func Test1164SandboxedMemberLaunchKeepsManagedReleaseReadOnly(t *testing.T) {
 	if got := fieldValue(report, "write"); got != "DENIED" {
 		t.Fatalf("REAL ISOLATION BREACH: writing the managed release from inside the authorized launch reported %q, report:\n%s", got, report)
 	}
-	if errBody, err := os.ReadFile(filepath.Join(tm.dir, "artifacts", "w1", "cv1164-write-err.txt")); err == nil {
+	if errBody, err := os.ReadFile(filepath.Join(tm.dir, "artifacts", "w1", "cv1164-write-err.txt")); err != nil {
+		t.Fatalf("the denied write must leave its failure evidence in the write-error log: %v", err)
+	} else {
 		msg := string(errBody)
 		if !strings.Contains(msg, "Operation not permitted") && !strings.Contains(msg, "Read-only file system") {
 			t.Fatalf("release write failed for an unexpected cause (boundary leak?): %s", msg)
