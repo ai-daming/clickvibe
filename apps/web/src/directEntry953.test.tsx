@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { useCallback, useState } from 'react'
 import Workspace from './components/Workspace'
 import type { FocusIssue } from './components/ops/contracts'
+import type { ProjectRoute } from './consoleRoute'
 import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item } from './api/types'
@@ -32,16 +33,16 @@ afterEach(() => {
 import { cleanup } from '@testing-library/react'
 
 // AppLike reproduces the real App contract: focusIssue is stateful and is
-// cleared once the jump is consumed; the workbench link reports the
-// address the workspace publishes.
-function AppLike({ initial, onLink }: { initial: FocusIssue; onLink?: (link: { project: string; issue: string | null }) => void }) {
+// cleared once the jump is consumed; explicit navigation publishes the
+// project route the shell then owns (#1135).
+function AppLike({ initial, onLink }: { initial: FocusIssue; onLink?: (route: ProjectRoute) => void }) {
   const [focusIssue, setFocusIssue] = useState<FocusIssue | null>(initial)
   const focusConsumed = useCallback(() => setFocusIssue(null), [])
-  const onWorkbenchLink = useCallback(
-    (link: { project: string; issue: string | null }) => onLink?.(link),
+  const onProjectNavigate = useCallback(
+    (route: ProjectRoute) => onLink?.(route),
     [onLink],
   )
-  return <Workspace focusIssue={focusIssue} onFocusConsumed={focusConsumed} onWorkbenchLink={onWorkbenchLink} />
+  return <Workspace focusIssue={focusIssue} onFocusConsumed={focusConsumed} onProjectNavigate={onProjectNavigate} />
 }
 
 const item42 = makeItem({ issue: { id: '42', title: '登录页记住我', body: '' }, status: 'running' })
@@ -83,7 +84,7 @@ function stubFetch(conv: ConvView, talk?: (body: Record<string, unknown>) => Res
 describe('real second-ticket entries address by the #952 associations', () => {
   it('a direct entry naming the second linked ticket opens its exact standalone detail over the original conversation, and the address keeps the entry issue', async () => {
     const conv = makeConv({ id: 'multi', issue_id: '42', issues: [{ id: '42' }, { id: '7' }] })
-    const links: { project: string; issue: string | null }[] = []
+    const links: ProjectRoute[] = []
     vi.stubGlobal('fetch', stubFetch(conv))
     const user = userEvent.setup()
     render(<AppLike initial={{ project: 'demo', issue: '7', nonce: 1 }} onLink={(l) => links.push(l)} />)
@@ -95,8 +96,11 @@ describe('real second-ticket entries address by the #952 associations', () => {
     expect(screen.getByTestId('ticket-detail-back')).toBeInTheDocument()
     // The associated original conversation stays mounted underneath.
     expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
-    // The direct address keeps naming the ticket the entry named.
-    await waitFor(() => expect(links[links.length - 1]).toMatchObject({ project: 'demo', issue: '7' }))
+    // The direct address keeps naming the ticket the entry named — the
+    // issue route is never rewritten into the conversation's chat address
+    // (#1135: conversation and issue addresses stay separated).
+    await waitFor(() => expect(links[links.length - 1]).toMatchObject({ kind: 'project', project: 'demo', page: 'issue', issueId: '7' }))
+    expect(links.some((l) => l.kind === 'project' && l.page === 'chat')).toBe(false)
 
     // A draft typed while the detail is open survives closing it.
     await user.type(screen.getByLabelText('需求讨论输入框'), '继续追问导出格式')
@@ -131,7 +135,7 @@ describe('real second-ticket entries address by the #952 associations', () => {
 
   it('the desk ticket entry reaches the second linked ticket through the association: detail with 返回原会话 instead of the source-less view', async () => {
     const conv = makeConv({ id: 'multi', issue_id: '42', issues: [{ id: '42' }, { id: '7' }] })
-    const links: { project: string; issue: string | null }[] = []
+    const links: ProjectRoute[] = []
     vi.stubGlobal('fetch', stubFetch(conv))
     const user = userEvent.setup()
     render(<AppLike initial={{ project: 'demo', issue: '42', nonce: 1 }} onLink={(l) => links.push(l)} />)
@@ -146,8 +150,9 @@ describe('real second-ticket entries address by the #952 associations', () => {
     expect(dialog).toHaveTextContent('导出日历')
     expect(screen.getByTestId('ticket-detail-back')).toBeInTheDocument()
     expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
-    // The desk entry's issue keeps naming the address.
-    await waitFor(() => expect(links[links.length - 1]).toMatchObject({ project: 'demo', issue: '7' }))
+    // The desk entry's issue keeps naming the address: openItem is an
+    // explicit issue navigation, not a chat rewrite (#1135).
+    await waitFor(() => expect(links[links.length - 1]).toMatchObject({ kind: 'project', project: 'demo', page: 'issue', issueId: '7' }))
   })
 
   it('the legacy external source-less entry is unchanged: no association, no 返回原会话', async () => {

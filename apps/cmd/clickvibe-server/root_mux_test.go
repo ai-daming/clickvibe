@@ -70,7 +70,7 @@ func TestRootMuxGuardRegression(t *testing.T) {
 	}
 
 	legal := []string{
-		"/", "/projects/demo", "/projects/demo/chats/c1",
+		"/", "/projects/demo", "/projects/demo/workbench", "/projects/demo/chats/c1",
 		"/projects/de%20mo/chats/c%2F1", "/system/overview",
 		"/assets/app.js", "/api/v1/projects",
 	}

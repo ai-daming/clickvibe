@@ -293,7 +293,7 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
 
   it('hands dialog locates and cross-project issue opens to the shell and closes the dialog', async () => {
     stubWide()
-    const onOpenIssue = vi.fn()
+    const navigations: unknown[] = []
     vi.stubGlobal('fetch', fetchFor([item42]))
     const user = userEvent.setup()
     function Desk() {
@@ -306,7 +306,7 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
         <Workspace
           focusIssue={focus}
           onFocusConsumed={() => setFocus(null)}
-          onOpenIssue={onOpenIssue}
+          onProjectNavigate={(route) => navigations.push(route)}
         />
       )
     }
@@ -315,7 +315,7 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
     await user.click(screen.getByRole('button', { name: '打开团队' }))
     let dialog = await screen.findByRole('dialog', { name: '团队详情' })
     await user.click(within(dialog).getByRole('button', { name: '打开跨项目工单' }))
-    expect(onOpenIssue).toHaveBeenCalledWith('beta', '42')
+    expect(navigations[navigations.length - 1]).toMatchObject({ kind: 'project', project: 'beta', page: 'issue', issueId: '42' })
     expect(screen.queryByRole('dialog', { name: '团队详情' })).toBeNull()
 
     await user.click(screen.getByRole('button', { name: '打开团队' }))

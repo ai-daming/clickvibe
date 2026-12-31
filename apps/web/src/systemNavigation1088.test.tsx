@@ -12,6 +12,9 @@ import {
 } from './components/ops/projectManagementModel'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 
+// Issue #1135: the shell is URL-driven; the workspace contract is wave A's
+// scope and stubbed here.
+
 // Issue #1088: shell/navigation integration for the dedicated
 // 系统与管理 → Runner 探针与路径配置 subview and the project-management tab.
 // The RunnerManagement component itself is owned by its own worker; the
@@ -22,10 +25,13 @@ vi.mock('./components/ops/RunnerManagement', () => ({
   default: () => createElement('div', { 'data-testid': 'runner-management-mounted' }, 'RunnerManagement'),
 }))
 
+vi.mock('./components/Workspace', async () => ({ default: (await import('./test/workspaceStub')).default }))
+
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
   localStorage.clear()
+  window.history.replaceState({}, '', '/')
 })
 
 const topNav = () => within(screen.getByRole('tablist', { name: '主导航' }))
