@@ -85,9 +85,16 @@ it('answers a paused ticket, leaves a ticket note, and keeps a plain follow-up p
       expect(divider[0].compareDocumentPosition(message) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     }
   }
+  // Every remount restores the session from the semantic chat URL itself:
+  // jsdom keeps window.location across unmounts, so App must reopen the
+  // conversation directly from /projects/example/chats/<id> — no sidebar
+  // re-selection may be involved.
   const reopen = async () => {
-    await user.click(await screen.findByRole('button', { name: /分页导出/ }, timeout))
+    app.unmount()
+    app = render(<App />)
+    await waitFor(() => expect(window.location.pathname).toBe(chatPath), timeout)
     await screen.findByLabelText('需求讨论输入框', {}, timeout)
+    expect(window.location.pathname).toBe(chatPath)
   }
   // Explicit answers go through 「答复问题」 on the composer (#950): plain
   // sends always stay in the conversation thread.
@@ -103,8 +110,10 @@ it('answers a paused ticket, leaves a ticket note, and keeps a plain follow-up p
       await user.click(screen.getByTestId('send-answer'))
     }
   }
+  let app: ReturnType<typeof render> | undefined
+  let chatPath = ''
   try {
-    let app = render(<App />)
+    app = render(<App />)
     const projects = await screen.findByLabelText('选择项目', {}, timeout)
     await user.selectOptions(projects, await within(projects).findByRole('option', { name: 'example' }, timeout))
     await user.type(screen.getByLabelText('需求描述'), '请支持分页')
@@ -114,13 +123,17 @@ it('answers a paused ticket, leaves a ticket note, and keeps a plain follow-up p
     await waitFor(() => timeline(), timeout)
     expect(offsets).toBeGreaterThan(0)
     expect(posts).toEqual(['/api/conversations/talk', '/api/conversations/confirm'])
+    // The address bar is the authority for this conversation: the chat is
+    // bound to an issue from here on, yet the path must stay a chat path.
+    chatPath = window.location.pathname
+    expect(chatPath).toMatch(/^\/projects\/example\/chats\/[^/]+$/)
+    expect(chatPath).not.toMatch(/\/issues\//)
 
     // Step 1 — paused ticket: the team's question is a todo; the explicit
     // answer clears it, and the lost-response retry reconciles the same
     // request id into one effect.
     app.unmount()
     await advance('pause')
-    app = render(<App />)
     await reopen()
     const waiting = await screen.findByTestId('decision-waiting', {}, timeout)
     expect(waiting).toHaveTextContent('Lead 有问题需要答复')
@@ -135,8 +148,6 @@ it('answers a paused ticket, leaves a ticket note, and keeps a plain follow-up p
     }, timeout)
     expect(posts).toEqual(lost ? ['/api/actions', '/api/actions'] : ['/api/actions'])
     if (lost) expect(ids[1]).toBe(ids[0])
-    app.unmount()
-    app = render(<App />)
     await reopen()
     await waitFor(() => timeline(PAUSE_ANSWER), timeout)
     expect(screen.queryByTestId('decision-waiting')).toBeNull()
@@ -144,7 +155,6 @@ it('answers a paused ticket, leaves a ticket note, and keeps a plain follow-up p
     // Step 2 — live Lead question while running, and the explicit note.
     app.unmount()
     await advance('ask')
-    app = render(<App />)
     await reopen()
     await waitFor(() => timeline('每页多少条？'), timeout)
     expect(await screen.findByTestId('decision-waiting', {}, timeout)).toHaveTextContent('每页多少条？')
@@ -164,9 +174,12 @@ it('answers a paused ticket, leaves a ticket note, and keeps a plain follow-up p
     }, timeout)
     expect(posts).toEqual(['/api/conversations/talk'])
     expect(within(detail).getByTestId('ticket-note-target')).toHaveTextContent(/可见范围：/)
-    // Back to the original conversation; the todo is still pending.
+    expect(window.location.pathname).toBe(chatPath)
+    // Back to the original conversation; the todo is still pending and the
+    // address bar never left the chat path despite the issue binding.
     await user.click(within(detail).getByTestId('ticket-detail-back'))
     await waitFor(() => expect(screen.queryByRole('dialog', { name: /工单详情/ })).toBeNull(), timeout)
+    expect(window.location.pathname).toBe(chatPath)
     expect(screen.getByTestId('decision-waiting')).toHaveTextContent('每页多少条？')
 
     // 2b — the explicit answer clears only this todo; the note stays.
@@ -199,15 +212,15 @@ it('answers a paused ticket, leaves a ticket note, and keeps a plain follow-up p
     }, timeout)
     expect(posts).toEqual(['/api/conversations/talk'])
 
-    app.unmount()
-    app = render(<App />)
     await reopen()
     await waitFor(() => timeline(PLAIN_FOLLOW_UP), timeout)
     expect(screen.queryByTestId('decision-waiting')).toBeNull()
+    expect(window.location.pathname).toBe(chatPath)
 
     expect(failures).toEqual([])
   } finally {
     if (failures.length) console.error(failures)
     vi.unstubAllGlobals()
+    app?.unmount()
   }
 })
