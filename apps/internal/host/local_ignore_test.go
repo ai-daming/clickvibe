@@ -580,11 +580,7 @@ func gitIgnoreOut(t *testing.T, dir string, env []string, args ...string) string
 		"GIT_AUTHOR_NAME=ClickVibe Server", "GIT_AUTHOR_EMAIL=server@clickvibe.test",
 		"GIT_COMMITTER_NAME=ClickVibe Server", "GIT_COMMITTER_EMAIL=server@clickvibe.test")
 	cmd.Env = append(cmd.Env, env...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
+	return gitStdout(t, cmd, fmt.Sprintf("git %v", args))
 }
 
 func TestLocalRemoveTemporaryIgnoreImmediatelyAfterCreate(t *testing.T) {
