@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
 // #833: minimal option answers in the existing issue discussion/reply flow.
@@ -25,6 +25,7 @@ function renderChat(conv: ConvView, item: Item | undefined, issueMessages?: Mess
     <ChatPane
       conv={conv}
       item={item}
+      standalone={!!item}
       issueMessages={issueMessages}
       modelEnabled={true}
       actionBusy={false}
@@ -70,6 +71,7 @@ describe('#833 question options in issue discussion', () => {
       <ChatPane
         conv={conv}
         item={makeItem({ status: 'running' })}
+        standalone
         issueMessages={[
           lead('当前问题', 'q1', ['方案 A', '方案 B']),
         ]}
@@ -100,7 +102,7 @@ describe('#833 question options in issue discussion', () => {
     const user = userEvent.setup()
     const { onRefresh } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', option])])
 
-    const input = screen.getByLabelText('需求讨论输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '尚未发送的手写草稿')
     await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'draft.png', { type: 'image/png' }))
     expect(screen.getByText(/draft\.png/)).toBeInTheDocument()
@@ -145,7 +147,7 @@ describe('#833 question options in issue discussion', () => {
     const user = userEvent.setup()
     renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
 
-    const input = screen.getByLabelText('需求讨论输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '我的手写草稿')
     await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'keep.png', { type: 'image/png' }))
 
@@ -246,6 +248,7 @@ describe('#833 question options in issue discussion', () => {
       <ChatPane
         conv={conv}
         item={itemQ2}
+        standalone
         issueMessages={[
           lead('问题一', 'q1', ['旧答案']),
           lead('问题二', 'q2', ['新答案']),
@@ -294,7 +297,7 @@ describe('#833 question options in issue discussion', () => {
     )
     const user = userEvent.setup()
     renderChat(conv, item, [lead('请自由回答', 'q9', ['仅供选项'])])
-    const input = screen.getByLabelText('需求讨论输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     // #953: only the explicit 「答复问题」 gesture answers the question; the
     // handwritten body keeps the reply identity without a question_id.
     await user.type(input, '我手写回答')
@@ -345,16 +348,16 @@ describe('#833 workspace discussion integration', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     // #1065: the todo entry beside the conversation may now offer the same
     // live question's choices too; these tests exercise the conversation
     // pane's own direct-answer semantics, so scope to the chat region.
-    const chat = within(screen.getByRole('region', { name: '对话' }))
+    const chat = within(await screen.findByRole('region', { name: '对话' }))
     expect(await chat.findByRole('button', { name: '新答案' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument()
 
-    const input = screen.getByLabelText('需求讨论输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '保留的草稿文字')
     await user.upload(chat.getByLabelText('选择要上传的文件'), new File(['png'], 'keep-draft.png', { type: 'image/png' }))
     await user.click(chat.getByRole('button', { name: '新答案' }))

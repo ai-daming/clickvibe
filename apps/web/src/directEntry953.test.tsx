@@ -89,8 +89,10 @@ describe('real second-ticket entries address by the #952 associations', () => {
     const user = userEvent.setup()
     render(<AppLike initial={{ project: 'demo', issue: '7', nonce: 1 }} onLink={(l) => links.push(l)} />)
 
-    // The exact second ticket's standalone detail — not the source-less
-    // view and not the primary issue's conversation alone.
+    // #1145: the entry lands on the standalone ticket work page; its
+    // detail entry (with the quote-back conversation) opens from the rail.
+    await screen.findByLabelText('需求讨论输入框')
+    await user.click(await screen.findByTestId('canvas-open-detail'))
     await screen.findByTestId('ticket-detail')
     await waitFor(() => expect(screen.getByTestId('ticket-detail-goal')).toHaveTextContent('导出日历'))
     expect(screen.getByTestId('ticket-detail-back')).toBeInTheDocument()
@@ -119,6 +121,8 @@ describe('real second-ticket entries address by the #952 associations', () => {
     const user = userEvent.setup()
     render(<AppLike initial={{ project: 'demo', issue: '7', nonce: 1 }} />)
 
+    await screen.findByLabelText('需求讨论输入框')
+    await user.click(await screen.findByTestId('canvas-open-detail'))
     await screen.findByTestId('ticket-detail')
     await waitFor(() => expect(screen.getByTestId('ticket-detail-goal')).toHaveTextContent('导出日历'))
     await user.click(screen.getByTestId('ticket-quote-question'))
@@ -146,6 +150,12 @@ describe('real second-ticket entries address by the #952 associations', () => {
     await user.click(screen.getByRole('button', { name: /待我处理/ }))
     await user.click(await screen.findByTestId('todo-row-demo-7'))
 
+    // #1145: the entry lands on the exact standalone ticket work page (no
+    // intrusive modal); its address keeps naming issue 7, and the ticket
+    // detail with 返回原会话 opens from the page's own detail entry.
+    await waitFor(() => expect(links[links.length - 1]).toMatchObject({ kind: 'project', project: 'demo', page: 'issue', issueId: '7' }))
+    await screen.findByRole('heading', { name: '#7 导出日历' })
+    await user.click(screen.getByTestId('canvas-open-detail'))
     const dialog = await screen.findByTestId('ticket-detail')
     expect(dialog).toHaveTextContent('导出日历')
     expect(screen.getByTestId('ticket-detail-back')).toBeInTheDocument()

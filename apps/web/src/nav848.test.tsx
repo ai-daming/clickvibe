@@ -147,15 +147,20 @@ describe('V4 project observation and system center navigation', () => {
       }),
     )
     const user = userEvent.setup()
+    // #1145: the desk item entry is an issue navigation; the exact
+    // (project, issue) standalone ticket work page hosts the collab tab.
     render(<App />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    await user.click(await openFixtureButton('在独立工单页打开 42'))
     await screen.findByLabelText('需求讨论输入框')
     await user.click(screen.getByRole('tab', { name: '协作记录' }))
     await screen.findByTestId('collab-members')
     await user.click(screen.getByRole('button', { name: '按成员定位日志' }))
 
     await waitFor(() =>
+      // #1145: the standalone ticket page's own execution-log read
+      // (limit=50) precedes the member locate.
       expect(logCalls(paths(calls))).toEqual([
+        '/api/logs?project=alpha&issue=42&limit=50',
         '/api/logs?project=alpha&issue=42&agent=w1&session=s1&page=1',
       ]),
     )
@@ -173,6 +178,9 @@ describe('V4 project observation and system center navigation', () => {
     expect(screen.getByLabelText('日志session筛选')).toHaveValue('')
     // Switching project dropped the inherited locate instead of re-firing it.
     expect(logCalls(paths(calls))).toEqual([
+      // #1145: the standalone ticket page's own execution-log read precedes
+      // the member locate; the project switch dropped the inherited locate.
+      '/api/logs?project=alpha&issue=42&limit=50',
       '/api/logs?project=alpha&issue=42&agent=w1&session=s1&page=1',
     ])
   })

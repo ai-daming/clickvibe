@@ -16,13 +16,34 @@ export interface WorkGroup {
   todos: string[]
 }
 
+// #1145: every ticket the conversation produced or reused — the verified
+// associations (conv.issues) plus the legacy issue_id, deduped by id, the
+// legacy entry first. Read-only facts only; navigation never creates an
+// association. A duplicate keeps the richest metadata (url/at) across the
+// legacy and verified entries for the same id. This is the single
+// authoritative list for the header, the rail, the list rows and the
+// work-start groups/todos.
+export function conversationIssueRecords(conv: Pick<ConvView, 'issue_id' | 'issues'>): ConversationIssue[] {
+  const byId = new Map<string, ConversationIssue>()
+  const push = (linked: ConversationIssue) => {
+    if (!linked?.id) return
+    const existing = byId.get(linked.id)
+    byId.set(
+      linked.id,
+      existing ? { ...existing, url: existing.url ?? linked.url, at: existing.at ?? linked.at } : linked,
+    )
+  }
+  if (conv.issue_id) push({ id: conv.issue_id })
+  for (const linked of conv.issues ?? []) push(linked)
+  return [...byId.values()]
+}
+
 // The conversation's server-verified associated issues (#952), falling back
 // to the legacy single issue_id. The single authoritative source for
 // project+issue addressing across the work groups, the todos rail and the
 // direct/legacy ticket entries — the client never infers an association.
 export function associatedIssues(conv: ConvView): string[] {
-  if (conv.issues && conv.issues.length > 0) return conv.issues.map((linked) => linked.id)
-  return conv.issue_id ? [conv.issue_id] : []
+  return conversationIssueRecords(conv).map((linked) => linked.id)
 }
 
 // The status wording of one group: the desk item is authoritative when the
@@ -38,17 +59,10 @@ export function workGroups(
   conv: ConvView,
   itemFor: (project: string, issue: string) => Item | undefined,
 ): WorkGroup[] {
-  const refs: ConversationIssue[] = associatedIssues(conv).map((id) => ({ id }))
-  // The legacy first issue always leads; verified associations beyond it
-  // follow in the order the server recorded them.
-  const ordered = conv.issue_id && !refs.some((r) => r.id === conv.issue_id)
-    ? [{ id: conv.issue_id }, ...refs]
-    : refs
-  const seen = new Set<string>()
+  const ordered = conversationIssueRecords(conv)
   const groups: WorkGroup[] = []
   for (const ref of ordered) {
-    if (!ref?.id || seen.has(ref.id)) continue
-    seen.add(ref.id)
+    if (!ref?.id) continue
     const item = itemFor(conv.project, ref.id)
     groups.push({
       issue: ref.id,

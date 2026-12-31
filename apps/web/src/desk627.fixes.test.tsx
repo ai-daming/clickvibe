@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, render, screen, within } from '@testing-library/react'
+import { act, cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import Workspace from './components/Workspace'
@@ -68,8 +68,8 @@ describe('#727 waiting reply attachment scope', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复：选 A 方案')
     expect(screen.queryByRole('button', { name: '添加引用' })).not.toBeInTheDocument()
@@ -107,25 +107,24 @@ describe('#727 waiting reply attachment scope', () => {
     }, conv)
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     expect(await screen.findByRole('link', { name: 'https://example.com/historical.txt' }))
       .toHaveAttribute('href', 'https://example.com/historical.txt')
     await user.type(input, '答复：按新材料改')
     await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['new'], 'new.txt'))
-    // #953: the plain send is a files-only talk on the conversation; the
-    // reply is the explicit gesture afterwards.
+    // #1145: the standalone ticket page sends the typed comment on the
+    // exact (project, issue) ticket channel with the new file only; the
+    // explicit answer gesture remains separate.
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(screen.getByLabelText('需求讨论输入框')).toHaveValue(''))
     expect(writePaths(fetchMock)).toEqual(['/api/conversations/talk'])
     const form = fetchMock.mock.calls.find(([path]) => path === '/api/conversations/talk')![1]?.body as FormData
     expect((form.get('files') as File).name).toBe('new.txt')
     const payload = JSON.parse(String(form.get('payload')))
-    // The plain send talks on the conversation with the typed text and the
-    // new file only; it never carries the issue-directed write identity.
-    expect(payload).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '答复：按新材料改' })
-    expect(payload).not.toHaveProperty('issue')
+    expect(payload).toMatchObject({ project: 'demo', issue: '42', text: '答复：按新材料改' })
+    expect(payload).not.toHaveProperty('conversation_id')
     expect(payload).not.toHaveProperty('expected_wait_id')
     // The typed reply reaches the ticket only through the explicit gesture.
     await user.type(screen.getByLabelText('需求讨论输入框'), '答复：按新材料改')
@@ -166,14 +165,16 @@ describe('#730/#729 approve scoping and conflicts', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     await screen.findByTestId('delivery-approval-card')
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(buttons[0])
     expect(await screen.findByRole('alert')).toHaveTextContent('没有执行此操作的权限')
     // Switch to ticket B: A's failure must not render anywhere in B's view.
-    await user.click(await screen.findByRole('button', { name: /#43 导出按钮/ }))
+    // #1145: switch by naming the exact project+issue again.
+    cleanup()
+    render(<Workspace focusIssue={{ project: 'demo', issue: '43', nonce: 2 }} />)
     await vi.waitFor(() => expect(screen.getByTestId('canvas-delivery')).toHaveTextContent('bbb222'))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.queryByTestId('desk-notice')).not.toBeInTheDocument()
@@ -215,12 +216,14 @@ describe('#730/#729 approve scoping and conflicts', () => {
       }),
     )
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(buttons[0]) // held in flight
     // Switch to B while A's approve is still pending.
-    await user.click(await screen.findByRole('button', { name: /#43 导出按钮/ }))
+    // #1145: switch by naming the exact project+issue again.
+    cleanup()
+    render(<Workspace focusIssue={{ project: 'demo', issue: '43', nonce: 2 }} />)
     await vi.waitFor(() => expect(screen.getByTestId('canvas-delivery')).toHaveTextContent('Issue #43'))
     // A's failure arrives late: it must not pollute B's view.
     await act(async () => { release(new Response('', { status })) })
@@ -252,8 +255,8 @@ describe('#730/#729 approve scoping and conflicts', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(buttons[0]) // left entry: response lost
     expect(await screen.findByRole('alert')).toHaveTextContent('网络异常')
@@ -290,8 +293,8 @@ describe('#730/#729 approve scoping and conflicts', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const canvasCard = await screen.findByTestId('canvas-delivery')
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     const itemsBefore = fetchMock.mock.calls.filter(([p]) => String(p).includes('/api/items')).length
@@ -339,8 +342,8 @@ describe('#730/#729 approve scoping and conflicts', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     expect(await screen.findByRole('alert')).toHaveTextContent('没有执行此操作的权限')
     // The candidate advances server-side; the next poll delivers the new
@@ -388,8 +391,8 @@ describe('#730/#729 approve scoping and conflicts', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复：选 A 方案')
     // #953: the waiting reply is the explicit 「答复问题」 gesture.
@@ -420,6 +423,7 @@ describe('#729 request identity across unknown outcomes', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
+    // The Intake conversation keeps its conversation-addressed talk route.
     render(<Workspace />)
     await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
@@ -472,8 +476,8 @@ describe('#729 request identity across unknown outcomes', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     try {
-      render(<Workspace />)
-      await user.click(await openFixtureButton(/#42 登录页记住我/))
+      // #1145: enter the exact (project, issue) standalone ticket work page.
+      render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
       const input = await screen.findByLabelText('需求讨论输入框')
       await user.type(input, '答复：选 A 方案')
       // The waiting reply is the explicit gesture; the public write keeps
@@ -499,7 +503,8 @@ describe('#729 request identity across unknown outcomes', () => {
         await vi.waitFor(() => expect(input).toHaveValue(''))
         expect(writePaths(fetchMock)).toEqual(['/api/actions', '/api/conversations/talk'])
         const body = JSON.parse(String(fetchMock.mock.calls.find(([p]) => p === '/api/conversations/talk')![1]?.body))
-        expect(body).toMatchObject({ conversation_id: 'c1', text: '答复：选 A 方案，改为 B' })
+        expect(body).toMatchObject({ project: 'demo', issue: '42', text: '答复：选 A 方案，改为 B' })
+        expect(body).not.toHaveProperty('conversation_id')
         expect(body.request_id).toBeUndefined()
         return
       }
@@ -542,8 +547,8 @@ describe('#729 request identity across unknown outcomes', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按截图改')
     await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
@@ -567,7 +572,7 @@ describe('#729 request identity across unknown outcomes', () => {
     // The material and its text travel together in the reconciled write.
     const form = fetchMock.mock.calls.filter(([p]) => p === '/api/conversations/talk')[1][1]?.body as FormData
     expect((form.get('files') as File).name).toBe('shot.png')
-    expect(JSON.parse(String(form.get('payload')))).toMatchObject({ conversation_id: 'c1', text: '按截图改，优先改边栏' })
+    expect(JSON.parse(String(form.get('payload')))).toMatchObject({ project: 'demo', issue: '42', text: '按截图改，优先改边栏' })
     await vi.waitFor(() => expect(screen.getByLabelText('需求讨论输入框')).toHaveValue(''))
     // The reply itself carries the conv identity and the needs_input
     // binding, independent of the current desk status.
@@ -594,8 +599,8 @@ describe('#729 request identity across unknown outcomes', () => {
         : jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复：按截图改')
     const picker = within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件')
@@ -623,8 +628,8 @@ describe('#729 request identity across unknown outcomes', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按截图改')
     await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))

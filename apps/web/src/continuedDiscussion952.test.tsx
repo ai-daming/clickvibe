@@ -42,6 +42,7 @@ interface RenderOptions {
   onOpenIssue?: (project: string, issue: string) => void
   mountKey?: string | number
   onRefresh?: ReturnType<typeof vi.fn>
+  standalone?: boolean
 }
 
 function pane(conv: ConvView, options: RenderOptions = {}) {
@@ -50,6 +51,7 @@ function pane(conv: ConvView, options: RenderOptions = {}) {
       key={options.mountKey ?? 0}
       conv={conv}
       item={options.item ?? makeItem()}
+      standalone={options.standalone ?? false}
       modelEnabled={options.modelEnabled ?? true}
       actionBusy={false}
       onActionBusyChange={vi.fn()}
@@ -104,9 +106,11 @@ describe('#952 legacy behaviour without the flag', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it('does not show associations when the server omits the issues field', () => {
+  // #1145: the legacy issue_id is always part of the conversation's
+  // read-only ticket records, even without a verified issues list.
+  it('shows the legacy issue as a read-only record when the server omits the issues field', () => {
     renderChat(makeConv({ id: `c-legacy-issues-${++seq}`, issue_id: '42' }))
-    expect(screen.queryByTestId('conv-issues')).not.toBeInTheDocument()
+    expect(screen.getByTestId('conv-issues')).toHaveTextContent('#42')
   })
 
   it('talks on its conversation from an issue-detail snapshot when the flag is present', async () => {
@@ -138,16 +142,20 @@ describe('#952 legacy behaviour without the flag', () => {
 })
 
 describe('#952 continued discussion opt-in', () => {
-  it('shows the server-verified associations read-only, with the legacy issue marked current, and fetches nothing', () => {
+  // #1145: every record is a plain read-only jump entry — a requirements
+  // conversation has no "current" ticket, the records dedupe legacy and
+  // verified associations, and clicking one opens the standalone page.
+  it('shows all ticket records read-only, legacy first, and fetches nothing', () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
-    renderChat(continuedConv(), { onOpenIssue: vi.fn() })
+    renderChat(continuedConv(), { onOpenIssue: vi.fn(), standalone: false })
     const list = screen.getByTestId('conv-issues')
-    expect(list).toHaveTextContent('#42（当前）')
+    expect(list).toHaveTextContent('#42')
     expect(list).toHaveTextContent('#43')
-    const current = screen.getByRole('link', { name: '关联工单 #42（当前）' })
-    expect(current).toHaveAttribute('href', 'https://github.com/acme/demo/issues/42')
-    expect(current).toHaveAttribute('target', '_blank')
+    expect(screen.queryByText('（当前）')).toBeNull()
+    const primaryLink = screen.getByRole('link', { name: '关联工单 #42，在新页面查看' })
+    expect(primaryLink).toHaveAttribute('href', 'https://github.com/acme/demo/issues/42')
+    expect(primaryLink).toHaveAttribute('target', '_blank')
     const secondaryLink = screen.getByRole('link', { name: '关联工单 #43，在新页面查看' })
     expect(secondaryLink).toHaveAttribute('href', 'https://github.com/acme/demo/issues/43')
     const secondaryEntry = screen.getByRole('button', { name: '关联工单 #43，查看工单' })
@@ -266,7 +274,7 @@ describe('#952 continued discussion opt-in', () => {
     expect(postedFiles(callInit(fetchMock.mock.calls[1]!))).toHaveLength(1)
   })
 
-  it('keeps header operations usable while discussion service is disabled', async () => {
+  it('keeps the requirements composer available while the discussion service is disabled, and ticket operations stay on the standalone page', async () => {
     const conv = continuedConv({ dev_round: 'r-service' })
     const item = makeItem({ status: 'running' })
     const fetchMock = vi.fn(async (path: string) => {
@@ -275,16 +283,19 @@ describe('#952 continued discussion opt-in', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    renderChat(conv, { item, modelEnabled: false })
+    const requirements = renderChat(conv, { item, modelEnabled: false })
     expect(screen.getByRole('alert')).toHaveTextContent('需求讨论暂时不可用')
-    // Plain sends stay disabled; composing remains possible so explicit
-    // answer gestures (none shown here) keep their text available.
+    // Plain requirement sends stay disabled; composing remains possible.
     expect(screen.getByLabelText('需求讨论输入框')).toBeEnabled()
     expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
     expect(screen.getByTestId('start-development')).toBeDisabled()
-    // Independent ticket operations stay usable without the discussion
-    // service; explicit note/reply components mount beside them.
+    // Ticket execution (header actions and ticket-channel sending) lives on
+    // the independent (project, issue) work page, not in this conversation.
+    expect(screen.queryByRole('button', { name: '更多操作' })).not.toBeInTheDocument()
+    requirements.unmount()
+    renderChat(conv, { item, modelEnabled: false, standalone: true })
     expect(screen.getByRole('button', { name: '更多操作' })).toBeEnabled()
+    expect(screen.getByLabelText('需求讨论输入框')).toBeEnabled()
     await user.click(screen.getByRole('button', { name: '更多操作' }))
     await user.click(screen.getByRole('menuitem', { name: '暂停' }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
@@ -507,26 +518,19 @@ describe('#952 explicit feedback to a secondary association through the existing
     await user.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
     expect(privateAttempts).toBe(1)
-    // The secondary association opens the existing issue entry. #953: the
-    // standalone detail never turns the private composer into a public
-    // comment box, and the private pending input stays untouched.
+    // The secondary association opens the existing issue entry. #1145: it
+    // lands on the exact (project, issue) standalone ticket work page —
+    // the conversation is never turned into that ticket's execution shell,
+    // and the private pending input is never replayed anywhere.
     await user.click(screen.getByRole('button', { name: '关联工单 #43，查看工单' }))
-    // #953: the secondary association opens that exact ticket's standalone
-    // detail over the original conversation — records plus a quote-ask
-    // entry. The private pending input stays in the conversation composer
-    // underneath: untouched, still locked, and never replayed anywhere.
-    await screen.findByTestId('ticket-detail')
-    expect(screen.getByTestId('ticket-detail-goal')).toHaveTextContent('次级关联工单')
-    const behind = screen.getByLabelText('需求讨论输入框') as HTMLTextAreaElement
-    expect(behind).toHaveValue('私有停用输入只属于 #42')
-    expect(behind).toBeDisabled()
-    expect(screen.getByRole('button', { name: '移除 private-only.txt' })).toBeDisabled()
+    // The entry lands on the exact standalone ticket work page for #43.
+    await screen.findByRole('heading', { name: '#43 次级关联工单' })
     expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     expect(writes.some((w) => w.payload.text === '明确反馈给次级工单 #43')).toBe(false)
     expect(privateAttempts).toBe(1)
-    // Returning to the original conversation with the detail's back control
-    // recovers the pending private input.
-    await user.click(screen.getByTestId('ticket-detail-back'))
+    // The pending private write stays keyed to its original conversation:
+    // returning to it recovers the unsent input, still locked.
+    await user.click(await screen.findByRole('button', { name: /^#42 登录页记住我/ }))
     const restored = await screen.findByLabelText('需求讨论输入框')
     expect(restored).toHaveValue('私有停用输入只属于 #42')
     expect(restored).toBeDisabled()

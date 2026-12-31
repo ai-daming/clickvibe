@@ -181,6 +181,7 @@ describe('ChatPane: a pending answer never hijacks the main send (#953)', () => 
       <ChatPane
         conv={conv}
         item={item}
+        standalone
         modelEnabled={true}
         actionBusy={false}
         onActionBusyChange={vi.fn()}
@@ -201,7 +202,7 @@ describe('ChatPane: a pending answer never hijacks the main send (#953)', () => 
       .map(([, init]: [string, RequestInit]) => postBody(init))
   }
 
-  it('an unknown answer outcome keeps its identity behind the explicit retry; an identical plain send still reaches the assistant', async () => {
+  it('an unknown answer outcome keeps its identity behind the explicit retry; an identical plain send still reaches the ticket channel', async () => {
     vi.stubGlobal('fetch', vi.fn(async (path: string) => {
       if (path === '/api/actions') return jsonResponse({ ok: false }, 500)
       if (path === '/api/conversations/talk') return jsonResponse({ conversation_id: 'c1', reply: '' })
@@ -234,10 +235,12 @@ describe('ChatPane: a pending answer never hijacks the main send (#953)', () => 
       expect(paths.filter((p) => p === '/api/conversations/talk')).toHaveLength(1)
     })
     expect(actionsCalls()).toHaveLength(2)
-    // The talk body went to the conversation, not the issue write.
+    // #1145: the standalone ticket work page sends on the issue channel,
+    // never as an answer or as a requirements conversation turn.
     const talkBody = postBody(((globalThis.fetch as any).mock.calls as [string, RequestInit][])
       .find(([p]) => p === '/api/conversations/talk')![1])
-    expect(talkBody).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '就按方案 A，模型用 gpt-4o' })
+    expect(talkBody).toMatchObject({ project: 'demo', issue: '42', text: '就按方案 A，模型用 gpt-4o' })
+    expect(talkBody).not.toHaveProperty('conversation_id')
     expect(talkBody).not.toHaveProperty('expected_wait_id')
 
     // 「改为新消息」 drops the identity: the banner and retry entry go away.
@@ -246,14 +249,15 @@ describe('ChatPane: a pending answer never hijacks the main send (#953)', () => 
     expect(screen.queryByTestId('intent-retry')).toBeNull()
   })
 
-  it('a plain send with an attachment goes to the assistant even while a reply result is unconfirmed', async () => {
+  it('a plain send with an attachment goes to the ticket channel even while a reply result is unconfirmed', async () => {
     vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
       if (path === '/api/actions') return jsonResponse({ ok: false }, 500)
       if (path === '/api/conversations/talk') {
         const form = init?.body
         if (!(form instanceof FormData)) throw new Error('expected multipart for file uploads')
         const payload = JSON.parse(String(form.get('payload')))
-        expect(payload).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '补充：看附件' })
+        expect(payload).toMatchObject({ project: 'demo', issue: '42', text: '补充：看附件' })
+        expect(payload).not.toHaveProperty('conversation_id')
         expect(form.getAll('files').length).toBe(1)
         return jsonResponse({ conversation_id: 'c1', reply: '' })
       }
@@ -294,7 +298,9 @@ describe('Workspace: a second linked ticket group opens the standalone detail (#
       if (url === '/api/issues/discussion') {
         const issue = new URLSearchParams(path.split('?')[1]).get('issue')
         const item = items.find((i) => i.issue.id === issue)
-        return jsonResponse({ project: 'demo', issue_id: issue, item, messages: [] })
+        // #1145/#952: the discussion carries the bound conversation id and
+        // its verified associations, like the real server does.
+        return jsonResponse({ ...conv, project: 'demo', issue_id: issue, item, messages: [] })
       }
       if (url === '/api/logs') return jsonResponse({ events: [] })
       if (url === '/api/logs/collaboration') return jsonResponse({ project: 'demo', issue: '42', members: [], review: { rounds: [], ready: false } })
@@ -311,24 +317,26 @@ describe('Workspace: a second linked ticket group opens the standalone detail (#
     await user.click(opener)
     await screen.findByLabelText('需求讨论输入框')
 
-    // The conversation's per-ticket todos render in the rail.
-    await screen.findByTestId('conversation-todos')
-    expect(screen.getByTestId('conv-todo-42')).toBeInTheDocument()
-    expect(screen.getByTestId('conv-todo-7')).toBeInTheDocument()
-
     // Expand the work-start groups and open the second ticket's group.
     await user.click(screen.getByRole('button', { name: /展开 .* 的开工分组/ }))
     const group = screen.getAllByRole('button', { name: /#7/ }).find((b) => b.className.includes('cv-work-group'))!
     await user.click(group)
+    // #1145: the group opens the exact (project, issue) standalone ticket
+    // work page for #7.
+    await screen.findByRole('heading', { name: '#7 导出日历' })
+    // The standalone page's todos rail carries both tickets of the group.
+    expect(screen.getByTestId('conversation-todos')).toBeInTheDocument()
+    expect(screen.getByTestId('conv-todo-42')).toBeInTheDocument()
+    expect(screen.getByTestId('conv-todo-7')).toBeInTheDocument()
+    // The ticket detail (with the quote-back conversation) opens from the
+    // page's rail and returns to the standalone page.
+    await user.click(screen.getByTestId('canvas-open-detail'))
     const dialog = await screen.findByTestId('ticket-detail')
     expect(dialog).toHaveTextContent('导出日历')
     expect(screen.getByTestId('ticket-detail-back')).toBeInTheDocument()
-    // The conversation underneath keeps its composer.
-    expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
-    // Returning lands back in the original conversation.
     await user.click(screen.getByTestId('ticket-detail-back'))
     await waitFor(() => expect(screen.queryByTestId('ticket-detail')).toBeNull())
-    expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '#7 导出日历' })).toBeInTheDocument()
   })
 })
 
@@ -525,17 +533,21 @@ describe('#953 pinned retry identities and synthetic direct-entry detail', () =>
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /待我处理/ }))
     await user.click(await screen.findByTestId('todo-row-demo-7'))
-    await screen.findByLabelText('需求讨论输入框')
-    // #953 association addressing: the desk ticket entry for the second
-    // linked ticket opens its standalone detail directly over the
-    // associated conversation — no manual canvas step needed.
+    // #1145 association addressing: the desk ticket entry for the second
+    // linked ticket lands on that exact standalone ticket work page; the
+    // quote-back conversation (the verified association's real id) is
+    // reached through the page's detail entry.
+    await screen.findByRole('heading', { name: '#7 导出日历' })
+    await user.click(screen.getByTestId('canvas-open-detail'))
     await screen.findByTestId('ticket-detail')
     expect(screen.getByTestId('ticket-detail-back')).toBeInTheDocument()
     await user.click(screen.getByTestId('ticket-quote-question'))
     expect(screen.getByTestId('ticket-quote-ask-original')).toBeInTheDocument()
     await user.click(screen.getByTestId('ticket-quote-ask-original'))
     await waitFor(() => expect(screen.queryByTestId('ticket-detail')).toBeNull())
-    // Back in the original conversation with the quote waiting in its composer.
-    expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
+    // #1145: 回原会话 lands on the original requirements conversation with
+    // the quote waiting in its composer, not on the ticket work page.
+    expect(await screen.findByRole('heading', { name: '需求讨论' })).toBeInTheDocument()
+    expect(screen.getByTestId('composer-quote')).toBeInTheDocument()
   })
 })

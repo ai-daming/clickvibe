@@ -66,6 +66,10 @@ async function open(entry: 'bound' | 'direct') {
   await advance(0)
   if (entry === 'bound') {
     fireEvent.click(screen.getByRole('button', { name: /#42 登录页记住我/ }))
+    await advance(0)
+    // #1145: the bound conversation stays a pure requirements discussion;
+    // continue to the ticket's standalone page through its read-only record.
+    fireEvent.click(screen.getByRole('button', { name: '关联工单 #42，查看工单' }))
   } else {
     fireEvent.click(screen.getByRole('tab', { name: '系统与管理' }))
     await advance(0)
@@ -124,17 +128,20 @@ describe.each(['bound', 'direct'] as const)('discussion refresh from %s entry', 
       expect(chat().getAllByText(question)).toHaveLength(1)
       expect(input()).toBe(composer)
     }
-    // #953: comments sent from the open page go to the conversation, and
-    // the Lead's replies come back through the same thread.
+    // #1145: the standalone (project, issue) work page sends ticket
+    // comments on the ticket channel, and the Lead's replies come back
+    // through the same discussion refresh.
     expect(fixture.posts.map((post) => post.text)).toEqual([
       '测试盘有空间了',
       '日志需要保留吗？',
     ])
     for (const post of fixture.posts) {
-      expect(post.conversation_id).toBe('c1')
-      expect(post).not.toHaveProperty('issue')
+      expect(post).toMatchObject({ project: 'demo', issue: '42' })
+      expect(post).not.toHaveProperty('conversation_id')
     }
-    if (entry === 'bound') expect(chat().getByText('建单前的沟通')).toBeInTheDocument()
+    // #1145: the pre-issue requirements chat stays in the pure intake
+    // conversation; the standalone ticket page shows only the discussion.
+    expect(chat().queryByText('建单前的沟通')).toBeNull()
   })
 
   it('keeps the timeline and unsent draft on a failed read and recovers in place', async () => {
@@ -167,7 +174,10 @@ describe.each(['bound', 'direct'] as const)('discussion refresh from %s entry', 
     await advance()
     expect(release).toBeTypeOf('function')
 
+    // #1145: switching to another ticket names the exact project+issue.
     fireEvent.click(screen.getByRole('button', { name: /#43 另一张工单/ }))
+    await advance(0)
+    fireEvent.click(screen.getByRole('button', { name: '关联工单 #43，查看工单' }))
     await advance(0)
     expect(chat().getByText('另一张工单的回复')).toBeInTheDocument()
     release(jsonResponse({ id: 'c1', messages: [message('lead', '上一张工单的迟到回复')] }))

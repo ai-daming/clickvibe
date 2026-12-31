@@ -3,7 +3,7 @@ import { Archive, ChevronDown, ChevronRight, Search, Ticket } from 'lucide-react
 import TurnIcon, { displayPhase } from './TurnIcon'
 import type { ConvView, Item } from '../api/types'
 import { convTitle, needsUserTurn, sortConversations, turnOf } from '../lib/derive'
-import { workGroups } from './conversationGroups'
+import { conversationIssueRecords, workGroups } from './conversationGroups'
 import './conversation-list.css'
 
 export const recentConversationLimit = 5
@@ -52,7 +52,8 @@ export default function ConversationList({
     // Work-start groups exist only with a fact lookup; a single group adds
     // nothing a flat row does not already show.
     const groups = itemFor ? workGroups(c, itemFor) : []
-    return { c, item, title, turn, label, archived, updated, groups }
+    const issues = conversationIssueRecords(c)
+    return { c, item, title, turn, label, archived, updated, groups, issues }
   }).filter(({ c, title, label, updated, groups }) => !needle || [
     title, label, c.id, updated, c.archived_at?.slice(0, 10),
     ...groups.map((g) => [g.title, g.statusLabel, ...g.todos]),
@@ -67,7 +68,7 @@ export default function ConversationList({
   }
   return (
     <ul className={all ? 'cv-conversation-results' : 'cv-recent'}>
-      {visible.map(({ c, item, title, turn, label, archived, updated, groups }) => (
+      {visible.map(({ c, item, title, turn, label, archived, updated, groups, issues }) => (
         <li key={c.id} className={groups.length > 1 ? 'cv-conv-grouped' : undefined}>
           <div className="cv-conv-row">
             <button
@@ -118,6 +119,26 @@ export default function ConversationList({
               </button>
             )}
           </div>
+          {issues.length > 0 && (
+            <div className="cv-conv-issues" role="group" aria-label={`${title} 的关联工单`} data-testid="conv-list-issues">
+              {issues.map((linked) => {
+                const group = groups.find((g) => g.issue === linked.id)
+                const recordTitle = group?.title
+                return (
+                  <button
+                    key={linked.id}
+                    type="button"
+                    className="cv-conv-issue"
+                    aria-label={`在独立工单页打开 ${linked.id}`}
+                    title={recordTitle ? `工单 ${linked.id} ${recordTitle} · 在独立工单页打开` : `工单 ${linked.id} · 在独立工单页打开`}
+                    onClick={() => onOpenGroup?.(c, linked.id)}
+                  >
+                    #{linked.id}
+                  </button>
+                )
+              })}
+            </div>
+          )}
           {groups.length > 1 && expanded.has(c.id) && (
             <ul id={`cv-groups-${c.id}`} className="cv-work-groups" aria-label={`${title} 的开工分组`}>
               {groups.map((group) => (
