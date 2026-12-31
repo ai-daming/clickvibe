@@ -226,7 +226,17 @@ export default function Workspace(props: WorkspaceProps) {
     select: (project: string) => {
       if (project === state.project) return
       props.onFocusConsumed?.()
-      navigate({ kind: 'project', project, page: 'home' })
+      // Switching projects keeps the observed page (待办、工单列表与其
+      // list/graph 视图、配置、日志、用量、存储 …) so a project switch from
+      // an observation page stays on that page for the new project; only
+      // identity-scoped addresses (chat/issue ids name one project's
+      // records) cannot cross projects and land on the new home instead.
+      const dest: ProjectRoute = !route || route.page === 'chat' || route.page === 'issue'
+        ? { kind: 'project', project, page: 'home' }
+        : route.page === 'issues'
+          ? { kind: 'project', project, page: 'issues', view: route.view }
+          : { kind: 'project', project, page: route.page }
+      navigate(dest)
     },
   }
   if (!scope.project)
@@ -895,60 +905,78 @@ function ProjectDesk({
   // read keeps the address and surfaces the error (missing or forbidden
   // ids never bounce anywhere).
   const routeKey = route ? buildConsoleRoute(route) : ''
+  // The conversation and issue addresses stay separated (#1135): an explicit
+  // /issues/:id route keeps naming the issue — the linked conversation is
+  // only the desk's displayed source, never an address rewrite. An issue
+  // route resolves after the conversation list is known: the linked
+  // conversation is displayed (a second linked ticket keeps its standalone
+  // detail over it, #953) and a ticket with no related session opens the
+  // development dialog directly under the issue address. A list read still
+  // in flight delays the conclusion; a failed list read never concludes
+  // "no session". The marker covers exactly one application of the issue
+  // address: leaving it (any other route) clears it, so a later return to
+  // the same address re-applies against the desk's current selection
+  // instead of being deduped forever.
   const appliedRoute = useRef('')
-  // An issue route resolves after the conversation list is known: a linked
-  // conversation is displayed (its chat path is reported as the address
-  // refinement) while a second linked ticket keeps its standalone detail
-  // over it; a ticket with no related session opens the development dialog
-  // directly under the issue address. A list read still in flight delays
-  // the conclusion; a failed list read never concludes "no session".
   const appliedIssueRoute = useRef('')
   useEffect(() => {
     if (!route || route.project !== current) return
     if (route.page === 'chat') {
-      if (appliedRoute.current === routeKey) return
+      appliedIssueRoute.current = ''
+      // The desk's displayed conversation is the application's target: a
+      // history return to the address after the selection moved (home
+      // reset, another chat) re-applies the open exactly once.
+      if (selectedIdRef.current === route.chatId) return
+      if (appliedRoute.current === routeKey) return // open already fired for this address
       appliedRoute.current = routeKey
-      if (selectedIdRef.current !== route.chatId) {
-        setProjectLocate(null)
-        setBodyTabHint(null)
-        setTicketDetail(null)
-        setDetails(false)
-        if (pendingQuoteFor !== route.chatId) {
-          setPendingQuote(null)
-          setPendingQuoteFor('')
-        }
-        void openConv(route.chatId)
+      setProjectLocate(null)
+      setBodyTabHint(null)
+      setTicketDetail(null)
+      setDetails(false)
+      if (pendingQuoteFor !== route.chatId) {
+        setPendingQuote(null)
+        setPendingQuoteFor('')
+      }
+      void openConv(route.chatId)
+      return
+    }
+    if (route.page !== 'issue') {
+      appliedIssueRoute.current = ''
+      return
+    }
+    if (!listLoaded) return // wait for the list: never conclude "no session" early
+    const linked = convs.find((c) => c.issue_id === route.issueId) ??
+      convs.find((c) => associatedIssues(c).includes(route.issueId))
+    const displayed = !!linked && selectedIdRef.current === linked.id
+    if (appliedIssueRoute.current === routeKey && (!linked || displayed)) return
+    appliedIssueRoute.current = routeKey
+    appliedRoute.current = routeKey
+    setProjectLocate(null)
+    // bodyTabHint is already scoped to its exact project+issue conversation;
+    // the openItem that navigated here may have just set it (工单正文直达),
+    // so it survives the route application.
+    if (!linked) {
+      void openIssueDiscussion(current, route.issueId)
+      return
+    }
+    if (displayed) {
+      // The conversation is already displayed: only a second linked
+      // ticket (#953) opens its standalone detail over it.
+      if (linked.issue_id !== route.issueId) {
+        setTicketDetail({ project: current, issue: route.issueId, conversationId: linked.id })
       }
       return
     }
-    if (route.page === 'issue') {
-      if (appliedIssueRoute.current === routeKey) return
-      if (!listLoaded) return // wait for the list: never conclude "no session" early
-      appliedIssueRoute.current = routeKey
-      const linked = convs.find((c) => c.issue_id === route.issueId) ??
-        convs.find((c) => associatedIssues(c).includes(route.issueId))
-      setProjectLocate(null)
-      setBodyTabHint(null)
-      if (linked) {
-        if (selectedIdRef.current !== linked.id) {
-          if (pendingQuoteFor !== linked.id) {
-            setPendingQuote(null)
-            setPendingQuoteFor('')
-          }
-          setDeskNotice(null)
-          void openConv(linked.id)
-        }
-        // The chat path is what is displayed: report the refinement once.
-        navigateTo({ kind: 'project', project: current, page: 'chat', chatId: linked.id })
-        if (selectedIdRef.current === linked.id || linked.issue_id !== route.issueId) {
-          // The conversation is already displayed (or a second linked
-          // ticket, #953): its standalone detail opens over the chat — the
-          // chat path is kept (#1135: related tickets never rewrite it).
-          setTicketDetail({ project: current, issue: route.issueId, conversationId: linked.id })
-        }
-      } else {
-        void openIssueDiscussion(current, route.issueId)
-      }
+    if (pendingQuoteFor !== linked.id) {
+      setPendingQuote(null)
+      setPendingQuoteFor('')
+    }
+    setDeskNotice(null)
+    void openConv(linked.id)
+    if (linked.issue_id !== route.issueId) {
+      // #953: a second linked ticket keeps its standalone detail over the
+      // conversation the issue address displayed.
+      setTicketDetail({ project: current, issue: route.issueId, conversationId: linked.id })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [route, routeKey, current, convs, listLoaded])

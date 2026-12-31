@@ -133,9 +133,15 @@ export function useProjectScope(focus?: FocusIssue | null, routeProject?: string
     }
   }, [attempt])
   const projects = directory?.projects ?? []
-  const requested = routeProject ?? focus?.project ?? selection
-  const missing = requested && projects.length && !projects.includes(requested)
-  const project = missing ? '' : requested || projects[0] || ''
+  // An explicit request (route, focus) that the directory no longer knows is
+  // diagnosed and keeps its address — never silently switched (#1135). A
+  // stale remembered selection is not an address: the root falls back to the
+  // first current-directory project instead of reporting a missing project.
+  const requested = routeProject ?? focus?.project ?? ''
+  const missing = !!requested && projects.length > 0 && !projects.includes(requested)
+  const project = missing
+    ? ''
+    : requested || (selection && projects.includes(selection) ? selection : projects[0]) || ''
   useEffect(() => {
     if (!project || !projects.includes(project)) return
     setSelection(project)
