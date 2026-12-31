@@ -11,8 +11,12 @@ import { normalizeStatus, type RuntimeStatus } from '../ops/runtimeModel'
 // workbench shares with the rest of the console: a poll failure never
 // flashes the view back to zero and never wipes user-visible state.
 // Items are read from the project-scoped list endpoint for the selected
-// project only; switching projects resets the families so no previous
-// project's rows, success state or error state can leak into the new one.
+// project only. Project switches never reach this hook as a prop change:
+// ProjectDesk is keyed by scope.project, so switching projects unmounts
+// the whole desk (and this hook with it) and the fresh mount starts from
+// clean initial state — no reset effect is needed for rows, success state
+// or error state to stay scoped. The per-family generation tickets guard
+// only the in-mount race of a stale response overwriting a newer read.
 
 const POLL_MS = 30_000
 
@@ -111,16 +115,6 @@ export function useWorkbenchData(args: { project: string; active: boolean }): Wo
       setStatusError(err instanceof Error ? `读取运行态失败：${err.message}` : '读取运行态失败')
     }
   }, [])
-
-  // A project switch must not carry the previous project's rows, success
-  // state or error state into the new project: reset the items family and
-  // let the fresh reads repopulate everything for the new scope.
-  useEffect(() => {
-    setItems([])
-    setItemsError(null)
-    setItemsHadResult(false)
-    setItemsLoading(true)
-  }, [project])
 
   useEffect(() => {
     if (!active) return

@@ -121,13 +121,27 @@ describe('workbench single-project scope (#1136)', () => {
   })
 
   it('keeps every area — todo strip, issue list, graph, queue, Intake — demo-only', async () => {
-    await openWorkbench(twoProjectRoutes())
+    // Mixed data: beta holds its own pending approval item and its own
+    // conversation, so every negative assertion below has a real
+    // cross-project counterpart that could have leaked.
+    await openWorkbench(twoProjectRoutes({
+      '/api/items': (path: string) => {
+        const project = new URLSearchParams(path.split('?')[1] ?? '').get('project') ?? ''
+        const items = project === 'beta'
+          ? [item('beta', '9', { status: 'approval' })]
+          : [item('demo', '42'), item('demo', '43', { status: 'approval' })]
+        return { items }
+      },
+    }))
     await waitFor(() => expect(screen.getByText('demo 工单 42')).toBeTruthy())
-    // The pending strip never shows the beta row (beta has no open items).
+    // The pending strip shows the demo pending item — and never beta's.
+    expect(screen.getByTestId('workbench-todo-demo-43')).toBeTruthy()
     expect(screen.queryByTestId('workbench-todo-beta-9')).toBeNull()
-    // Dependency graph carries only demo nodes.
+    // Dependency graph carries the demo nodes (positive) and no beta node.
     fireEvent.click(screen.getByTestId('workbench-view-graph'))
     await waitFor(() => expect(screen.getByTestId('dependency-graph')).toBeTruthy())
+    expect(screen.getByTestId('node-facts-demo#42')).toBeTruthy()
+    expect(screen.getByTestId('node-facts-demo#43')).toBeTruthy()
     expect(screen.queryByTestId('node-facts-beta#9')).toBeNull()
     // Merge queue shows only the demo card.
     fireEvent.click(screen.getByTestId('workbench-view-queue'))
@@ -369,6 +383,105 @@ describe('workbench refresh failure contract (#1084 / #1136)', () => {
     await waitFor(() => expect(screen.queryByTestId('workbench-convs-error')).toBeNull())
     expect(screen.getByTestId('workbench-session-c-demo')).toBeTruthy()
     expect(screen.queryByTestId('workbench-session-c-beta')).toBeNull()
+  })
+
+  it('a failed conversations refresh keeps the last valid sessions behind a bounded error, then recovers', async () => {
+    let failConvs = false
+    await openWorkbench(twoProjectRoutes({
+      '/api/conversations': () => {
+        if (failConvs) throw new Error('会话服务不可用')
+        return {
+          conversations: [makeConv({ id: 'c-demo', project: 'demo' })],
+        }
+      },
+    }))
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    await waitFor(() => expect(screen.getByTestId('workbench-session-c-demo')).toBeTruthy())
+    failConvs = true
+    // The shared 刷新 button lives in the issues view; it refreshes all
+    // three families including conversations.
+    fireEvent.click(screen.getByTestId('workbench-area-issues'))
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    const error = await screen.findByTestId('workbench-convs-error')
+    expect(error.textContent).toContain('上次结果')
+    expect(error.textContent).toContain('网络异常')
+    // The last valid sessions stay on screen, never flashed back to zero.
+    expect(screen.getByTestId('workbench-session-c-demo')).toBeTruthy()
+    expect(screen.queryByText('正在读取会话列表…')).toBeNull()
+    failConvs = false
+    fireEvent.click(screen.getByText('重试'))
+    await waitFor(() => expect(screen.queryByTestId('workbench-convs-error')).toBeNull())
+    expect(screen.getByTestId('workbench-session-c-demo')).toBeTruthy()
+  })
+
+  it('a late-arriving demo response after switching to beta is discarded by the generation ticket', async () => {
+    let releaseDemo: (value: unknown) => void = () => {}
+    const heldDemo = new Promise((resolve) => {
+      releaseDemo = resolve
+    })
+    await openWorkbench(twoProjectRoutes({
+      '/api/items': (path: string) => {
+        const project = new URLSearchParams(path.split('?')[1] ?? '').get('project') ?? ''
+        if (project === 'demo') return heldDemo as never
+        return { items: [] }
+      },
+    }))
+    // The first demo read is still in flight while we switch away.
+    const picker = screen.getByRole('combobox', { name: '选择项目' }) as HTMLSelectElement
+    fireEvent.change(picker, { target: { value: 'beta' } })
+    await waitFor(() => expect(screen.getByText('当前项目：beta')).toBeTruthy())
+    // While beta's read is still pending, demo's data is already gone.
+    expect(screen.queryByText('demo 工单 42')).toBeNull()
+    // Now the old demo response finally arrives with rows — it must not
+    // land in beta's workbench.
+    releaseDemo({ items: [item('demo', '42')] })
+    await waitFor(() => expect(screen.getByText('当前项目暂无开放工单')).toBeTruthy())
+    expect(screen.queryByText('demo 工单 42')).toBeNull()
+  })
+
+  it('a project switch clears all three error families while the new project\'s reads are pending', async () => {
+    let failDemo = true
+    await openWorkbench(twoProjectRoutes({
+      '/api/items': (path: string) => {
+        const project = new URLSearchParams(path.split('?')[1] ?? '').get('project') ?? ''
+        if (project === 'demo' && failDemo) throw new Error('后端不可用')
+        return { items: project === 'beta' ? [] : [item('demo', '42')] }
+      },
+      '/api/conversations': () => {
+        if (failDemo) throw new Error('会话服务不可用')
+        return {
+          conversations: [makeConv({ id: 'c-demo', project: 'demo' })],
+        }
+      },
+      '/api/status': () => {
+        if (failDemo) throw new Error('运行态不可用')
+        return statusPayload([{ issue: '42', stage: 'verify', drifts: 0 }])
+      },
+    }))
+    // All three families fail for demo; make each error visible.
+    await screen.findByTestId('workbench-items-error')
+    fireEvent.click(screen.getByTestId('workbench-view-queue'))
+    await waitFor(() => expect(screen.getByTestId('workbench-status-error')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    await waitFor(() => expect(screen.getByTestId('workbench-convs-error')).toBeTruthy())
+    // Switch to beta while beta's three reads are still pending: the old
+    // project's errors must already be gone everywhere.
+    fireEvent.click(screen.getByRole('button', { name: '工作台' }))
+    const picker = screen.getByRole('combobox', { name: '选择项目' }) as HTMLSelectElement
+    failDemo = false
+    fireEvent.change(picker, { target: { value: 'beta' } })
+    await waitFor(() => expect(screen.getByText('当前项目：beta')).toBeTruthy())
+    expect(screen.queryByTestId('workbench-items-error')).toBeNull()
+    expect(screen.queryByTestId('workbench-status-error')).toBeNull()
+    // Conversations too: open the intake area of the fresh mount — no old
+    // error, no old session, just the pending read's loading state.
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    expect(screen.queryByTestId('workbench-convs-error')).toBeNull()
+    expect(screen.queryByTestId('workbench-session-c-demo')).toBeNull()
+    // Items are likewise in a clean pending state: no demo rows, no error.
+    expect(screen.queryByTestId('workbench-items-error')).toBeNull()
+    expect(screen.queryByText('demo 工单 42')).toBeNull()
   })
 
   it('a project switch does not carry the previous project\'s error state into the new one', async () => {
