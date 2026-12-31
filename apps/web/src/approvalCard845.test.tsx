@@ -33,6 +33,7 @@ function renderChat(
     <ChatPane
       conv={nextConv}
       item={nextItem}
+      standalone
       modelEnabled
       actionBusy={false}
       approveIntent={approveIntent}

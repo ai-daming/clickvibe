@@ -1,9 +1,10 @@
+import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import type { Item } from './api/types'
-import { openFixtureButton, jsonResponse, makeConv, makeItem } from './test/helpers'
+import { jsonResponse, makeConv, makeItem } from './test/helpers'
 
 // #841 regression: a same-conversation question/body refresh must not close
 // the team dialog or the member detail the user is viewing. Only a real
@@ -88,10 +89,13 @@ describe('#841 team dialog lifecycle on same-selection refresh', () => {
         default: throw new Error(`unexpected fetch: ${path}`)
       }
     }))
-    render(<Workspace />)
-    const button = await openFixtureButton(/#42 已绑定工单/)
-    expect(listRequests).toBeGreaterThan(0)
-    fireEvent.click(button)
+    // #1145: the team rail reads on the exact (project, issue) standalone
+    // ticket page; the shell consumes the focus like the real App.
+    function FocusDesk() {
+      const [focus, setFocus] = useState<{ project: string; issue: string; nonce: number } | null>({ project: 'demo', issue: '42', nonce: 1 })
+      return <Workspace focusIssue={focus} onFocusConsumed={() => setFocus(null)} />
+    }
+    render(<FocusDesk />)
     const rail = await screen.findByTestId('team-rail-summary')
     await waitFor(() => expect(rail).toHaveTextContent('11 分钟'))
     await act(async () => sendOldList(jsonResponse({ items: [running] })))
@@ -184,11 +188,15 @@ describe('#841 team dialog lifecycle on same-selection refresh', () => {
     )
 
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 Review target/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    function FocusDesk() {
+      const [focus, setFocus] = useState<{ project: string; issue: string; nonce: number } | null>({ project: 'demo', issue: '42', nonce: 1 })
+      return <Workspace focusIssue={focus} onFocusConsumed={() => setFocus(null)} />
+    }
+    render(<FocusDesk />)
     // Both the chat timeline and the ticket detail pane legally render an
     // option button; scope to the chat intent like questionOptions833/837.
-    const chat = within(screen.getByRole('region', { name: '对话' }))
+    const chat = within(await screen.findByRole('region', { name: '对话' }))
     await user.click(await chat.findByRole('button', { name: 'Answer' }))
     await posted
 

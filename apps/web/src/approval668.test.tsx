@@ -273,28 +273,28 @@ describe('#668 Web Console approval evidence', () => {
     const discussionCalls = () =>
       fetchMock.mock.calls.filter(([path]) => String(path).startsWith('/api/issues/discussion')).length
 
-    // The assistant input never publishes to the ticket (#953: dialogs
-    // always reach the assistant, by the conversation's own id).
+    // #1145: the standalone ticket work page's composer writes on the
+    // exact (project, issue) ticket channel; it never carries a
+    // requirements conversation id or a fixed request identity.
     const user = userEvent.setup()
     await user.type(screen.getByLabelText('需求讨论输入框'), '触发审批刷新')
     await user.click(screen.getByRole('button', { name: '发送' }))
-    await vi.waitFor(() => expect(talks).toHaveLength(1))
-    expect(talks[0]).toMatchObject({ project: 'demo', conversation_id: 'issue:demo#668' })
-    expect(talks[0].issue).toBeUndefined()
-    expect(notes).toHaveLength(0)
+    await vi.waitFor(() => expect(notes).toHaveLength(1))
+    expect(notes[0]).toMatchObject({ project: 'demo', issue: '668', text: '触发审批刷新' })
+    expect(notes[0]).not.toHaveProperty('conversation_id')
+    expect(notes[0]).not.toHaveProperty('request_id')
+    expect(talks).toHaveLength(0)
     expect(writes).toHaveLength(0)
 
     // The real path: an explicit note from the standalone detail writes
     // only the named material to the ticket (issue branch, its own
     // request id, never a conversation id) and reads the ticket back.
     const beforeNote = discussionCalls()
-    // #999: the original conversation's own note composer now also exists;
-    // this test's note belongs to the standalone detail.
     const detailNote = () => within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容')
     await user.type(detailNote(), '触发审批刷新')
     fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
-    await vi.waitFor(() => expect(notes).toHaveLength(1))
-    const { request_id: noteRequestId, ...notePayload } = notes[0]
+    await vi.waitFor(() => expect(notes).toHaveLength(2))
+    const { request_id: noteRequestId, ...notePayload } = notes[1]
     expect(noteRequestId).toMatch(/^[A-Za-z0-9_-]+$/)
     expect(notePayload).toEqual({
       project: 'demo',

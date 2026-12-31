@@ -7,7 +7,7 @@ import OpsItemCard from './components/ops/OpsItemCard'
 import type { Item } from './api/types'
 import type { TeamDetailData, TeamDialogProps, TeamRailProps, TeamSurfaceScope } from './components/team/contracts'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { openFixtureButton, jsonResponse, makeConv, makeItem } from './test/helpers'
+import { jsonResponse, makeConv, makeItem } from './test/helpers'
 
 // Entry wiring for #841. The hook and the two display surfaces are owned by
 // other workers; these tests capture the exact props the existing entries
@@ -375,8 +375,13 @@ describe('#841 entry wiring: read runs only while the rail or dialog is actually
     const conv42 = makeConv({ id: 'c42', project: 'demo', issue_id: '42' })
     vi.stubGlobal('fetch', fetchFor([item42], [conv42]))
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 共享读取工单/))
+    // #1145: the team rail reads only on the standalone ticket page; the
+    // shell consumes the focus request like the real App does.
+    function FocusDesk() {
+      const [focus, setFocus] = useState<{ project: string; issue: string; nonce: number } | null>({ project: 'demo', issue: '42', nonce: 1 })
+      return <Workspace focusIssue={focus} onFocusConsumed={() => setFocus(null)} />
+    }
+    render(<FocusDesk />)
     await waitFor(() => expect(lastScope()).toMatchObject({ project: 'demo', issue: '42' }))
 
     const toggle = screen.getByRole('button', { name: '进展与详情面板' })

@@ -13,7 +13,7 @@ afterEach(() => {
   resetPendingWritesForTest()
 })
 
-function renderChat(conv = makeConv(), item?: ReturnType<typeof makeItem>) {
+function renderChat(conv = makeConv(), item?: ReturnType<typeof makeItem>, options: { standalone?: boolean } = {}) {
   const callbacks = {
     onRefresh: vi.fn(), readIntakeSnapshot: vi.fn(), onActionBusyChange: vi.fn(), onConflict: vi.fn(), onApprovalError: vi.fn(), onLocate: vi.fn(),
   }
@@ -27,6 +27,11 @@ function renderChat(conv = makeConv(), item?: ReturnType<typeof makeItem>) {
     <ChatPane
       conv={nextConv}
       item={nextItem}
+      // #1145: a bound conv rendered with its item exercises the ticket
+      // execution surfaces, which now live only on the standalone
+      // (project, issue) ticket work page; requirements-conversation cases
+      // opt out explicitly with { standalone: false }.
+      standalone={options.standalone ?? !!(nextConv.issue_id && nextItem)}
       modelEnabled
       actionBusy={false}
       approveIntent={approveIntent}
@@ -74,7 +79,7 @@ describe('ChatPane: no-fragmentation flow', () => {
     const item = makeItem()
     const conv = makeConv({ issue_id: '42', continued_discussion: true, messages: [{ at: '2025-01-01T01:00:00Z', role: 'assistant', text: '已建单' }] })
     const user = userEvent.setup()
-    renderChat(conv, item)
+    renderChat(conv, item, { standalone: false })
     // The composer is still there — no hidden input, no forced tab jump.
     expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
     expect(screen.getByTestId('issue-divider')).toHaveTextContent('已创建 Issue #42')
@@ -121,7 +126,7 @@ describe('ChatPane: no-fragmentation flow', () => {
   })
 
   it('adds a pasted file to the pending list after binding', () => {
-    renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem())
+    renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem(), { standalone: false })
     const input = screen.getByLabelText('需求讨论输入框')
     const file = new File(['log'], 'trace.txt', { type: 'text/plain' })
     fireEvent.paste(input, {
@@ -793,15 +798,15 @@ describe('ChatPane: decision cards', () => {
     })
     const user = userEvent.setup()
     renderChat(makeConv({ issue_id: '42', continued_discussion: true }), item)
-    expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
+    expect(screen.getByText('工单消息 · 公开')).toBeVisible()
     fireEvent.change(screen.getByLabelText('需求讨论输入框'), { target: { value: '请补充验收' } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
     const talkBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
     expect(talkBody).not.toHaveProperty('accept')
-    expect(talkBody).not.toHaveProperty('issue')
-    expect(talkBody).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '请补充验收' })
+    expect(talkBody).not.toHaveProperty('conversation_id')
+    expect(talkBody).toMatchObject({ project: 'demo', issue: '42', text: '请补充验收' })
     await user.click(screen.getByRole('button', { name: '批准交付' }))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
     expect(fetchMock.mock.calls[1][0]).toBe('/api/actions')
@@ -831,7 +836,7 @@ describe('ChatPane: more menu', () => {
 describe('#835 composer recipients and operation scope', () => {
   it('keeps the private draft when the same conversation binds to an issue', () => {
     const privateConv = makeConv()
-    const view = renderChat(privateConv)
+    const view = renderChat(privateConv, undefined, { standalone: false })
     expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
     const input = screen.getByLabelText('需求讨论输入框')
     fireEvent.change(input, { target: { value: '补充一个边界情况' } })
@@ -853,7 +858,7 @@ describe('#835 composer recipients and operation scope', () => {
   ])('routes %s / %s as private conversation talk, never a ticket comment', async (status, stage) => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
-    renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem({ status, progress: { stage, pulse: '', needs_action: false } }))
+    renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem({ status, progress: { stage, pulse: '', needs_action: false } }), { standalone: false })
     expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
     fireEvent.change(screen.getByLabelText('需求讨论输入框'), { target: { value: '请确认当前进展' } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
@@ -869,7 +874,7 @@ describe('#835 composer recipients and operation scope', () => {
     let fail!: (reason: Error) => void
     const fetchMock = vi.fn(() => new Promise<Response>((_, reject) => { fail = reject }))
     vi.stubGlobal('fetch', fetchMock)
-    const view = renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem())
+    const view = renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem(), { standalone: false })
     const input = screen.getByLabelText('需求讨论输入框')
     fireEvent.change(input, { target: { value: '只属于 demo 的会话消息' } })
     fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
@@ -898,7 +903,7 @@ describe('#835 composer recipients and operation scope', () => {
 
   it('keeps an external issue draft when the server assigns a conversation ID', () => {
     const external = makeConv({ id: 'external', issue_id: '42', kind: 'development', continued_discussion: true })
-    const view = renderChat(external, makeItem())
+    const view = renderChat(external, makeItem(), { standalone: false })
     const input = screen.getByLabelText('需求讨论输入框')
     fireEvent.change(input, { target: { value: '原工单草稿' } })
     fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
@@ -990,14 +995,14 @@ describe('#835 composer recipients and operation scope', () => {
     // The text and the attachments survive a refused answer gesture.
     expect(input).toHaveValue('华东')
     expect(screen.getByRole('button', { name: '移除 draft.png' })).toBeEnabled()
-    // A plain send delivers them to the conversation thread, never the ticket.
+    // A plain send delivers them to the ticket channel, never as an answer.
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
     expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
     const body = JSON.parse(String((fetchMock.mock.calls[0][1]?.body as FormData).get('payload')))
-    expect(body).not.toHaveProperty('issue')
+    expect(body).not.toHaveProperty('conversation_id')
     expect(body).not.toHaveProperty('expected_wait_id')
-    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '华东' })
+    expect(body).toMatchObject({ project: 'demo', issue: '42', text: '华东' })
   })
 })
 
@@ -1086,13 +1091,14 @@ describe('#876 execution results and wait identity', () => {
     // #953: an unclassified hold no longer turns the composer into a
     // public reply. The plain send goes to the conversation; the explicit
     // answer and the ticket actions stay separate gestures.
-    expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
+    expect(screen.getByText('工单消息 · 公开')).toBeVisible()
     fireEvent.change(screen.getByLabelText('需求讨论输入框'), { target: { value: '说明：保留原正文' } })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
     expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
     const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
-    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '说明：保留原正文' })
+    expect(body).toMatchObject({ project: 'demo', issue: '42', text: '说明：保留原正文' })
+    expect(body).not.toHaveProperty('conversation_id')
     expect(body).not.toHaveProperty('action')
     fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
     expect(screen.getByRole('menuitem', { name: '恢复' })).toBeEnabled()
@@ -1114,7 +1120,8 @@ describe('#876 execution results and wait identity', () => {
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
     expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
     const talk = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
-    expect(talk).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '华东' })
+    expect(talk).toMatchObject({ project: 'demo', issue: '42', text: '华东' })
+    expect(talk).not.toHaveProperty('conversation_id')
     expect(talk).not.toHaveProperty('expected_wait_id')
     expect(talk).not.toHaveProperty('question_id')
     // Answering the replaced question is a separate explicit gesture bound
@@ -1142,7 +1149,8 @@ describe('#876 execution results and wait identity', () => {
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
     expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
     const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
-    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '检查服务已恢复' })
+    expect(body).toMatchObject({ project: 'demo', issue: '42', text: '检查服务已恢复' })
+    expect(body).not.toHaveProperty('conversation_id')
     expect(body).not.toHaveProperty('expected_wait_id')
   })
 
@@ -1159,8 +1167,8 @@ describe('#876 execution results and wait identity', () => {
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
     expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
     const body = JSON.parse(String((fetchMock.mock.calls[0][1]?.body as FormData).get('payload')))
-    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '' })
-    expect(body).not.toHaveProperty('issue')
+    expect(body).toMatchObject({ project: 'demo', issue: '42', text: '' })
+    expect(body).not.toHaveProperty('conversation_id')
     expect(body).not.toHaveProperty('expected_wait_id')
     expect((fetchMock.mock.calls[0][1]?.body as FormData).getAll('files')).toHaveLength(1)
   })
@@ -1177,7 +1185,8 @@ describe('#876 execution results and wait identity', () => {
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
     expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
     const body = JSON.parse(String((fetchMock.mock.calls[0][1]?.body as FormData).get('payload')))
-    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '华东' })
+    expect(body).toMatchObject({ project: 'demo', issue: '42', text: '华东' })
+    expect(body).not.toHaveProperty('conversation_id')
     expect(body).not.toHaveProperty('expected_wait_id')
     expect(body).not.toHaveProperty('question_id')
     expect((fetchMock.mock.calls[0][1]?.body as FormData).getAll('files')).toHaveLength(1)
