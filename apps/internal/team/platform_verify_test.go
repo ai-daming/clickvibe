@@ -286,20 +286,48 @@ func TestPlatformVerifyExecutionFailure(t *testing.T) {
 
 // No matching Runner ends explicitly untested with the reason named, and no
 // open wait remains: the terminal answer arrives without a single query.
+// #1163: the report must name the missing independent matching Runner
+// explicitly, list every untested command, and direct a replay only after a
+// new independent matching Runner is later confirmed online — never a retry
+// against this Runner's own machine and never a wait for one. The same
+// reason code arrives from an older Server (after its own deadline), so the
+// wording keys on the code alone. The work-start capability context is only
+// a start-time hint when available, never later live confirmation.
 func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 	_, sess, fake := pvFixture(t)
 	fake.requestFn = pvUntestedNoMatch
-	out, err := sess.invoke("cv_platform_verify", pvArgs("", `[["go","test","./..."]]`))
+	out, err := sess.invoke("cv_platform_verify", pvArgs("", `[["go","build","./..."],["go","test","./..."]]`))
 	if err != nil {
 		t.Fatalf("invoke: %v", err)
 	}
-	for _, want := range []string{"untested", "no-matching-runner", "cmd1", "SSH alias"} {
+	for _, want := range []string{
+		"untested", "no-matching-runner", "SSH alias",
+		"No independent Runner on the target platform claimed this request",
+		"the origin Runner cannot claim its own verification request",
+		"does not by itself prove the platform is offline",
+		"If the work-start capability context hint was available",
+		"start-time observation of other online platform(s) excluding this Runner, not later confirmation",
+		"A Runner name or SSH alias cannot route the request",
+		"do not retry against this Runner's own machine",
+		"Replay the identical request only after an independent matching Runner is later confirmed online",
+		"otherwise record the commands below as untested with post-deployment checks and residual risks",
+		"missing evidence is never a pass",
+		// every requested command named untested
+		"Untested: cmd1, cmd2",
+		"- cmd1 [go build ./...]: no result",
+		"- cmd2 [go test ./...]: no result",
+	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("report missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "passed") {
-		t.Fatalf("a missing environment must never read as passed:\n%s", out)
+	for _, banned := range []string{
+		"passed", "re-query", "invoke cv_platform_verify again",
+		"Every command above", "already lists", "live capability context",
+	} {
+		if strings.Contains(out, banned) {
+			t.Fatalf("a missing-environment report must not suggest waiting, a pass, or later capability confirmation (%q):\n%s", banned, out)
+		}
 	}
 	if n := pvQueries(t, fake); n != 0 {
 		t.Fatalf("a terminal status needs no wait, got %d queries", n)
