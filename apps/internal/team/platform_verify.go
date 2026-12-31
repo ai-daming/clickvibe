@@ -342,7 +342,7 @@ func platformVerifyReport(req protocol.PlatformVerifyRequest, st protocol.Platfo
 		fmt.Fprintf(&b, "Cause: %s\n", r.Cause)
 	}
 	if st.State == protocol.PlatformVerifyUntested && st.Reason == protocol.PlatformVerifyReasonNoMatchingRunner {
-		b.WriteString("No eligible Runner claimed this request. This protocol matches platform and capacity, not device names. A Runner name or SSH alias cannot route the request. Check existing host observations before seeking new information.\n")
+		b.WriteString("No independent matching Runner claimed this request: the origin Runner can never claim its own verification request, so this reason only guarantees that no eligible independent Runner claimed it — it does not by itself prove the platform is offline. Every command above stayed untested — the missing evidence is never a pass. This protocol matches platform and capacity, not device names. A Runner name or SSH alias cannot route the request. Check existing host observations before seeking new information; do not retry against this Runner's own machine. The capability context already lists other online platform(s) excluding this Runner — consult that existing observation without a new query. Replay the identical request only after an independent online Runner of this platform is confirmed online (for example by that same live capability context); otherwise record these commands as untested with post-deployment checks and residual risks.\n")
 	}
 	fmt.Fprintf(&b, "Scope: %s\n", req.Scope)
 	if len(st.Untested) > 0 {
