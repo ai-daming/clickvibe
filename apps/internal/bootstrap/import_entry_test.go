@@ -54,6 +54,29 @@ func runImport(t *testing.T, f *importFixture, repo, answers string) (StepResult
 	return res, out.String()
 }
 
+// seedGithubOriginHead makes the local fixture look like a real clone whose
+// refs/remotes/origin/HEAD points at an existing remote-tracking branch:
+// the checked-out branch is mirrored under refs/remotes/origin/ first.
+func seedGithubOriginHead(t *testing.T, f *importFixture) {
+	t.Helper()
+	git := f.pctx.Results[0].Resolved
+	brOut, e := accessCommand(context.Background(), git, "git",
+		"-C", f.repo, "symbolic-ref", "--short", "HEAD")
+	if e != nil {
+		t.Skip("git unusable in this environment")
+	}
+	br := strings.TrimSpace(brOut)
+	if _, e := accessCommand(context.Background(), git, "git",
+		"-C", f.repo, "update-ref", "refs/remotes/origin/"+br, "HEAD"); e != nil {
+		t.Skip("git unusable in this environment")
+	}
+	if _, e := accessCommand(context.Background(), git, "git",
+		"-C", f.repo, "symbolic-ref", "refs/remotes/origin/HEAD",
+		"refs/remotes/origin/"+br); e != nil {
+		t.Skip("git unusable in this environment")
+	}
+}
+
 func readServerJSON(t *testing.T, path string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -94,17 +117,7 @@ func TestImportEntryTrialRecordsExactIssue(t *testing.T) {
 		"-C", f.repo, "remote", "add", "origin", "https://github.com/acme/demo.git"); e != nil {
 		t.Skip("git unusable in this environment")
 	}
-	// A real clone carries refs/remotes/origin/HEAD pointing at the remote
-	// default branch (#1165); the fixture mimics that instead of relying on
-	// the checked-out local branch.
-	if br, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
-		"-C", f.repo, "symbolic-ref", "--short", "HEAD"); e != nil {
-		t.Skip("git unusable in this environment")
-	} else if _, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
-		"-C", f.repo, "symbolic-ref", "refs/remotes/origin/HEAD",
-		"refs/remotes/origin/"+strings.TrimSpace(br)); e != nil {
-		t.Skip("git unusable in this environment")
-	}
+	seedGithubOriginHead(t, f)
 	f.pctx.Results = append(f.pctx.Results, fakeGHResult(t))
 	res, out := runImport(t, f, f.repo, "y\n7\ny\n")
 	if res.Status != StatusReady {
@@ -237,17 +250,7 @@ func TestImportEntryGitHubCheckoutDerivesRepoAndLabel(t *testing.T) {
 		"-C", f.repo, "remote", "add", "origin", "https://github.com/acme/demo.git"); e != nil {
 		t.Skip("git unusable in this environment")
 	}
-	// A real clone carries refs/remotes/origin/HEAD pointing at the remote
-	// default branch (#1165); the fixture mimics that instead of relying on
-	// the checked-out local branch.
-	if br, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
-		"-C", f.repo, "symbolic-ref", "--short", "HEAD"); e != nil {
-		t.Skip("git unusable in this environment")
-	} else if _, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
-		"-C", f.repo, "symbolic-ref", "refs/remotes/origin/HEAD",
-		"refs/remotes/origin/"+strings.TrimSpace(br)); e != nil {
-		t.Skip("git unusable in this environment")
-	}
+	seedGithubOriginHead(t, f)
 	res, out := runImport(t, f, f.repo, "\ny\n")
 	if res.Status != StatusReady {
 		t.Fatalf("want ready, got %+v\n%s", res, out)

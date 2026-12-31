@@ -51,6 +51,17 @@ func githubRemoteFixture(t *testing.T, branches ...string) string {
 	return clone
 }
 
+// testGit runs one real Git command in dir and returns its trimmed stdout.
+func testGit(t *testing.T, git, dir string, args ...string) string {
+	t.Helper()
+	out, e := accessCommand(context.Background(), git, "git",
+		append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@e.invalid"}, args...)...)
+	if e != nil {
+		t.Fatalf("git %v failed: %v", args, e)
+	}
+	return strings.TrimSpace(out)
+}
+
 func githubCandidate(checkout string) importCandidate {
 	return importCandidate{
 		entry: repoEntry{checkout: checkout},
@@ -119,6 +130,65 @@ func TestDeriveBaseBranchGithubMissingOriginHEADFailsWithoutLocalFallback(t *tes
 	}
 	if strings.Contains(err.Error(), "dev") {
 		t.Fatalf("the checked-out local branch must not become the base: %v", err)
+	}
+}
+
+// Recovery from a missing origin/HEAD uses the remote itself, not a local
+// branch: the GitHub-specific hint (fetch origin, set-head origin -a)
+// names the commands that actually repair the state, and running them lets
+// the same import succeed. The origin stays GitHub-classified while a local
+// URL rewrite keeps the fixture off the network.
+func TestImportEntryGithubRefreshHintRecovers(t *testing.T) {
+	git := gitResults(t)[0].Resolved
+	clone := githubRemoteFixture(t, "main")
+	localRemote := testGit(t, git, clone, "remote", "get-url", "origin")
+	testGit(t, git, clone, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+	testGit(t, git, clone, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+
+	f := newImportFixture(t)
+	res, out := runImport(t, f, clone, "\ny\n")
+	if res.Status != StatusFailed {
+		t.Fatalf("want failed before the refresh, got %+v\n%s", res, out)
+	}
+	for _, want := range []string{"run `git fetch origin`", "`git remote set-head origin -a`", "then re-run this entry"} {
+		if !strings.Contains(res.RecoveryHint, want) {
+			t.Fatalf("the GitHub hint must include %q, got %q", want, res.RecoveryHint)
+		}
+	}
+	// A temporary local URL rewrite sends the hinted refresh commands to the
+	// real local bare remote instead of the network; it is removed before the
+	// re-run so the fixture keeps its GitHub-classified origin.
+	testGit(t, git, clone, "config", "url."+localRemote+".insteadOf", "https://github.com/acme/demo.git")
+	for _, args := range [][]string{{"fetch", "--quiet", "origin"}, {"remote", "set-head", "origin", "-a"}} {
+		testGit(t, git, clone, args...)
+	}
+	testGit(t, git, clone, "config", "--unset-all", "url."+localRemote+".insteadOf")
+	res2, out2 := runImport(t, f, clone, "\ny\n")
+	if res2.Status != StatusReady {
+		t.Fatalf("the hinted refresh must let the import succeed, got %+v\n%s", res2, out2)
+	}
+	pr := mustLoadConfig(t, f.serverPath).Projects[0]
+	if pr.Kind != "github" || pr.Base != "main" {
+		t.Fatalf("want github project with base main after recovery, got %+v", pr)
+	}
+}
+
+// A dangling origin/HEAD — symbolic-ref pointing at a remote-tracking ref
+// that does not exist — must also be refused: symbolic-ref alone succeeds,
+// so the target ref is verified to resolve before it becomes the base.
+func TestDeriveBaseBranchGithubDanglingOriginHEADFails(t *testing.T) {
+	git := gitResults(t)[0].Resolved
+	clone := githubRemoteFixture(t, "main")
+	if _, e := accessCommand(context.Background(), git, "git", "-C", clone,
+		"symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/ghost"); e != nil {
+		t.Fatalf("setting a dangling origin/HEAD failed: %v", e)
+	}
+	_, err := deriveBaseBranch(context.Background(), git, githubCandidate(clone))
+	if err == nil {
+		t.Fatal("a dangling origin/HEAD must fail derivation")
+	}
+	if !strings.Contains(err.Error(), "ghost") {
+		t.Fatalf("the failure must name the dangling target: %v", err)
 	}
 }
 
@@ -205,6 +275,11 @@ func TestImportEntryGithubUnresolvableBaseFailsBeforeWrite(t *testing.T) {
 	}
 	if res.RecoveryHint == "" {
 		t.Fatalf("the failure must carry a recovery hint:\n%s", out)
+	}
+	for _, want := range []string{"git fetch origin", "git remote set-head origin -a"} {
+		if !strings.Contains(res.RecoveryHint, want) {
+			t.Fatalf("the GitHub hint must include %q, got %q", want, res.RecoveryHint)
+		}
 	}
 	after, e := os.ReadFile(f.serverPath)
 	if e != nil {

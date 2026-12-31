@@ -124,9 +124,13 @@ func derivePreview(ctx context.Context, gitDir string, cand importCandidate, dat
 	// Target branch: the checkout's actual branch the deliveries base on.
 	base, err := deriveBaseBranch(ctx, gitDir, cand)
 	if err != nil {
+		hint := "check out the branch deliveries should base on in the checkout, then re-run this entry"
+		if cand.kind == "github" {
+			hint = "run `git fetch origin` and `git remote set-head origin -a` in the checkout, then re-run this entry"
+		}
 		return importPreview{}, &StepResult{Status: StatusFailed,
 			Detail:       "the target branch could not be determined: " + err.Error(),
-			RecoveryHint: "check out the branch deliveries should base on in the checkout, then re-run this entry"}
+			RecoveryHint: hint}
 	}
 	preview.base = base
 
@@ -163,6 +167,13 @@ func deriveBaseBranch(ctx context.Context, gitDir string, cand importCandidate) 
 		}
 		if _, err := accessCommand(ctx, gitDir, "git", "check-ref-format", "refs/heads/"+short); err != nil {
 			return "", fmt.Errorf("the origin default branch name %q is not a valid Git branch reference", short)
+		}
+		// symbolic-ref alone also succeeds on a dangling origin/HEAD — one
+		// pointing at a remote-tracking ref that no longer exists — so the
+		// target must resolve, or the default stays unresolved.
+		if _, err := accessCommand(ctx, gitDir, "git", "-C", cand.entry.checkout,
+			"rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+short); err != nil {
+			return "", fmt.Errorf("the origin default branch reference points at refs/remotes/origin/%s, which does not exist in the checkout", short)
 		}
 		return short, nil
 	}
