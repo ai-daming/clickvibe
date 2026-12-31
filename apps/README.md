@@ -158,7 +158,7 @@ pending 事件改由共享原子写入机制落盘：因 pending 长期保留的
 {
   "models": {
     "lead": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
-    "reviewer": ["codex", "exec", "--sandbox", "runner", "-"],
+    "reviewer": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
     "max_workers": 3,
     "timeout_seconds": 1800,
     "specialists": [
@@ -167,7 +167,7 @@ pending 事件改由共享原子写入机制落盘：因 pending 长期保留的
         "name": "设计师",
         "description": "界面与视觉实现",
         "prompt": "以栅格系统为先，遵循现有设计语言。",
-        "model": ["codex", "exec", "--sandbox", "runner", "-"],
+        "model": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
         "skills": ["/opt/clickvibe/skills/design-checklist.md"],
         "tools": ["cv_team", "cv_talk", "cv_inbox", "cv_done"]
       }

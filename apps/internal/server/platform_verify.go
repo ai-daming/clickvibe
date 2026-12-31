@@ -273,6 +273,28 @@ func (s *Server) verifyBindingStale(ctx context.Context, j p.Job, binding p.Plat
 	return binding.StaleReason(j, current), nil
 }
 
+// verifyIndependentRunnerOnline reads the Server's local online-Runner
+// facts — the same heartbeat registry behind GET /api/status and dispatch
+// preference — and reports whether some Runner other than the request's
+// origin Runner is online and matches the target's GOOS/optional GOARCH.
+// Only online matters: a busy online Runner keeps the bounded wait, while
+// an offline Runner or one with an unknown platform never matches (#1163).
+func (s *Server) verifyIndependentRunnerOnline(target p.PlatformTarget, originRunner string) bool {
+	for _, e := range s.onlineCapabilityEntries() {
+		if e.ID == originRunner || e.Platform == "" {
+			continue
+		}
+		plat, ok := p.ParseRunnerPlatform(e.Platform)
+		if !ok {
+			continue
+		}
+		if target.Matches(plat.GOOS, plat.GOARCH) {
+			return true
+		}
+	}
+	return false
+}
+
 // verifyReopenLocked reopens one untested proven-absence record for a
 // fresh bounded attempt with the same wait bound as its original request.
 // The caller holds the verify table lock; on a persist failure the record
@@ -323,6 +345,13 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 		return p.PlatformVerifyStatus{}, fmt.Errorf("platform verify: binding no longer matches the current work: %s", stale)
 	}
 
+	// The accept-time availability fact (#1163): whether the Server can
+	// already see an online independent Runner matching the target. The
+	// origin Runner is excluded with the same scheduling semantics the
+	// claim path applies, so a single-Runner setup fails fast instead of
+	// holding a wait no poll can ever answer.
+	independentMatch := s.verifyIndependentRunnerOnline(req.Target, l.RunnerID)
+
 	s.verify.mu.Lock()
 	defer s.verify.mu.Unlock()
 	if existing := s.verifyLookup(req.Binding.Project, req.RequestID); existing != nil {
@@ -350,9 +379,12 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 		// and commands) may reopen only the proven-absent cases so a fixed
 		// environment or another suitable machine can complete it; late,
 		// duplicate or conflicting receipts still cannot replace the
-		// current attempt's conclusion.
+		// current attempt's conclusion. A proven absence from no matching
+		// Runner reopens only when an independent target-matching Runner is
+		// online right now: without one, replaying the same request would
+		// just re-pend the record for another guaranteed timeout (#1163).
 		untestedWaitMiss := existing.State == p.PlatformVerifyUntested && existing.Receipt == nil &&
-			existing.Reason == p.PlatformVerifyReasonNoMatchingRunner
+			existing.Reason == p.PlatformVerifyReasonNoMatchingRunner && independentMatch
 		untestedReceipt := existing.State == p.PlatformVerifyUntested &&
 			platformVerifyNeverLaunched(existing.Receipt)
 		if existing.State == p.PlatformVerifyUntested && existing.Receipt == nil &&
@@ -383,6 +415,15 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 		OriginRunner: l.RunnerID,
 		UpdatedAt:    s.now().UTC(),
 		Generation:   1,
+	}
+	// Fail fast (#1163): without an online independent target-matching
+	// Runner the bounded wait can never be claimed — the origin Runner is
+	// excluded from its own request — so the request concludes immediately
+	// as an explicit untested proven absence naming every untested command,
+	// exactly like a wait that expired without any matching Runner.
+	if !independentMatch {
+		rec.State = p.PlatformVerifyUntested
+		rec.Reason = p.PlatformVerifyReasonNoMatchingRunner
 	}
 	if err := s.verifySave(rec); err != nil {
 		return p.PlatformVerifyStatus{}, err
