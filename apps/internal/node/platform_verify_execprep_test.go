@@ -23,6 +23,19 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
+// realPath resolves a path to its true location so comparisons against
+// evidence from the child process stay exact on macOS, where /var is a
+// symlink to /private/var. A resolution failure fails the test instead of
+// silently weakening the assertion.
+func realPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("resolve real path of %s: %v", path, err)
+	}
+	return resolved
+}
+
 func shQuoted(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
@@ -321,9 +334,9 @@ func TestVerifyCommandManagedRunUsesCheckoutCwdAndPrivateHome(t *testing.T) {
 	}
 	out := string(data)
 	for _, want := range []string{
-		"cwd=" + work + "\n",
-		"home=" + filepath.Join(scratch, "home") + "\n",
-		"self=" + filepath.Join(toolenv.BinDir(releaseDir), "node") + "\n",
+		"cwd=" + realPath(t, work) + "\n",
+		"home=" + realPath(t, filepath.Join(scratch, "home")) + "\n",
+		"self=" + realPath(t, filepath.Join(toolenv.BinDir(releaseDir), "node")) + "\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("managed run evidence misses %q:\n%s", want, out)
