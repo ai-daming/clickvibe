@@ -1,6 +1,6 @@
 # macOS 原生 Runner 正常退出验收
 
-对应 [#827](https://github.com/ai-daming/clickvibe/issues/827) 第一项。验收入口为 `apps/integration/runner_native_darwin_test.go` 的 `TestRunnerNativeExit`。
+对应 [#827](https://github.com/ai-daming/clickvibe/issues/827) 第一项。验收入口为 `apps/integration/runner_native_darwin_test.go` 的 `TestRunnerNativeExit`。夹具自 [#1169](https://github.com/ai-daming/clickvibe/issues/1169) 起区分两层检查：沙箱内只验证授权外路径写入被拒，哨兵文件的完整内容由验收进程在沙箱外复读——macOS 原生读隔离会拒绝沙箱内读取这些路径。
 
 ## 在非嵌套 macOS 复验
 
@@ -28,7 +28,7 @@ GOCACHE="$native_go_dir/build" GOMODCACHE="$native_go_dir/modules" \
 | 单次 | `-once` 在前台完成，无隐藏 Team 子进程，退出码为 0，此时本次任务目录已回收。 |
 | 常驻 | 通过父 PID 找到实际隐藏 Team 的子 PID，正常退出由同一会话的 INFO 记录确认。外部轮询确认子 PID 已退出、任务目录消失和父 Runner 仍在运行。随后以 SIGTERM 停止父进程并确认退出码为 0。 |
 | 回收与留存 | 放行结果提交后在 10 秒内核对退出回收，并验证 Server 还能读回归档、找到 `team finished no_changes` 诊断。已持真实 flock 的模拟并发任务及其文件保留，另一未持锁的新鲜任务保留。 |
-| 写保护 | 模型子进程尝试覆盖 Server 项目、Server 归档、隔离的外部缓存哨兵和其他任务的文件，必须被拒绝，外部逐个复读原内容。专用 Go 构建缓存允许写入，回收后缓存哨兵继续保留。 |
+| 写保护 | 模型子进程在沙箱内逐个尝试覆盖 Server 项目、Server 归档、隔离的外部缓存哨兵和其他任务的文件，必须被拒绝；macOS 原生读隔离同时拒绝沙箱内读取这些授权外路径，哨兵原内容只由验收进程在沙箱外逐个复读确认（结果提交后与退出后各一次）。专用 Go 构建缓存允许写入，回收后缓存哨兵继续保留。 |
 
 并发见证目录由验收进程持锁，事先将该见证目录设为超过默认宽限。被验收的真实任务使用正常时间与默认宽限。日志给出父子 PID、非敏感会话标识、产物收据摘要，以及自放行结果提交至观察到回收的耗时。默认 30 分钟自然宽限由独立场景验证。
 
