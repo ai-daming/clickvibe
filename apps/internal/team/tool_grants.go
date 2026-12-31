@@ -25,27 +25,35 @@ import (
 
 type toolReadGrantsKey struct{}
 
-// withToolReadGrants carries the explicit read grants of one command's
-// selected tools and endpoint files to the sandbox. An empty set
-// grants nothing and returns an equivalent context.
+// withToolReadGrants adds the explicit read grants of one command's
+// selected tools and endpoint files to the sandbox, composing with any
+// grants already carried on ctx (#1164: a member launch carries the
+// declared-toolchain selections beside the launch's own selections, and a
+// cv_exec inside that member carries both again). An empty set grants
+// nothing and returns an equivalent context.
 func withToolReadGrants(ctx context.Context, sels []execprep.Selection, files ...string) context.Context {
+	previous := toolReadGrants(ctx)
 	var grants []string
-	for _, f := range files {
-		if f != "" {
-			grants = append(grants, f)
-		}
-	}
 	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		grants = append(grants, p)
+	}
+	for _, p := range previous {
+		add(p)
+	}
+	for _, f := range files {
+		add(f)
+	}
 	for _, sel := range sels {
 		p := sel.Release
 		if p == "" {
 			p = sel.Entry
 		}
-		if p == "" || seen[p] {
-			continue
-		}
-		seen[p] = true
-		grants = append(grants, p)
+		add(p)
 	}
 	if len(grants) == 0 {
 		return ctx

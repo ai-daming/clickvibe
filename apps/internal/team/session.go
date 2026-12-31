@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -82,6 +83,24 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	ep, err := s.handler().Start(s.team.dir, argv)
 	if err != nil {
 		return operation{}, "", err
+	}
+	// Declared-toolchain startup assembly (#1164): the member's worktree
+	// declarations are provisioned per family before anything starts, so
+	// git-only-checks projects still get their JDK/Python/pnpm/Go/Node
+	// through the managed cache. Each family is independent: a failure is a
+	// bounded note, never a launch failure or a silent fallback.
+	var memberSels []execprep.Selection
+	if s.handoff == nil && !s.idleBoard && !s.reviewReply {
+		asm := s.team.assembleMemberToolchains(s.ctx, dir, memberTmpDir(s.team.dir, s.me.id), env)
+		defer asm.close()
+		for _, note := range asm.notes {
+			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
+		}
+		if len(asm.additions) > 0 {
+			add := modelToolAdditions(asm.additions)
+			env = append(overrideEnv(env, add), add...)
+		}
+		memberSels = asm.selections
 	}
 	defer ep.Close()
 	launchCtx := withSandboxReadOnly(s.withWorkspaceHistory(s.ctx), endpointArgGrants(s.team.dir, ep.Args)...)
@@ -237,7 +256,12 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// exec or load under the macOS default-deny read boundary. Nothing
 	// writable is added, and a native argv[0] entry stays granted exactly
 	// as before by the launch's own executable grant.
-	launchCtx = withToolReadGrants(launchCtx, toolResult.Selections, ep.ReadFile)
+	// The member's declared-toolchain selections join the launch's own
+	// selected tools as explicit read grants (#1164): on macOS the exact
+	// release directories (the complete JDK root included) stay readable,
+	// on Linux the PATH-derived derivation mounts each verified companion
+	// root read-only.
+	launchCtx = withToolReadGrants(launchCtx, append(append([]execprep.Selection{}, toolResult.Selections...), memberSels...), ep.ReadFile)
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in
