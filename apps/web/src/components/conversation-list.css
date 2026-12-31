@@ -120,3 +120,26 @@
 .cv-work-group-todos {
   color: #b36300;
 }
+
+/* #1145: every ticket a requirements conversation produced stays visible as
+   a read-only list record with a one-click jump to its standalone work page. */
+.cv-conv-issues {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 2px 0 0 2px;
+}
+
+.cv-conv-issue {
+  padding: 1px 6px;
+  border: 1px solid var(--cv-line);
+  border-radius: 6px;
+  background: var(--cv-surface);
+  color: var(--cv-accent);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.cv-conv-issue:hover {
+  background: #e7edfd;
+}

@@ -23,7 +23,7 @@ describe('V4 issue thread', () => {
     })
     const item = makeItem({ status: 'needs_input', detail: '需要包含历史数据吗？' })
     const user = userEvent.setup()
-    render(<ChatTimeline conv={conv} item={item} hideLastDraftText={false} issueMessages={[
+    render(<ChatTimeline conv={conv} item={item} standalone hideLastDraftText={false} issueMessages={[
       creation, start, message('05', 'user', '开发怎么样了？'),
       message('06', 'lead', '正在核对格式'), end, message('42', 'user', '包含历史数据'),
     ]} />)
@@ -54,7 +54,7 @@ describe('V4 issue thread', () => {
       progress: { stage: '独立审查中', pulse: '团队正在独立审查本次改动。', needs_action: false },
     })
     const user = userEvent.setup()
-    const { rerender } = render(<ChatTimeline conv={conv} item={item} hideLastDraftText={false} onLocate={onLocate} />)
+    const { rerender } = render(<ChatTimeline conv={conv} item={item} standalone hideLastDraftText={false} onLocate={onLocate} />)
     expect(screen.getByRole('tab', { name: '执行动态', selected: true })).toBeVisible()
     expect(screen.getByText('独立评审中')).toBeVisible()
     expect(screen.getByText('Reviewer 还在核对')).toBeVisible()
@@ -74,7 +74,7 @@ describe('V4 issue thread', () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/logs/collaboration?project=demo&issue=42')
     expect(onLocate).toHaveBeenCalledWith({ view: 'logs', locate: { project: 'demo', issue: '42' } })
 
-    rerender(<ChatTimeline conv={{ ...conv, project: 'other', messages: [] }} item={item} hideLastDraftText={false} onLocate={onLocate} />)
+    rerender(<ChatTimeline conv={{ ...conv, project: 'other', messages: [] }} item={item} standalone hideLastDraftText={false} onLocate={onLocate} />)
     expect(screen.getByRole('tab', { name: '执行动态', selected: true })).toBeVisible()
     expect(screen.queryByText('Reviewer 还在核对')).toBeNull()
     expect(screen.queryByText('工单复盘 · demo #42')).toBeNull()
@@ -91,7 +91,7 @@ describe('V4 issue thread', () => {
     const issue = { id: '42', title: '外部工单', body: '', created_at: stamp('00') }
     const item = makeItem({ issue, run_started_at: stamp('02') })
     const user = userEvent.setup()
-    render(<ChatTimeline conv={conv} item={item} hideLastDraftText={false} />)
+    render(<ChatTimeline conv={conv} item={item} standalone hideLastDraftText={false} />)
 
     expect(screen.getByTestId('issue-divider').querySelector('time')?.dateTime).toBe(stamp('00'))
     const transition = screen.getByTestId('thread-transition')
@@ -119,7 +119,7 @@ describe('V4 issue actions', () => {
       progress: { stage: '独立审查中', pulse: '团队正在独立审查本次改动。', needs_action: false },
     })
     const user = userEvent.setup()
-    const { rerender } = render(<ChatHeader conv={conv} item={item} modelEnabled actionBusy={false} onAction={onAction} />)
+    const { rerender } = render(<ChatHeader conv={conv} item={item} standalone modelEnabled actionBusy={false} onAction={onAction} />)
     expect(screen.getByRole('heading', { name: '#42 登录页记住我' })).toBeVisible()
     expect(screen.getByText('独立评审中')).toBeVisible()
     expect(screen.getByText('进行中')).toBeVisible()
@@ -134,7 +134,7 @@ describe('V4 issue actions', () => {
     expect(onAction).toHaveBeenCalledTimes(1)
     expect(onAction).toHaveBeenCalledWith('partial', '补齐历史数据')
 
-    rerender(<ChatHeader conv={conv} item={makeItem({ status: 'closed', issue: { ...item.issue, closed: true } })} modelEnabled actionBusy={false} onAction={onAction} />)
+    rerender(<ChatHeader conv={conv} item={makeItem({ status: 'closed', issue: { ...item.issue, closed: true } })} standalone modelEnabled actionBusy={false} onAction={onAction} />)
     expect(screen.queryByRole('menuitem', { name: '记录部分交付' })).toBeNull()
     expect(screen.getByText('已关闭')).toBeVisible()
   })
@@ -144,19 +144,19 @@ describe('V4 issue actions', () => {
     const conv = makeConv({ issue_id: '42' })
     const item = makeItem({ status: 'approval' })
     const user = userEvent.setup()
-    const { rerender } = render(<ChatHeader conv={conv} item={item} modelEnabled actionBusy={false} onAction={onAction} />)
+    const { rerender } = render(<ChatHeader conv={conv} item={item} standalone modelEnabled actionBusy={false} onAction={onAction} />)
     await user.click(screen.getByRole('button', { name: '更多操作' }))
     await user.click(screen.getByRole('menuitem', { name: '记录部分交付' }))
     await user.type(screen.getByRole('textbox', { name: '剩余事项' }), '补齐历史数据')
     await user.click(screen.getByRole('button', { name: '确认记录部分交付' }))
     expect(screen.getByRole('textbox', { name: '剩余事项' })).toHaveValue('补齐历史数据')
 
-    rerender(<ChatHeader conv={conv} item={{ ...item, pr: { ...item.pr, head: 'new-head' } }} modelEnabled actionBusy={false} onAction={onAction} />)
+    rerender(<ChatHeader conv={conv} item={{ ...item, pr: { ...item.pr, head: 'new-head' } }} standalone modelEnabled actionBusy={false} onAction={onAction} />)
     expect(screen.getByRole('button', { name: '确认记录部分交付' })).toBeDisabled()
     expect(screen.getByRole('textbox', { name: '剩余事项' })).toHaveValue('补齐历史数据')
     expect(onAction).toHaveBeenCalledTimes(1)
 
-    rerender(<ChatHeader conv={{ ...conv, project: 'other' }} item={{ ...item, project: 'other' }} modelEnabled actionBusy={false} onAction={onAction} />)
+    rerender(<ChatHeader conv={{ ...conv, project: 'other' }} item={{ ...item, project: 'other' }} standalone modelEnabled actionBusy={false} onAction={onAction} />)
     expect(screen.queryByRole('textbox', { name: '剩余事项' })).toBeNull()
   })
 })

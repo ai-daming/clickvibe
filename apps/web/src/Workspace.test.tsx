@@ -5,7 +5,7 @@ import { useState } from 'react'
 import ConversationList from './components/ConversationList'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { flushInitialLoad, openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { flushInitialLoad, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
 afterEach(() => {
@@ -116,12 +116,13 @@ describe('Workspace: stale response guard', () => {
       }),
     )
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
-    await screen.findByLabelText('需求讨论输入框')
-    await user.click(screen.getByRole('button', { name: '更多操作' }))
+    // #1145: ticket execution actions live on the exact (project, issue)
+    // standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
+    const chatPane = await screen.findByRole('region', { name: '对话' })
+    await user.click(within(screen.getByRole('region', { name: '对话' })).getByRole('button', { name: '更多操作' }))
     await user.click(screen.getByRole('menuitem', { name: '取消工单' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('内部错误')
+    expect(await within(chatPane).findByRole('alert')).toHaveTextContent('内部错误')
     expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
     confirmSpy.mockRestore()
   })
@@ -332,11 +333,13 @@ it('shows a recovered issue binding in Workspace while an older conversation lis
   expect(read).toHaveBeenCalledTimes(3)
   await user.click(side().getByRole('button', { name: '全部会话' }))
   await user.type(screen.getByRole('searchbox', { name: '搜索会话' }), '#88')
-  expect(main().getByRole('button', { name: /#88/ })).toBeVisible()
+  // #1145: the selected conversation also shows the ticket as a read-only
+  // header record, so match the search-result row by its full title.
+  expect(main().getByRole('button', { name: /#88 核对后创建的工单/ })).toBeVisible()
 
   await act(async () => finishOldList(jsonResponse({ conversations: [current] })))
-  expect(main().getByRole('button', { name: /#88/ })).toBeVisible()
-  await user.click(main().getByRole('button', { name: /#88/ }))
+  expect(main().getByRole('button', { name: /#88 核对后创建的工单/ })).toBeVisible()
+  await user.click(main().getByRole('button', { name: /#88 核对后创建的工单/ }))
   expect(await screen.findByLabelText('对话')).toHaveTextContent('原始私有需求')
   expect(side().getByRole('button', { name: /#88/ })).toHaveAttribute('aria-current', 'true')
   expect(read).toHaveBeenCalledTimes(4)
@@ -883,8 +886,10 @@ describe('Workspace issue body proposal decisions', () => {
     }
   }
 
-  const openBodyTab = async (user: ReturnType<typeof userEvent.setup>, entry: RegExp) => {
-    await user.click(await screen.findByRole('button', { name: entry }))
+  // #1145: the body tab belongs to the exact (project, issue) standalone
+  // ticket work page; enter it through the direct issue entry.
+  const openBodyTab = async (user: ReturnType<typeof userEvent.setup>, project = 'demo', issue = '42', nonce = 1) => {
+    render(<Workspace focusIssue={{ project, issue, nonce }} />)
     await user.click(await screen.findByRole('tab', { name: '工单正文' }))
     // A decision-triggered refresh may reset the tab strip; keep the body
     // panel selected before asserting its content.
@@ -899,8 +904,7 @@ describe('Workspace issue body proposal decisions', () => {
     const decided = makeItem({ issue: { id: '42', title: '登录页记住我', body: '已采纳后的正文内容' }, status: 'running' })
     const s = bodyScenario({ convs: [makeConv({ id: 'c1', issue_id: '42' })], items: [itemWithProposal()] })
     const user = userEvent.setup()
-    render(<Workspace />)
-    const bodyPanel = await openBodyTab(user, /#42 登录页记住我/)
+    const bodyPanel = await openBodyTab(user)
 
     expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('现行正文内容')
     expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('提案正文内容')
@@ -930,8 +934,7 @@ describe('Workspace issue body proposal decisions', () => {
     const kept = makeItem({ status: 'running', issue: { id: '42', title: '登录页记住我', body: '现行正文内容' } })
     const s = bodyScenario({ convs: [makeConv({ id: 'c1', issue_id: '42' })], items: [itemWithProposal()] })
     const user = userEvent.setup()
-    render(<Workspace />)
-    const bodyPanel = await openBodyTab(user, /#42 登录页记住我/)
+    const bodyPanel = await openBodyTab(user)
 
     s.holdRefresh()
     await user.click(within(screen.getByRole('tabpanel', { name: '工单正文' })).getByRole('button', { name: '拒绝修改' }))
@@ -956,8 +959,7 @@ describe('Workspace issue body proposal decisions', () => {
       postScript: [{ status: 409, error: '提案已更新、已处理或已失效' }],
     })
     const user = userEvent.setup()
-    render(<Workspace />)
-    const bodyPanel = await openBodyTab(user, /#42 登录页记住我/)
+    const bodyPanel = await openBodyTab(user)
 
     s.holdRefresh()
     await user.click(within(screen.getByRole('tabpanel', { name: '工单正文' })).getByRole('button', { name: '采纳修改' }))
@@ -965,7 +967,10 @@ describe('Workspace issue body proposal decisions', () => {
     expect(s.posts()[0]).toMatchObject({ digest: 'p9' })
 
     // The stale decision surfaces for review instead of a silent retry.
-    expect(await screen.findByRole('alert')).toHaveTextContent(/提案已更新|已失效|重新读取|核对/)
+    // (#1145: the auto-opened ticket detail may hold its own alerts, so
+    // match across the page's alerts.)
+    const alerts = await screen.findAllByRole('alert')
+    expect(alerts.map((a) => a.textContent).join(' ')).toMatch(/提案已更新|已失效|重新读取|核对/)
     s.releaseRefresh([replaced])
     await bodyPanel()
     await vi.waitFor(() => expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('替换后的提案正文'))
@@ -989,8 +994,7 @@ describe('Workspace issue body proposal decisions', () => {
       items: [itemWithProposal(), itemWithProposal({ project: 'beta', issue: { id: '42', title: 'beta同号工单', body: 'beta现行正文' }, proposal: proposalOf('pB', 'beta提案正文') })],
     })
     const user = userEvent.setup()
-    render(<Workspace />)
-    const bodyPanel = await openBodyTab(user, /#42 beta同号工单/)
+    const bodyPanel = await openBodyTab(user, 'beta', '42')
     void bodyPanel
 
     await user.click(within(screen.getByRole('tabpanel', { name: '工单正文' })).getByRole('button', { name: '采纳修改' }))
@@ -1001,8 +1005,7 @@ describe('Workspace issue body proposal decisions', () => {
   it('shows the current body without decision entries when no proposal is pending', async () => {
     const s = bodyScenario({ convs: [makeConv({ id: 'c1', issue_id: '42' })], items: [makeItem({ status: 'running', issue: { id: '42', title: '登录页记住我', body: '现行正文内容' } })] })
     const user = userEvent.setup()
-    render(<Workspace />)
-    await openBodyTab(user, /#42 登录页记住我/)
+    await openBodyTab(user)
     const panel = within(screen.getByRole('tabpanel', { name: '工单正文' }))
     expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('现行正文内容')
     expect(panel.queryByRole('button', { name: '采纳修改' })).toBeNull()
@@ -1017,8 +1020,7 @@ describe('Workspace issue body proposal decisions', () => {
       postScript: [{ status: 409, error: '提案已更新、已处理或已失效' }],
     })
     const user = userEvent.setup()
-    render(<Workspace />)
-    await openBodyTab(user, /#42 登录页记住我/)
+    await openBodyTab(user)
     const card = () => within(screen.getByRole('tabpanel', { name: '工单正文' }))
     const status = () => card().getByTestId('body-decision-status')
     const decisionsLocked = () => {
@@ -1068,8 +1070,7 @@ describe('Workspace issue body proposal decisions', () => {
       postScript: ['disconnect'],
     })
     const user = userEvent.setup()
-    render(<Workspace />)
-    await openBodyTab(user, /#42 登录页记住我/)
+    await openBodyTab(user)
     const card = () => within(screen.getByRole('tabpanel', { name: '工单正文' }))
     const status = () => card().getByTestId('body-decision-status')
     const acknowledge = () => within(status()).getByRole('button', { name: '已核对，允许重新决定' })
@@ -1228,8 +1229,16 @@ describe('Workspace issue body decision recovery across workbench switches', () 
   const statusBox = () => panel().getByTestId('body-decision-status')
   const status = () => within(statusBox())
 
-  const openBody = async (user: ReturnType<typeof userEvent.setup>, entry: RegExp, heading: string) => {
-    await user.click(await screen.findByRole('button', { name: entry }))
+  // #1145: open one exact (project, issue) standalone ticket work page.
+  let bodyFocus: { project: string; issue: string; nonce: number } | null = null
+  let bodyNonce = 0
+  let rerenderImpl: ((ui: Parameters<ReturnType<typeof render>['rerender']>[0]) => void) | null = null
+  const rerender = (ui: Parameters<ReturnType<typeof render>['rerender']>[0]) => rerenderImpl?.(ui)
+  const openBody = async (user: ReturnType<typeof userEvent.setup>, _entry: RegExp, heading: string) => {
+    const match = heading.match(/^#(\d+) (\S+) 工单/)
+    const [, issue, project] = match ?? ['', '42', 'demo']
+    bodyFocus = { project, issue, nonce: ++bodyNonce }
+    rerender(<Workspace focusIssue={bodyFocus} onFocusConsumed={() => {}} />)
     await waitFor(() => expect(screen.getByRole('heading', { level: 1, name: heading })).toBeInTheDocument())
     const tab = screen.getByRole('tab', { name: '工单正文' })
     if (tab.getAttribute('aria-selected') !== 'true') await user.click(tab)
@@ -1272,7 +1281,8 @@ describe('Workspace issue body decision recovery across workbench switches', () 
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    bodyNonce = 0
+    ;rerenderImpl = render(<Workspace focusIssue={null} />).rerender
     await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
     // The read after the disconnected write only returns comments; the open
     // item (still p9) is supplied by the desk list.
@@ -1352,7 +1362,8 @@ describe('Workspace issue body decision recovery across workbench switches', () 
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    bodyNonce = 0
+    ;rerenderImpl = render(<Workspace focusIssue={null} />).rerender
     await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
     s.setDiscussion((project, issue) => project === 'demo' && issue === '42'
       ? { messages: [{ at: '', role: 'lead', text: '后续详情只返回评论' }] }
@@ -1418,7 +1429,8 @@ describe('Workspace issue body decision recovery across workbench switches', () 
         : jsonResponse({ ok: true }),
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    bodyNonce = 0
+    ;rerenderImpl = render(<Workspace focusIssue={null} />).rerender
     await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
 
     const readsBefore = s.readsOf('demo', '42')
@@ -1484,7 +1496,8 @@ describe('Workspace issue body decision recovery across workbench switches', () 
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    bodyNonce = 0
+    ;rerenderImpl = render(<Workspace focusIssue={null} />).rerender
     expect(await screen.findByLabelText('选择项目')).toHaveValue('demo')
     await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
     // Several successful detail reads in demo before the write advance
@@ -1530,7 +1543,9 @@ describe('Workspace issue body decision recovery across workbench switches', () 
     expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
     expect(statusBox()).toHaveTextContent('原操作：采纳修改')
     await vi.waitFor(() => expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeEnabled())
-    expect(s.readsOf('demo', '42')).toBe(readsBeforeReturn + 1)
+    // #1145: the entry's own discussion read plus the auto-opened ticket
+    // detail's single read; no polling beyond those two.
+    expect(s.readsOf('demo', '42')).toBe(readsBeforeReturn + 2)
     expect(status().queryByRole('button', { name: '重新读取工单' })).toBeNull()
     expectDecisionsLocked(s, 'demo', '42')
     await user.click(status().getByRole('button', { name: '已核对，允许重新决定' }))
@@ -1568,7 +1583,8 @@ describe('Workspace issue body decision recovery across workbench switches', () 
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    bodyNonce = 0
+    ;rerenderImpl = render(<Workspace focusIssue={null} />).rerender
     await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
     expect(panelElement()).toHaveTextContent('旧提案正文')
 
@@ -1631,7 +1647,8 @@ describe('Workspace issue body decision recovery across workbench switches', () 
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    bodyNonce = 0
+    ;rerenderImpl = render(<Workspace focusIssue={null} />).rerender
     await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
 
     const readsBefore = s.readsOf('demo', '42')
@@ -1699,7 +1716,8 @@ describe('Workspace issue body decision recovery across workbench switches', () 
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    bodyNonce = 0
+    ;rerenderImpl = render(<Workspace focusIssue={null} />).rerender
     await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
 
     const readsBefore = s.readsOf('demo', '42')

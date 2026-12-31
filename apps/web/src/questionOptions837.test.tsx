@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
 // #837: option answers stay bound to the exact live Lead question, preserve
@@ -32,6 +32,7 @@ function renderChat(conv: ConvView, item: Item | undefined, issueMessages?: Mess
     <ChatPane
       conv={conv}
       item={nextItem}
+      standalone
       issueMessages={nextMessages}
       modelEnabled={true}
       actionBusy={false}
@@ -68,7 +69,7 @@ describe('#837 direct option answer safety', () => {
     const user = userEvent.setup()
     const { onRefresh } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
 
-    const input = screen.getByLabelText('需求讨论输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '不能丢的草稿')
     await user.upload(
       within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'),
@@ -115,7 +116,7 @@ describe('#837 direct option answer safety', () => {
     )
     const user = userEvent.setup()
     const { rerenderChat } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
-    const input = screen.getByLabelText('需求讨论输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '已答后保留的草稿')
     await user.upload(
       within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'),
@@ -204,7 +205,7 @@ describe('#837 direct option answer safety', () => {
     const user = userEvent.setup()
     const { onRefresh } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
 
-    const input = screen.getByLabelText('需求讨论输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '超时后的草稿')
     await user.upload(
       within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'),
@@ -257,6 +258,7 @@ describe('#837 direct option answer safety', () => {
       <ChatPane
         conv={conv}
         item={itemQ2}
+        standalone
         issueMessages={[
           lead('旧问题', 'q1', ['旧答案']),
           lead('新问题', 'q2', ['新答案']),
@@ -323,18 +325,20 @@ describe('#837 direct option answer safety', () => {
     const user = userEvent.setup()
     renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
 
-    const input = screen.getByLabelText('需求讨论输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '我选方案 B，但先说明原因')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(writes).toHaveLength(1))
     expect(writes[0].path).toBe('/api/conversations/talk')
-    // #953: a hand-written reply is a conversation message; it never turns
-    // into a question answer without the explicit gesture.
+    // #1145: the standalone ticket page's hand-written comment uses the
+    // ticket channel; it never turns into a question answer without the
+    // explicit gesture.
     expect(writes[0].body).toMatchObject({
       project: 'demo',
-      conversation_id: 'c1',
+      issue: '42',
       text: '我选方案 B，但先说明原因',
     })
+    expect(writes[0].body).not.toHaveProperty('conversation_id')
     expect(writes[0].body).not.toHaveProperty('question_id')
     expect(writes[0].body).not.toHaveProperty('action')
     expect(input).toHaveValue('')
@@ -391,14 +395,14 @@ describe('#837 workspace stale options after refresh', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     // #1065: the todo entry may mirror the live question's choices; the
     // stale-option semantics under test live in the conversation pane.
-    const chat = within(screen.getByRole('region', { name: '对话' }))
+    const chat = within(await screen.findByRole('region', { name: '对话' }))
     expect(await chat.findByRole('button', { name: '旧答案' })).toBeInTheDocument()
 
-    const input = screen.getByLabelText('需求讨论输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '冲突后保留草稿')
     await user.upload(
       within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'),
@@ -407,9 +411,11 @@ describe('#837 workspace stale options after refresh', () => {
     const actionsBefore = fetchMock.mock.calls.filter(([path]) => path === '/api/actions').length
     await user.click(chat.getByRole('button', { name: '旧答案' }))
 
-    await waitFor(() => expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument())
-    expect(screen.getByRole('button', { name: '新答案' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument()
+    // #1145: the standalone page's own pane (chat region) drops the stale
+    // options; the auto-opened ticket detail keeps its own last good read.
+    await waitFor(() => expect(chat.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument())
+    expect(chat.getByRole('button', { name: '新答案' })).toBeInTheDocument()
+    expect(chat.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument()
     expect(screen.getByTestId('option-stale-notice')).toHaveTextContent('未向新问题提交')
     expect(fetchMock.mock.calls.filter(([path]) => path === '/api/actions')).toHaveLength(actionsBefore + 1)
     expect(input).toHaveValue('冲突后保留草稿')
@@ -447,10 +453,10 @@ describe('#837 workspace stale options after refresh', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
-    const chatAnswered = within(screen.getByRole('region', { name: '对话' }))
-    const input = screen.getByLabelText('需求讨论输入框')
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
+    const chatAnswered = within(await screen.findByRole('region', { name: '对话' }))
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '已答后保留的草稿')
     await user.upload(
       chatAnswered.getByLabelText('选择要上传的文件'),
@@ -458,9 +464,9 @@ describe('#837 workspace stale options after refresh', () => {
     )
 
     await user.click(await chatAnswered.findByRole('button', { name: '旧答案' }))
-    await waitFor(() => expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument())
-    expect(screen.queryByRole('button', { name: '其他答案' })).not.toBeInTheDocument()
-    const notice = await screen.findByTestId('option-stale-notice')
+    await waitFor(() => expect(chatAnswered.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument())
+    expect(chatAnswered.queryByRole('button', { name: '其他答案' })).not.toBeInTheDocument()
+    const notice = await chatAnswered.findByTestId('option-stale-notice')
     expect(notice).toBeVisible()
     expect(notice).toHaveTextContent('已提交选项答复「旧答案」')
     expect(notice).toHaveTextContent('原问题已刷新')
@@ -501,13 +507,13 @@ describe('#837 workspace stale options after refresh', () => {
       }),
     )
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     // #1065: the todo entry may mirror the same choices; scope to the pane.
-    const chat = within(screen.getByRole('region', { name: '对话' }))
+    const chat = within(await screen.findByRole('region', { name: '对话' }))
     const e2e = chat.getByRole('button', { name: '方案 A' })
     expect(e2e).toBeVisible()
-    const input = screen.getByLabelText('需求讨论输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '窄屏草稿')
     await user.click(e2e)
     await waitFor(() => expect(writes).toHaveLength(1))

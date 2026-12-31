@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
-import { flushInitialLoad, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item } from './api/types'
 
 // Issue #953 · targeted regression for the shared per-(project+issue) fact
@@ -83,11 +83,10 @@ describe('itemFacts953: the shared per-ticket fact selection', () => {
       throw new TypeError('Failed to fetch')
     })
     vi.stubGlobal('fetch', fetchMock)
-    const user = userEvent.setup()
     try {
-      render(<Workspace />)
-      await flushInitialLoad()
-      await user.click(screen.getByRole('button', { name: /#42/ }))
+      // #1145: the conversation todos of the exact ticket live on the
+      // standalone (project, issue) ticket page.
+      render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
       // The detail read answered with the pending question.
       expect(await screen.findByTestId('conv-todo-question-42')).toHaveTextContent('登录态用哪种存储？')
       // The desk list refreshes to a processed ticket, then the discussion
@@ -124,6 +123,9 @@ describe('itemFacts953: the shared per-ticket fact selection', () => {
         return row
       })
       await user.click(row)
+      // #1145: the row is a pure intake entry; continue to the ticket page
+      // through its read-only record.
+      await user.click(await screen.findByRole('button', { name: '关联工单 #42，查看工单' }))
       // The displayed ticket's detail supplements only its own ticket.
       expect(await screen.findByTestId('conv-todo-question-42')).toHaveTextContent('工单四十二的问题')
       // Ticket #7's group stays empty: no cross-ticket, no cross-project leak.

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, within } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
 import OpsArea from './components/ops/OpsArea'
@@ -13,6 +13,7 @@ import { jsonResponse, makeConv, makeItem, projectsResponse, routeByPath } from 
 // by project+issue — including when no related session exists.
 
 afterEach(() => {
+  cleanup()
   vi.unstubAllGlobals()
   localStorage.clear()
 })
@@ -101,7 +102,9 @@ describe('Workspace focus entry point', () => {
           '/api/conversations': { conversations: [conv] },
           '/api/items': { items: [] },
           '/api/conversations/c42': conv,
-          '/api/issues/discussion': { messages: [] },
+          // #1145: the entry lands on the exact (project, issue) standalone
+          // page, which reads the discussion.
+          '/api/issues/discussion': { ...conv, messages: conv.messages },
         }) as unknown as typeof fetch,
       ),
     )
@@ -113,9 +116,11 @@ describe('Workspace focus entry point', () => {
     const onConsumed = vi.fn()
     render(<Workspace focusIssue={focus('42')} onFocusConsumed={onConsumed} />)
 
-    expect(await screen.findByText('工单42的会话内容')).toBeInTheDocument()
+    // The standalone snapshot re-keys once its discussion read settles;
+    // assert against the tree that is actually attached.
+    await waitFor(() => expect(screen.getByText('工单42的会话内容')).toBeInTheDocument())
     expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringContaining('/api/conversations/c42'),
+      expect.stringContaining('/api/issues/discussion?project=demo&issue=42'),
       expect.anything(),
     )
     expect(onConsumed).toHaveBeenCalled()
@@ -144,7 +149,7 @@ describe('Workspace focus entry point', () => {
     const onConsumed = vi.fn()
     render(<Workspace focusIssue={focus('99')} onFocusConsumed={onConsumed} />)
 
-    expect(await screen.findByText('Lead 提问：是否兼容旧接口？')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByText('Lead 提问：是否兼容旧接口？')).toBeInTheDocument())
     expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
     expect(screen.getByTestId('canvas-issue')).toBeInTheDocument()
     expect(screen.queryByLabelText('需求描述')).not.toBeInTheDocument()
@@ -224,14 +229,14 @@ describe('Workspace focus entry point', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (path: string) => {
-        if (path.startsWith('/api/conversations/c42')) {
-          return jsonResponse(
-            makeConv({
-              id: 'c42',
-              issue_id: '42',
-              messages: [{ at: '', role: 'user', text: '工单42的会话内容' }],
-            }),
-          )
+        if (path.startsWith('/api/issues/discussion')) {
+          // #1145: the entry lands on the exact (project, issue) standalone
+          // page, which reads the discussion.
+          return jsonResponse({
+            project: 'demo',
+            issue_id: '42',
+            messages: [{ at: '', role: 'user', text: '工单42的会话内容' }],
+          })
         }
         if (path.startsWith('/api/conversations')) return slow
         if (path.startsWith('/api/projects')) return jsonResponse(projectsResponse())
@@ -241,22 +246,16 @@ describe('Workspace focus entry point', () => {
     )
     const onConsumed = vi.fn()
     render(<Workspace focusIssue={focus('42')} onFocusConsumed={onConsumed} />)
-    // The list is still in flight: neither the conversation nor the
+    // The list is still in flight: neither the ticket page nor the
     // starter-page conclusion (onFocusConsumed) may happen yet.
     expect(screen.queryByText('工单42的会话内容')).not.toBeInTheDocument()
     expect(onConsumed).not.toHaveBeenCalled()
     release(
       jsonResponse({
-        conversations: [
-          makeConv({
-            id: 'c42',
-            issue_id: '42',
-            messages: [{ at: '', role: 'user', text: '工单42的会话内容' }],
-          }),
-        ],
+        conversations: [makeConv({ id: 'c42', issue_id: '42', messages: [] })],
       }),
     )
-    expect(await screen.findByText('工单42的会话内容')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByText('工单42的会话内容')).toBeInTheDocument())
     expect(onConsumed).toHaveBeenCalled()
   })
 })

@@ -92,6 +92,7 @@ function renderChat(
     <ChatPane
       conv={nextConv}
       item={options.item}
+      standalone={!!options.item && !!nextConv.issue_id}
       itemFor={options.itemFor}
       modelEnabled={modelEnabled}
       actionBusy={false}

@@ -85,7 +85,9 @@ function stubWorkspace(item: () => Item, preview?: (url: URL) => Response) {
 async function openDeskAndRules(user: ReturnType<typeof userEvent.setup>, item: () => Item, preview?: (url: URL) => Response) {
   const mock = stubWorkspace(item, preview)
   render(<Workspace />)
-  await user.click(await openFixtureButton(/#42 登录页记住我/))
+  // #1145: the desk item entry is an issue navigation; the exact
+  // (project, issue) standalone ticket work page hosts the approval card.
+  await user.click(await openFixtureButton('在独立工单页打开 42'))
   const entry = await screen.findByTestId('open-project-rules')
   await user.click(entry)
   return mock
@@ -313,7 +315,7 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
     const user = userEvent.setup()
     stubWorkspace(() => approvalItem({ pr: { id: '', branch: '', head: '', base: '' } }))
     render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    await user.click(await openFixtureButton('在独立工单页打开 42'))
     // No candidate head means no rules entry on the approval card; the nav
     // still reaches the config page.
     expect(screen.queryByTestId('open-project-rules')).toBeNull()

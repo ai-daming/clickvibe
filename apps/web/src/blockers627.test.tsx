@@ -69,10 +69,10 @@ describe('F2: bound timeline shows the issue discussion', () => {
   }
 
   it('renders Lead questions and issue comments in the bound timeline', async () => {
-    const user = userEvent.setup()
     vi.stubGlobal('fetch', stub(discussion))
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: the issue discussion timeline lives on the exact (project,
+    // issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     expect(await screen.findByText(/Lead 提问：部署到哪个环境？/)).toBeInTheDocument()
     expect(screen.getByText(/最初的需求描述（Issue 评论）/)).toBeInTheDocument()
     // The badge in the header reads the question as waiting on the user

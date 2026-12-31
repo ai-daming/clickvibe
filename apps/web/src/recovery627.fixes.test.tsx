@@ -3,7 +3,7 @@ import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { Item } from './api/types'
 
 // Regression tests for the real-server recovery findings on candidate
@@ -50,8 +50,8 @@ describe('real reply from the waiting decision card', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复：选 A 方案，请继续')
     expect(screen.getByTestId('decision-waiting')).toBeInTheDocument()
@@ -85,8 +85,8 @@ describe('real reply from the waiting decision card', () => {
       ),
     )
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复内容不能丢')
     await user.click(screen.getByRole('button', { name: '发送' }))
@@ -110,8 +110,8 @@ describe('real reply from the waiting decision card', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按截图改')
     await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
@@ -165,8 +165,8 @@ describe('real reply from the waiting decision card', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按仓库截图改')
     await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'repo-shot.png', { type: 'image/png' }))
@@ -183,7 +183,8 @@ describe('real reply from the waiting decision card', () => {
     expect(writePaths()).toEqual(['/api/conversations/talk'])
     const form = fetchMock.mock.calls.find(([path]) => path === '/api/conversations/talk')![1]?.body as FormData
     expect((form.getAll('files') as File[]).map((file) => file.name)).toEqual(['repo-shot.png'])
-    expect(JSON.parse(String(form.get('payload')))).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '按仓库截图改' })
+    expect(JSON.parse(String(form.get('payload')))).toMatchObject({ project: 'demo', issue: '42', text: '按仓库截图改' })
+    expect(JSON.parse(String(form.get('payload')))).not.toHaveProperty('conversation_id')
     // The read-back finds no journal copy; the user decides to resend.
     await user.click(screen.getByRole('button', { name: '核对原操作' }))
     expect(await screen.findByText(/无法确认本次消息和材料是否送达/)).toBeVisible()
@@ -208,8 +209,8 @@ describe('real reply from the waiting decision card', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '看附件')
     await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
@@ -241,8 +242,8 @@ describe('real reply from the waiting decision card', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '看附件里的截图')
     // Attach a file through the picker.
@@ -256,9 +257,10 @@ describe('real reply from the waiting decision card', () => {
     const talkCall = fetchMock.mock.calls.find(([p]) => p === '/api/conversations/talk')!
 
     const payload = JSON.parse(String((talkCall[1]!.body as FormData).get('payload')))
-    // The material write carries the text and the files together on the
-    // conversation; it never auto-submits a reply.
-    expect(payload).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '看附件里的截图' })
+    // #1145: the material write carries the text and the files together on
+    // the standalone ticket channel; it never auto-submits a reply.
+    expect(payload).toMatchObject({ project: 'demo', issue: '42', text: '看附件里的截图' })
+    expect(payload).not.toHaveProperty('conversation_id')
     expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(0)
     await vi.waitFor(() => expect(input).toHaveValue(''))
     // The reply is the explicit gesture with the question binding.
@@ -290,8 +292,8 @@ describe('the single approve entry shares one in-flight state', () => {
       }),
     )
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     await screen.findByTestId('delivery-approval-card')
     // Exactly one approve entry exists, and it lives in the execution
     // timeline card — the canvas delivery card stays read-only.
@@ -323,6 +325,8 @@ describe('canvas approve refreshes immediately', () => {
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
         if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items })
         if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
+        // #1145: the standalone ticket page reads the (project, issue) discussion.
+        if (path.startsWith('/api/issues/discussion')) return jsonResponse(conv)
         if (path.startsWith('/api/logs/collaboration')) return jsonResponse(collaborationResponse())
         if (path === '/api/actions') {
           items = [closed]
@@ -332,8 +336,8 @@ describe('canvas approve refreshes immediately', () => {
       }),
     )
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     await screen.findByTestId('delivery-approval-card')
     const approveButtons = await screen.findAllByRole('button', { name: '批准交付' })
     // Approve from the execution-timeline entry.

@@ -142,11 +142,12 @@ it('routes the same number from workload and queue by project and restores the p
   expect(window.history.length).toBe(historyDepth + 1)
   await user.type(screen.getByLabelText('需求讨论输入框'), '发给 beta 的工单')
   await user.click(screen.getByRole('button', { name: '发送' }))
-  // #953: the conversation is the only address for ordinary input — the
-  // explicit target is the bound session of the entry's project.
+  // #1145: the standalone ticket page sends on the exact (project, issue)
+  // ticket channel.
   await waitFor(() => expect(sends).toEqual([expect.objectContaining({
-    project: 'beta', conversation_id: 'c-bound-beta', text: '发给 beta 的工单',
+    project: 'beta', issue: '42', text: '发给 beta 的工单',
   })]))
+  expect(sends[0]).not.toHaveProperty('conversation_id')
 
   await user.click(screen.getByRole('tab', { name: 'Runner 与 Team' }))
   expect(await screen.findByLabelText('系统项目筛选')).toHaveValue('alpha')

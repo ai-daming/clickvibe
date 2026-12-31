@@ -75,7 +75,9 @@ describe('ChatPane intake', () => {
     expect(screen.getByRole('button', { name: '沿用已有单 #7' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '确认新建' })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: '核对原操作' }))
-    expect(await screen.findByRole('button', { name: '回看原讨论' })).toBeVisible()
+    // #1145: the checked bound view stays a pure requirements conversation;
+    // the produced ticket shows up only as its read-only record.
+    expect(await screen.findByTestId('conv-issues')).toHaveTextContent('#42')
     expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
       '/api/conversations/confirm',
       '/api/conversations/pending-confirm',
@@ -197,11 +199,12 @@ describe('ChatPane intake', () => {
     } else {
       view.update(bound)
     }
-    expect(await screen.findByRole('tablist', { name: '工单内容' })).toBeVisible()
-    // #999: continued discussion is the only route — there is no
-    // discussion-stopped notice, the unresolved talk keeps its
-    // explicit-check recovery (which holds the composer until settled),
-    // and there is still no public-comment fallback.
+    // #1145: binding no longer switches the conversation into the ticket
+    // surface — it stays pure Intake, keeps the composer recipient and the
+    // unresolved talk's explicit-check recovery (which holds the composer
+    // until settled), and there is still no public-comment fallback.
+    expect(await screen.findByTestId('conv-issues')).toHaveTextContent('#42')
+    expect(screen.queryByRole('tablist', { name: '工单内容' })).toBeNull()
     expect(screen.queryByTestId('discussion-unavailable')).toBeNull()
     expect(await screen.findByRole('button', { name: '核对原操作' })).toBeVisible()
     expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toBeDisabled()
