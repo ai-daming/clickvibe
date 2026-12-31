@@ -5,7 +5,7 @@ import NavTabs, { type View } from './components/NavTabs'
 import TeamArea from './components/TeamArea'
 import OpsArea from './components/ops/OpsArea'
 import { DEFAULT_BOARD_SCOPE, OPS_ENTRY_LABELS, entryForPage, entryPages, normalizeEntryPage, type FocusIssue, type OpsEntry, type OpsLocateTarget, type OpsSubview } from './components/ops/contracts'
-import { buildConsoleRoute, parseConsoleRoute, type ConsoleDestination, type ConsoleRoute, type ProjectRoute } from './consoleRoute'
+import { buildConsoleRoute, parseConsoleRoute, sameSystemRoute, type ConsoleDestination, type ConsoleRoute, type ProjectRoute } from './consoleRoute'
 import { applyTheme, useTheme, type Theme } from './theme'
 import Workspace from './components/Workspace'
 
@@ -133,6 +133,15 @@ export default function App() {
     (dest: ConsoleDestination, replace = false) => {
       const href = buildConsoleRoute(dest)
       if (window.location.pathname + window.location.search === href) return
+      // #1135: a system navigation to a route the live address already
+      // names (same page and project, however its query is encoded or
+      // extended) is the same position — drop it so the echo of an
+      // adopted landing or popstate scope never rewrites the address or
+      // adds a history entry. App owns the only URL writes.
+      if (dest.kind === 'system' || dest.kind === 'system-root') {
+        const destPage = dest.kind === 'system' ? dest.page : undefined
+        if (sameSystemRoute(parseConsoleRoute(window.location.pathname, window.location.search), destPage, dest.project)) return
+      }
       if (replace) window.history.replaceState({}, '', href)
       else window.history.pushState({}, '', href)
       setRoute(normalizeRoute(parseConsoleRoute(window.location.pathname, window.location.search)))

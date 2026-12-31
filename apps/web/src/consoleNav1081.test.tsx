@@ -21,13 +21,13 @@ afterEach(() => {
   window.history.replaceState({}, '', '/')
 })
 
-function stubConsoleFetch(items: ReturnType<typeof makeItem>[] = []) {
+function stubConsoleFetch(items: ReturnType<typeof makeItem>[] = [], projects = projectsResponse().projects) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (path: string) => {
       const url = String(path)
       if (url.startsWith('/api/snippets')) return jsonResponse({ snippets: [] })
-      if (url.startsWith('/api/projects')) return jsonResponse(projectsResponse())
+      if (url.startsWith('/api/projects')) return jsonResponse({ projects, model_enabled: true })
       if (url.startsWith('/api/status')) return jsonResponse({ projects: [{ name: 'demo', base: 'dev' }] })
       if (url.startsWith('/api/conversations')) return jsonResponse({ conversations: [makeConv()] })
       if (url.startsWith('/api/items/runtime')) return jsonResponse({ projects: [], teams: [], runners: [], channels: {}, audit_preservation: {} })
@@ -285,6 +285,41 @@ describe('five-entry top bar (#1081)', () => {
     expect(screen.getByRole('tab', { name: 'Agent 留言板', selected: true })).toBeTruthy()
     // No late echo rewrote the forward address.
     await waitFor(() => expect(window.location.pathname + window.location.search).toBe('/system/posts?project=demo'))
+  })
+
+  it('restores a percent-encoded system project from history without rewriting the address (#1135)', async () => {
+    stubConsoleFetch([], ['a b', 'demo'])
+    const user = userEvent.setup()
+    window.history.replaceState({}, '', '/system/logs?project=a%20b')
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '原始日志', selected: true })).toBeTruthy())
+    // Cold open: the mount's report echo must not rewrite the address
+    // (`a%20b` stays `a%20b`, no duplicate history entry) and the filter
+    // must come from the URL.
+    expect(window.location.pathname + window.location.search).toBe('/system/logs?project=a%20b')
+    expect(screen.getByLabelText('日志项目筛选')).toHaveValue('a b')
+    await user.click(topNav().getByRole('tab', { name: '留言板' }))
+    expect(window.location.pathname + window.location.search).toBe('/system/posts?project=a+b')
+    // Back: the popped entry names the same route with a differently
+    // encoded project — the mount must adopt the page and filter in place.
+    window.history.back()
+    await waitFor(() => expect(screen.getByRole('tab', { name: '原始日志', selected: true })).toBeTruthy())
+    expect(window.location.pathname + window.location.search).toBe('/system/logs?project=a%20b')
+    expect(screen.getByLabelText('日志项目筛选')).toHaveValue('a b')
+    // Forward: the forward entry is intact and restores the board.
+    window.history.forward()
+    await waitFor(() => expect(screen.getByLabelText('Agent 留言板')).toBeInTheDocument())
+    expect(window.location.pathname + window.location.search).toBe('/system/posts?project=a+b')
+  })
+
+  it('adopts a system scope when the live query carries extra unrelated parameters, without rewriting them (#1135)', async () => {
+    stubConsoleFetch([], ['a b', 'demo'])
+    window.history.replaceState({}, '', '/system/logs?project=a%20b&team=x')
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('tab', { name: '原始日志', selected: true })).toBeTruthy())
+    expect(screen.getByLabelText('日志项目筛选')).toHaveValue('a b')
+    // The mount's echo is the same route: the unrelated parameter stays.
+    await waitFor(() => expect(window.location.pathname + window.location.search).toBe('/system/logs?project=a%20b&team=x'))
   })
 
   it('keeps browser history and popstate working across entries and project pages', async () => {
