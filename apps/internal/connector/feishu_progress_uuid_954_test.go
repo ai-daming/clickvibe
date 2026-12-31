@@ -17,11 +17,13 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// Two started issues in one topic: each first send carries a different,
-// stable uuid, so provider-side uuid dedup cannot collapse the second card
-// onto the first issue's message. With the old shared "progress-<root>" key
-// this test fails: the dedup fake returns issue one's message id and both
-// issues end up patching the same card.
+// Two started issues, each on its own dedicated auto topic (#1142 routes
+// by the primary IssueID; demo-1's topic also carries a weak demo-2 link
+// that must never steer demo-2's cards): each first send carries a
+// different, stable uuid, so provider-side uuid dedup cannot collapse the
+// second card onto the first issue's message. With the old shared
+// "progress-<root>" key this test fails: the dedup fake returns issue
+// one's message id and both issues end up patching the same card.
 func TestFeishuProgressSendUUIDsDifferPerIssue954(t *testing.T) {
 	pf := newProgressFeishu(t)
 	pf.mu.Lock()
@@ -29,6 +31,7 @@ func TestFeishuProgressSendUUIDsDifferPerIssue954(t *testing.T) {
 	pf.mu.Unlock()
 	pt := newProgressTest(t, "", pf)
 	c := pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	pt.bindConv("demo", "demo-2", "oc2", "om_r2", "ou_a", false)
 	pt.eng.mu.Lock()
 	c.associateIssue("demo-2", "", time.Time{})
 	pt.eng.mu.Unlock()
@@ -40,7 +43,7 @@ func TestFeishuProgressSendUUIDsDifferPerIssue954(t *testing.T) {
 	}
 	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "development", Pulse: "二期"}, true)
 	r2 := pt.waitReq()
-	if r2.kind != "post" || r2.uuid != replyUUID(fsProgressSendKey("om_r1", "demo-2")) {
+	if r2.kind != "post" || r2.id != "om_r2" || r2.uuid != replyUUID(fsProgressSendKey("om_r2", "demo-2")) {
 		t.Fatalf("issue 2 first send uuid: %q (%s %s)", r2.uuid, r2.kind, r2.id)
 	}
 	if r1.uuid == r2.uuid {

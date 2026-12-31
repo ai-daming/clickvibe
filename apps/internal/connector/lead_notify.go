@@ -60,14 +60,16 @@ func (h *feishuHub) autoTopic(project, issue string) *conversation {
 // to a topic root, owned by the configured bot, and — when this hub serves a
 // bound socket group — inside that group. Execution-time progress cards,
 // approval cards, Lead questions and completion notices are delivered on
-// this topic only; the original demand topic never receives them again. A
-// multi-issue topic (the weak per-issue links #954 keeps) hosts every issue
-// associated with it, so each issue's notices stay per-issue. The caller
-// holds eng.mu.
+// this topic only; the original demand topic never receives them again.
+// Selection is by the conversation's own primary IssueID (#1142 每单独立
+// 话题): a weak secondary link (#954 keeps those) never routes one issue's
+// notices onto another issue's dedicated topic — the secondary issue gets
+// its own topic via ensureAutoRootConv when its release fact exists, or
+// stays silent while still queued. The caller holds eng.mu.
 func (h *feishuHub) autoTopicLocked(project, issue string) *conversation {
 	for _, conv := range h.eng.st.st.Convs {
 		if conv.Kind != "feishu" || !conv.Auto || conv.Reused || conv.Root == "" ||
-			conv.Project != project || !conv.hasIssue(issue) || !h.eng.fsBotMatch(conv) ||
+			conv.Project != project || conv.IssueID != issue || !h.eng.fsBotMatch(conv) ||
 			(h.cfg.socketChat != "" && conv.Chat != h.cfg.socketChat) {
 			continue
 		}

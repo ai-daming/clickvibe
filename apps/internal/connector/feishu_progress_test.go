@@ -1836,30 +1836,38 @@ func TestFeishuProgressTerminalCardIsGreenAndUnthrottled(t *testing.T) {
 // ---- #954: one started issue per progress card slot — multiple starts in
 // one multi-issue topic never patch over each other's card ----
 
+// Two issues inside one existing weak association (#954 keeps the link)
+// each carry their own dedicated auto topic (#1142 routes by the primary
+// IssueID only): the second issue's cards land on its own topic root —
+// never on the first issue's topic via the weak link — and every later
+// tick patches strictly its own message id.
 func TestFeishuProgressPerIssueCardsDoNotOverlap(t *testing.T) {
 	pf := newProgressFeishu(t)
 	pt := newProgressTest(t, "", pf)
 	c := pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	c2 := pt.bindConv("demo", "demo-2", "oc2", "om_r2", "ou_a", false)
+	// 存量弱关联：demo-1 的专属话题上留着 demo-2 的次单链接，但 #1142
+	// 只按主 IssueID 路由，demo-2 的通知绝不能借用 demo-1 的话题。
 	pt.eng.mu.Lock()
 	c.associateIssue("demo-2", "", time.Time{})
 	pt.eng.mu.Unlock()
 
-	// Issue one starts: its own card posts into the shared topic.
+	// Issue one starts: its own card posts into its own topic.
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "一期"}, true)
 	r1 := pt.waitReq()
 	if r1.kind != "post" || r1.id != "om_r1" {
-		t.Fatalf("issue 1 first card must post into the topic, got %s %s", r1.kind, r1.id)
+		t.Fatalf("issue 1 first card must post into its own topic, got %s %s", r1.kind, r1.id)
 	}
 	if !strings.Contains(cardText(t, progressCardOf(t, r1)), "#demo-1 开发进展") {
 		t.Fatalf("issue 1 card must carry its own issue number")
 	}
 
-	// Issue two starts in the same topic: a second card, never a patch of
-	// issue one's card and never a silent reuse of its slot.
+	// Issue two starts: its first card is directed over real HTTP at its
+	// own topic root om_r2 — the weak link must never steer it into om_r1.
 	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "development", Pulse: "二期"}, true)
 	r2 := pt.waitReq()
-	if r2.kind != "post" {
-		t.Fatalf("issue 2 must get its own card, got %s %s", r2.kind, r2.id)
+	if r2.kind != "post" || r2.id != "om_r2" {
+		t.Fatalf("issue 2 first card must post into its own topic, got %s %s", r2.kind, r2.id)
 	}
 	if !strings.Contains(cardText(t, progressCardOf(t, r2)), "#demo-2 开发进展") {
 		t.Fatalf("issue 2 card must carry its own issue number")
@@ -1868,8 +1876,8 @@ func TestFeishuProgressPerIssueCardsDoNotOverlap(t *testing.T) {
 		t.Fatalf("two started issues need two cards, posts=%d", n)
 	}
 
-	// Interleaved ticks patch strictly their own message, each carrying its
-	// own issue number — no cross-issue overwrite in either direction.
+	// Each tick patches strictly its own message on its own topic — no
+	// cross-issue overwrite in either direction.
 	pt.clock.Add(time.Hour)
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "review", Pulse: "一审"}, false)
 	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" ||
@@ -1885,13 +1893,13 @@ func TestFeishuProgressPerIssueCardsDoNotOverlap(t *testing.T) {
 		t.Fatalf("no third card may appear, posts=%d patches=%d", pf.posts.Load(), pf.patches.Load())
 	}
 
-	// The primary issue keeps the legacy field; the secondary issue keeps
-	// its own slot, so a restart reads both back correctly.
+	// Each issue keeps its card in its own conversation: the primary issue
+	// in the legacy field of its topic, so a restart reads both back.
 	if got := pt.conv(c.ID).ProgressCardID; got != "om_prog_1" {
 		t.Fatalf("primary issue card must stay in the legacy field, got %q", got)
 	}
-	if got := pt.conv(c.ID).progressCardIDFor("demo-2"); got != "om_prog_2" {
-		t.Fatalf("secondary issue card must live in its own slot, got %q", got)
+	if got := pt.conv(c2.ID).ProgressCardID; got != "om_prog_2" {
+		t.Fatalf("secondary issue card must live on its own conversation, got %q", got)
 	}
 	pt.assertNoReq()
 }
