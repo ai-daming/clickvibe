@@ -37,7 +37,7 @@ function terminalItem(patch = {}) {
 it('hides every execution entry from the header menu on a terminal detail', async () => {
   const user = userEvent.setup()
   const onAction = vi.fn()
-  render(<ChatHeader conv={makeConv({ issue_id: '851' })} item={terminalItem()} modelEnabled actionBusy={false} onAction={onAction} />)
+  render(<ChatHeader conv={makeConv({ issue_id: '851' })} item={terminalItem()} standalone modelEnabled actionBusy={false} onAction={onAction} />)
   await user.click(screen.getByRole('button', { name: '更多操作' }))
   const menu = screen.getByRole('menu')
   expect(within(menu).queryByRole('menuitem', { name: '暂停' })).not.toBeInTheDocument()
@@ -54,6 +54,7 @@ it('hides the approval control on a legacy approval status with a terminal outco
     <ChatPane
       conv={makeConv({ issue_id: item.issue.id, kind: 'development' })}
       item={item}
+      standalone
       modelEnabled
       issueMessages={[]}
       {...noopApproval}
@@ -68,6 +69,7 @@ it('hides the approval control on a legacy approval status with a terminal outco
     <ChatPane
       conv={makeConv({ issue_id: item.issue.id, kind: 'development' })}
       item={openItem}
+      standalone
       modelEnabled
       issueMessages={[]}
       {...noopApproval}
@@ -80,7 +82,7 @@ it('hides the approval control on a legacy approval status with a terminal outco
 it('renders the canvas delivery card from evidence and never offers 批准交付 on a terminal record', () => {
   const item = terminalItem({ status: 'approval' })
   render(
-    <Canvas conv={makeConv({ issue_id: item.issue.id, kind: 'development' })} item={item} {...noopApproval} />,
+    <Canvas conv={makeConv({ issue_id: item.issue.id, kind: 'development' })} item={item} standalone {...noopApproval} />,
   )
   const delivery = screen.getByTestId('canvas-delivery')
   expect(delivery).toHaveTextContent('已交付')
@@ -100,7 +102,7 @@ it('shows the evidence-backed outcome on the detail: closed+merged is 已关闭,
   for (const { outcome, label } of cases) {
     const item = terminalItem({ status: 'closed', pr: { id: 'p', branch: 'b', head: 'abc123def456', base: 'dev', merged: true }, outcome })
     const view = render(
-      <ChatHeader conv={makeConv({ issue_id: item.issue.id })} item={item} modelEnabled actionBusy={false} onAction={vi.fn()} />,
+      <ChatHeader conv={makeConv({ issue_id: item.issue.id })} item={item} standalone modelEnabled actionBusy={false} onAction={vi.fn()} />,
     )
     expect(screen.getByText(label)).toBeInTheDocument()
     view.unmount()
@@ -115,14 +117,14 @@ it('never marks a legacy closed+merged record without delivery evidence as 已�
     pr: { id: 'p', branch: 'b', head: 'abc123def456', base: 'dev', merged: true },
   })
   const view = render(
-    <ChatHeader conv={makeConv({ issue_id: item.issue.id })} item={item} modelEnabled actionBusy={false} onAction={vi.fn()} />,
+    <ChatHeader conv={makeConv({ issue_id: item.issue.id })} item={item} standalone modelEnabled actionBusy={false} onAction={vi.fn()} />,
   )
   expect(screen.getByText('已关闭')).toBeInTheDocument()
   expect(screen.queryByText('已交付')).not.toBeInTheDocument()
   view.unmount()
   // The Canvas shows no 已交付 card either; the determinable state stays.
   render(
-    <Canvas conv={makeConv({ issue_id: item.issue.id, kind: 'development' })} item={item} {...noopApproval} />,
+    <Canvas conv={makeConv({ issue_id: item.issue.id, kind: 'development' })} item={item} standalone {...noopApproval} />,
   )
   expect(screen.queryByTestId('canvas-delivery')).not.toBeInTheDocument()
   expect(screen.getByTestId('canvas-progress')).toHaveTextContent('已关闭')

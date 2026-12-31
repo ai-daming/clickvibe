@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ApproveButton from './components/ApproveButton'
+import type { ReactElement } from 'react'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { Item } from './api/types'
 
 // #845 Web approve operation and receipt verification, driven through the
@@ -103,10 +104,26 @@ function stubWorkspace(
   return mock
 }
 
+// #1145: switching tickets means naming the exact project+issue again.
+let approvalFocusRerender: ((ui: ReactElement) => void) | null = null
+async function focusTicket(_user: ReturnType<typeof userEvent.setup>, _name: RegExp, project: string, nonce: number) {
+  approvalFocusRerender?.(<Workspace focusIssue={{ project, issue: '42', nonce }} />)
+  const approve = await screen.findAllByRole('button', { name: '批准交付' })
+  return approve[0]
+}
+
 async function openDesk(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await openFixtureButton(/#42 登录页记住我/))
-  const buttons = await screen.findAllByRole('button', { name: '批准交付' })
+  // #1145: ticket execution lives on the exact (project, issue) standalone
+  // ticket work page.
+  const view = render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
+  // The direct entry applies after the project list and the conversation
+  // list have both loaded; on a loaded machine that can exceed the default
+  // 1s query timeout, so give the fixture wait room without loosening it.
+  const buttons = await screen.findAllByRole('button', { name: '批准交付' }, { timeout: 4000 })
   await user.click(buttons[0])
+  // #1145: switch tickets by naming the exact project+issue again.
+  return (project: string, issue = '42', nonce = 2) =>
+    view.rerender(<Workspace focusIssue={{ project, issue, nonce }} />)
 }
 
 function reads(mock: ReturnType<typeof vi.fn>, part: string) {
@@ -198,8 +215,8 @@ describe('#845 unusable approval receipts', () => {
       },
     )
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const itemsBefore = reads(mock, '/api/items')
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(buttons[0])
@@ -233,8 +250,8 @@ describe('#845 unusable approval receipts', () => {
       },
     )
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const itemsBefore = reads(mock, '/api/items')
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(buttons[0])
@@ -351,9 +368,8 @@ describe('#845 readback timing and read failure', () => {
       throw new Error('unexpected fetch: ' + path)
     })
     vi.stubGlobal('fetch', mock)
-    const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     // Two synchronous clicks before React can disable the button.
     fireEvent.click(buttons[0])
@@ -619,13 +635,13 @@ describe('#845 approve binds the seen candidate and isolates candidates/projects
       }),
     )
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    const openDeskView = render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     await waitFor(() => expect(writes).toHaveLength(1))
 
     await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
-    await user.click(await screen.findByRole('button', { name: /#42 Beta 工单/ }))
+    openDeskView.rerender(<Workspace focusIssue={{ project: 'beta', issue: '42', nonce: 2 }} />)
     await screen.findAllByRole('button', { name: '批准交付' })
     // The demo failure arrives after the beta desk is on screen.
     await act(async () => {
@@ -653,8 +669,8 @@ describe('#845 non-approve actions never approve delivery', () => {
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     await screen.findAllByRole('button', { name: '批准交付' })
     await user.type(screen.getByLabelText('需求讨论输入框'), '这个候选的测试结果如何？')
     await user.click(screen.getByRole('button', { name: '发送' }))
@@ -695,8 +711,8 @@ describe('#845 non-approve actions never approve delivery', () => {
       }),
     )
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     // dev moved the body decision into the issue-body tab; open it first.
     await user.click(await screen.findByRole('tab', { name: '工单正文' }))
     await user.click(await screen.findByRole('button', { name: '采纳修改' }))
@@ -715,8 +731,8 @@ describe('#845 non-approve actions never approve delivery', () => {
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: enter the exact (project, issue) standalone ticket work page.
+    render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(screen.getByRole('button', { name: '合并队列' }))
     await waitFor(() => expect(screen.getByRole('button', { name: '合并队列' })).toHaveAttribute('aria-current', 'true'))
@@ -819,23 +835,19 @@ describe('#845 approval failure lock survives switching records', () => {
     })
     vi.stubGlobal('fetch', mock)
     const user = userEvent.setup()
-    render(<Workspace />)
+    const view = render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
 
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     await waitFor(() => expect(writes).toHaveLength(1))
     expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeDisabled()
 
     failReads = false
-    await user.click(screen.getByRole('button', { name: /#43 另一条协作记录/ }))
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: /#43 另一条协作记录/ })).toHaveAttribute('aria-current', 'true'),
-    )
-    await user.click(screen.getByRole('button', { name: /#42 登录页记住我/ }))
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: /#42 登录页记住我/ })).toHaveAttribute('aria-current', 'true'),
-    )
+    // #1145: switching records names the exact project+issue again.
+    view.rerender(<Workspace focusIssue={{ project: 'demo', issue: '43', nonce: 2 }} />)
+    await screen.findByRole('heading', { name: /另一条协作记录/ })
+    view.rerender(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 3 }} />)
+    await screen.findByRole('heading', { name: /登录页记住我/ })
 
     expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
     const lockedApprove = screen.getAllByRole('button', { name: '批准交付' })
@@ -938,10 +950,10 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    approvalFocusRerender = render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />).rerender
 
     // A: unknown receipt and failed readback → read-only lock on the candidate.
-    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await focusTicket(user, /#42 Demo 审批工单/, 'demo', 1)
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     await waitFor(() => expect(demoWrites).toHaveLength(1))
     expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
@@ -950,7 +962,7 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
     // B has the same issue number and head/base, but is an independent project.
     failDemo = false
     await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
-    await user.click(await screen.findByRole('button', { name: /#42 Beta 审批工单/ }))
+    await focusTicket(user, /#42 Beta 审批工单/, 'beta', 2)
     const betaApprove = await screen.findAllByRole('button', { name: '批准交付' })
     expect(screen.queryByTestId('approval-read-check')).not.toBeInTheDocument()
     await waitFor(() => expect(betaApprove[0]).toBeEnabled())
@@ -960,7 +972,7 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
 
     // Return to A through the ordinary conversation list: still locked.
     await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
-    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await focusTicket(user, /#42 Demo 审批工单/, 'demo', 3)
     expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
     const lockedApprove = screen.getAllByRole('button', { name: '批准交付' })
     expect(lockedApprove[0]).toBeDisabled()
@@ -1008,15 +1020,15 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    approvalFocusRerender = render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />).rerender
 
-    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await focusTicket(user, /#42 Demo 审批工单/, 'demo', 1)
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     await waitFor(() => expect(demoWrites).toHaveLength(1))
 
     // B approves independently while A's POST is still pending.
     await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
-    await user.click(await screen.findByRole('button', { name: /#42 Beta 审批工单/ }))
+    await focusTicket(user, /#42 Beta 审批工单/, 'beta', 2)
     const betaApprove = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(betaApprove[0])
     await waitFor(() => expect(betaWrites).toHaveLength(1))
@@ -1024,7 +1036,7 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
 
     // Back to A while the original POST is still in flight: no second POST.
     await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
-    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await focusTicket(user, /#42 Demo 审批工单/, 'demo', 3)
     const pendingApprove = await screen.findAllByRole('button', { name: '批准交付' })
     expect(pendingApprove[0]).toBeDisabled()
     fireEvent.click(pendingApprove[0])
@@ -1077,16 +1089,16 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    approvalFocusRerender = render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />).rerender
 
-    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await focusTicket(user, /#42 Demo 审批工单/, 'demo', 1)
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     await waitFor(() => expect(demoWrites).toHaveLength(1))
     await waitFor(() => expect(readStarted).toBe(true))
 
     // B approves independently while A's readback is still pending.
     await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
-    await user.click(await screen.findByRole('button', { name: /#42 Beta 审批工单/ }))
+    await focusTicket(user, /#42 Beta 审批工单/, 'beta', 2)
     const betaApprove = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(betaApprove[0])
     await waitFor(() => expect(betaWrites).toHaveLength(1))
@@ -1096,7 +1108,7 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
     // the candidate busy so no second POST can be sent.
     allowNewDemoReads = true
     await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
-    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await focusTicket(user, /#42 Demo 审批工单/, 'demo', 3)
     const pendingApprove = await screen.findAllByRole('button', { name: '批准交付' })
     expect(pendingApprove[0]).toBeDisabled()
     fireEvent.click(pendingApprove[0])
@@ -1168,10 +1180,10 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    approvalFocusRerender = render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />).rerender
 
     // A: unknown receipt, readback held in flight.
-    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await focusTicket(user, /#42 Demo 审批工单/, 'demo', 1)
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     await waitFor(() => expect(demoWrites).toHaveLength(1))
     await waitFor(() => expect(readStarted).toBe(true))
@@ -1179,9 +1191,9 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
     // Switch away and back while the old page's readback is still pending.
     allowNewDemoReads = true
     await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
-    await user.click(await screen.findByRole('button', { name: /#42 Beta 审批工单/ }))
+    await focusTicket(user, /#42 Beta 审批工单/, 'beta', 2)
     await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
-    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await focusTicket(user, /#42 Demo 审批工单/, 'demo', 3)
 
     // The old page's readback succeeds and the ticket is still awaiting
     // approval, but that is not the current page's verification: the
@@ -1242,10 +1254,10 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
       },
     })
     const user = userEvent.setup()
-    render(<Workspace />)
+    approvalFocusRerender = render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />).rerender
 
     // Establish A's read-only lock.
-    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await focusTicket(user, /#42 Demo 审批工单/, 'demo', 1)
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     await waitFor(() => expect(demoWrites).toHaveLength(1))
     expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
@@ -1256,13 +1268,12 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
     holdRecheckReads = true
     await user.click(screen.getByTestId('approval-read-check'))
     await waitFor(() => expect(readStarted).toBe(true))
-    await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
-    await screen.findByRole('button', { name: /#42 Beta 审批工单/ })
+    await focusTicket(user, /#42 Beta 审批工单/, 'beta', 2)
 
     // Return to A: the host lock is still in force while the old readback runs.
     allowNewDemoReads = true
     await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
-    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await focusTicket(user, /#42 Demo 审批工单/, 'demo', 3)
     const readCheck = await screen.findByTestId('approval-read-check')
     expect(readCheck).toBeDisabled()
     expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeDisabled()

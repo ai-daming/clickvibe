@@ -91,6 +91,7 @@ describe('waiting-for-reply uses the real hold', () => {
       <ChatPane
         conv={conv}
         item={item}
+        standalone
         modelEnabled={true}
         actionBusy={false}
         onActionBusyChange={vi.fn()}
@@ -107,7 +108,11 @@ describe('waiting-for-reply uses the real hold', () => {
   })
 
   it('answers a needs_input hold through the real reply action from the same composer', async () => {
-    const item = makeItem({ issue: { id: '42', title: 'x', body: '' }, status: 'needs_input' })
+    const item = makeItem({
+      issue: { id: '42', title: 'x', body: '' },
+      status: 'needs_input',
+      result: { kind: 'needs_input', question: '请确认部署范围', wait_id: 'hold-a' },
+    })
     const conv = makeConv({ issue_id: '42', messages: [] })
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
       // The reply rides /api/actions (the old-console contract): it writes
@@ -130,6 +135,7 @@ describe('waiting-for-reply uses the real hold', () => {
       <ChatPane
         conv={conv}
         item={item}
+        standalone
         modelEnabled={true}
         actionBusy={false}
         onActionBusyChange={vi.fn()}
@@ -141,7 +147,7 @@ describe('waiting-for-reply uses the real hold', () => {
       />,
     )
     await user.type(screen.getByLabelText('需求讨论输入框'), '部署范围仅限演示环境')
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    await user.click(screen.getByTestId('send-answer'))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
   })
 })

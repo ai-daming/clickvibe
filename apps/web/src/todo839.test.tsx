@@ -515,7 +515,9 @@ describe('#839 待我处理 page and sidebar', () => {
     await user.click(await screen.findByTestId('todo-row-demo-42'))
     expect(await screen.findByRole('heading', { name: '#42 关联工单' })).toBeVisible()
     expect(await screen.findByLabelText('需求讨论输入框')).toBeVisible()
-    expect(calls).toContain('/api/conversations/c42')
+    // #1145: the row lands on the exact (project, issue) standalone page,
+    // which reads the discussion instead of the conversation snapshot.
+    expect(calls.some((c) => c.startsWith('/api/issues/discussion'))).toBe(true)
     expect(calls).toContain('/api/issues/discussion?project=demo&issue=42')
 
     await clickTodoNav(user)

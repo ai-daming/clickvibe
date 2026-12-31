@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
-import type { ConvView, Item } from '../api/types'
+import type { ConvView, ConversationIssue, Item } from '../api/types'
+import { conversationIssueRecords } from './conversationGroups'
 import { convTitle, turnOf } from '../lib/derive'
 import { interventionKinds } from '../lib/intervention'
 import { safeHttpUrl } from '../lib/url'
@@ -9,6 +10,11 @@ import TurnIcon, { displayPhase } from './TurnIcon'
 interface Props {
   conv: ConvView
   item?: Item
+  // #1145: the standalone (project+issue) ticket work page shows the
+  // ticket title/status and execution actions; a requirements
+  // conversation always keeps the pure 需求讨论 header with read-only
+  // records of the tickets it produced.
+  standalone?: boolean
   modelEnabled: boolean
   actionBusy: boolean
   onAction: (action: string, text?: string) => Promise<boolean | void>
@@ -18,14 +24,24 @@ interface Props {
   onOpenIssue?: (project: string, issue: string) => void
 }
 
-export default function ChatHeader({ conv, item: candidate, modelEnabled, actionBusy, onAction, onOpenIssue }: Props) {
-  const item = scopedChatItem(conv, candidate)
-  const turn = turnOf(conv, item, modelEnabled)
+export default function ChatHeader({ conv, item: candidate, standalone, modelEnabled, actionBusy, onAction, onOpenIssue }: Props) {
+  const item = standalone ? scopedChatItem(conv, candidate) : undefined
+  // #1145: a requirements conversation has no ticket execution status even
+  // when legacy records (issue_id/issues) exist; derive its turn from the
+  // conversation itself, never from the first ticket.
+  const turn = turnOf(
+    standalone ? conv : { issue_id: undefined, archived_at: conv.archived_at },
+    item,
+    modelEnabled,
+  )
   const question = currentQuestion(item)
   const waitingWithoutQuestion = item?.status === 'needs_input' && !question
   const phase = displayPhase(waitingWithoutQuestion ? 'stalled' : turn.phase, item)
-  const title = conv.issue_id ? convTitle(conv, item) : '需求讨论'
-  const status = conv.issue_id ? chatIssueStatus(item) : turn.label
+  // #1145: only the standalone ticket work page adopts the ticket title
+  // and status; a requirements conversation keeps 需求讨论 no matter how
+  // many tickets it has produced.
+  const title = standalone && conv.issue_id ? convTitle(conv, item) : '需求讨论'
+  const status = standalone && conv.issue_id ? chatIssueStatus(item) : turn.label
   const fallbackStage = item?.status === 'running' ? (interventionKinds(item).includes('ask') ? '等待你答复' : '开发中') : ''
   const stage = waitingWithoutQuestion ? '' : isReviewing(item) ? '独立评审中' : item?.progress?.stage || fallbackStage
 
@@ -41,14 +57,21 @@ export default function ChatHeader({ conv, item: candidate, modelEnabled, action
           </span>
           {conv.archived_at && <span>已归档</span>}
         </div>
-        {conv.issues && conv.issues.length > 0 && (
+        {/* #1145: read-only records of every ticket this conversation
+            produced or reused — the legacy issue_id always included,
+            deduped against the verified associations. Each record jumps
+            to the exact (project, issue) standalone ticket work page. */}
+        {headerIssueRecords(conv).length > 0 && (
           <ul
             className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
             data-testid="conv-issues"
             aria-label="关联工单"
           >
-            {conv.issues.map((linked) => {
-              const current = linked.id === conv.issue_id
+            {headerIssueRecords(conv).map((linked) => {
+              // #1145: only the standalone ticket work page has a "current"
+              // ticket; a requirements conversation's records are plain
+              // read-only jump entries.
+              const current = !!standalone && linked.id === conv.issue_id
               const url = safeHttpUrl(linked.url)
               const label = `#${linked.id}${current ? '（当前）' : ''}`
               const open = !current && onOpenIssue ? () => onOpenIssue(conv.project, linked.id) : null
@@ -92,7 +115,7 @@ export default function ChatHeader({ conv, item: candidate, modelEnabled, action
           </ul>
         )}
       </div>
-      {conv.issue_id && (
+      {standalone && conv.issue_id && (
         <IssueActionMenu
           key={JSON.stringify([conv.project, conv.issue_id])}
           item={item}
@@ -106,6 +129,15 @@ export default function ChatHeader({ conv, item: candidate, modelEnabled, action
 }
 
 const menuItem = 'block w-full px-3 py-1.5 text-left text-sm hover:bg-surface disabled:opacity-50'
+
+// #1145: every ticket the conversation produced or reused — the verified
+// associations (conv.issues) plus the legacy issue_id, deduped by id, the
+// legacy entry first. Read-only facts only; navigation never creates an
+// association. A duplicate keeps the richest metadata (url/at) across the
+// legacy and verified entries for the same id.
+export function headerIssueRecords(conv: ConvView): ConversationIssue[] {
+  return conversationIssueRecords(conv)
+}
 
 function IssueActionMenu({ item, issueUrl, actionBusy, onAction }: Pick<Props, 'item' | 'actionBusy' | 'onAction'> & { issueUrl: string | null }) {
   const [menuScope, setMenuScope] = useState<string | null>(null)

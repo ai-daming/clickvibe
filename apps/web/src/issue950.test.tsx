@@ -22,6 +22,7 @@ function renderChat(conv: ConvView, item: Item | undefined, issueMessages?: Mess
     <ChatPane
       conv={conv}
       item={item}
+      standalone={!!item}
       issueMessages={issueMessages}
       modelEnabled={true}
       actionBusy={false}
@@ -38,6 +39,7 @@ function renderChat(conv: ConvView, item: Item | undefined, issueMessages?: Mess
       <ChatPane
         conv={nextConv}
         item={nextItem}
+        standalone={!!nextItem}
         issueMessages={nextMessages}
         modelEnabled={true}
         actionBusy={false}
@@ -68,7 +70,7 @@ const activeQuestion = (questionId: string): Item =>
   })
 
 describe('#950 plain comment vs explicit answer', () => {
-  it('keeps a forwarded comment on the talk path while the team question waits, leaving its options valid', async () => {
+  it('keeps a plain ticket comment on the issue channel while the team question waits, leaving its options valid', async () => {
     const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => {
       expect(path).toBe('/api/conversations/talk')
       return jsonResponse({ conversation_id: 'c1', reply: '' })
@@ -84,12 +86,12 @@ describe('#950 plain comment vs explicit answer', () => {
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
     const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
-    // #953: a supplement goes to the conversation thread only — no wait
-    // identity, no issue write, no reply action.
-    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: 'HEIC 支持反馈：编码缺一个通道' })
+    // #1145: the standalone ticket page sends by exact (project, issue) —
+    // a plain comment never carries the answer identity or fires a reply.
+    expect(body).toMatchObject({ project: 'demo', issue: '42', text: 'HEIC 支持反馈：编码缺一个通道' })
     expect(body).not.toHaveProperty('question_id')
     expect(body).not.toHaveProperty('expected_wait_id')
-    expect(body).not.toHaveProperty('issue')
+    expect(body).not.toHaveProperty('conversation_id')
     expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(0)
     expect(onRefresh).toHaveBeenCalled()
     // The question itself stays displayed and answerable.

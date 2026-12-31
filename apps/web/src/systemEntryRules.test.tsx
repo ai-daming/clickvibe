@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
-import { jsonResponse, makeConv, makeItem, openFixtureButton } from './test/helpers'
+import { jsonResponse, makeConv, makeItem } from './test/helpers'
 import type { Item } from './api/types'
 
 // Issue #1081 follow-up: the existing project rules view used to be owned
@@ -341,8 +341,10 @@ describe('issue-context rules navigation keeps its workbench flow', () => {
   it('the approval-card entry still opens the workbench rules page and returns to the exact issue', async () => {
     stubConsoleFetch({ items: [approvalItem()], status: demoStatus })
     const user = userEvent.setup()
+    // #1145: the approval card lives on the exact (project, issue)
+    // standalone ticket work page.
+    window.history.replaceState(null, '', '/?project=demo&issue=42')
     render(<App />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const entry = await screen.findByTestId('open-project-rules', {}, { timeout: 4000 })
     await user.click(entry)
 

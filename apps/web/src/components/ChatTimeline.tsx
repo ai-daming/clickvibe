@@ -32,6 +32,11 @@ interface Props {
   onOpenProjectRules?: () => void
   bodyDecision?: BodyDecisionView
   round?: ConvView['round']
+  // #1145: the tabbed ticket surface (execution stream, collab records,
+  // ticket body) and its execution cards exist only on the standalone
+  // (project+issue) ticket work page; a requirements conversation always
+  // renders the plain requirements flow.
+  standalone?: boolean
   bodyTabHint?: BodyTabHint | null
   answerBusy?: boolean
   optionIntent?: { text: string; accepted?: boolean } | null
@@ -44,12 +49,14 @@ interface Props {
 const tabs = ['执行动态', '协作记录', '工单正文']
 
 export default function ChatTimeline(props: Props) {
-  const { conv } = props
-  const key = JSON.stringify([conv.project, conv.issue_id ?? '', conv.issue_id ? '' : conv.id])
+  const { conv, standalone } = props
+  // #1145: a conversation never re-keys into the ticket timeline; only the
+  // standalone (project+issue) page binds the timeline to the issue.
+  const key = JSON.stringify([conv.project, standalone ? conv.issue_id ?? '' : '', standalone ? '' : conv.id])
   return <Thread key={key} {...props} />
 }
 
-function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, approvalProps, targetBranch, onOpenProjectRules, round = conv.round, bodyDecision, bodyTabHint, answerBusy, optionIntent, onAnswerOption, flowScrollRef }: Props) {
+function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, approvalProps, targetBranch, onOpenProjectRules, round = conv.round, bodyDecision, bodyTabHint, answerBusy, optionIntent, onAnswerOption, flowScrollRef, standalone }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const originRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
@@ -59,10 +66,14 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
   useEffect(() => {
     if (bodyTabHint?.tab === 'body') setTab(2)
   }, [bodyTabHint])
-  const item = scopedChatItem(conv, candidate)
+  const item = standalone ? scopedChatItem(conv, candidate) : undefined
   const currentQuestionId = item?.question_id ?? ''
-  const bodyItem = scopedChatItem(conv, candidateBody ?? candidate)
-  const timeline = mergeTimeline(conv.messages, issueMessages)
+  const bodyItem = standalone ? scopedChatItem(conv, candidateBody ?? candidate) : undefined
+  const timeline = mergeTimeline(conv.messages, standalone ? issueMessages : null)
+  // #1145: the 已创建/已沿用 Issue divider stays even on a pure requirements
+  // conversation — it is the message-flow read-only record of the ticket
+  // the conversation produced; only the execution narration needs the
+  // standalone page.
   const origin = issueOrigin(conv, item, timeline)
   const transitions = timeline.map((message) => transitionLabel(message, conv.issue_id))
   const currentStart = runStart(item, timeline, transitions)
@@ -139,7 +150,7 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
         const hideText = hideLastDraftText && i === timeline.length - 1 && !m.attachments?.length
         const messageQuestionId = m.role === 'lead' ? m.request_id ?? '' : ''
         const options =
-          conv.issue_id && currentQuestionId && messageQuestionId === currentQuestionId && Array.isArray(m.options)
+          standalone && conv.issue_id && currentQuestionId && messageQuestionId === currentQuestionId && Array.isArray(m.options)
             ? m.options.filter((o) => typeof o === 'string' && o.trim() !== '')
             : []
         // #1065: the recommendation only renders on the live bound question,
@@ -170,7 +181,7 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
     </div>
   )
 
-  const issue = conv.issue_id
+  const issue = standalone ? conv.issue_id : undefined
   if (!issue) return flow
   return (
     <>
