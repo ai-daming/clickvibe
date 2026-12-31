@@ -25,6 +25,20 @@ func testMarker(cli string, m ModelCLIMarker) []byte {
 	return data
 }
 
+// canonicalTempDir returns the real (symlink-resolved) location of a
+// per-test temp root. macOS and some sandboxes hand out TMPDIR paths that
+// contain a symlink (e.g. /var -> /private/var); the payload derivation
+// resolves the entry file to its real path, so the fixture root must be
+// canonical too or the exact-path assertions would compare alias vs. real.
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
+}
+
 func managedPrefixFixture(t *testing.T, base, cli string, withMarker bool) (prefix, shim, entry string) {
 	t.Helper()
 	pin := ModelCLIPins[cli]
@@ -84,7 +98,7 @@ func TestValidNPMPackageDirName(t *testing.T) {
 }
 
 func TestModelCLIPayloadDirExactVerifiedTree(t *testing.T) {
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	const cli = "pi"
 	prefix, shim, entry := managedPrefixFixture(t, base, cli, true)
 
@@ -116,13 +130,13 @@ func TestModelCLIPayloadDirRefusals(t *testing.T) {
 	const cli = "claude"
 
 	// No completion marker: the prefix convention alone proves nothing.
-	base1 := t.TempDir()
+	base1 := canonicalTempDir(t)
 	_, _, entry := managedPrefixFixture(t, base1, cli, false)
 	if got := ModelCLIPayloadDir(cli, entry); got != "" {
 		t.Fatalf("prefix without marker granted %q", got)
 	}
 
-	base2 := t.TempDir()
+	base2 := canonicalTempDir(t)
 	prefix, _, entry := managedPrefixFixture(t, base2, cli, true)
 	markerPath := filepath.Join(prefix, ModelCLIMarkerName)
 	mutate := func(marker ModelCLIMarker) {
@@ -230,7 +244,7 @@ func TestModelCLIPayloadDirRefusals(t *testing.T) {
 
 func TestModelCLIPayloadDirUnsafeLocations(t *testing.T) {
 	const cli = "codex"
-	base := t.TempDir()
+	base := canonicalTempDir(t)
 	prefix, _, entry := managedPrefixFixture(t, base, cli, true)
 
 	// The prefix as a symlink is refused: the derivation is bound to the
