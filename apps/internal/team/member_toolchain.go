@@ -67,6 +67,16 @@ func (a *memberAssembly) finishStatesOverflow() {
 	}
 }
 
+// stateFacts appends the sandbox environment facts past the per-family
+// diagnostics cap: they are fixed, bounded statements the Worker and the
+// Reviewer must always be able to observe, so a flood of family notes can
+// never squeeze them out.
+func (a *memberAssembly) stateFacts() {
+	for _, fact := range sandboxEnvironmentFacts() {
+		a.notes = append(a.notes, memberNote(fact))
+	}
+}
+
 // memberNote flattens, bounds and redacts one diagnostic line: declaration
 // files and failure causes may carry arbitrary repository text, so no note
 // can grow past the shared text bound or echo a configured credential.
@@ -181,9 +191,11 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 	// Every return path, including a worktree with no declarations, states
 	// the sandbox environment facts once after the per-family diagnostics.
 	defer func() {
-		for _, fact := range sandboxEnvironmentFacts() {
-			asm.note(fact)
-		}
+		// The sandbox environment facts are fixed, bounded statements the
+		// Worker and the Reviewer must always be able to observe; they bypass
+		// the per-family diagnostics cap so a flood of family notes can
+		// never squeeze them past the overflow statement.
+		asm.stateFacts()
 		asm.finishStatesOverflow()
 	}()
 	snap := checkenv.DiscoverDeclarations(ctx, newWorktreeReader(wt))

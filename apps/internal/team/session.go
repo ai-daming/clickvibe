@@ -101,6 +101,11 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			env = append(overrideEnv(env, add), add...)
 		}
 		memberSels = asm.selections
+		// cv_exec inside this member runs under the same assembled
+		// environment and selections; stored before the model process
+		// starts and read-only afterwards, dying with the session.
+		s.memberLaunchEnv = env
+		s.memberLaunchSels = memberSels
 	}
 	defer ep.Close()
 	launchCtx := withSandboxReadOnly(s.withWorkspaceHistory(s.ctx), endpointArgGrants(s.team.dir, ep.Args)...)
