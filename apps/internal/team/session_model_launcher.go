@@ -120,15 +120,18 @@ func envEntry(env []string, key string) (string, bool) {
 }
 
 // modelToolAdditions keeps only the launch-dispatch additions of a model
-// CLI's prepared toolchain: PATH (the selected interpreter and runtime)
-// and GOTOOLCHAIN. The model's private auth HOME and CLI configuration,
-// its own temporary environment and the tool endpoint variables belong to
-// the member environment composed for the identity — the additive tool
-// environment never replaces them.
+// CLI's prepared toolchain: PATH (the selected interpreter and runtime),
+// GOTOOLCHAIN and JAVA_HOME. The model's private auth HOME and CLI
+// configuration, its own temporary environment and the tool endpoint
+// variables belong to the member environment composed for the identity —
+// the additive tool environment never replaces them. JAVA_HOME travels so
+// a Gradle build or javac run by a member subprocess finds the declared
+// JDK the assembly selected (the member env carries no JAVA_HOME of its
+// own).
 func modelToolAdditions(add []string) []string {
 	var out []string
 	for _, kv := range add {
-		if k, _, ok := strings.Cut(kv, "="); ok && (k == "PATH" || k == "GOTOOLCHAIN") {
+		if k, _, ok := strings.Cut(kv, "="); ok && (k == "PATH" || k == "GOTOOLCHAIN" || k == "JAVA_HOME") {
 			out = append(out, kv)
 		}
 	}

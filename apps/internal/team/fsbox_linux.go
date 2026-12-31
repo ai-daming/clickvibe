@@ -594,3 +594,8 @@ func validateSandboxWriteRoots(sandboxLayout) error { return nil }
 func expectedSandboxPath(clean string) (string, error) {
 	return filepath.Clean(clean), nil
 }
+
+// expandSandboxAlias: the Linux root has no short-name aliases to expand.
+func expandSandboxAlias(clean string) (string, error) {
+	return clean, nil
+}
