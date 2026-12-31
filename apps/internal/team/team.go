@@ -136,6 +136,7 @@ type operation struct {
 	lockedDigest string `json:"-"`
 	answeredLead bool   // the worker sent a private message to the Lead this turn
 	quiet        bool   // the round used no tool at all, so it delivered nothing
+	commentOnly  bool   // cv_comment was the only successful tool this turn
 	// assignID is the pre-allocated event ID of the cv_assign tool_call that
 	// produced this handoff. It is never model input: every batch item and
 	// outcome note the Lead sees traces back to exactly this request.
@@ -887,9 +888,9 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		case "stop":
 			t.stopWorker(ctx, out)
 		case "":
-			// A plain status message has no handoff. With active work, wait
-			// for a real event. Otherwise apply the same idle bound as cv_wait.
-			if !out.quiet {
+			// Plain text and status comments share the idle bound with cv_wait.
+			// Other successful tools may need an immediate follow-up turn.
+			if !out.quiet && !out.commentOnly {
 				continue
 			}
 			fallthrough
@@ -934,8 +935,13 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				if t.idleWaits == maxIdleWaits-1 {
 					t.rebuildIdleLeadSession(ctx, lead)
 				}
-				t.note("lead", "No workers are currently running. Plain status summaries and cv_wait cannot advance this run. Use the team tools for remaining work or report the outcome. Ask only if a new human decision can unblock progress.")
+				t.note("lead", "No workers are currently running. cv_comment and plain text do not end the run, and cv_wait cannot advance it. "+
+					"If progress requires a human decision, information or authorization, you must call cv_needs_input once to pause for a reply. State the blocker and the specific decision or information needed, with concrete options where applicable. "+
+					"Do not repeat cv_comment or return another plain text summary. Otherwise continue with cv_assign, submit work with cv_review, or use cv_no_changes if the goal is already met.")
 				continue
+			}
+			if out.commentOnly {
+				continue // A status update does not request a wait on active workers.
 			}
 			t.idleWaits = 0
 			t.waitWorkers(ctx, false)

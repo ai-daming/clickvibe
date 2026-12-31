@@ -537,6 +537,7 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 		t.rememberCurrent(m, s.gen, name+" → "+history)
 	}
 	if err == nil {
+		s.next.commentOnly = name == commentTool.Name && (!s.used || s.next.commentOnly)
 		s.used = true
 	}
 	// #803: a tool returned — success or failure alike — and the member may
