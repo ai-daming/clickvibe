@@ -144,17 +144,29 @@ func derivePreview(ctx context.Context, gitDir string, cand importCandidate, dat
 
 // deriveBaseBranch reads the checkout's actual branch: the checked-out
 // branch for a local project, the origin default branch for GitHub.
+//
+// For GitHub the short branch name (e.g. "main") is required: the Server's
+// Github Host.Base fetches "refs/heads/<base>", so a remote-tracking ref
+// like "refs/remotes/origin/main" written here would make every claim fail.
+// The checked-out local branch never establishes the remote default — a
+// missing or unusable refs/remotes/origin/HEAD is a reported failure.
 func deriveBaseBranch(ctx context.Context, gitDir string, cand importCandidate) (string, error) {
-	ref := "HEAD"
 	if cand.kind == "github" {
 		originHEAD, err := accessCommand(ctx, gitDir, "git", "-C", cand.entry.checkout,
 			"symbolic-ref", "refs/remotes/origin/HEAD")
-		if err == nil {
-			if short := strings.TrimPrefix(strings.TrimSpace(originHEAD), "origin/"); short != "" {
-				return short, nil
-			}
+		if err != nil {
+			return "", errors.New("the checkout's origin default branch could not be resolved (no usable refs/remotes/origin/HEAD)")
 		}
+		short, ok := strings.CutPrefix(strings.TrimSpace(originHEAD), "refs/remotes/origin/")
+		if !ok || short == "" || strings.HasPrefix(short, "-") {
+			return "", fmt.Errorf("the origin default branch reference %q is not a usable remote branch name", strings.TrimSpace(originHEAD))
+		}
+		if _, err := accessCommand(ctx, gitDir, "git", "check-ref-format", "refs/heads/"+short); err != nil {
+			return "", fmt.Errorf("the origin default branch name %q is not a valid Git branch reference", short)
+		}
+		return short, nil
 	}
+	ref := "HEAD"
 	branch, err := accessCommand(ctx, gitDir, "git", "-C", cand.entry.checkout, "symbolic-ref", "--short", ref)
 	if err != nil {
 		return "", errors.New("the checkout is in detached-HEAD state or has no branch")

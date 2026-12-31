@@ -94,6 +94,17 @@ func TestImportEntryTrialRecordsExactIssue(t *testing.T) {
 		"-C", f.repo, "remote", "add", "origin", "https://github.com/acme/demo.git"); e != nil {
 		t.Skip("git unusable in this environment")
 	}
+	// A real clone carries refs/remotes/origin/HEAD pointing at the remote
+	// default branch (#1165); the fixture mimics that instead of relying on
+	// the checked-out local branch.
+	if br, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
+		"-C", f.repo, "symbolic-ref", "--short", "HEAD"); e != nil {
+		t.Skip("git unusable in this environment")
+	} else if _, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
+		"-C", f.repo, "symbolic-ref", "refs/remotes/origin/HEAD",
+		"refs/remotes/origin/"+strings.TrimSpace(br)); e != nil {
+		t.Skip("git unusable in this environment")
+	}
 	f.pctx.Results = append(f.pctx.Results, fakeGHResult(t))
 	res, out := runImport(t, f, f.repo, "y\n7\ny\n")
 	if res.Status != StatusReady {
@@ -224,6 +235,17 @@ func TestImportEntryGitHubCheckoutDerivesRepoAndLabel(t *testing.T) {
 	f := newImportFixture(t)
 	if _, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
 		"-C", f.repo, "remote", "add", "origin", "https://github.com/acme/demo.git"); e != nil {
+		t.Skip("git unusable in this environment")
+	}
+	// A real clone carries refs/remotes/origin/HEAD pointing at the remote
+	// default branch (#1165); the fixture mimics that instead of relying on
+	// the checked-out local branch.
+	if br, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
+		"-C", f.repo, "symbolic-ref", "--short", "HEAD"); e != nil {
+		t.Skip("git unusable in this environment")
+	} else if _, e := accessCommand(context.Background(), f.pctx.Results[0].Resolved, "git",
+		"-C", f.repo, "symbolic-ref", "refs/remotes/origin/HEAD",
+		"refs/remotes/origin/"+strings.TrimSpace(br)); e != nil {
 		t.Skip("git unusable in this environment")
 	}
 	res, out := runImport(t, f, f.repo, "\ny\n")
