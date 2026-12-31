@@ -71,8 +71,12 @@ func (h *deskCommentHost) Comments(context.Context, string) ([]p.Comment, error)
 // send-ledger replay reconciles against the Server's own discussion and
 // writes nothing, and Intake is never called.
 func TestAutoTopicRealServerDeskComment(t *testing.T) {
-	s, host955, _ := deskSetup955(t)
-	desk := &deskCommentHost{deskAcceptHost: host955}
+	// The recording wrapper is the registered backend: the Server's real
+	// Comment execution must be observable at the host boundary, so the
+	// authoritative Discussion the replay reconciles against is the one
+	// the Server itself wrote.
+	desk := &deskCommentHost{deskAcceptHost: newDeskAcceptHost("ready", p.Issue{ID: "7", Title: "修复审批", Body: "让审批通知及时送达", Labels: []string{"ready"}})}
+	s, _, _ := deskSetup955Host(t, desk.deskAcceptHost, desk)
 
 	stub := &intakeStub{}
 	mux := http.NewServeMux()
@@ -114,14 +118,23 @@ func TestAutoTopicRealServerDeskComment(t *testing.T) {
 	}
 	assertNoIntakeCall(t, stub)
 
+	key := sendKey(fsAutoUser, "demo", "7", "feishu-om_rs1")
 	ctx := context.Background()
-	it, cs, err := s.Discussion(ctx, "demo", "7")
-	if err != nil {
-		t.Fatalf("real Server discussion: %v", err)
+	discussion := func() []p.Comment {
+		t.Helper()
+		it, cs, err := s.Discussion(ctx, "demo", "7")
+		if err != nil {
+			t.Fatalf("real Server discussion: %v", err)
+		}
+		if it.Issue.ID != "7" {
+			t.Fatalf("the discussion must be issue 7, got %+v", it.Issue)
+		}
+		return cs
 	}
-	if it.Issue.ID != "7" || len(cs) != 1 || cs[0].Role != "user" ||
-		cs[0].Text != "真实 Server 边界的评论" || cs[0].RequestID != "feishu-om_rs1" {
-		t.Fatalf("the real Server must hold exactly one keyed user comment: %+v %+v", it.Issue, cs)
+	cs := discussion()
+	if len(cs) != 1 || cs[0].Role != "user" ||
+		cs[0].Text != "真实 Server 边界的评论" || cs[0].RequestID != key {
+		t.Fatalf("the real Server must hold exactly one keyed user comment: %+v", cs)
 	}
 
 	// A replay of the same message identity enters like a restored queue
@@ -134,5 +147,10 @@ func TestAutoTopicRealServerDeskComment(t *testing.T) {
 	assertNoIntakeCall(t, stub)
 	if got := desk.comments; len(got) != 1 {
 		t.Fatalf("the replay must never write a second Server comment: %+v", got)
+	}
+	// The authoritative discussion after the replay: still exactly the one
+	// original comment, read back through the Server's real execution.
+	if cs := discussion(); len(cs) != 1 || cs[0].RequestID != key {
+		t.Fatalf("the replay must leave exactly the original comment: %+v", cs)
 	}
 }

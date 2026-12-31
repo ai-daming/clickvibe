@@ -257,6 +257,26 @@ func TestAutoTopicCommentFailureNoIntakeFallback(t *testing.T) {
 	if !found {
 		t.Fatalf("the bounded redacted cause must be audited")
 	}
+	// The failure notice must quote the verified not-written fact, not the
+	// web request_id retry rule.
+	if strings.Contains(rep.text, "request_id") || !strings.Contains(rep.text, "可原样重发") {
+		t.Fatalf("the verified not-written wording must reach the topic: %q", rep.text)
+	}
+	// The verified not-written outcome is actually resendable: once the
+	// desk recovers, a new message through the real webhook entry lands as
+	// exactly one comment — the earlier attempt contributed nothing.
+	ft.desk.mu.Lock()
+	ft.desk.commentErr = nil
+	ft.desk.mu.Unlock()
+	if code := ft.postAndWait(autoEventBody("evt_fail2", "om_fail2", root, chat, "重发：这次写入应当成功")); code != http.StatusOK {
+		t.Fatalf("webhook rejected resend: %d", code)
+	}
+	assertNoIntakeCall(t, stub)
+	if len(ft.desk.commentAttempts) != 2 || len(ft.desk.comments) != 1 ||
+		ft.desk.comments[0].Text != "重发：这次写入应当成功" {
+		t.Fatalf("the resend must land exactly once after recovery: attempts=%d comments=%+v",
+			len(ft.desk.commentAttempts), ft.desk.comments)
+	}
 }
 
 // TestAutoTopicUnknownReceiptReconcilesWithoutRewrite: the desk processed

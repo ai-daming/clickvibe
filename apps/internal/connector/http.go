@@ -302,7 +302,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeErr(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	body := map[string]string{}
-	if pe, ok := err.(*phaseErr); ok {
+	var pe *phaseErr
+	if errors.As(err, &pe) {
 		if pe.Status > 0 {
 			status = pe.Status
 		}

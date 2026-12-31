@@ -57,11 +57,32 @@ func sendFingerprint(text string, atts []Attachment) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// sendOutcomeError is a classified desk-comment send refusal (#1144): the
+// engine knows whether the comment provably did not land (verifiedMissing,
+// the desk read succeeded and shows no such comment) or the outcome is
+// genuinely unknown (the desk could not be read). The message stays the
+// Web wording; the Feishu entrypoint re-renders its own state-specific
+// guidance from the classification, and the Web boundary keeps the exact
+// existing status and text.
+type sendOutcomeError struct {
+	*phaseErr
+	// cause is the bounded, redacted desk failure for the longer channel
+	// wording.
+	cause string
+	// verifiedMissing marks a desk read that proves nothing was written.
+	verifiedMissing bool
+}
+
+// Unwrap exposes the PhaseError so the JSON boundary keeps the exact
+// existing status and phase through errors.As.
+func (e *sendOutcomeError) Unwrap() error { return e.phaseErr }
+
 // Only a successful read with no matching marker permits a new write.
 func (e *Engine) verifySend(ctx context.Context, project, issue, round, text string) (*protocol.Item, error) {
 	item, cs, err := e.desk.Discussion(ctx, project, issue)
 	if err != nil {
-		return nil, failStatus(503, "talk", "发送结果未知且暂时无法核对（%s）。请先核对同一工单的评论，或请执行团队确认是否已送达；确认没有送达后再重发，确认前请勿重发以免重复", redact(err.Error(), e.secrets))
+		cause := redact(err.Error(), e.secrets)
+		return nil, &sendOutcomeError{phaseErr: failStatus(503, "talk", "发送结果未知且暂时无法核对，请稍后用同一 request_id 重试：%s", cause).(*phaseErr), cause: cause}
 	}
 	for _, c := range cs {
 		if c.RequestID != round {

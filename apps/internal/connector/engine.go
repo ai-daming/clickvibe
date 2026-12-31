@@ -546,7 +546,8 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 			// The desk read succeeded and shows no such comment: the write
 			// provably did not land, so the sender may resend the same words
 			// (Feishu: in the same topic; web: with the same request id).
-			return Turn{}, failStatus(502, "comment", "评论已确认未写入工单，可原样重发（%s）", redact(commentErr.Error(), e.secrets))
+			cause := redact(commentErr.Error(), e.secrets)
+			return Turn{}, &sendOutcomeError{phaseErr: failStatus(502, "comment", "评论已确认未写入工单，可原样重发（%s）", cause).(*phaseErr), cause: cause, verifiedMissing: true}
 		}
 		known = item
 	}
