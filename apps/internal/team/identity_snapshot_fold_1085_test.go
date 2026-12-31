@@ -35,7 +35,7 @@ func TestSnapshotModelsDriveMemberCommand1085(t *testing.T) {
 	// The canonical worker role binds through Models.Command, the exact
 	// resolution bindFrozenRoles uses: the frozen model wins over the local
 	// fallback.
-	if got := models.Command("worker"); !slices.Equal(got, identityModelArgv(codexModel)) {
+	if got := models.Command("worker"); !slices.Equal(got, identityModelArgv(local, "worker", codexModel)) {
 		t.Fatalf("worker command %v, want the frozen codex model argv", got)
 	}
 	// An identity whose frozen model is empty keeps the Runner-local
@@ -52,7 +52,7 @@ func TestSnapshotModelsDriveMemberCommand1085(t *testing.T) {
 	// local worker command.
 	for _, sp := range models.Specialists {
 		if sp.ID == "worker" && len(sp.Model) > 0 {
-			if !slices.Equal(sp.Model, identityModelArgv(codexModel)) {
+			if !slices.Equal(sp.Model, identityModelArgv(local, "worker", codexModel)) {
 				t.Fatalf("worker specialist argv %v, want the frozen codex model argv", sp.Model)
 			}
 			return
