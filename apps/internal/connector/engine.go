@@ -543,7 +543,10 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 			return Turn{}, err
 		}
 		if item == nil {
-			return Turn{}, causef("发送评论", e.secrets, commentErr)
+			// The desk read succeeded and shows no such comment: the write
+			// provably did not land, so the sender may resend the same words
+			// (Feishu: in the same topic; web: with the same request id).
+			return Turn{}, failStatus(502, "comment", "评论已确认未写入工单，可原样重发（%s）", redact(commentErr.Error(), e.secrets))
 		}
 		known = item
 	}

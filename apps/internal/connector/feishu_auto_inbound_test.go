@@ -87,14 +87,15 @@ func drainHub(t *testing.T, h *feishuHub) {
 	}
 }
 
-// seedAutoConv plants one dedicated auto topic conversation with trusted
-// bot attribution: the persisted binding an inbound message must match to
+// seedAutoConv plants one dedicated auto topic conversation with the real
+// persisted record shape ensureAutoRoot writes (fsAutoUser owner, trusted
+// bot attribution): the binding an inbound message must match exactly to
 // take the direct desk-comment path.
 func seedAutoConv(t *testing.T, ft *feishuTest, chat, root, openID, issue string) *conversation {
 	t.Helper()
 	ft.eng.mu.Lock()
 	defer ft.eng.mu.Unlock()
-	c := fsOwnedConv(ft.eng, fsIdentity(fsChatGrp, chat, root, openID), ft.eng.cfg.Feishu.Project, chat)
+	c := fsOwnedConv(ft.eng, fsAutoUser, ft.eng.cfg.Feishu.Project, chat)
 	c.Root, c.IssueID, c.Auto = root, issue, true
 	if err := ft.eng.st.save(); err != nil {
 		t.Fatalf("save auto conv: %v", err)
@@ -305,8 +306,8 @@ func TestAutoTopicUnconfirmableThenRetry(t *testing.T) {
 		t.Fatalf("webhook rejected: %d", code)
 	}
 	rep := ft.feishu.waitReply(t)
-	if !strings.Contains(rep.text, "结果未知") || !strings.Contains(rep.text, "重试") {
-		t.Fatalf("the topic must be told the delivery is unconfirmed and how to retry: %q", rep.text)
+	if !strings.Contains(rep.text, "结果未知") || !strings.Contains(rep.text, "核对同一工单的评论") || !strings.Contains(rep.text, "重发") || strings.Contains(rep.text, "request_id") {
+		t.Fatalf("the topic must be told the delivery is unconfirmed and how to verify before resending: %q", rep.text)
 	}
 	if got := stub.count(); got != 0 {
 		t.Fatalf("an unconfirmed comment must never fall back to Intake, got %d discuss calls", got)
@@ -324,7 +325,7 @@ func TestAutoTopicUnconfirmableThenRetry(t *testing.T) {
 	ft.desk.mu.Unlock()
 	turn, err := ft.eng.TalkByFeishuIssue(context.Background(),
 		FeishuRef{Chat: chat, Root: root, OpenID: "ou_a", MsgID: "om_unc1"},
-		fsIdentity(fsChatGrp, chat, root, "ou_a"), "无法核对的写入")
+		"ou_a", "无法核对的写入")
 	if err != nil {
 		t.Fatalf("the retried write must succeed once the desk recovers: %v", err)
 	}
@@ -345,4 +346,124 @@ func (ft *feishuTest) postAndWait(body string) int {
 	code, _ := ft.postEvent(body)
 	drainHub(ft.t, ft.hub)
 	return code
+}
+
+// TestAutoTopicOldUserBindingCannotShadow: a legacy per-user binding (the
+// conversation index has no explicit root comparison) and even a same-topic
+// weak demand association must never shadow or answer for the persisted
+// dedicated topic. Only the exact Auto record takes the desk path.
+func TestAutoTopicOldUserBindingCannotShadow(t *testing.T) {
+	ft, stub := newAutoFeishuTest(t)
+	const chat, root = "oc_auto", "om_anchor"
+	seedAutoConv(t, ft, chat, root, "ou_a", "demo-1")
+	// The weak demand association bound to the exact same (chat, root): a
+	// per-user or first-match traversal would return this record instead.
+	bindDemandTopic(t, ft.hub, chat, root, "ou_a", "demo-1")
+
+	if code := ft.postAndWait(autoEventBody("evt_shadow1", "om_shadow1", root, chat, "旧绑定不得覆盖专属话题")); code != http.StatusOK {
+		t.Fatalf("webhook rejected: %d", code)
+	}
+	assertNoIntakeCall(t, stub)
+	if len(ft.desk.comments) != 1 || ft.desk.comments[0].Text != "旧绑定不得覆盖专属话题" {
+		t.Fatalf("the dedicated topic must answer exactly once, got %+v", ft.desk.comments)
+	}
+}
+
+// TestAutoTopicBindingBoundaries: the exact-match resolver refuses to
+// answer for a record of another bot, another project or another root —
+// none of them may write a desk comment.
+func TestAutoTopicBindingBoundaries(t *testing.T) {
+	ft, _ := newAutoFeishuTest(t)
+	const chat, root = "oc_auto", "om_anchor"
+	seedAutoConv(t, ft, chat, root, "ou_a", "demo-1")
+
+	ctx := context.Background()
+	// Another bot: the record on file is not routable by this app.
+	ft.eng.mu.Lock()
+	for _, c := range ft.eng.st.st.Convs {
+		if c.Auto {
+			c.Bot = "cli_other"
+		}
+	}
+	ft.eng.mu.Unlock()
+	if _, err := ft.eng.TalkByFeishuIssue(ctx, FeishuRef{Chat: chat, Root: root, OpenID: "ou_a", MsgID: "om_b1"}, "ou_a", "x"); err == nil {
+		t.Fatal("another bot's dedicated record must never answer")
+	}
+	// Restore the bot, then move the record to another project.
+	ft.eng.mu.Lock()
+	for _, c := range ft.eng.st.st.Convs {
+		if c.Auto {
+			c.Bot = ft.eng.cfg.Feishu.AppID
+			c.Project = "other"
+		}
+	}
+	ft.eng.mu.Unlock()
+	if _, err := ft.eng.TalkByFeishuIssue(ctx, FeishuRef{Chat: chat, Root: root, OpenID: "ou_a", MsgID: "om_b2"}, "ou_a", "x"); err == nil {
+		t.Fatal("another project's dedicated record must never answer")
+	}
+	// Restore the project, then address another root.
+	ft.eng.mu.Lock()
+	for _, c := range ft.eng.st.st.Convs {
+		if c.Auto {
+			c.Project = ft.eng.cfg.Feishu.Project
+		}
+	}
+	ft.eng.mu.Unlock()
+	if _, err := ft.eng.TalkByFeishuIssue(ctx, FeishuRef{Chat: chat, Root: "om_other", OpenID: "ou_a", MsgID: "om_b3"}, "ou_a", "x"); err == nil {
+		t.Fatal("another root must never reach this dedicated record")
+	}
+	if len(ft.desk.comments) != 0 {
+		t.Fatalf("no boundary probe may write a comment: %+v", ft.desk.comments)
+	}
+	// The sender outside the whitelist is refused at webhook admission and
+	// can never write a desk comment through the topic.
+	if code := ft.postAndWait(strings.Replace(autoEventBody("evt_b4", "om_b4", root, chat, "局外人"), fsOIDA, `{"open_id":"ou_stranger"}`, 1)); code != http.StatusForbidden {
+		t.Fatalf("non-whitelisted sender must be refused: %d", code)
+	}
+	if len(ft.desk.comments) != 0 {
+		t.Fatalf("a non-whitelisted sender must never write a comment: %+v", ft.desk.comments)
+	}
+}
+
+// TestAutoTopicWrittenButUnverifiable: the desk processed the comment but
+// the receipt was lost and the desk cannot be read either. The topic gets
+// the explicit unconfirmed wording (verify on the issue or ask the team,
+// resend only after nothing arrived), Intake stays out, and once the desk
+// recovers the pending write completes exactly once — a webhook replay of
+// the same MsgID dedupes, so the retry enters like a restored queue entry.
+func TestAutoTopicWrittenButUnverifiable(t *testing.T) {
+	ft, stub := newAutoFeishuTest(t)
+	const chat, root = "oc_auto", "om_anchor"
+	seedAutoConv(t, ft, chat, root, "ou_a", "demo-1")
+	ft.desk.commentErr = failStatus(503, "comment", "网关超时")
+	ft.desk.commentFailAfterWrite = true
+	ft.desk.itemErr = failStatus(503, "desk", "无法核对")
+
+	if code := ft.postAndWait(autoEventBody("evt_wu1", "om_wu1", root, chat, "写入成功但回执丢失且无法核对")); code != http.StatusOK {
+		t.Fatalf("webhook rejected: %d", code)
+	}
+	assertNoIntakeCall(t, stub)
+	if len(ft.desk.comments) != 1 {
+		t.Fatalf("the desk holds the comment, got %+v", ft.desk.comments)
+	}
+	rep := ft.feishu.waitReply(t)
+	if !strings.Contains(rep.text, "处理失败") || !strings.Contains(rep.text, "结果未知") ||
+		!strings.Contains(rep.text, "核对同一工单的评论") || strings.Contains(rep.text, "request_id") {
+		t.Fatalf("the topic must be told to verify before resending: %q", rep.text)
+	}
+	// The desk recovers; the retry enters through the engine like a
+	// restored queue entry. The pending ledger reconciles against the
+	// discussion and never writes a second comment.
+	ft.desk.mu.Lock()
+	ft.desk.commentErr, ft.desk.commentFailAfterWrite, ft.desk.itemErr = nil, false, nil
+	ft.desk.mu.Unlock()
+	if _, err := ft.eng.TalkByFeishuIssue(context.Background(),
+		FeishuRef{Chat: chat, Root: root, OpenID: "ou_a", MsgID: "om_wu1"}, "ou_a", "写入成功但回执丢失且无法核对"); err != nil {
+		t.Fatalf("the recovered write must reconcile: %v", err)
+	}
+	assertNoIntakeCall(t, stub)
+	if len(ft.desk.commentAttempts) != 1 || len(ft.desk.comments) != 1 {
+		t.Fatalf("reconciliation must never rewrite: attempts=%d comments=%+v",
+			len(ft.desk.commentAttempts), ft.desk.comments)
+	}
 }

@@ -585,9 +585,19 @@ func (h *feishuHub) loop() {
 }
 
 func (h *feishuHub) process(job fsJob) {
-	// The accepted message itself becomes quotable before the round runs,
-	// so a later turn in the same scope can reference this exact message.
-	h.recordUserRef(job)
+	// #1144: the dedicated auto topic skips every demand-session side
+	// write: its round never quotes or is quoted in a demand session and
+	// never reconciles the demand topic's start-entry card. Explicit
+	// commands and the reply/receipt machinery below keep their own
+	// semantics.
+	h.eng.mu.Lock()
+	auto := h.eng.autoTopicBinding(job.Chat, job.Root) != nil
+	h.eng.mu.Unlock()
+	if !auto {
+		// The accepted message itself becomes quotable before the round runs,
+		// so a later turn in the same scope can reference this exact message.
+		h.recordUserRef(job)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
 	defer cancel()
 	if isFeishuArchiveCommand(job.Text) {
@@ -595,13 +605,15 @@ func (h *feishuHub) process(job fsJob) {
 		return
 	}
 	turn, attFailed, err := h.handle(ctx, job)
-	// #957/#1142: after the round, the demand topic's own discussion
-	// artifact is reconciled: a superseded「开始开发」entry card is
-	// invalidated. Execution-time cards no longer live in the demand
-	// topic — each released item's progress gathers on its dedicated auto
-	// topic, and a button-click start patches its clicked card through
-	// runStartAction instead.
-	h.notifyScopeCardsAfterRound(job.Chat, job.Root, job.Who)
+	if !auto {
+		// #957/#1142: after the round, the demand topic's own discussion
+		// artifact is reconciled: a superseded「开始开发」entry card is
+		// invalidated. Execution-time cards no longer live in the demand
+		// topic — each released item's progress gathers on its dedicated auto
+		// topic, and a button-click start patches its clicked card through
+		// runStartAction instead.
+		h.notifyScopeCardsAfterRound(job.Chat, job.Root, job.Who)
+	}
 	h.delivery.Lock()
 	defer h.delivery.Unlock()
 	routeProject, routeIssue, routeCandidate := job.Project, "", ""
@@ -994,9 +1006,14 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 	// The quote annotation travels separately from the sender's own words:
 	// the original text alone keeps its validation and legacy comment
 	// semantics; only a discussion round carries the resolved quote context.
+	h.eng.mu.Lock()
+	auto := h.eng.autoTopicBinding(job.Chat, job.Root) != nil
+	h.eng.mu.Unlock()
 	// The trusted display-name cache is refreshed outside every engine lock
 	// before the round reads it; a failure degrades to tail-only labels.
-	if jobRoundSharedTopic(job) {
+	// The dedicated auto topic runs no quote annotation and no demand
+	// session, so its round never reads the cache.
+	if !auto && jobRoundSharedTopic(job) {
 		h.refreshDisplayNames(job.AppID, job.Chat)
 	}
 	// #1144: the topic kind is decided from the persisted, bot-owned
@@ -1004,9 +1021,6 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 	// inside the issue's dedicated auto topic goes straight to the Server
 	// desk as one issue comment; every other topic keeps its Intake
 	// discussion round, quote annotation included.
-	h.eng.mu.Lock()
-	auto := h.eng.autoTopicBinding(job.Chat, job.Root, job.Who) != nil
-	h.eng.mu.Unlock()
 	ref := FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, MsgID: job.MsgID}
 	var turn Turn
 	var err error

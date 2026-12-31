@@ -16,14 +16,24 @@ import (
 
 // autoTopicBinding resolves the conversation owning the dedicated auto
 // topic addressed by (chat, root), through the persisted, bot-owned
-// bindings only. A conversation that merely carries an issue association
-// (an ordinary or historical demand topic) is never returned.
-func (e *Engine) autoTopicBinding(chat, root, user string) *conversation {
-	c := e.topicBinding(chat, root, user)
-	if c == nil || !c.Auto || c.IssueID == "" {
+// bindings only. The match is exact: chat, root, the configured bot and
+// the configured project must all be the persisted record's own values.
+// It never consults the per-user conversation index: an old user binding
+// in the same chat (even one carrying a weak issue association) must not
+// shadow the dedicated topic or answer for it. A conversation that merely
+// carries an issue association (an ordinary or historical demand topic) is
+// never returned.
+func (e *Engine) autoTopicBinding(chat, root string) *conversation {
+	if chat == "" || root == "" {
 		return nil
 	}
-	return c
+	for _, c := range e.st.st.Convs {
+		if c.Kind == "feishu" && c.Auto && c.IssueID != "" && e.fsBotMatch(c) &&
+			c.Project == e.cfg.Feishu.Project && c.Chat == chat && c.Root == root {
+			return c
+		}
+	}
+	return nil
 }
 
 // TalkByFeishuIssue delivers one message posted in the issue's dedicated
@@ -40,7 +50,7 @@ func (e *Engine) TalkByFeishuIssue(ctx context.Context, ref FeishuRef, user, tex
 		return Turn{}, failStatus(400, "input", "%v", err)
 	}
 	e.mu.Lock()
-	conv := e.autoTopicBinding(ref.Chat, ref.Root, user)
+	conv := e.autoTopicBinding(ref.Chat, ref.Root)
 	if conv == nil {
 		e.mu.Unlock()
 		return Turn{}, failStatus(403, "query", "当前话题不是归属本应用的工单专属干活话题")

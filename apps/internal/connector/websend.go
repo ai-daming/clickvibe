@@ -61,7 +61,7 @@ func sendFingerprint(text string, atts []Attachment) string {
 func (e *Engine) verifySend(ctx context.Context, project, issue, round, text string) (*protocol.Item, error) {
 	item, cs, err := e.desk.Discussion(ctx, project, issue)
 	if err != nil {
-		return nil, failStatus(503, "talk", "发送结果未知且暂时无法核对，请稍后用同一 request_id 重试：%s", redact(err.Error(), e.secrets))
+		return nil, failStatus(503, "talk", "发送结果未知且暂时无法核对（%s）。请先核对同一工单的评论，或请执行团队确认是否已送达；确认没有送达后再重发，确认前请勿重发以免重复", redact(err.Error(), e.secrets))
 	}
 	for _, c := range cs {
 		if c.RequestID != round {
