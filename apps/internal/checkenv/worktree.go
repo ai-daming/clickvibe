@@ -112,10 +112,23 @@ func (r worktreeReader) Read(_ context.Context, name string) (File, error) {
 // under dir (excluding dir itself) up to maxDepth levels. Symlinked
 // directories are followed only while they stay inside the copy root, the
 // same containment rule Read applies; anything escaping the root is skipped.
-// The walk is bounded by the caller's maxDepth and never descends into a
-// directory whose name is in the caller's skip set — this lister itself only
-// lists, the caller decides what to skip.
-func (r worktreeReader) Dirs(_ context.Context, dir string, maxDepth int) ([]string, error) {
+//
+// The walk is bounded by the caller's maxDepth and context, and it never
+// descends into a generated, vendored or tool-owned tree (skippedDeclDirs)
+// nor into a directory it has already visited: an in-repo symlink that points
+// at an ancestor or a sibling is reported once and not re-walked, so a cycle
+// can neither duplicate nor loop. Every directory costs at most one visit;
+// a closed directory is skipped rather than reported. The cap maxDiscoverDirs
+// bounds the result, so a large repository stays a bounded cost: the walk
+// stops descending once the cap is reached and the rest of the tree is
+// never stat'ed.
+func (r worktreeReader) Dirs(ctx context.Context, dir string, maxDepth int) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rel, err := relPath(dir)
 	if err != nil {
 		return nil, err
@@ -138,10 +151,15 @@ func (r worktreeReader) Dirs(_ context.Context, dir string, maxDepth int) ([]str
 	if maxDepth < 0 {
 		maxDepth = 0
 	}
+	max := maxDiscoverDirs
+	if max < 1 {
+		max = 1
+	}
 	var out []string
+	visited := map[string]bool{realRoot: true, start: true}
 	var walk func(abs, relDir string, depth int)
 	walk = func(abs, relDir string, depth int) {
-		if depth > maxDepth {
+		if depth > maxDepth || len(out) >= max || ctx.Err() != nil {
 			return
 		}
 		entries, err := os.ReadDir(abs)
@@ -149,6 +167,15 @@ func (r worktreeReader) Dirs(_ context.Context, dir string, maxDepth int) ([]str
 			return
 		}
 		for _, e := range entries {
+			if len(out) >= max {
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if e.IsDir() && skippedDeclDirs[e.Name()] {
+				continue
+			}
 			if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
 				continue
 			}
@@ -161,6 +188,13 @@ func (r worktreeReader) Dirs(_ context.Context, dir string, maxDepth int) ([]str
 			if err != nil || !ci.IsDir() {
 				continue
 			}
+			if skippedDeclDirs[e.Name()] {
+				continue
+			}
+			if visited[realChild] {
+				continue
+			}
+			visited[realChild] = true
 			childRel := e.Name()
 			if relDir != "." && relDir != "" {
 				childRel = path.Join(relDir, e.Name())
@@ -170,7 +204,7 @@ func (r worktreeReader) Dirs(_ context.Context, dir string, maxDepth int) ([]str
 		}
 	}
 	walk(start, ".", 1)
-	return out, nil
+	return out, ctx.Err()
 }
 
 // relPath normalizes a snapshot-relative file reference: the path must be
