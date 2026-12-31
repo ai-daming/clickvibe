@@ -446,7 +446,7 @@ func TestClassifySandboxVerifyErrorJudgesRealWaitStatuses(t *testing.T) {
 	// An inner-command fatal signal reported by a surviving wrapper as
 	// exit status 128+signal stays transient (a real child shell dies to
 	// SIGKILL; the outer shell reports 137).
-	inner := exec.Command("/bin/sh", "-c", "/bin/sh -c 'kill -9 $$'")
+	inner := exec.Command("/bin/sh", "-c", `/bin/sh -c 'kill -9 $$'; exit "$?"`)
 	innerErr := inner.Run()
 	if innerErr == nil {
 		t.Fatal("the inner kill must fail")
