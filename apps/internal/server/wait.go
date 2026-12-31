@@ -33,8 +33,13 @@ import (
 const interruptedChecks p.WaitStage = "ci_interrupted"
 
 const (
-	maxWaitCount          = 6
-	maxCIWaitCount        = 30
+	maxWaitCount = 6
+	// maxCIWaitCount bounds the hosted-CI pending-verdict polls. With the
+	// two-minute checks backoff cap below, the full budget spans nearly
+	// three hours of continuous pending CI — comfortably past the 90-minute
+	// window long hosted checks really take — while the per-poll cadence,
+	// and with it the GitHub API request rate, stays exactly as before.
+	maxCIWaitCount        = 90
 	stableRunResetWindow  = 10 * time.Minute
 	maxExplicitWaitWindow = 6 * time.Hour
 	retryAtBuffer         = 15 * time.Second
@@ -629,6 +634,12 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	d.Hold = "paused"
 	d.clearResult()
 	head := fmt.Sprintf("自动等待 %d 次后仍未恢复，已暂停等待人工处理：", w.Count)
+	if w.isCI() {
+		// A hosted-CI wait that ran its whole polling budget reads as a
+		// long-running CI timeout, distinct from an exhausted read-fault
+		// budget: the resume must verify the remote, not assume a fault.
+		head = fmt.Sprintf("托管 CI 检查已连续查询 %d 次仍未完成，已暂停等待人工处理：", w.Count)
+	}
 	tail := "。可通过恢复入口继续（系统会先核对实际远端状态再继续交付链，不重复已完成的写入），或取消任务。"
 	cause := w.Reason
 	if w.Capability != nil {
