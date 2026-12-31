@@ -353,14 +353,40 @@ func hostedOriginOwnerName(raw string) (string, string, error) {
 	return owner, name, nil
 }
 
+// firstConfiguredOrigin reads the checkout's first configured fetch URL
+// for the `origin` remote, without applying insteadOf rewrites. Git's
+// `config --get` returns the last value when remote.origin.url is
+// multi-valued, while `remote get-url` — and therefore the Server's real
+// delivery fetch — select the first fetch URL; consuming the first record
+// of `config --null --get-all` keeps validation aligned with what the
+// Server actually fetches.
+func firstConfiguredOrigin(ctx context.Context, gitDir, checkout string) (string, error) {
+	out, e := accessCommand(ctx, gitDir, "git", "-C", checkout,
+		"config", "--null", "--get-all", "remote.origin.url")
+	if e != nil {
+		return "", e
+	}
+	for _, rec := range strings.Split(out, "\x00") {
+		if rec = strings.TrimSpace(rec); rec != "" {
+			return rec, nil
+		}
+	}
+	return "", errors.New("the checkout has no configured origin URL")
+}
+
 // gitFetchOriginProof proves the configured checkout can really read its
 // remote by running the same fetch the Server's delivery entry runs — by
 // the remote name `origin`, inside the checkout itself — in Git's dry-run
-// form. The dry-run form was verified to negotiate with the remote for
-// real (a refused, unreachable or authentication-rejecting remote fails
-// the probe) and to resolve credentials, insteadOf rewrites, per-repository
+// form. The dry-run form was verified to contact the remote for real (a
+// refused, unreachable or authentication-rejecting remote fails the probe)
+// and to resolve credentials, insteadOf rewrites, per-repository
 // credential helpers and every other override from the checkout's own
-// repository-local configuration exactly as a real fetch would. It writes
+// repository-local configuration exactly as a real fetch would. Exactly
+// what is proven: reachability, credential resolution and identity
+// acceptance under the checkout's own configuration. What is not proven:
+// object transfer — the dry-run negotiates but moves no pack data — and no
+// claim is made about what a configured helper may store or write; helpers
+// run under their own configuration, unmodified. The probe itself writes
 // nothing: no ref is updated, no FETCH_HEAD is written, and no remote or
 // global Git configuration is touched. No push is ever attempted.
 func gitFetchOriginProof(ctx context.Context, gitBinDir, checkout, ref string) error {
@@ -376,6 +402,11 @@ func gitFetchOriginProof(ctx context.Context, gitBinDir, checkout, ref string) e
 // reports on a failed HTTP transport; the capture is exactly three digits
 // and nothing else from the child's output ever reaches a diagnostic.
 var gitHTTPStatusPattern = regexp.MustCompile(`(?:returned error|HTTP code)[^0-9]{0,4}(\d{3})`)
+
+// gitExitStatusPattern matches only the child process's own exit code as
+// reported by the probe wrapper — a safe, concrete fact for failures whose
+// output carries no allowlisted HTTP status.
+var gitExitStatusPattern = regexp.MustCompile(`exit status (\d+)`)
 
 // originHost derives the bounded host component of a validated
 // credential-free origin URL; an unparseable origin yields "".
@@ -395,16 +426,46 @@ func originHost(raw string) string {
 // so arbitrary child stderr (which may carry multiline secrets) can never
 // reach the detail, and the result stays a single line by construction.
 func fetchFailureDetail(f accessFailure, err error, originRaw string) string {
-	detail := categoryText(f, "the Git fetch")
-	if f == failTransport {
-		if host := originHost(originRaw); host != "" {
-			detail += " (remote host " + host + ")"
+	var detail string
+	if f == failOther && gitHTTPStatusPattern.FindStringSubmatch(err.Error()) == nil {
+		// An uncategorized non-HTTP failure: instead of a naked "another
+		// reason", render the safe concrete fact — Git's own exit code.
+		// Raw stderr is still never echoed.
+		detail = "the Git fetch failed"
+		if m := gitExitStatusPattern.FindStringSubmatch(err.Error()); m != nil {
+			detail += " (git exit code " + m[1] + ")"
+		}
+	} else {
+		detail = categoryText(f, "the Git fetch")
+		if f == failTransport {
+			if host := originHost(originRaw); host != "" {
+				detail += " (remote host " + host + ")"
+			}
+		}
+		if m := gitHTTPStatusPattern.FindStringSubmatch(err.Error()); m != nil {
+			detail += " (HTTP status " + m[1] + ")"
 		}
 	}
-	if m := gitHTTPStatusPattern.FindStringSubmatch(err.Error()); m != nil {
-		detail += " (HTTP status " + m[1] + ")"
-	}
 	return strings.ReplaceAll(detail, "\n", " ")
+}
+
+// fetchRecoveryHint returns a category-specific, actionable recovery for a
+// failed in-checkout fetch. The unknown-failure direction tells how to
+// reproduce the fetch locally, where Git's own unbounded message — which
+// the diagnostic deliberately never echoes — can be read.
+func fetchRecoveryHint(f accessFailure) string {
+	switch f {
+	case failAuth:
+		return "renew the checkout's Git credentials (for GitHub, sign in again with the hosting client), then re-run clickvibe-init"
+	case failTransport:
+		return "check the network path to the remote host named in the refusal, then re-run clickvibe-init"
+	case failMissingTool:
+		return "re-run clickvibe-init so the Git component is verified, then the access step can run"
+	case failOther:
+		return "re-run the same fetch by hand inside the checkout to read Git's full message, fix what it reports, then re-run clickvibe-init"
+	default:
+		return "check the repository's Git readability as the refusal says, then re-run clickvibe-init"
+	}
 }
 
 // errNotRepositoryRoot marks a locator refusal (not a probe failure): the
@@ -465,7 +526,7 @@ func gitFetchProof(ctx context.Context, gitBinDir, from, ref string) error {
 	store := filepath.Join(tmp, "read")
 	for _, a := range [][]string{
 		{"init", "--quiet", store},
-		{"-C", store, "fetch", "--quiet", from, ref},
+		{"-C", store, "fetch", "--quiet", "--depth", "1", from, ref},
 		{"-C", store, "rev-parse", "--verify", "FETCH_HEAD"},
 	} {
 		if _, e := accessCommand(ctx, gitBinDir, "git", a...); e != nil {
@@ -580,11 +641,14 @@ func verifyNewAccess(ctx context.Context, req AuthRequest) AuthResult {
 					"repository read and pull are unverified: the configured checkout could not be used — "+categoryText(f, "the configured checkout"),
 					recoveryFor(f, "give the checkout's repository root itself, then re-run clickvibe-init"))
 			}
-			// The raw configured origin, not `remote get-url` (which applies the
-			// checkout's own insteadOf rewrites): validation reads what the entry
-			// declares, while the fetch below resolves the remote — rewrites
-			// included — exactly as the Server's real fetch does.
-			raw, e := accessCommand(ctx, gitDir, "git", "-C", checkout, "config", "--get", "remote.origin.url")
+			// The first configured fetch URL — the one `remote get-url` and the
+			// Server's fetch select — read without applying the checkout's own
+			// insteadOf rewrites: validation reads what the entry declares,
+			// while the fetch below resolves the remote — rewrites included —
+			// exactly as the Server's real fetch does. `config --get` alone
+			// returns the last value of a multi-valued remote.origin.url and
+			// would validate a URL the Server never fetches.
+			raw, e := firstConfiguredOrigin(ctx, gitDir, checkout)
 			if e != nil {
 				return accessResult(AuthNeedsAction,
 					"repository read and pull are unverified: the configured checkout could not be used — could not read the origin of the given checkout",
@@ -622,7 +686,7 @@ func verifyNewAccess(ctx context.Context, req AuthRequest) AuthResult {
 				f := classifyAccessFailure(ctx, e)
 				return accessResult(AuthNeedsAction,
 					"the hosted API read succeeded but the Git read is unverified: "+fetchFailureDetail(f, e, raw),
-					recoveryFor(f, "check the repository's Git readability as the refusal says, then re-run clickvibe-init"))
+					fetchRecoveryHint(f))
 			}
 			return accessResult(AuthReady,
 				"repository read and pull verified for "+repo+" under the actual service identity: the hosted API read and an independent Git dry-run fetch of the checkout's own origin (honoring the checkout's repository-local Git configuration, changing no checkout state) both succeeded; "+writeFact, "")

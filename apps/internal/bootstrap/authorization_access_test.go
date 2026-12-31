@@ -519,7 +519,7 @@ func bareRepoWithOrigin(t *testing.T, gitBin string) (checkout string) {
 	}
 	for _, args := range steps {
 		if _, e := accessCommand(context.Background(), gitBin, "git", args...); e != nil {
-			t.Skip("git unusable in this environment")
+			t.Fatalf("test setup failed: git %v: %v", args, e)
 		}
 	}
 	return checkout
@@ -764,10 +764,98 @@ func checkoutWithOrigin(t *testing.T, origin string) string {
 		{"-C", checkout, "remote", "add", "origin", origin},
 	} {
 		if _, e := accessCommand(context.Background(), gitResults(t)[0].Resolved, "git", args...); e != nil {
-			t.Skip("git unusable in this environment")
+			t.Fatalf("test setup failed: git %v: %v", args, e)
 		}
 	}
 	return checkout
+}
+
+// Failure path, multi-valued origin: `git config --get` returns the last
+// value of a multi-valued remote.origin.url while `git remote get-url` —
+// the Server's own fetch — selects the first fetch URL. Validation must
+// consume the first record: a checkout whose first configured URL names a
+// different repository must not pass by way of a later, matching URL.
+func TestVerifyInitAccessNewGitHubValidatesFirstFetchURL(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git on PATH in this environment")
+	}
+	checkout := checkoutWithOrigin(t, "https://github.com/other/first.git")
+	if _, e := accessCommand(context.Background(), gitResults(t)[0].Resolved, "git",
+		"-C", checkout, "config", "--add", "remote.origin.url", "https://github.com/o/r.git"); e != nil {
+		t.Fatalf("test setup failed: adding the second origin URL: %v", e)
+	}
+	res := verifyInitAccess(context.Background(), githubRequestWithCheckout(t, checkout))
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "does not name the configured GitHub repository") {
+		t.Fatalf("validation must read the first configured fetch URL, got %+v: %s", res, res.Detail)
+	}
+}
+
+// The local-kind disposable proof fetches with --depth 1: the probe proves
+// readability without a full-history transfer.
+func TestVerifyInitAccessNewLocalFetchIsShallow(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git on PATH in this environment")
+	}
+	repo := localRepo(t)
+	dir := t.TempDir()
+	log := filepath.Join(dir, "git.log")
+	gitBin := loggingGitStub(t, log)
+	req := newRequest(t, HostingLocal, []CheckResult{
+		{Component: CompGit, Status: StatusReady, Resolved: gitBin},
+	})
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "local", "path": "`+repo+`", "base": "HEAD"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthReady {
+		t.Fatalf("want ready for the local proof, got %+v: %s", res, res.Detail)
+	}
+	calls, e := os.ReadFile(log)
+	if e != nil {
+		t.Fatalf("the git call log must exist: %v", e)
+	}
+	if !strings.Contains(string(calls), " --depth 1 ") {
+		t.Fatalf("the disposable local proof must fetch with --depth 1, got %s", calls)
+	}
+}
+
+// Failure path, unknown non-HTTP output: instead of a naked "failed for
+// another reason", the diagnostic carries the safe concrete fact — Git's
+// exit code — and the recovery directs how to reproduce the fetch locally;
+// arbitrary child stderr stays out.
+func TestVerifyInitAccessNewGitHubFetchUnknownCarriesExitCode(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git on PATH in this environment")
+	}
+	ghBin := scriptStub(t, "gh", "#!/bin/sh\nexit 0\n")
+	gitBin := scriptStub(t, "git", "#!/bin/sh\n"+
+		`if [ "$3" = "rev-parse" ]; then echo "$2"; exit 0; fi; `+
+		`if [ "$3" = "config" ]; then echo https://github.com/o/r.git; exit 0; fi; `+
+		`echo inexplicable-transient-`+secret+` >&2`+"\nexit 27\n")
+	req := newRequest(t, HostingGitHub, []CheckResult{
+		{Component: CompGit, Status: StatusReady, Resolved: gitBin},
+		{Component: CompHostingTool, Status: StatusReady, Resolved: ghBin},
+	})
+	serverJSONWithFirstRepo(t, req.Context.Root,
+		`{"name": "demo", "kind": "github", "repo": "o/r", "base": "main", "path": "`+t.TempDir()+`"}`)
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction {
+		t.Fatalf("want needs-action, got %+v", res)
+	}
+	if strings.Contains(res.Detail, "failed for another reason") {
+		t.Fatalf("the unknown-failure detail must carry a concrete fact, not the naked phrase: %s", res.Detail)
+	}
+	if !strings.Contains(res.Detail, "git exit code 27") {
+		t.Fatalf("the unknown-failure detail should carry the exit code: %s", res.Detail)
+	}
+	if !strings.Contains(res.RecoveryHint, "by hand inside the checkout") {
+		t.Fatalf("the recovery should direct a local reproduction: %s", res.RecoveryHint)
+	}
+	if strings.Contains(res.Detail, secret) || strings.Contains(res.RecoveryHint, secret) {
+		t.Fatal("the diagnostic must never echo the child's stderr")
+	}
+	if strings.Contains(res.Detail, "\n") {
+		t.Fatal("the diagnostic must stay a single line")
+	}
 }
 
 // Failure path, authentication: when the remote rejects the Git identity
@@ -901,7 +989,10 @@ func TestVerifyInitAccessNewGitHubFetchUnknownRef(t *testing.T) {
 		t.Fatalf("transport diagnostic must carry the bounded host: %q", detail)
 	}
 	detail = fetchFailureDetail(failOther, errors.New("git probe failed: exit status 128: something else\n"+secret), "")
-	if strings.Contains(detail, secret) || strings.Contains(detail, "\n") || !strings.Contains(detail, "another reason") {
-		t.Fatalf("unknown output must reduce to the bounded category: %q", detail)
+	if strings.Contains(detail, secret) || strings.Contains(detail, "\n") {
+		t.Fatalf("unknown output must stay bounded and secret-free: %q", detail)
+	}
+	if strings.Contains(detail, "failed for another reason") || !strings.Contains(detail, "git exit code 128") {
+		t.Fatalf("unknown output must carry the concrete exit code, not the naked phrase: %q", detail)
 	}
 }
