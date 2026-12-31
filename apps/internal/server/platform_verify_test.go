@@ -24,6 +24,15 @@ import (
 
 const verifySecret = "pv-secret"
 
+// Online independent Runner identities the fixture keeps in the heartbeat
+// registry, so the existing pending→claim→receipt scenarios keep a live
+// independent target match (#1163): a busy online Runner still keeps the
+// bounded wait.
+const (
+	verifyOnlineHostID  = "2468ace02468ace0"
+	verifyOnlineLinuxID = "13579b113579b113"
+)
+
 // verifyFixture prepares one server with a live original Team claim holding
 // an uploaded progress candidate, plus the exact binding for it.
 func verifyFixture(t *testing.T) (*Server, *fixture, p.Project, p.Job, p.PlatformVerifyBinding) {
@@ -43,6 +52,13 @@ func verifyFixture(t *testing.T) (*Server, *fixture, p.Project, p.Job, p.Platfor
 	if err != nil {
 		t.Fatalf("binding: %v", err)
 	}
+	// Online Runner facts (heartbeats only — claims never refresh them): one
+	// on the host's own platform and one on each linux arch, so a request
+	// for those targets keeps its bounded wait while an origin-only platform
+	// fast-fails.
+	beatRunner(t, s, verifyOnlineHostID, runtime.GOOS+"/"+runtime.GOARCH, time.Now())
+	beatRunner(t, s, verifyOnlineLinuxID, "linux/arm64", time.Now())
+	beatRunner(t, s, "1468ad41468ad414", "linux/amd64", time.Now())
 	return s, f, pr, j, binding
 }
 
@@ -241,7 +257,7 @@ func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 	t.Parallel()
 	s, _, _, _, binding := verifyFixture(t)
 	key := s.owner(binding.Project, binding.Issue)
-	req := verifyRequest(binding, p.PlatformTarget{HostOS: "plan9"})
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH})
 	req.WaitSeconds = 2 // a bounded wait well inside the original claim's own TTL
 	w, dec := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
 	var st p.PlatformVerifyStatus
@@ -251,9 +267,10 @@ func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("request status: %d %s", w.Code, w.Body.String())
 	}
-	// Before the deadline the status stays pending; a claim poll on the
-	// actual host never matches a different target OS.
-	if w, c := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "0123456789abcdef"); w.Code != http.StatusNoContent {
+	// Before the deadline the status stays pending; a busy online matching
+	// Runner keeps the wait, and a claim poll on another target OS never
+	// matches.
+	if w, c := verifyClaimPoll(s, "plan9", "arm", "0123456789abcdef"); w.Code != http.StatusNoContent {
 		t.Fatalf("a wrong-target poll must not claim: %d %+v", w.Code, c)
 	}
 	s.now = func() time.Time { return time.Now().Add(3 * time.Second) }
@@ -272,7 +289,9 @@ func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 	// A replay of the identical request after the old wait expired starts
 	// a fresh bounded attempt (#828 F3): the untested conclusion was a lack
 	// of evidence, not evidence, so the same unchanged candidate and scope
-	// may wait again instead of replaying the terminal record forever.
+	// may wait again while an independent matching Runner is still online
+	// (#1163 keeps this reopen available).
+	beatRunner(t, s, verifyOnlineHostID, runtime.GOOS+"/"+runtime.GOARCH, time.Now().Add(3*time.Second))
 	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
 	if err := dec(&st); err != nil || st.State != p.PlatformVerifyPending || !st.Deadline.After(time.Now()) {
 		t.Fatalf("replay after expiry must start a fresh attempt: %+v %v %s", st, err, w.Body.String())
@@ -325,6 +344,10 @@ func TestPlatformVerifyFreshAttemptAfterExpiredWait(t *testing.T) {
 	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptStale {
 		t.Fatalf("late receipt after expiry: %+v %v", ack, err)
 	}
+	// The clock jumped past the fixture runners' heartbeat window: refresh
+	// the online independent match so the explicit new request keeps its
+	// bounded wait instead of failing fast on a stale availability view.
+	beatRunner(t, s, verifyOnlineHostID, runtime.GOOS+"/"+runtime.GOARCH, jump)
 	// A replay of the exact same request must not reopen either: a claimed
 	// run without a receipt is an unknown outcome, not a proven absence.
 	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
