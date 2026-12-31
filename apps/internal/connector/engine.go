@@ -543,7 +543,14 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 			return Turn{}, err
 		}
 		if item == nil {
-			return Turn{}, causef("发送评论", e.secrets, commentErr)
+			// The desk read succeeded and shows no such comment: the write
+			// provably did not land, so the sender may resend the same words
+			// (Feishu: in the same topic; web: with the same request id).
+			cause := redact(commentErr.Error(), e.secrets)
+			// The Web boundary keeps the exact 74594708 wording and status
+			// (causef("发送评论", ...)); the classification only adds the
+			// channel state the Feishu entrypoint renders from.
+			return Turn{}, &sendOutcomeError{phaseErr: causef("发送评论", e.secrets, commentErr).(*phaseErr), cause: cause, verifiedMissing: true}
 		}
 		known = item
 	}
