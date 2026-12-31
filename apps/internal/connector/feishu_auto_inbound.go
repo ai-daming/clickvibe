@@ -71,15 +71,17 @@ func (e *Engine) TalkByFeishuIssue(ctx context.Context, ref FeishuRef, user, tex
 	if err != nil {
 		// The send-outcome guidance is channel state, not desk state: the
 		// Web wording quotes the request_id retry rule, which means nothing
-		// to a Feishu topic. The classified outcome re-renders here, and
-		// the bounded cause stays readable inside the longer wording so
-		// the verify-and-resend guidance survives the failure notice.
+		// to a Feishu topic. The classified outcome re-renders here. The
+		// guidance leads and the bounded cause trails: the final topic notice
+		// applies one 300-rune clip to the whole line, so a cause embedded
+		// before the guidance would cut the verify-before-resend instructions
+		// off exactly when they matter most (a long desk read failure).
 		var so *sendOutcomeError
 		if errors.As(err, &so) {
 			if so.verifiedMissing {
-				err = failStatus(502, "comment", "评论已确认未写入工单，可原样重发（%s）", so.cause)
+				err = failStatus(502, "comment", "评论已确认未写入工单，可原样重发。原因：%s", so.cause)
 			} else {
-				err = failStatus(503, "talk", "发送处理失败，结果未知（%s）。请先核对同一工单的评论，或请执行团队确认是否已送达；确认没有送达后再重发，确认前请勿重发以免重复", so.cause)
+				err = failStatus(503, "talk", "发送处理失败，结果未知。请先核对同一工单的评论，或请执行团队确认是否已送达；确认没有送达后再重发，确认前请勿重发以免重复。原因：%s", so.cause)
 			}
 		}
 	}

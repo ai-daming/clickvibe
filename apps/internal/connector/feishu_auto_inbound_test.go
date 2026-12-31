@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -308,6 +309,45 @@ func TestAutoTopicUnknownReceiptReconcilesWithoutRewrite(t *testing.T) {
 	if len(ft.desk.commentAttempts) != 1 || len(ft.desk.comments) != 1 {
 		t.Fatalf("reconciliation must never rewrite: attempts=%d comments=%+v",
 			len(ft.desk.commentAttempts), ft.desk.comments)
+	}
+}
+
+// TestAutoTopicUnknownWordingLongCauseKeepsGuidance (#1144 regression):
+// the unknown-outcome notice puts the verify-before-resend guidance before
+// the desk cause, because the final topic notice clips the whole line to
+// one bounded redacted message. With a desk read failure long enough to
+// fill that budget on its own, the guidance must still reach the topic in
+// full, the cause must stay redacted and bounded, Intake must stay out,
+// and nothing may be reported as delivered.
+func TestAutoTopicUnknownWordingLongCauseKeepsGuidance(t *testing.T) {
+	ft, stub := newAutoFeishuTest(t)
+	const chat, root = "oc_auto", "om_anchor"
+	seedAutoConv(t, ft, chat, root, "ou_a", "demo-1")
+	long := strings.Repeat("工单读取失败：网关持续超时。", 30) + "token=fs-secret-xyz"
+	ft.desk.commentErr = failStatus(503, "comment", "写入被网关拒绝")
+	ft.desk.itemErr = failStatus(503, "desk", long)
+
+	if code := ft.postAndWait(autoEventBody("evt_long1", "om_long1", root, chat, "未知结果长原因")); code != http.StatusOK {
+		t.Fatalf("webhook rejected: %d", code)
+	}
+	rep := ft.feishu.waitReply(t)
+	for _, want := range []string{"结果未知", "核对同一工单的评论", "确认没有送达后再重发", "确认前请勿重发以免重复"} {
+		if !strings.Contains(rep.text, want) {
+			t.Fatalf("the verify-and-resend guidance must reach the topic even behind a long desk cause, missing %q: %q", want, rep.text)
+		}
+	}
+	if strings.Contains(rep.text, "fs-secret-xyz") || strings.Contains(rep.text, "token=abc") {
+		t.Fatalf("the diagnostic must stay redacted: %q", rep.text)
+	}
+	if n := len([]rune(rep.text)); n > dialog.MaxCauseRunes+len("处理失败：") {
+		t.Fatalf("the failure notice must stay bounded, got %d runes: %q", n, rep.text)
+	}
+	assertNoIntakeCall(t, stub)
+	if len(ft.desk.comments) != 0 {
+		t.Fatalf("nothing must land while the desk is down: %+v", ft.desk.comments)
+	}
+	if got := len(ft.desk.commentAttempts); got != 1 {
+		t.Fatalf("want exactly one write attempt, got %d", got)
 	}
 }
 
