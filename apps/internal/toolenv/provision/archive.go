@@ -276,6 +276,13 @@ func extractEntry(root *os.Root, r io.Reader, hdr *tar.Header) error {
 			return fmt.Errorf("extract file %q: %w", name, err)
 		}
 	case tar.TypeSymlink:
+		// The python-build-standalone install_only tarball carries no
+		// directory entries at all and lists the bin/ symlinks (idle3,
+		// 2to3, pydoc3, ...) ahead of their regular-file targets, so the
+		// link parent may not exist yet. Create it like the file case.
+		if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return fmt.Errorf("prepare parent of symlink %q: %w", name, err)
+		}
 		link := hdr.Linkname
 		if filepath.IsAbs(link) {
 			return fmt.Errorf("archive entry %q is an absolute symlink to %q, refusing", name, link)

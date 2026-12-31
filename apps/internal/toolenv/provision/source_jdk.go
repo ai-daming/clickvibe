@@ -9,6 +9,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
@@ -197,7 +200,115 @@ func jdkSource(spec toolenv.Spec) (distSource, error) {
 			return sum, nil
 		},
 		checksumSource: checksumSource,
+		postExtract:    normalizeMacOSHomeLayout,
 	}, nil
+}
+
+// normalizeMacOSHomeLayout normalizes the official macOS Temurin layout:
+// after the distribution wrapper (jdk-<token>/) is stripped, bin/ and the
+// rest of the JDK live under Contents/Home/, so those entries are
+// relocated to the staged release root and the emptied Contents tree is
+// removed, giving every platform the same canonical JAVA_HOME (bin/ at
+// the release root). Archives that already carry bin/ at the stripped
+// root have no Contents/Home and are returned unchanged.
+func normalizeMacOSHomeLayout(staged string, _ toolenv.Spec) error {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	home := filepath.Join(staged, "Contents", "Home")
+	// Both bundle levels must be real directories before promotion: a
+	// symlinked Contents or Home changes the effective root of the
+	// promotion and its link proofs, and ReadDir below would follow the
+	// link while verifyPromotableHome's WalkDir would not traverse a root
+	// link, skipping verification entirely. Archives without the bundle
+	// (flat layout) keep the not-exist probe.
+	if fi, err := os.Lstat(home); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("inspect staged Contents/Home directory: %w", err)
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("staged Contents/Home is not a real directory (mode %s), refusing to promote", fi.Mode())
+	}
+	if fi, err := os.Lstat(filepath.Dir(home)); err != nil {
+		return fmt.Errorf("inspect staged Contents directory: %w", err)
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("staged Contents is not a real directory (mode %s), refusing to promote", fi.Mode())
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		return fmt.Errorf("read staged Contents/Home directory: %w", err)
+	}
+	// extractArchive verified every symlink against the staged root
+	// anchored at Contents/. Promoting Contents/Home/* two levels up
+	// changes the effective root, so the old proof no longer bounds the
+	// links: re-verify each relative link inside Contents/Home against
+	// Contents/Home as the independent promotion root before moving
+	// anything. Links must stay relative, resolve strictly inside the
+	// promoted home, never point at a directory, and not collide with an
+	// existing staged entry.
+	if err := verifyPromotableHome(home, staged, entries); err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := os.Rename(filepath.Join(home, e.Name()), filepath.Join(staged, e.Name())); err != nil {
+			return fmt.Errorf("relocate staged %s from Contents/Home: %w", e.Name(), err)
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(staged, "Contents")); err != nil {
+		return fmt.Errorf("remove emptied staged Contents directory: %w", err)
+	}
+	return nil
+}
+
+// verifyPromotableHome proves that promoting home (the staged
+// Contents/Home directory) onto the staged release root keeps every
+// symlink confined to the promoted home: only relative links resolving
+// inside home to an existing non-directory entry may be promoted, and no
+// promoted top-level entry (entries, read once by the caller) may
+// collide with an entry already at the staged root.
+func verifyPromotableHome(home, staged string, entries []os.DirEntry) error {
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("staged Contents/Home entry %s is a symlink, refusing to promote", e.Name())
+		}
+		if _, err := os.Lstat(filepath.Join(staged, e.Name())); err == nil {
+			return fmt.Errorf("promoting Contents/Home entry %s collides with an existing staged entry, refusing", e.Name())
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("inspect staged entry %s: %w", e.Name(), err)
+		}
+	}
+	return filepath.WalkDir(home, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink == 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(home, p)
+		if err != nil {
+			return fmt.Errorf("locate staged Contents/Home link %s: %w", p, err)
+		}
+		link, err := os.Readlink(p)
+		if err != nil {
+			return fmt.Errorf("read staged Contents/Home link %s: %w", rel, err)
+		}
+		if filepath.IsAbs(link) {
+			return fmt.Errorf("staged Contents/Home link %s is absolute (%s), refusing to promote", rel, link)
+		}
+		resolved := filepath.Clean(filepath.Join(filepath.Dir(p), link))
+		if resolved != home && !strings.HasPrefix(resolved, home+string(filepath.Separator)) {
+			return fmt.Errorf("staged Contents/Home link %s resolves outside Contents/Home (%s), refusing to promote", rel, link)
+		}
+		fi, err := os.Stat(resolved)
+		if err != nil {
+			return fmt.Errorf("resolve staged Contents/Home link %s: %w", rel, err)
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("staged Contents/Home link %s points at a directory (%s), refusing to promote", rel, link)
+		}
+		return nil
+	})
 }
 
 func jdkSourceURLFor(version, artifact string) string {

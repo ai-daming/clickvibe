@@ -8,6 +8,7 @@ package checkenv
 // anything outside these literal forms stays an explicit unknown.
 
 import (
+	"errors"
 	"path"
 	"strings"
 )
@@ -19,23 +20,76 @@ func (r *resolver) javaEntry(e Entry, dir string) {
 }
 
 // jdkDeclarations reads the nearest ancestor .java-version (when present)
-// and build.gradle (when present), adding every literal JDK version fact.
-// It returns the build.gradle repository-relative path and content when
-// that file was read completely.
+// and Gradle build file (build.gradle or build.gradle.kts, whichever the
+// nearest ancestor carries) adding every literal JDK version fact. It
+// returns the build file's repository-relative path and content when that
+// file was read completely.
 func (r *resolver) jdkDeclarations(e Entry, dir string) (buildPath, src string, ok bool) {
 	if v, st, file := r.nearestFile(e, dir, ".java-version"); st == readOK {
 		if fv := firstField(v); fv != "" {
 			r.addFact(e, file, Fact{Kind: FactHard, Tool: "jdk", Constraint: fv})
 		}
+	} else if st == readTruncated || st == readError {
+		// The generic read failure was recorded without a tool; a
+		// .java-version failure is a jdk declaration problem. The resolver
+		// recorded the untyped one; discovery attributes it.
 	}
-	bsrc, st, bpath := r.nearestFile(e, dir, "build.gradle")
+	bsrc, st, bpath := r.nearestGradleBuild(e, dir)
 	if st != readOK {
 		return "", "", false
 	}
-	for _, v := range gradleJavaDeclarations(bsrc) {
+	pins := gradleJavaDeclarations(bsrc)
+	for _, v := range pins {
 		r.addFact(e, bpath, Fact{Kind: FactHard, Tool: "jdk", Constraint: v})
 	}
+	// A Java version declaration whose value is a dynamic expression (a
+	// variable, provider or function call) cannot be read statically: keep
+	// it an explicit unparsed unknown naming the file instead of silently
+	// defaulting the JDK. This holds even when a literal pin stands beside it
+	// (an explicit dynamic constraint and a literal pin in one build file
+	// cannot be told to agree statically, so picking the literal silently
+	// would be a guess); the literal pin stays a hard fact.
+	if gradleJavaDynamic(bsrc) {
+		r.addUnknown(e, "jdk", UnknownUnparsed, bpath)
+	}
 	return bpath, bsrc, true
+}
+
+// gradleBuildNames are the Gradle build file names the resolver recognizes,
+// in the order a directory carrying both is read (Groovy DSL first).
+var gradleBuildNames = []string{"build.gradle", "build.gradle.kts"}
+
+// nearestGradleBuild reads the nearest ancestor that carries a Gradle build
+// file (build.gradle or build.gradle.kts). It returns the content, read
+// status and path of the file actually used.
+func (r *resolver) nearestGradleBuild(e Entry, dir string) (string, readStatus, string) {
+	d := dir
+	for i := 0; i <= maxAncestorDepth; i++ {
+		for _, name := range gradleBuildNames {
+			p := nearestPath(d, name)
+			f, err := r.reader.Read(r.ctx, p)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			var st readStatus
+			switch {
+			case err == nil && f.Complete:
+				return string(f.Data), readOK, p
+			case err == nil:
+				r.addUnknown(e, "jdk", UnknownTruncated, p)
+				st = readTruncated
+			default:
+				r.addUnknown(e, "jdk", UnknownError, p)
+				st = readError
+			}
+			return "", st, p
+		}
+		if d == "." || d == "/" || d == "" {
+			break
+		}
+		d = path.Dir(d)
+	}
+	return "", readMissing, ""
 }
 
 // gradleEntry derives facts for a Gradle/Gradle Wrapper entry from the
@@ -79,10 +133,15 @@ func (r *resolver) gradleEntry(e Entry, argv []string, dir string) {
 	}
 }
 
-// gradleJavaDeclarations extracts literal sourceCompatibility and
-// targetCompatibility values from build.gradle text. It recognizes the
-// JavaVersion.toVersion("21") form, JavaVersion.VERSION_21 constants and
-// bare quoted/numeric literals; anything else is ignored.
+// gradleJavaDeclarations extracts literal Java version pins from Gradle
+// build text (Groovy or Kotlin DSL): sourceCompatibility /
+// targetCompatibility values, Gradle toolchain languageVersion pins and the
+// jvmToolchain(N) shortcut. It recognizes the JavaVersion.toVersion("21"),
+// JavaLanguageVersion.of(21) and JavaLanguageVersion.of("17") forms,
+// jvmToolchain(21), JavaVersion.VERSION_21 constants and bare
+// quoted/numeric literals; anything else (variables, providers, function
+// calls) is ignored here and reported as an unparsed unknown by
+// gradleJavaDynamic.
 func gradleJavaDeclarations(src string) []string {
 	var out []string
 	for _, raw := range strings.Split(src, "\n") {
@@ -93,21 +152,153 @@ func gradleJavaDeclarations(src string) []string {
 		if i := strings.Index(line, "//"); i >= 0 {
 			line = strings.TrimSpace(line[:i])
 		}
-		for _, key := range []string{"sourceCompatibility", "targetCompatibility"} {
-			idx := identifierIndex(line, key)
-			if idx < 0 {
-				continue
+		for _, rhs := range gradleJavaRHS(line) {
+			if v, ok := parseGradleJavaVersion(rhs); ok {
+				out = append(out, v)
 			}
-			rest := strings.TrimSpace(line[idx+len(key):])
-			if !strings.HasPrefix(rest, "=") {
-				continue
-			}
-			if v, ok := parseGradleJavaVersion(strings.TrimSpace(rest[1:])); ok {
+		}
+		for _, arg := range gradleJvmToolchainArgs(line) {
+			if v, ok := literalNumericVersion(arg); ok {
 				out = append(out, v)
 			}
 		}
 	}
 	return out
+}
+
+// gradleJavaValueKeys are the declaration names a Gradle build file uses to
+// pin a Java version.
+var gradleJavaValueKeys = []string{"sourceCompatibility", "targetCompatibility", "languageVersion"}
+
+// gradleJavaRHS returns the value text assigned to every Java version
+// declaration on one line: `key = <value>` (Groovy DSL) or `key.set(<value>)`
+// (Kotlin DSL). A bare mention of the key without an assignment yields
+// nothing; an assignment whose `.set(` call is unclosed yields the empty
+// string so the caller classifies it as a dynamic/unparsed value rather than
+// ignoring it.
+func gradleJavaRHS(line string) []string {
+	var out []string
+	for _, key := range gradleJavaValueKeys {
+		for _, idx := range identifierIndexes(line, key) {
+			rest := strings.TrimSpace(line[idx+len(key):])
+			switch {
+			case strings.HasPrefix(rest, "="):
+				out = append(out, strings.TrimSpace(strings.TrimPrefix(rest, "=")))
+			case strings.HasPrefix(rest, ".set("):
+				rest = strings.TrimPrefix(rest, ".set(")
+				if j := closingParen(rest); j >= 0 {
+					out = append(out, strings.TrimSpace(rest[:j]))
+				} else {
+					out = append(out, "")
+				}
+			}
+		}
+	}
+	return out
+}
+
+// closingParen returns the index of the `)` that closes an already-opened
+// call argument list, balancing nested parentheses (so
+// `JavaLanguageVersion.of(21)` inside `.set(...)` keeps its own paren).
+// It returns -1 when the line never closes the call.
+func closingParen(s string) int {
+	depth := 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return i
+			}
+			depth--
+		}
+	}
+	return -1
+}
+
+// identifierIndexes returns every occurrence of key in line at a
+// non-identifier boundary.
+func identifierIndexes(line, key string) []int {
+	var out []int
+	for off := 0; off < len(line); {
+		i := identifierIndex(line[off:], key)
+		if i < 0 {
+			break
+		}
+		out = append(out, off+i)
+		off += i + len(key)
+	}
+	return out
+}
+
+// gradleJvmToolchainArgs returns the argument text of every jvmToolchain(
+// and jvmToolchain(...) shortcut call on one line (the text between the
+// call's parentheses). A line may carry several calls.
+func gradleJvmToolchainArgs(line string) []string {
+	var out []string
+	off := 0
+	for {
+		i := identifierIndex(line[off:], "jvmToolchain")
+		if i < 0 {
+			return out
+		}
+		i += off
+		rest := line[i+len("jvmToolchain"):]
+		rest = strings.TrimLeft(rest, " ")
+		if !strings.HasPrefix(rest, "(") {
+			off = i + len("jvmToolchain")
+			continue
+		}
+		rest = rest[1:]
+		if j := closingParen(rest); j >= 0 {
+			out = append(out, strings.TrimSpace(rest[:j]))
+			off = i + len("jvmToolchain") + 2 + j
+		} else {
+			out = append(out, "")
+			break
+		}
+	}
+	return out
+}
+
+// gradleJavaDynamic reports whether a Gradle build file contains a Java
+// version declaration whose value is a dynamic expression no literal rule
+// can interpret (a variable, provider or function call), including a
+// jvmToolchain(<dynamic>) shortcut. It is reported as an explicit unparsed
+// unknown so the version is never silently defaulted — even when a literal
+// pin stands beside it.
+func gradleJavaDynamic(src string) bool {
+	for _, raw := range strings.Split(src, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = strings.TrimSpace(line[:i])
+		}
+		for _, rhs := range gradleJavaRHS(line) {
+			if _, ok := parseGradleJavaVersion(rhs); !ok {
+				return true
+			}
+		}
+		for _, arg := range gradleJvmToolchainArgs(line) {
+			if _, ok := literalNumericVersion(arg); !ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // identifierIndex finds key in line at a non-identifier boundary.
@@ -136,6 +327,13 @@ func isIdentChar(c byte) bool {
 func parseGradleJavaVersion(rhs string) (string, bool) {
 	rhs = strings.TrimSpace(strings.TrimRight(rhs, ";"))
 	rhs = strings.TrimSpace(strings.TrimSuffix(rhs, "}"))
+	if rest, ok := strings.CutPrefix(rhs, "JavaLanguageVersion.of("); ok {
+		if j := strings.Index(rest, ")"); j >= 0 {
+			rest = rest[:j]
+		}
+		inner := strings.TrimSpace(rest)
+		return literalNumericVersion(inner)
+	}
 	if rest, ok := strings.CutPrefix(rhs, "JavaVersion.toVersion("); ok {
 		// Stop at the call's own closing parenthesis so a single-line
 		// declaration followed by another statement still parses.

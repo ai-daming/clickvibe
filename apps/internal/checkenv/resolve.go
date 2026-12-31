@@ -2,7 +2,6 @@ package checkenv
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"path"
 	"sort"
@@ -332,27 +331,17 @@ func (r *resolver) packageJSON(e Entry, dir, prog string, traced bool) {
 		if st == readMissing && !traced {
 			r.addUnknown(e, "", UnknownMissing, p)
 		}
+	} else if pkg, err := decodePackageJSON(src); err != nil {
+		r.addUnknown(e, "", UnknownUnparsed, p)
 	} else {
-		var pkg struct {
-			Engines struct {
-				Node string   `json:"node"`
-				NPM  string   `json:"npm"`
-				OS   []string `json:"os"`
-				CPU  []string `json:"cpu"`
-			} `json:"engines"`
+		if pkg.Engines.Node != "" {
+			r.addFact(e, p, Fact{Kind: FactHard, Tool: "node", Constraint: pkg.Engines.Node})
 		}
-		if err := json.Unmarshal([]byte(src), &pkg); err != nil {
-			r.addUnknown(e, "", UnknownUnparsed, p)
-		} else {
-			if pkg.Engines.Node != "" {
-				r.addFact(e, p, Fact{Kind: FactHard, Tool: "node", Constraint: pkg.Engines.Node})
-			}
-			if pkg.Engines.NPM != "" {
-				r.addFact(e, p, Fact{Kind: FactHard, Tool: "npm", Constraint: pkg.Engines.NPM})
-			}
-			r.addEngineListFact(e, p, "os", pkg.Engines.OS)
-			r.addEngineListFact(e, p, "cpu", pkg.Engines.CPU)
+		if pkg.Engines.NPM != "" {
+			r.addFact(e, p, Fact{Kind: FactHard, Tool: "npm", Constraint: pkg.Engines.NPM})
 		}
+		r.addEngineListFact(e, p, "os", pkg.Engines.OS)
+		r.addEngineListFact(e, p, "cpu", pkg.Engines.CPU)
 	}
 	// packageManager pins only its own manager's entries, and pnpm/corepack
 	// resolve it up the workspace tree: walk ancestors for the nearest
@@ -404,12 +393,10 @@ func (r *resolver) packageManagerUp(dir string) (string, decl, bool) {
 	for i := 0; i <= maxAncestorDepth; i++ {
 		p := nearestPath(d, "package.json")
 		if src, st := r.readFileQuiet(p); st == readOK {
-			var pkg struct {
-				PackageManager string `json:"packageManager"`
-			}
-			if err := json.Unmarshal([]byte(src), &pkg); err == nil && pkg.PackageManager != "" {
-				manager, ver, _ := strings.Cut(pkg.PackageManager, "@")
-				return manager, decl{file: p, value: ver}, true
+			if pkg, err := decodePackageJSON(src); err == nil && pkg.PackageManager != "" {
+				if manager, ver, ok := splitPackageManager(pkg.PackageManager); ok {
+					return manager, decl{file: p, value: ver}, true
+				}
 			}
 		}
 		if d == "." || d == "/" || d == "" {
