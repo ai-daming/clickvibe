@@ -10,30 +10,30 @@ import LiveIssueDetail from './LiveIssueDetail'
 import { useWorkbenchData } from './useWorkbenchData'
 import {
   pendingStrip,
-  scopedProjects,
   scopedQueueProjects,
   sessionRows,
   teamQueueCount,
   workbenchItemKey,
 } from './workbenchModel'
 
-// Issue #1084: the workbench home. One screen concentrates the daily
-// console: the 全部项目/单项目 scope switch, the 待我处理 action strip,
-// the 工单与依赖 area (list / dependency graph / merge queue with a live
-// detail panel) and the 需求讨论 (Intake) multi-session navigation. The
-// existing per-project pages (工单列表, 待我处理, 合并队列, 新建需求)
-// remain unchanged; this view aggregates across the scope and hands every
-// action back to the existing navigation contracts.
+// Issue #1084 / #1136: the workbench home. One screen concentrates the
+// daily console for the sidebar's currently selected project only: the
+// 待我处理 action strip, the 工单与依赖 area (list / dependency graph /
+// merge queue with a live detail panel) and the 需求讨论 (Intake)
+// multi-session navigation. The cross-project scope switch is gone —
+// project switching belongs to the sidebar picker alone. The existing
+// per-project pages (工单列表, 待我处理, 合并队列, 新建需求) remain
+// unchanged; this view hands every action back to the existing
+// navigation contracts.
 
 type Area = 'issues' | 'intake'
 type IssueView = 'list' | 'graph' | 'queue'
 
 interface Props {
-  projects: string[]
+  project: string
   active: boolean
   onOpenIssue: (project: string, issue: string, tab?: 'body') => void
   onOpenSession: (project: string, id: string, issueId?: string) => void
-  onSwitchProject: (project: string) => void
   onNewSession: () => void
   onOpenTodo: () => void
 }
@@ -45,25 +45,22 @@ const ISSUE_VIEWS: { id: IssueView; label: string }[] = [
 ]
 
 export default function WorkbenchHome({
-  projects,
+  project,
   active,
   onOpenIssue,
   onOpenSession,
-  onSwitchProject,
   onNewSession,
   onOpenTodo,
 }: Props) {
-  const [scope, setScope] = useState('')
   const [area, setArea] = useState<Area>('issues')
   const [view, setView] = useState<IssueView>('list')
   const [selected, setSelected] = useState<string | null>(null)
-  const data = useWorkbenchData({ projects, scope, active })
+  const data = useWorkbenchData({ project, active })
   const clockActive = active && area === 'issues' && view !== 'queue'
   const now = useRunClock(clockActive)
-  const scopeProjects = useMemo(() => scopedProjects(projects, scope), [projects, scope])
   const strip = useMemo(() => pendingStrip(data.items), [data.items])
-  const sessions = useMemo(() => sessionRows(data.convs, scope), [data.convs, scope])
-  const queueProjects = useMemo(() => scopedQueueProjects(data.status, scope), [data.status, scope])
+  const sessions = useMemo(() => sessionRows(data.convs, project), [data.convs, project])
+  const queueProjects = useMemo(() => scopedQueueProjects(data.status, project), [data.status, project])
   const selectedItem =
     (selected ? data.items.find((it) => workbenchItemKey(it) === selected) : undefined) ?? null
   const refreshAll = () => {
@@ -76,36 +73,9 @@ export default function WorkbenchHome({
   const pillIdle = 'bg-surface text-inkMuted ring-line hover:text-ink'
   return (
     <div data-testid="workbench-home" className="min-w-0 space-y-4">
-      {/* Scope bar + area tabs */}
+      {/* Current project + area tabs */}
       <div className="flex flex-col gap-3 rounded-xl border border-line bg-surfaceRaised p-3 lg:flex-row lg:items-center lg:justify-between">
-        <div
-          role="group"
-          aria-label="项目范围"
-          className="flex flex-wrap items-center gap-1.5 text-xs"
-        >
-          <span className="font-semibold text-inkMuted">项目范围：</span>
-          <button
-            type="button"
-            data-testid="workbench-scope-all"
-            aria-pressed={scope === ''}
-            className={`${pill} ${scope === '' ? pillActive : pillIdle}`}
-            onClick={() => setScope('')}
-          >
-            全部项目
-          </button>
-          {projects.map((p) => (
-            <button
-              key={p}
-              type="button"
-              data-testid={`workbench-scope-${p}`}
-              aria-pressed={scope === p}
-              className={`${pill} ${scope === p ? pillActive : pillIdle}`}
-              onClick={() => setScope(p)}
-            >
-              {p}
-            </button>
-          ))}
-        </div>
+        <span className="text-xs font-semibold text-inkMuted">当前项目：{project}</span>
         <div role="tablist" aria-label="工作台视图" className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -172,12 +142,11 @@ export default function WorkbenchHome({
       {area === 'intake' ? (
         <IntakeSessions
           sessions={sessions}
-          scopeAll={!scope}
+          project={project}
           error={data.convsError}
           stale={data.convsStale}
           loaded={data.convsLoaded}
           onOpenSession={(row) => onOpenSession(row.project, row.conv.id, row.conv.issue_id)}
-          onSwitchProject={onSwitchProject}
           onNewSession={onNewSession}
           onRetry={data.refreshConvs}
         />
@@ -229,7 +198,7 @@ export default function WorkbenchHome({
               <div className="min-w-0">
                 {data.items.length === 0 && !data.itemsError ? (
                   <p role="status" className="text-sm text-inkMuted">
-                    {data.itemsLoading ? '正在加载工单…' : '当前范围内暂无开放工单'}
+                    {data.itemsLoading ? '正在加载工单…' : '当前项目暂无开放工单'}
                   </p>
                 ) : (
                   <ul className="space-y-2" aria-label="工单列表">
@@ -263,7 +232,7 @@ export default function WorkbenchHome({
               stale={data.itemsStale}
               loading={data.itemsLoading}
               now={now}
-              scopeProjects={scopeProjects}
+              scopeProjects={[project]}
               excludedItemKeys={[]}
               onOpenIssue={onOpenIssue}
             />
@@ -298,22 +267,20 @@ export default function WorkbenchHome({
 
 function IntakeSessions({
   sessions,
-  scopeAll,
+  project,
   error,
   stale,
   loaded,
   onOpenSession,
-  onSwitchProject,
   onNewSession,
   onRetry,
 }: {
   sessions: ReturnType<typeof sessionRows>
-  scopeAll: boolean
+  project: string
   error: string | null
   stale: boolean
   loaded: boolean
   onOpenSession: (row: ReturnType<typeof sessionRows>[number]) => void
-  onSwitchProject: (project: string) => void
   onNewSession: () => void
   onRetry: () => void
 }) {
@@ -336,7 +303,7 @@ function IntakeSessions({
       )}
       {sessions.length > 0 ? (
         <ul className="space-y-2" aria-label="需求讨论会话">
-          {sessions.map(({ conv, title, project }) => (
+          {sessions.map(({ conv, title }) => (
             <li key={conv.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-surfaceRaised p-3 ring-1 ring-line">
               <span className="inline-flex items-center gap-1 rounded bg-surface px-2 py-0.5 text-xs text-inkMuted ring-1 ring-line">
                 <Layers size={12} aria-hidden="true" /> {project}
@@ -349,21 +316,12 @@ function IntakeSessions({
               >
                 {title}
               </button>
-              {scopeAll && (
-                <button
-                  type="button"
-                  className="rounded px-2 py-0.5 text-xs text-inkMuted underline hover:text-ink"
-                  onClick={() => onSwitchProject(project)}
-                >
-                  切换到该项目
-                </button>
-              )}
             </li>
           ))}
         </ul>
       ) : loaded && !error ? (
         <p role="status" className="text-sm text-inkMuted">
-          当前范围内暂无需求讨论会话，可新建一个。
+          当前项目暂无需求讨论会话，可新建一个。
         </p>
       ) : !loaded && !error ? (
         <p role="status" className="text-sm text-inkMuted">正在读取会话列表…</p>

@@ -1539,11 +1539,10 @@ if (route.page !== 'issue') {
               <ConversationHistory {...conversationList} loaded={showConversations} error={listError} refresh={refreshList} />
             ) : page === 'workbench' ? (
               <WorkbenchHome
-                projects={scope.projects}
+                project={current}
                 active={active}
                 onOpenIssue={openFromWorkbench}
                 onOpenSession={openWorkbenchSession}
-                onSwitchProject={scope.select}
                 onNewSession={() => go('desk')}
                 onOpenTodo={() => go('todo')}
               />
