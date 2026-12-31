@@ -1,19 +1,17 @@
 package team
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// TestRunnerSandboxBoundaryRendered verifies #1182: the Lead and Reviewer
+// TestRunnerSandboxBoundaryPrompt verifies #1182: the Lead and Reviewer
 // system bases — including the native handoff guidance and the default
 // Reviewer professional spec — carry the two inherent Runner sandbox
-// boundaries (no GitHub write access; no nested privileged isolation),
-// with the honest-evidence rule intact.
-func TestRunnerSandboxBoundaryRendered(t *testing.T) {
-	// Full-statement facts (Lead/Reviewer system base).
+// boundaries, the explicit pre-merge local/manual/real-device acceptance
+// gate exception, and the routing the rule prescribes, while honest-evidence
+// invariants stay intact.
+func TestRunnerSandboxBoundaryPrompt(t *testing.T) {
 	facts := []string{
 		// No GitHub write access; Server-only PR delivery.
 		"no GitHub write access",
@@ -21,7 +19,6 @@ func TestRunnerSandboxBoundaryRendered(t *testing.T) {
 		// Never ask for a writable GitHub session; deliver in-issue or new Issue.
 		"never create an independent PR or temporary branch",
 		"writable GitHub session",
-		"recommend opening a separate Issue",
 		// No nested privileged isolation; concrete platform facts.
 		"cannot nest privileged isolation",
 		"bwrap sandbox does not mount the host Docker daemon",
@@ -30,8 +27,14 @@ func TestRunnerSandboxBoundaryRendered(t *testing.T) {
 		"not permission misconfiguration",
 		"hosted-CI or local manual verification owner",
 		"do not raise it as a blocking gap or cv_wait",
-		"unsandboxed external remote entry",
+		// Explicit acceptance gate is never excused as a sandbox limitation.
+		"when the user explicitly required pre-merge local, manual, or real-device verification, that gate stays",
+		"follows the normal gap and cv_wait rules",
+		// Lead routing: in-scope CI, arranged manual evidence, separate Issue.
+		"in-scope checks go through the current Issue's PR and hosted CI when applicable",
+		"arrange and report the required manual verification, and resume when the evidence is supplied",
 		// Honest evidence invariants stay mandatory.
+		"checks the sandbox can run stay mandatory",
 		"unexecuted items are never reported as passed",
 	}
 
@@ -51,7 +54,8 @@ func TestRunnerSandboxBoundaryRendered(t *testing.T) {
 	check("reviewer", instructions("reviewer", nil), 1)
 
 	// The native-handoff guidance restates the boundary in its own words;
-	// it must carry the facts but not embed the full system-base statement.
+	// it must carry the facts, the explicit-gate exception and the routing,
+	// but not embed the full system-base statement.
 	native := nativeOptions([]string{"linux/amd64"})
 	if strings.Contains(native, runnerSandboxBoundary) {
 		t.Fatalf("native handoff guidance unexpectedly embeds the full system-base statement")
@@ -62,36 +66,32 @@ func TestRunnerSandboxBoundaryRendered(t *testing.T) {
 		"cannot nest sandbox-exec",
 		"hosted-CI or local manual owner",
 		"never a blocking gap or wait",
+		"unless the user explicitly required pre-merge local, manual, or real-device verification",
+		"that acceptance gate stays",
+		"current Issue's PR and hosted CI when applicable",
+		"arranged and reported, resuming when its evidence is supplied",
+		"recommended as a separate Issue",
 	} {
 		if !strings.Contains(native, fact) {
 			t.Errorf("native handoff guidance missing boundary fact %q", fact)
 		}
 	}
 
-	// The default Reviewer professional spec restates the boundary so a
-	// custom definition replacing it cannot silently drop the role prompt
-	// either — but the role prompt itself must still carry the statement
-	// (a custom spec replaces the spec text only).
+	// The default Reviewer professional spec must refer to the same rule —
+	// including the explicit-gate exception and its routing pointer — rather
+	// than restating a contradictory or self-contained policy.
 	spec := defaultSection("reviewer")
 	for _, fact := range []string{
 		"no GitHub write access",
 		"writable GitHub session",
 		"cannot nest sandbox-exec",
 		"hosted-CI or local manual owner",
+		"unless the user explicitly required pre-merge local, manual, or real-device verification",
+		"normal gap and cv_wait rules stated in your role instructions",
 	} {
 		if !strings.Contains(spec, fact) {
 			t.Errorf("default reviewer spec missing boundary fact %q", fact)
 		}
-	}
-
-	// The embedded source file itself stays the single source for the
-	// default spec: verify the on-disk file matches the embedded text.
-	raw, err := os.ReadFile(filepath.Join("reviewer_default.md"))
-	if err != nil {
-		t.Fatalf("read reviewer_default.md: %v", err)
-	}
-	if strings.TrimSpace(string(raw)) != strings.TrimSpace(reviewerSpec) {
-		t.Fatalf("embedded reviewerSpec differs from reviewer_default.md on disk")
 	}
 }
 

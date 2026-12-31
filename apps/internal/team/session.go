@@ -480,20 +480,9 @@ const reviewerEnvironmentBoundary = `ClickVibe has no real-device acceptance env
 // runnerSandboxBoundary is the shared statement of the two inherent hard
 // boundaries of the managed Runner sandbox (#1182), rendered into both the
 // Lead and the Reviewer system base and the native-handoff guidance so no
-// role can lose them: (1) the sandbox has no GitHub write access — only
-// clickvibe-server updates the current Issue's PR through delivery, so
-// the sandbox cannot create independent PRs or temporary branches and must
-// never ask the user for a "writable GitHub session"; (2) the sandbox
-// cannot nest privileged isolation — Linux bwrap has no host Docker daemon
-// and macOS sandbox-exec cannot nest sandbox-exec (Operation not
-// permitted). Both are inherent managed-sandbox boundaries, not permission
-// misconfiguration: checks that depend solely on them are recorded
-// honestly as unexecuted with their hosted-CI or local-manual owner and
-// residual risk, never raised as a blocking gap or cv_wait, and never
-// answered by asking the user for an unsandboxed external entry. Checks
-// the sandbox can run stay mandatory and unexecuted items are never
-// reported as passed.
-const runnerSandboxBoundary = `The managed Runner sandbox has two inherent hard boundaries. First, it has no GitHub write access: only clickvibe-server updates the current Issue's PR through delivery, so never create an independent PR or temporary branch from the sandbox and never ask the user for a "writable GitHub session" or an interactive-approval-capable session for extra remote writes — deliver within the current Issue, or when the work genuinely exceeds it, recommend opening a separate Issue. Second, it cannot nest privileged isolation: the Linux bwrap sandbox does not mount the host Docker daemon, and the macOS managed sandbox-exec sandbox cannot nest sandbox-exec (Operation not permitted). These are inherent managed-sandbox boundaries, not permission misconfiguration: when a required check depends solely on such an unavailable capability (container integration tests, nested sandbox runs), record it honestly as unexecuted with its hosted-CI or local manual verification owner and the residual risk, do not raise it as a blocking gap or cv_wait, and do not ask the user for an unsandboxed external remote entry. Checks the sandbox can run stay mandatory, and unexecuted items are never reported as passed.`
+// role can lose them; see the literal for the explicit-requirement
+// exception and the routing it prescribes.
+const runnerSandboxBoundary = `The managed Runner sandbox has two inherent hard boundaries. First, it has no GitHub write access: only clickvibe-server updates the current Issue's PR through delivery, so never create an independent PR or temporary branch from the sandbox and never ask the user for a "writable GitHub session" or an interactive-approval-capable session for extra remote writes — deliver within the current Issue, or when the work genuinely exceeds it, recommend opening a separate Issue. Second, it cannot nest privileged isolation: the Linux bwrap sandbox does not mount the host Docker daemon, and the macOS managed sandbox-exec sandbox cannot nest sandbox-exec (Operation not permitted). These are inherent managed-sandbox boundaries, not permission misconfiguration: when a required check depends solely on such an unavailable capability (container integration tests, nested sandbox runs) and the user has not explicitly required pre-merge local, manual, or real-device verification for it, record it honestly as unexecuted with its hosted-CI or local manual verification owner and the residual risk, do not raise it as a blocking gap or cv_wait, and do not ask the user for an unsandboxed external remote entry. That exception never covers an explicit acceptance gate: when the user explicitly required pre-merge local, manual, or real-device verification, that gate stays — its missing evidence follows the normal gap and cv_wait rules and is never excused as a sandbox limitation. Route the required checks explicitly: checks the sandbox can run stay mandatory, and unexecuted items are never reported as passed; in-scope checks go through the current Issue's PR and hosted CI when applicable; when pre-merge local, manual, or real-device evidence is explicitly required, keep that gate, arrange and report the required manual verification, and resume when the evidence is supplied; out-of-scope independent work goes to a separate Issue recommendation, pausing only when genuinely needed.`
 
 // boardGuide renders the shared-board invitation from the board tools the
 // member actually owns. A narrowed
