@@ -11,9 +11,10 @@ package connector
 //	status line but no approval card and no @ → the checks pass and the due
 //	reconciliation (resolvePending → approvalGate → awaitApproval) opens
 //	Hold "approval" → the Server announces under the armed stable identifier
-//	and the original Feishu topic receives the 等待批准合并 approval card
-//	with the approver @ round → repeated reconciliation passes and a cold
-//	restart of both processes replay nothing.
+//	and the issue's dedicated auto topic (ensureAutoRoot, #1142) receives
+//	the 等待批准合并 approval card with the approver @ round → repeated
+//	reconciliation passes and a cold restart of both processes replay
+//	nothing.
 //
 // The layered server-side and connector-side suites (approvalnotice_783,
 // approval_notice) stay authoritative for their own classes; this file
@@ -51,6 +52,12 @@ type jointHost struct {
 	merges   int
 	comments map[string][]protocol.Comment
 }
+
+// jointAutoRoot is the distinct message id the fake Feishu returns for the
+// dedicated auto topic ensureAutoRoot opens: unlike the generic default it is
+// unmistakable, so every assertion can prove the notice travelled on the
+// issue's own topic and never on the original demand topic root1.
+const jointAutoRoot = "om_auto_joint783"
 
 func (h *jointHost) setVerdict(v error) { h.verdict = v }
 
@@ -142,6 +149,9 @@ func jointSetup(t *testing.T) (*server.Server, *jointHost, protocol.Project, str
 func jointWire(t *testing.T, s *server.Server, dir string) (*fakeFeishu, *Handler) {
 	t.Helper()
 	f := newFakeFeishu("secret-joint")
+	// A distinct id for the dedicated auto topic (#1142): the default
+	// "om_root" would blur together with any other root id.
+	f.setRootID(jointAutoRoot)
 	cfg := Config{DataDir: dir, Feishu: FeishuConfig{
 		AppID: "app", AppSecret: f.secret, VerificationToken: "token", BaseURL: f.server(t).URL,
 		Project: "demo", AllowedUsers: []string{"uid"}, Approvers: []string{"ou_" + approverTail}}}
@@ -260,7 +270,7 @@ func jointShiftWaitNext(t *testing.T, pr protocol.Project, ref string) {
 // reads the finished delivery, never a half-recorded one.
 func jointAwaitCardUnknown(t *testing.T, h *Handler, notice string) {
 	t.Helper()
-	key := fsDedupOut + "card/root1/" + notice
+	key := fsDedupOut + "card/" + jointAutoRoot + "/" + notice
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		h.eng.mu.Lock()
@@ -294,13 +304,21 @@ func jointReconcile(t *testing.T, s *server.Server, pr protocol.Project, ref str
 // a text reply at all, or an interactive message carrying the approval
 // card's title, its 批准当前候选 action, or the approver @. The silent
 // in-place progress-card refresh of a reconciliation pass is the documented
-// non-goal behaviour (#783) and is tolerated here.
+// non-goal behaviour (#783) and is tolerated here, but only on the issue's
+// own dedicated topic: nothing approval-shaped may land anywhere, least of
+// all on the original demand topic root1 (#1142).
 func jointQuiet(t *testing.T, f *fakeFeishu, why string) {
 	t.Helper()
 	deadline := time.After(600 * time.Millisecond)
 	for {
 		select {
 		case r := <-f.replies:
+			if r.rootID == "root1" {
+				t.Fatalf("%s: an execution-period reply landed on the demand topic: %+v", why, r)
+			}
+			if r.rootID != jointAutoRoot {
+				t.Fatalf("%s: a reply landed outside the dedicated topic %q: %+v", why, jointAutoRoot, r)
+			}
 			if r.kind != "interactive" {
 				t.Fatalf("%s: an unexpected Feishu reply landed: %+v", why, r)
 			}
@@ -319,9 +337,10 @@ func jointQuiet(t *testing.T, f *fakeFeishu, why string) {
 
 // jointApprovalDelivered waits out the deferred status line the blocked
 // publication announced and returns once the approval notice's own reply
-// and card have landed on the fake Feishu. One hub serializes its sends,
-// so once both approval parts are seen every earlier status line has
-// already passed through the replies channel.
+// and card have landed on the issue's dedicated auto topic — never on the
+// original demand topic root1 (#1142). One hub serializes its sends, so
+// once both approval parts are seen every earlier status line has already
+// passed through the replies channel.
 func jointApprovalDelivered(t *testing.T, f *fakeFeishu, head string) {
 	t.Helper()
 	deadline := time.After(10 * time.Second)
@@ -331,12 +350,18 @@ func jointApprovalDelivered(t *testing.T, f *fakeFeishu, head string) {
 			if !strings.Contains(r.text, "等待批准合并") || !strings.Contains(r.text, head) {
 				continue // a deferred status line of an earlier phase
 			}
-			if r.rootID != "root1" {
-				t.Fatalf("approval reply must land on the original topic: %+v", r)
+			if r.rootID == "root1" {
+				t.Fatalf("the approval reply must never land on the demand topic: %+v", r)
+			}
+			if r.rootID != jointAutoRoot {
+				t.Fatalf("approval reply must land on the dedicated topic %q: %+v", jointAutoRoot, r)
 			}
 			card := f.waitCard(t)
-			if card.rootID != "root1" || !strings.Contains(card.content, "ou_"+approverTail) {
-				t.Fatalf("approval card must land on the original topic and @ the approver: %+v", card)
+			if card.rootID == "root1" {
+				t.Fatalf("the approval card must never land on the demand topic: %+v", card)
+			}
+			if card.rootID != jointAutoRoot || !strings.Contains(card.content, "ou_"+approverTail) {
+				t.Fatalf("approval card must land on the dedicated topic %q and @ the approver: %+v", jointAutoRoot, card)
 			}
 			return
 		case <-deadline:
@@ -379,6 +404,12 @@ func TestApprovalNoticeJoint783GateToCardOverRealServer(t *testing.T) {
 	for !statusSeen {
 		select {
 		case r := <-f.replies:
+			if r.rootID == "root1" {
+				t.Fatalf("even the gated status line must not land on the demand topic: %+v", r)
+			}
+			if r.rootID != jointAutoRoot {
+				t.Fatalf("the gated status line must travel on the dedicated topic %q: %+v", jointAutoRoot, r)
+			}
 			if strings.Contains(r.text, "等待批准合并") || strings.Contains(r.text, "ou_"+approverTail) {
 				t.Fatalf("the gated status line must not carry approval content: %+v", r)
 			}
