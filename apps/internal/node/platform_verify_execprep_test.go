@@ -23,6 +23,19 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
+// realPath resolves a path to its true location so comparisons against
+// evidence from the child process stay exact on macOS, where /var is a
+// symlink to /private/var. A resolution failure fails the test instead of
+// silently weakening the assertion.
+func realPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("resolve real path of %s: %v", path, err)
+	}
+	return resolved
+}
+
 func shQuoted(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
@@ -320,14 +333,39 @@ func TestVerifyCommandManagedRunUsesCheckoutCwdAndPrivateHome(t *testing.T) {
 		t.Fatalf("sandboxed managed command did not write in the checkout: %v", err)
 	}
 	out := string(data)
-	for _, want := range []string{
-		"cwd=" + work + "\n",
-		"home=" + filepath.Join(scratch, "home") + "\n",
-		"self=" + filepath.Join(toolenv.BinDir(releaseDir), "node") + "\n",
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("managed run evidence misses %q:\n%s", want, out)
+	// The child prints $PWD (kernel-resolved, so /private/var/... on macOS)
+	// but $HOME and $0 arrive verbatim through procenv.Prepare (so /var/...).
+	// Compare each of the three exact probe fields with both sides resolved
+	// to their real locations, failing closed on any resolution error, so
+	// path aliases never weaken the strict equality checks.
+	fields := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Fatalf("managed run evidence has a malformed line %q:\n%s", line, out)
 		}
+		if _, dup := fields[k]; dup {
+			t.Fatalf("managed run evidence repeats field %q:\n%s", k, out)
+		}
+		fields[k] = v
+	}
+	want := map[string]string{
+		"cwd":  work,
+		"home": filepath.Join(scratch, "home"),
+		"self": filepath.Join(toolenv.BinDir(releaseDir), "node"),
+	}
+	for _, k := range []string{"cwd", "home", "self"} {
+		got, ok := fields[k]
+		if !ok {
+			t.Fatalf("managed run evidence misses %s= field:\n%s", k, out)
+		}
+		delete(fields, k)
+		if realPath(t, got) != realPath(t, want[k]) {
+			t.Fatalf("managed run evidence %s=%s does not match the fixture root %s:\n%s", k, got, want[k], out)
+		}
+	}
+	if len(fields) != 0 {
+		t.Fatalf("managed run evidence has unexpected fields %v:\n%s", fields, out)
 	}
 }
 
