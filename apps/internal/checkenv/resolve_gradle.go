@@ -32,8 +32,16 @@ func (r *resolver) jdkDeclarations(e Entry, dir string) (buildPath, src string, 
 	if st != readOK {
 		return "", "", false
 	}
-	for _, v := range gradleJavaDeclarations(bsrc) {
+	pins := gradleJavaDeclarations(bsrc)
+	for _, v := range pins {
 		r.addFact(e, bpath, Fact{Kind: FactHard, Tool: "jdk", Constraint: v})
+	}
+	// A Java version declaration whose value is a dynamic expression (a
+	// variable, provider or function call) cannot be read statically: keep
+	// it an explicit unparsed unknown naming the file instead of silently
+	// defaulting the JDK. A recognized literal pin beside it still stands.
+	if len(pins) == 0 && gradleJavaDynamic(bsrc) {
+		r.addUnknown(e, "jdk", UnknownUnparsed, bpath)
 	}
 	return bpath, bsrc, true
 }
@@ -79,10 +87,13 @@ func (r *resolver) gradleEntry(e Entry, argv []string, dir string) {
 	}
 }
 
-// gradleJavaDeclarations extracts literal sourceCompatibility and
-// targetCompatibility values from build.gradle text. It recognizes the
-// JavaVersion.toVersion("21") form, JavaVersion.VERSION_21 constants and
-// bare quoted/numeric literals; anything else is ignored.
+// gradleJavaDeclarations extracts literal Java version pins from
+// build.gradle text: sourceCompatibility / targetCompatibility values and
+// Gradle toolchain languageVersion pins. It recognizes the
+// JavaVersion.toVersion("21") and JavaLanguageVersion.of(21) forms,
+// JavaVersion.VERSION_21 constants and bare quoted/numeric literals;
+// anything else (variables, providers, function calls) is ignored here and
+// reported as an unparsed unknown by gradleJavaDynamic.
 func gradleJavaDeclarations(src string) []string {
 	var out []string
 	for _, raw := range strings.Split(src, "\n") {
@@ -93,7 +104,7 @@ func gradleJavaDeclarations(src string) []string {
 		if i := strings.Index(line, "//"); i >= 0 {
 			line = strings.TrimSpace(line[:i])
 		}
-		for _, key := range []string{"sourceCompatibility", "targetCompatibility"} {
+		for _, key := range []string{"sourceCompatibility", "targetCompatibility", "languageVersion"} {
 			idx := identifierIndex(line, key)
 			if idx < 0 {
 				continue
@@ -108,6 +119,50 @@ func gradleJavaDeclarations(src string) []string {
 		}
 	}
 	return out
+}
+
+// gradleDeclaresJavaToolchain reports whether a Gradle build file pins a
+// Java toolchain (or any other recognized Java compatibility declaration).
+func gradleDeclaresJavaToolchain(src string) bool {
+	if len(gradleJavaDeclarations(src)) > 0 {
+		return true
+	}
+	return strings.Contains(src, "JavaLanguageVersion.of(") || strings.Contains(src, "languageVersion") || strings.Contains(src, "jvmToolchain")
+}
+
+// gradleJavaDynamic reports whether a Gradle build file contains a Java
+// version declaration whose value is a dynamic expression no literal rule
+// can interpret (a variable, provider or function call). It is reported as
+// an explicit unparsed unknown so the version is never silently defaulted.
+func gradleJavaDynamic(src string) bool {
+	for _, raw := range strings.Split(src, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = strings.TrimSpace(line[:i])
+		}
+		for _, key := range []string{"sourceCompatibility", "targetCompatibility", "languageVersion"} {
+			idx := identifierIndex(line, key)
+			if idx < 0 {
+				continue
+			}
+			rest := strings.TrimSpace(line[idx+len(key):])
+			if !strings.HasPrefix(rest, "=") {
+				continue
+			}
+			if _, ok := parseGradleJavaVersion(strings.TrimSpace(rest[1:])); !ok {
+				return true
+			}
+		}
+		if rest, ok := strings.CutPrefix(line, "jvmToolchain("); ok {
+			if _, ok := literalNumericVersion(strings.TrimSuffix(strings.TrimSpace(rest), ")")); !ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // identifierIndex finds key in line at a non-identifier boundary.
@@ -136,6 +191,13 @@ func isIdentChar(c byte) bool {
 func parseGradleJavaVersion(rhs string) (string, bool) {
 	rhs = strings.TrimSpace(strings.TrimRight(rhs, ";"))
 	rhs = strings.TrimSpace(strings.TrimSuffix(rhs, "}"))
+	if rest, ok := strings.CutPrefix(rhs, "JavaLanguageVersion.of("); ok {
+		if j := strings.Index(rest, ")"); j >= 0 {
+			rest = rest[:j]
+		}
+		inner := strings.TrimSpace(rest)
+		return literalNumericVersion(inner)
+	}
 	if rest, ok := strings.CutPrefix(rhs, "JavaVersion.toVersion("); ok {
 		// Stop at the call's own closing parenthesis so a single-line
 		// declaration followed by another statement still parses.

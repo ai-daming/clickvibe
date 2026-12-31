@@ -108,6 +108,71 @@ func (r worktreeReader) Read(_ context.Context, name string) (File, error) {
 	return File{Data: data, Complete: true}, nil
 }
 
+// Dirs implements DirLister: it lists the repository-relative directories
+// under dir (excluding dir itself) up to maxDepth levels. Symlinked
+// directories are followed only while they stay inside the copy root, the
+// same containment rule Read applies; anything escaping the root is skipped.
+// The walk is bounded by the caller's maxDepth and never descends into a
+// directory whose name is in the caller's skip set — this lister itself only
+// lists, the caller decides what to skip.
+func (r worktreeReader) Dirs(_ context.Context, dir string, maxDepth int) ([]string, error) {
+	rel, err := relPath(dir)
+	if err != nil {
+		return nil, err
+	}
+	realRoot, err := filepath.EvalSymlinks(r.root)
+	if err != nil {
+		return nil, err
+	}
+	start := filepath.Join(realRoot, filepath.FromSlash(rel))
+	info, err := os.Lstat(start)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+	if maxDepth < 0 {
+		maxDepth = 0
+	}
+	var out []string
+	var walk func(abs, relDir string, depth int)
+	walk = func(abs, relDir string, depth int) {
+		if depth > maxDepth {
+			return
+		}
+		entries, err := os.ReadDir(abs)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
+				continue
+			}
+			childAbs := filepath.Join(abs, e.Name())
+			realChild, err := filepath.EvalSymlinks(childAbs)
+			if err != nil || !containsPath(realRoot, realChild) {
+				continue
+			}
+			ci, err := os.Stat(realChild)
+			if err != nil || !ci.IsDir() {
+				continue
+			}
+			childRel := e.Name()
+			if relDir != "." && relDir != "" {
+				childRel = path.Join(relDir, e.Name())
+			}
+			out = append(out, childRel)
+			walk(realChild, childRel, depth+1)
+		}
+	}
+	walk(start, ".", 1)
+	return out, nil
+}
+
 // relPath normalizes a snapshot-relative file reference: the path must be
 // slash-separated, non-empty, non-absolute and local to the copy root. The
 // returned path is the cleaned slash form used for Join and for
