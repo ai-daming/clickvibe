@@ -23,10 +23,12 @@ import type { Item } from '../src/api/types'
 //   2. conversations: success snapshot → real 500 refresh → last valid
 //      sessions kept behind the bounded error → real 200 retry recovers;
 //   3. items: success snapshot → real 500 refresh → rows kept → retry;
-//   4. project switch: demo's responses deliberately delayed and failing;
-//      while beta's reads are pending, all three demo error families and
-//      demo rows are gone, and the late demo responses that arrive after
-//      the switch are discarded (no leak into beta's workbench).
+//   4. project switch: demo's conversations/status responses fail and
+//      demo's items response is held at the HTTP boundary by an explicit
+//      gate (received → released → delivered); while beta's held read is
+//      still pending, all three demo error families and demo rows are
+//      gone, and the demo payload released only after the switch is
+//      proven to arrive over HTTP without leaking into beta's workbench.
 
 interface ItemPayload { items: Item[] }
 
@@ -57,10 +59,17 @@ const state = {
   failConvs: false,
   failItems: false,
   failStatus: false,
-  delayItemsMs: 0,
+  holdItems: false,
 }
 
 const requests: { path: string; status: number }[] = []
+// Responses the browser-side fetch stub has fully received (HTTP fact of
+// arrival on the client), in completion order.
+const received: { path: string; status: number }[] = []
+// Explicit request gates: armed /api/items reads wait here until a
+// scenario releases them — no timer-based guessing. Each gate is
+// one-shot: release() is idempotent and marks the release fact.
+const itemGates: { project: string; sent: boolean; release: () => void }[] = []
 
 const server = createServer((req: IncomingMessage, res: ServerResponse) => {
   const path = req.url ?? ''
@@ -83,13 +92,22 @@ const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     }
     if (base === '/api/items') {
       if (state.failItems) return reply(500, { error: 'items unavailable' })
+      if (state.holdItems) {
+        const gate: { project: string; sent: boolean; release: () => void } = {
+          project,
+          sent: false,
+          release: () => {
+            if (gate.sent) return
+            gate.sent = true
+            reply(200, project === 'beta' ? { items: [] } : demoItems)
+          },
+        }
+        itemGates.push(gate)
+        return
+      }
       return reply(200, project === 'beta' ? { items: [] } : demoItems)
     }
     return reply(404, { error: 'fixture: unexpected route ' + base })
-  }
-  if (base === '/api/items' && state.delayItemsMs > 0) {
-    setTimeout(respond, state.delayItemsMs)
-    return
   }
   respond()
 })
@@ -113,8 +131,17 @@ vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
   // #953 live harness uses).
   const controller = transferableAbortController()
   init.signal?.addEventListener('abort', () => controller.abort(init.signal?.reason), { once: true })
-  return realFetch(origin + path, { ...init, signal: controller.signal })
+  const res = await realFetch(origin + path, { ...init, signal: controller.signal })
+  received.push({ path, status: res.status })
+  return res
 })
+
+const releaseItemGate = (project: string) => {
+  const gates = itemGates.filter((g) => g.project === project && !g.sent)
+  expect(gates.length).toBeGreaterThan(0)
+  for (const gate of gates) gate.release()
+  return gates.length
+}
 
 async function openWorkbench() {
   render(<Workspace />)
@@ -167,41 +194,76 @@ it('loads the current project only, and keeps snapshot/retry contracts over real
   expect(screen.getByText('demo 工单 42')).toBeTruthy()
 })
 
-it('a project switch with delayed, failing demo responses leaves beta clean and discards late demo data', async () => {
-  // Demo's next items/conversations/status responses are all delayed and
-  // failing; beta's are fast and healthy.
+it('a project switch: the held demo response released only after the switch arrives over HTTP and lands nowhere', async () => {
+  // Demo's conversations/status responses fail fast; demo's items read is
+  // held at the HTTP boundary by an explicit gate. Beta's reads are held
+  // by the same gate after the switch — released only when chosen below.
+  requests.length = 0
+  received.length = 0
   state.failConvs = true
   state.failStatus = true
-  state.failItems = true
-  state.delayItemsMs = 400
+  state.holdItems = true
   render(<Workspace />)
   await waitFor(() => expect(screen.getByRole('button', { name: '工作台' })).toBeTruthy())
   fireEvent.click(screen.getByRole('button', { name: '工作台' }))
   await waitFor(() => expect(screen.getByTestId('workbench-home')).toBeTruthy())
-  await screen.findByTestId('workbench-items-error')
+  // Server-side fact: demo's items request was received and is still held
+  // (never replied), so demo rows cannot be on screen yet.
+  const demoItemRequest = requests.filter((r) => r.path.startsWith('/api/items?') && r.path.includes('project=demo'))
+  expect(demoItemRequest.length).toBe(0)
+  await waitFor(() => expect(itemGates.filter((g) => g.project === 'demo').length).toBeGreaterThan(0))
+  expect(screen.queryByText('demo 工单 42')).toBeNull()
+  // The old failing families are visible before the switch: conversations
+  // in the intake area, status on the issues area's queue view.
+  fireEvent.click(screen.getByTestId('workbench-area-intake'))
+  await waitFor(() => expect(screen.getByTestId('workbench-convs-error')).toBeTruthy())
+  fireEvent.click(screen.getByTestId('workbench-area-issues'))
   fireEvent.click(screen.getByTestId('workbench-view-queue'))
   await waitFor(() => expect(screen.getByTestId('workbench-status-error')).toBeTruthy())
 
-  // Switch to beta while demo's delayed responses are still in flight and
-  // beta's reads are pending: no demo rows, no demo error anywhere.
+  // Switch to beta while demo's items read is still held; beta's own items
+  // read is received and held pending too.
+  const receivedBeforeSwitch = received.length
   state.failConvs = false
   state.failStatus = false
-  state.failItems = false
   const picker = screen.getByRole('combobox', { name: '选择项目' }) as HTMLSelectElement
   fireEvent.change(picker, { target: { value: 'beta' } })
   await waitFor(() => expect(screen.getByText('当前项目：beta')).toBeTruthy())
-  expect(screen.queryByTestId('workbench-items-error')).toBeNull()
+  await waitFor(() => expect(itemGates.filter((g) => g.project === 'beta' && !g.sent).length).toBeGreaterThan(0))
   expect(screen.queryByTestId('workbench-status-error')).toBeNull()
   expect(screen.queryByText('demo 工单 42')).toBeNull()
+  // Intake of the fresh mount: no old error, no old session.
+  fireEvent.click(screen.getByTestId('workbench-area-intake'))
+  expect(screen.queryByTestId('workbench-convs-error')).toBeNull()
   expect(screen.queryByTestId('workbench-session-c-demo')).toBeNull()
 
-  // Now the late demo responses (both the failing 500 and the delayed
-  // healthy payload from the very first read) finally arrive. None of
-  // them may land in beta's workbench.
-  await waitFor(() => expect(screen.getByText('当前项目暂无开放工单')).toBeTruthy(), { timeout: 3000 })
+  // Only NOW release the old demo items gate: the real HTTP response with
+  // demo rows leaves the server after the switch, and the client-side
+  // received log proves it truly arrived over HTTP afterwards.
+  releaseItemGate('demo')
+  await waitFor(() =>
+    expect(
+      received
+        .slice(receivedBeforeSwitch)
+        .some((r) => r.path.startsWith('/api/items?') && r.path.includes('project=demo') && r.status === 200),
+    ).toBe(true),
+  )
+  // The post-switch demo delivery landed nowhere in beta's workbench.
   expect(screen.queryByText('demo 工单 42')).toBeNull()
   expect(screen.queryByTestId('workbench-items-error')).toBeNull()
+  expect(screen.queryByTestId('workbench-convs-error')).toBeNull()
+  fireEvent.click(screen.getByTestId('workbench-area-issues'))
+  fireEvent.click(screen.getByTestId('workbench-view-queue'))
   expect(screen.queryByTestId('workbench-status-error')).toBeNull()
-  // Server-side fact: beta was fetched for the new scope.
-  expect(requests.some((r) => r.path.startsWith('/api/items?') && r.path.includes('project=beta'))).toBe(true)
+
+  // Positive control: release beta's own held read; its empty state is
+  // what renders on the list view, and its delivery is on the same log.
+  fireEvent.click(screen.getByTestId('workbench-view-list'))
+  releaseItemGate('beta')
+  await waitFor(() => expect(screen.getByText('当前项目暂无开放工单')).toBeTruthy())
+  expect(
+    received.slice(receivedBeforeSwitch).some((r) => r.path.startsWith('/api/items?') && r.path.includes('project=beta')),
+  ).toBe(true)
+  expect(screen.queryByText('demo 工单 42')).toBeNull()
+  state.holdItems = false
 }, 20_000)

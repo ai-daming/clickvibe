@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import { flushInitialLoad, jsonResponse, makeConv, makeItem } from './test/helpers'
@@ -67,7 +67,7 @@ function makeFetch(routes: Routes) {
     const base = path.split('?')[0]
     const route = routes[base]
     if (!route) throw new Error('unexpected fetch: ' + path)
-    return jsonResponse(route(path))
+    return jsonResponse(await route(path))
   })
 }
 
@@ -79,6 +79,24 @@ async function openWorkbench(routes: Routes) {
   fireEvent.click(screen.getByRole('button', { name: '工作台' }))
   await waitFor(() => expect(screen.getByTestId('workbench-home')).toBeTruthy())
   return fetchMock
+}
+
+// Deterministic request gates for the switch tests: every read for a
+// key (project or project+family) is held until releaseAll, however many
+// parallel consumers (desk + workbench home) issue it.
+function gateKeeper() {
+  const waiting: Record<string, Array<(value: unknown) => void>> = {}
+  return {
+    hold: (key: string) =>
+      new Promise<unknown>((resolve) => {
+        ;(waiting[key] ??= []).push(resolve)
+      }),
+    releaseAll: (key: string, value: unknown) => {
+      for (const resolve of waiting[key] ?? []) resolve(value)
+      waiting[key] = []
+    },
+    pending: (key: string) => waiting[key]?.length ?? 0,
+  }
 }
 
 const twoProjectRoutes = (extra: Routes = {}): Routes => ({
@@ -416,47 +434,79 @@ describe('workbench refresh failure contract (#1084 / #1136)', () => {
   })
 
   it('a late-arriving demo response after switching to beta is discarded by the generation ticket', async () => {
-    let releaseDemo: (value: unknown) => void = () => {}
-    const heldDemo = new Promise((resolve) => {
-      releaseDemo = resolve
-    })
-    await openWorkbench(twoProjectRoutes({
+    // Both projects' items responses are held at the fetch boundary. The
+    // exact order is enforced below: demo's request is received first, the
+    // switch happens while BOTH reads are pending, and only then does
+    // demo's real Response get delivered and consumed by the hook.
+    const gates = gateKeeper()
+    const fetchMock = await openWorkbench(twoProjectRoutes({
       '/api/items': (path: string) => {
         const project = new URLSearchParams(path.split('?')[1] ?? '').get('project') ?? ''
-        if (project === 'demo') return heldDemo as never
-        return { items: [] }
+        return gates.hold(project === 'beta' ? 'beta' : 'demo')
       },
     }))
-    // The first demo read is still in flight while we switch away.
+    const itemsCall = (project: string) =>
+      fetchMock.mock.calls.findIndex(
+        ([p]) => String(p).startsWith('/api/items?') && String(p).includes(`project=${project}`),
+      )
+    // The old demo request was received and is still pending: no rows yet.
+    const demoCall = itemsCall('demo')
+    expect(demoCall).toBeGreaterThanOrEqual(0)
+    expect(gates.pending('demo')).toBeGreaterThan(0)
+    const pendingItems = (project: string, sinceCall: number) =>
+      Promise.all(
+        fetchMock.mock.calls
+          .map(([p], i) => ({ p: String(p), i }))
+          .filter(({ p, i }) => i >= sinceCall && p.startsWith('/api/items?') && p.includes(`project=${project}`))
+          .map(({ i }) => fetchMock.mock.results[i].value as Promise<Response>),
+      )
+    const demoPending = pendingItems('demo', 0)
+    // Switch to beta while demo's read is still in flight; beta's own read
+    // is received and held pending as well.
     const picker = screen.getByRole('combobox', { name: '选择项目' }) as HTMLSelectElement
     fireEvent.change(picker, { target: { value: 'beta' } })
     await waitFor(() => expect(screen.getByText('当前项目：beta')).toBeTruthy())
-    // While beta's read is still pending, demo's data is already gone.
+    expect(itemsCall('beta')).toBeGreaterThan(demoCall)
+    const betaPending = pendingItems('beta', demoCall)
+    // Now the old demo response finally arrives — before beta's — and the
+    // hook truly consumes it through the full fetch chain.
+    gates.releaseAll('demo', { items: [item('demo', '42')] })
+    await demoPending
+    await act(async () => {})
+    // Negative: the late demo rows never land in beta's workbench, and the
+    // stale delivery raised neither rows nor an error.
     expect(screen.queryByText('demo 工单 42')).toBeNull()
-    // Now the old demo response finally arrives with rows — it must not
-    // land in beta's workbench.
-    releaseDemo({ items: [item('demo', '42')] })
-    await waitFor(() => expect(screen.getByText('当前项目暂无开放工单')).toBeTruthy())
+    expect(screen.queryByTestId('workbench-items-error')).toBeNull()
+    // Positive: once beta's own pending read resolves, its empty state is
+    // what renders — the generation ticket accepted only the new project.
+    gates.releaseAll('beta', { items: [] })
+    await betaPending
+    await act(async () => {})
+    expect(screen.getByText('当前项目暂无开放工单')).toBeTruthy()
     expect(screen.queryByText('demo 工单 42')).toBeNull()
   })
 
   it('a project switch clears all three error families while the new project\'s reads are pending', async () => {
     let failDemo = true
-    await openWorkbench(twoProjectRoutes({
+    // Beta's three reads are held pending at the fetch boundary, so every
+    // "cleared" assertion below is made while the new project genuinely has
+    // no response yet — not after fast fixtures already resolved. The gate
+    // releases every parallel read of a family (desk + workbench home).
+    const gates = gateKeeper()
+    const fetchMock = await openWorkbench(twoProjectRoutes({
       '/api/items': (path: string) => {
         const project = new URLSearchParams(path.split('?')[1] ?? '').get('project') ?? ''
-        if (project === 'demo' && failDemo) throw new Error('后端不可用')
-        return { items: project === 'beta' ? [] : [item('demo', '42')] }
+        if (project === 'beta') return gates.hold('beta-items')
+        if (failDemo) throw new Error('后端不可用')
+        return { items: [item('demo', '42')] }
       },
       '/api/conversations': () => {
         if (failDemo) throw new Error('会话服务不可用')
-        return {
-          conversations: [makeConv({ id: 'c-demo', project: 'demo' })],
-        }
+        return gates.hold('beta-convs')
       },
       '/api/status': () => {
         if (failDemo) throw new Error('运行态不可用')
-        return statusPayload([{ issue: '42', stage: 'verify', drifts: 0 }])
+        return gates.hold('beta-status')
       },
     }))
     // All three families fail for demo; make each error visible.
@@ -465,13 +515,32 @@ describe('workbench refresh failure contract (#1084 / #1136)', () => {
     await waitFor(() => expect(screen.getByTestId('workbench-status-error')).toBeTruthy())
     fireEvent.click(screen.getByTestId('workbench-area-intake'))
     await waitFor(() => expect(screen.getByTestId('workbench-convs-error')).toBeTruthy())
-    // Switch to beta while beta's three reads are still pending: the old
-    // project's errors must already be gone everywhere.
+    // Switch to beta while beta's three reads are still held pending: the
+    // old project's errors must already be gone everywhere.
     fireEvent.click(screen.getByRole('button', { name: '工作台' }))
     const picker = screen.getByRole('combobox', { name: '选择项目' }) as HTMLSelectElement
     failDemo = false
+    const callsBeforeSwitch = fetchMock.mock.calls.length
     fireEvent.change(picker, { target: { value: 'beta' } })
     await waitFor(() => expect(screen.getByText('当前项目：beta')).toBeTruthy())
+    // Fact of pending: each family has beta requests received after the
+    // switch, none of which has resolved yet.
+    const betaPendingPromises = (match: (p: string) => boolean) =>
+      fetchMock.mock.calls
+        .map(([p], i) => ({ p: String(p), i }))
+        .filter(({ p, i }) => i >= callsBeforeSwitch && match(p))
+        .map(({ i }) => fetchMock.mock.results[i].value as Promise<Response>)
+    const itemsPending = betaPendingPromises((p) => p.startsWith('/api/items?project=beta'))
+    const convsPending = betaPendingPromises((p) => p === '/api/conversations')
+    const statusPending = betaPendingPromises((p) => p.startsWith('/api/status'))
+    expect(itemsPending.length).toBeGreaterThan(0)
+    expect(convsPending.length).toBeGreaterThan(0)
+    expect(statusPending.length).toBeGreaterThan(0)
+    const settle = Promise.allSettled([...itemsPending, ...convsPending, ...statusPending])
+    let settled = false
+    void settle.then(() => { settled = true })
+    await act(async () => {})
+    expect(settled).toBe(false)
     expect(screen.queryByTestId('workbench-items-error')).toBeNull()
     expect(screen.queryByTestId('workbench-status-error')).toBeNull()
     // Conversations too: open the intake area of the fresh mount — no old
@@ -479,9 +548,24 @@ describe('workbench refresh failure contract (#1084 / #1136)', () => {
     fireEvent.click(screen.getByTestId('workbench-area-intake'))
     expect(screen.queryByTestId('workbench-convs-error')).toBeNull()
     expect(screen.queryByTestId('workbench-session-c-demo')).toBeNull()
+    expect(screen.queryByTestId('workbench-session-c-beta')).toBeNull()
     // Items are likewise in a clean pending state: no demo rows, no error.
     expect(screen.queryByTestId('workbench-items-error')).toBeNull()
     expect(screen.queryByText('demo 工单 42')).toBeNull()
+    // Now the pending beta reads resolve and the fresh project's own state
+    // renders: empty items, its session, no carried-over errors.
+    fireEvent.click(screen.getByTestId('workbench-area-issues'))
+    gates.releaseAll('beta-items', { items: [] })
+    gates.releaseAll('beta-convs', { conversations: [makeConv({ id: 'c-beta', project: 'beta' })] })
+    gates.releaseAll('beta-status', statusPayload())
+    await settle
+    await act(async () => {})
+    expect(screen.getByText('当前项目暂无开放工单')).toBeTruthy()
+    expect(screen.queryByTestId('workbench-convs-error')).toBeNull()
+    expect(screen.queryByTestId('workbench-items-error')).toBeNull()
+    fireEvent.click(screen.getByTestId('workbench-area-intake'))
+    expect(screen.getByTestId('workbench-session-c-beta')).toBeTruthy()
+    expect(screen.queryByTestId('workbench-convs-error')).toBeNull()
   })
 
   it('a project switch does not carry the previous project\'s error state into the new one', async () => {
