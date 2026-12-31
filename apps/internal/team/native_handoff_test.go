@@ -29,26 +29,32 @@ func TestNativeOptionsMissingPlatformGuidance(t *testing.T) {
 	}
 }
 
-// #1163: the platform list shown to the Lead is the claim-time
-// online-platform snapshot kept for native migration. The prompt must say
-// so, must deny that the snapshot proves an independent same-platform
-// Runner (it is deduplicated and includes this Runner's own platform), must
-// not push a same-platform platform-verify on the snapshot alone, and must
-// not forbid the call when an independent same-platform Runner is actually
-// confirmed online.
+// #1163: the platform list shown to the Lead is an online-platform
+// observation kept for native migration, fed both by the job list and by
+// refreshed live results (including a valid empty result). The prompt must
+// describe it generically as deduplicated and possibly including this
+// Runner's own platform, must deny that it proves an independent
+// same-platform Runner is online, must not push a same-platform
+// platform-verify from it alone, and must not forbid the call when live
+// discovery confirms an independent same-platform Runner.
 func TestNativeOptionsSnapshotCannotProveIndependentRunner(t *testing.T) {
-	for _, platforms := range [][]string{nil, {runtime.GOOS + "/" + runtime.GOARCH}} {
+	for _, platforms := range [][]string{nil, {}, {runtime.GOOS + "/" + runtime.GOARCH}} {
 		got := nativeOptions(platforms)
 		for _, want := range []string{
-			"Claim-time online-platform snapshot",
+			"Online-platform observation",
 			"kept for native migration",
-			"deduplicated and includes this Runner's own platform",
+			"deduplicated; may include this Runner's own platform",
 			"cannot prove an independent second Runner of the same platform is online",
-			"do not start cv_platform_verify for this Runner's own platform on the snapshot alone",
-			"do not treat the snapshot as forbidding the call when a live discovery confirms an independent same-platform Runner",
+			"do not start cv_platform_verify for this Runner's own platform from this observation alone",
+			"do not treat the observation as forbidding the call when live discovery confirms an independent same-platform Runner",
 		} {
 			if !strings.Contains(got, want) {
 				t.Errorf("nativeOptions(%v) missing %q: %s", platforms, want, got)
+			}
+		}
+		for _, banned := range []string{"Claim-time", "includes this Runner's own platform", "snapshot"} {
+			if strings.Contains(got, banned) {
+				t.Errorf("nativeOptions(%v) must not say %q: %s", platforms, banned, got)
 			}
 		}
 	}

@@ -288,10 +288,11 @@ func TestPlatformVerifyExecutionFailure(t *testing.T) {
 // open wait remains: the terminal answer arrives without a single query.
 // #1163: the report must name the missing independent matching Runner
 // explicitly, list every untested command, and direct a replay only after a
-// new independent matching Runner is actually online — never a retry
+// new independent matching Runner is later confirmed online — never a retry
 // against this Runner's own machine and never a wait for one. The same
 // reason code arrives from an older Server (after its own deadline), so the
-// wording keys on the code alone.
+// wording keys on the code alone. The work-start capability context is only
+// a start-time hint when available, never later live confirmation.
 func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 	_, sess, fake := pvFixture(t)
 	fake.requestFn = pvUntestedNoMatch
@@ -301,14 +302,16 @@ func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 	}
 	for _, want := range []string{
 		"untested", "no-matching-runner", "SSH alias",
-		"No independent matching Runner claimed this request",
-		"the origin Runner can never claim its own verification request",
-		"only guarantees that no eligible independent Runner claimed it — it does not by itself prove the platform is offline",
-		"The capability context already lists other online platform(s) excluding this Runner",
-		"Every command above stayed untested",
+		"No independent Runner on the target platform claimed this request",
+		"the origin Runner cannot claim its own verification request",
+		"does not by itself prove the platform is offline",
+		"If the work-start capability context hint was available",
+		"start-time observation of other online platform(s) excluding this Runner, not later confirmation",
+		"A Runner name or SSH alias cannot route the request",
 		"do not retry against this Runner's own machine",
-		"Replay the identical request only after an independent online Runner of this platform is confirmed online",
-		"otherwise record these commands as untested with post-deployment checks and residual risks",
+		"Replay the identical request only after an independent matching Runner is later confirmed online",
+		"otherwise record the commands below as untested with post-deployment checks and residual risks",
+		"missing evidence is never a pass",
 		// every requested command named untested
 		"Untested: cmd1, cmd2",
 		"- cmd1 [go build ./...]: no result",
@@ -318,9 +321,12 @@ func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 			t.Fatalf("report missing %q:\n%s", want, out)
 		}
 	}
-	for _, banned := range []string{"passed", "re-query", "invoke cv_platform_verify again"} {
+	for _, banned := range []string{
+		"passed", "re-query", "invoke cv_platform_verify again",
+		"Every command above", "already lists", "live capability context",
+	} {
 		if strings.Contains(out, banned) {
-			t.Fatalf("a missing-environment report must not suggest waiting or a pass (%q):\n%s", banned, out)
+			t.Fatalf("a missing-environment report must not suggest waiting, a pass, or later capability confirmation (%q):\n%s", banned, out)
 		}
 	}
 	if n := pvQueries(t, fake); n != 0 {
