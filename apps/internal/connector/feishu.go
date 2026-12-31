@@ -999,7 +999,23 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 	if jobRoundSharedTopic(job) {
 		h.refreshDisplayNames(job.AppID, job.Chat)
 	}
-	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, Quote: h.quoteContext(job), MsgID: job.MsgID}, job.Who, job.Text, files...)
+	// #1144: the topic kind is decided from the persisted, bot-owned
+	// binding before any demand-session or quote machinery runs. A message
+	// inside the issue's dedicated auto topic goes straight to the Server
+	// desk as one issue comment; every other topic keeps its Intake
+	// discussion round, quote annotation included.
+	h.eng.mu.Lock()
+	auto := h.eng.autoTopicBinding(job.Chat, job.Root, job.Who) != nil
+	h.eng.mu.Unlock()
+	ref := FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, MsgID: job.MsgID}
+	var turn Turn
+	var err error
+	if auto {
+		turn, err = h.eng.TalkByFeishuIssue(ctx, ref, job.Who, job.Text, files...)
+	} else {
+		ref.Quote = h.quoteContext(job)
+		turn, err = h.eng.TalkByFeishu(ctx, ref, job.Who, job.Text, files...)
+	}
 	return turn, failed, err
 }
 

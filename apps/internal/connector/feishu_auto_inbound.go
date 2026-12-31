@@ -1,0 +1,60 @@
+package connector
+
+// #1144: a message posted inside an issue's dedicated Feishu auto topic
+// (conv.Auto && conv.IssueID != "", bot-owned and project-matched) is the
+// user talking to that issue's execution team. It goes straight to the
+// Server desk as one issue comment — never into Intake, never into a
+// demand session, draft or issue-creation flow. Ordinary and historical
+// demand topics (including topics that once produced an issue and keep
+// only the weak association) keep routing to Intake unchanged: they fail
+// the Auto check here and TalkByFeishu handles them.
+
+import (
+	"context"
+	"strings"
+)
+
+// autoTopicBinding resolves the conversation owning the dedicated auto
+// topic addressed by (chat, root), through the persisted, bot-owned
+// bindings only. A conversation that merely carries an issue association
+// (an ordinary or historical demand topic) is never returned.
+func (e *Engine) autoTopicBinding(chat, root, user string) *conversation {
+	c := e.topicBinding(chat, root, user)
+	if c == nil || !c.Auto || c.IssueID == "" {
+		return nil
+	}
+	return c
+}
+
+// TalkByFeishuIssue delivers one message posted in the issue's dedicated
+// auto topic as a single desk comment, reusing the bound-turn machinery:
+// the same send ledger, unknown-outcome reconciliation and attachment
+// carrier as the Web issue page. The Feishu message id is the comment's
+// idempotency key, so a replayed event of the same message never writes a
+// second comment, and an unknown desk receipt is verified against the
+// discussion before any rewrite. A failed or unconfirmed write surfaces a
+// bounded, redacted failure to the topic — it never falls back to Intake
+// and never reports success.
+func (e *Engine) TalkByFeishuIssue(ctx context.Context, ref FeishuRef, user, text string, atts ...Attachment) (Turn, error) {
+	if err := validateConversationInput(e.cfg.Feishu.Project, text, atts); err != nil {
+		return Turn{}, failStatus(400, "input", "%v", err)
+	}
+	e.mu.Lock()
+	conv := e.autoTopicBinding(ref.Chat, ref.Root, user)
+	if conv == nil {
+		e.mu.Unlock()
+		return Turn{}, failStatus(403, "query", "当前话题不是归属本应用的工单专属干活话题")
+	}
+	if err := e.st.restoreConv(conv); err != nil {
+		e.mu.Unlock()
+		return Turn{}, err
+	}
+	reqID := ""
+	if ref.MsgID != "" {
+		reqID = "feishu-" + ref.MsgID
+	}
+	if strings.TrimSpace(text) == "" && len(atts) > 0 {
+		text = "[附件]"
+	}
+	return e.boundTurnLocked(ctx, conv, reqID, text, atts, nil, nil)
+}
