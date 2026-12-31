@@ -998,10 +998,16 @@ func gitRun(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	start := time.Now()
-	out, err := cmd.CombinedOutput()
+	// Keep stderr out of machine-readable stdout: successful commands may
+	// still print advisory diagnostics (e.g. xcrun shim warnings on macOS)
+	// that must not pollute parsed output such as commit SHAs.
+	out, err := cmd.Output()
 	obs.External(context.Background(), "git "+args[0], "", start, err)
 	if err != nil {
-		return redact(string(out)), err
+		if ee, ok := err.(*exec.ExitError); ok {
+			return redact(oneLine(string(ee.Stderr))), err
+		}
+		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
 }
