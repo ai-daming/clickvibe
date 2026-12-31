@@ -61,8 +61,8 @@ import (
 // documented example has none.
 var (
 	documentedCodexLead     = []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"}
-	documentedCodexWorker   = []string{"codex", "exec", "--sandbox", "runner", "-"}
-	documentedCodexReviewer = []string{"codex", "exec", "--sandbox", "runner", "-"}
+	documentedCodexWorker   = []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"}
+	documentedCodexReviewer = []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"}
 	documentedPiRole        = []string{"pi", "--provider", "zai-coding-cn", "--model", "glm-5.3-flash", "--thinking", "off", "--no-extensions", "--tools", "read,bash,edit,write,grep,find,ls", "-p"}
 	documentedCodexIntake   = []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}
 )
@@ -310,7 +310,7 @@ func collectIntakeModel(ctx context.Context, t *Terminal, cli string) ([]string,
 // contains something that looks like a token assignment the entry still
 // refuses to repeat it back and asks again without echoing it.
 func askJSONArgv(ctx context.Context, t *Terminal, what string) ([]string, error) {
-	fmt.Fprintf(t.Out, "Enter the %s command as a JSON array of strings, for example [\"codex\",\"exec\",\"--sandbox\",\"runner\",\"-\"]: ", what)
+	fmt.Fprintf(t.Out, "Enter the %s command as a JSON array of strings, for example [\"codex\",\"exec\",\"--skip-git-repo-check\",\"--sandbox\",\"runner\",\"-\"]: ", what)
 	for {
 		if ctx.Err() != nil {
 			return nil, ErrCancelled

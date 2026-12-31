@@ -5,8 +5,8 @@
   "poll_seconds": 5,
   "models": {
     "lead": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
-    "worker": ["codex", "exec", "--sandbox", "runner", "-"],
-    "reviewer": ["codex", "exec", "--sandbox", "runner", "-"],
+    "worker": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
+    "reviewer": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"],
     "max_workers": 3,
     "timeout_seconds": 1800
   }
