@@ -29,7 +29,30 @@ func TestNativeOptionsMissingPlatformGuidance(t *testing.T) {
 	}
 }
 
-// A needs_input environment recheck must carry its confirmed outcome to a
+// #1163: the platform list shown to the Lead is the claim-time
+// online-platform snapshot kept for native migration. The prompt must say
+// so, must deny that the snapshot proves an independent same-platform
+// Runner (it is deduplicated and includes this Runner's own platform), must
+// not push a same-platform platform-verify on the snapshot alone, and must
+// not forbid the call when an independent same-platform Runner is actually
+// confirmed online.
+func TestNativeOptionsSnapshotCannotProveIndependentRunner(t *testing.T) {
+	for _, platforms := range [][]string{nil, {runtime.GOOS + "/" + runtime.GOARCH}} {
+		got := nativeOptions(platforms)
+		for _, want := range []string{
+			"Claim-time online-platform snapshot",
+			"kept for native migration",
+			"deduplicated and includes this Runner's own platform",
+			"cannot prove an independent second Runner of the same platform is online",
+			"do not start cv_platform_verify for this Runner's own platform on the snapshot alone",
+			"do not treat the snapshot as forbidding the call when a live discovery confirms an independent same-platform Runner",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("nativeOptions(%v) missing %q: %s", platforms, want, got)
+			}
+		}
+	}
+}
 // later cv_wait in the same run: the refreshed inventory and its confirmation
 // are the one effective inventory, so the second handoff is judged from the
 // same evidence without another live query (#1128).
