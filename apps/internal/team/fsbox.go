@@ -121,6 +121,11 @@ func normalizeSandboxPath(p string) (string, os.FileInfo, string, error) {
 	if clean == string(filepath.Separator) {
 		return "", nil, "", errors.New("refusing to grant filesystem root")
 	}
+	expanded, err := expandSandboxAlias(clean)
+	if err != nil {
+		return "", nil, "", err
+	}
+	clean = expanded
 	fi, err := os.Stat(clean)
 	if err != nil {
 		return "", nil, "", err

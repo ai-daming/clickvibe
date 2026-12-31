@@ -1,0 +1,147 @@
+//go:build windows
+
+package team
+
+// Issue #1167 regression tests: an NTFS 8.3 short path names the same real,
+// non-reparse directory as its long form and must pass the sandbox path
+// validation as its canonical long path, while a genuine symlink, junction
+// or other reparse point in the path or any ancestor stays refused and a
+// lookup failure fails closed.
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+// windowsShortPath returns the 8.3 short alias of an existing path. It skips
+// the test when the volume has 8.3 name generation disabled, because then
+// the short form does not exist and the alias behavior is not observable.
+func windowsShortPath(t *testing.T, long string) string {
+	t.Helper()
+	ptr, err := windows.UTF16PtrFromString(long)
+	if err != nil {
+		t.Fatalf("UTF16PtrFromString %s: %v", long, err)
+	}
+	buf := make([]uint16, windows.MAX_PATH)
+	n, err := windows.GetShortPathName(ptr, &buf[0], uint32(len(buf)))
+	if err != nil {
+		t.Fatalf("GetShortPathName %s: %v", long, err)
+	}
+	if int(n) > len(buf) {
+		buf = make([]uint16, n)
+		n, err = windows.GetShortPathName(ptr, &buf[0], uint32(len(buf)))
+		if err != nil {
+			t.Fatalf("GetShortPathName %s: %v", long, err)
+		}
+	}
+	short := windows.UTF16ToString(buf[:n])
+	if short == long {
+		t.Skipf("8.3 short name generation is disabled for %s, the alias path cannot be constructed", long)
+	}
+	if !strings.ContainsAny(short, "~") {
+		t.Skipf("volume returned a long name for %s (%q), the alias path cannot be constructed", long, short)
+	}
+	return short
+}
+
+func TestWindowsSandboxShortPathAliasAccepted(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "work-long-name-dir")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatalf("mkdir work directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(real, "payload.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	short := windowsShortPath(t, real)
+
+	layout, err := sandboxPaths([]string{"tool"}, short, []string{short})
+	if err != nil {
+		t.Fatalf("sandboxPaths must accept a genuine 8.3 short path, got %v", err)
+	}
+	if got, want := layout.dir, filepath.Clean(real); got != want {
+		t.Fatalf("sandbox dir = %q, want the canonical long path %q", got, want)
+	}
+	if len(layout.writable) == 0 || layout.writable[0] != filepath.Clean(real) {
+		t.Fatalf("sandbox writable = %v, want [%q]", layout.writable, filepath.Clean(real))
+	}
+}
+
+func TestWindowsSandboxReparseRootRejected(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "real-target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	junction := filepath.Join(t.TempDir(), "junction-root")
+	makeJunction(t, junction, target)
+
+	_, err := sandboxPaths([]string{"tool"}, junction, []string{junction})
+	if err == nil {
+		t.Fatal("sandboxPaths must reject a directory junction as the sandbox dir, got nil error")
+	}
+	if !strings.Contains(err.Error(), "reparse") {
+		t.Errorf("junction rejection must name the reparse resolution, got %v", err)
+	}
+}
+
+func TestWindowsSandboxReparseAncestorRejected(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "real-target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	ancestor := filepath.Join(t.TempDir(), "ancestor-junction")
+	makeJunction(t, ancestor, target)
+	under := filepath.Join(ancestor, "under")
+	if err := os.Mkdir(under, 0o700); err != nil {
+		t.Fatalf("mkdir under junction: %v", err)
+	}
+
+	_, err := sandboxPaths([]string{"tool"}, under, []string{under})
+	if err == nil {
+		t.Fatal("sandboxPaths must reject a writable directory whose ancestor is a junction, got nil error")
+	}
+	if !strings.Contains(err.Error(), "reparse") {
+		t.Errorf("ancestor junction rejection must name the reparse resolution, got %v", err)
+	}
+}
+
+func TestWindowsSandboxSymlinkRejected(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "real-target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "link-to-target")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("creating a real symlink needs developer mode or administrator privilege: %v", err)
+	}
+
+	_, err := sandboxPaths([]string{"tool"}, link, []string{link})
+	if err == nil {
+		t.Fatal("sandboxPaths must reject a real symlink as the sandbox dir, got nil error")
+	}
+	if !strings.Contains(err.Error(), "reparse") {
+		t.Errorf("symlink rejection must name the reparse resolution, got %v", err)
+	}
+}
+
+func TestProbeMXCContainerShortPathWorkAccepted(t *testing.T) {
+	if _, err := exec.LookPath("wxc-exec.exe"); err != nil {
+		t.Skipf("wxc-exec.exe not installed on this host, the real container probe cannot run: %v", err)
+	}
+	short := windowsShortPath(t, t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if err := ProbeMXCContainer(ctx, short); err != nil {
+		t.Fatalf("ProbeMXCContainer with an 8.3 short work path must pass, got %v", err)
+	}
+}
