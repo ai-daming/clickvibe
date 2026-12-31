@@ -61,16 +61,26 @@ func TestWindowsSandboxShortPathAliasAccepted(t *testing.T) {
 		t.Fatalf("write payload: %v", err)
 	}
 	short := windowsShortPath(t, real)
+	// The oracle must be independent of the code under test: EvalSymlinks is
+	// the Go standard library's canonical long-path form. filepath.Clean(real)
+	// is not enough because t.TempDir inherits TEMP unchanged and on hosts
+	// whose %TEMP% is itself an 8.3 short path the fixture string embeds
+	// short ancestors, which would make these assertions flakily reject a
+	// correct implementation.
+	canonical, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatalf("canonical long path for %s: %v", real, err)
+	}
 
 	layout, err := sandboxPaths([]string{"tool"}, short, []string{short})
 	if err != nil {
 		t.Fatalf("sandboxPaths must accept a genuine 8.3 short path, got %v", err)
 	}
-	if got, want := layout.dir, filepath.Clean(real); got != want {
+	if got, want := layout.dir, canonical; got != want {
 		t.Fatalf("sandbox dir = %q, want the canonical long path %q", got, want)
 	}
-	if len(layout.writable) == 0 || layout.writable[0] != filepath.Clean(real) {
-		t.Fatalf("sandbox writable = %v, want [%q]", layout.writable, filepath.Clean(real))
+	if len(layout.writable) == 0 || layout.writable[0] != canonical {
+		t.Fatalf("sandbox writable = %v, want [%q]", layout.writable, canonical)
 	}
 }
 
@@ -84,13 +94,24 @@ func TestWindowsSandboxShortPathAliasWritableArgAccepted(t *testing.T) {
 		t.Fatalf("mkdir grant directory: %v", err)
 	}
 	short := windowsShortPath(t, real)
+	canonical, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatalf("canonical long path for %s: %v", real, err)
+	}
+	// Pass a canonical long working directory so the test stays valid on
+	// hosts whose %TEMP% is itself an 8.3 short path; the alias under test
+	// is then isolated to the explicit writable argument.
+	work, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("canonical long path for %s: %v", base, err)
+	}
 
-	layout, err := sandboxPaths([]string{"tool"}, base, []string{short})
+	layout, err := sandboxPaths([]string{"tool"}, work, []string{short})
 	if err != nil {
 		t.Fatalf("sandboxPaths must accept an 8.3 short path passed only as a writable root, got %v", err)
 	}
-	if len(layout.writable) == 0 || layout.writable[0] != filepath.Clean(real) {
-		t.Fatalf("sandbox writable = %v, want [%q]", layout.writable, filepath.Clean(real))
+	if len(layout.writable) == 0 || layout.writable[0] != canonical {
+		t.Fatalf("sandbox writable = %v, want [%q]", layout.writable, canonical)
 	}
 }
 
