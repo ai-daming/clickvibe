@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,9 +23,22 @@ const (
 func waitChannels870(t *testing.T, s *Server) (http.Handler, <-chan string) {
 	t.Helper()
 	replies := make(chan string, 16)
+	var msgSeq atomic.Int64
+	var rootMu sync.Mutex
+	autoRoots := map[string]bool{}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal" {
 			fmt.Fprint(w, `{"code":0,"tenant_access_token":"test-token","expire":7200}`)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/open-apis/im/v1/messages" {
+			// #1142: each top-level post anchors a fresh dedicated auto topic
+			// with its own message id — never reuse the demand topic's id.
+			id := fmt.Sprintf("om_auto_%d", msgSeq.Add(1))
+			rootMu.Lock()
+			autoRoots[id] = true
+			rootMu.Unlock()
+			fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
 			return
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply") {
@@ -39,8 +53,24 @@ func waitChannels870(t *testing.T, s *Server) (http.Handler, <-chan string) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if r.URL.Path != "/open-apis/im/v1/messages/om_topic/reply" || !payload.Thread {
-				t.Errorf("notification escaped the original topic: %s, in-thread=%t", r.URL.Path, payload.Thread)
+			_ = json.Unmarshal([]byte(payload.Content), &content)
+			root := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/"), "/reply")
+			rootMu.Lock()
+			auto := autoRoots[root]
+			rootMu.Unlock()
+			switch {
+			case root == "om_topic":
+				// Inbound routing is unchanged by #1142: the demand topic only
+				// answers its own private Intake kept-input receipt, plus the
+				// one web-fold receipt that closes out an action card already
+				// living in this topic (legacy binding degrade).
+				intakeKept := strings.Contains(content.Text, "讨论未启用")
+				webFold := strings.Contains(content.Text, "已由 Web Console 处理")
+				if !payload.Thread || (!intakeKept && !webFold) {
+					t.Errorf("execution notification fell back to the demand topic: type=%s content=%s in-thread=%t", payload.Type, payload.Content, payload.Thread)
+				}
+			case !auto || !payload.Thread:
+				t.Errorf("notification escaped the dedicated auto topic: %s, in-thread=%t", r.URL.Path, payload.Thread)
 			}
 			if payload.Type == "text" {
 				if err := json.Unmarshal([]byte(payload.Content), &content); err != nil {

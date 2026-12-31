@@ -62,9 +62,21 @@ func TestReviewChannelsRoundTrip816(t *testing.T) {
 		"c2":{"id":"c2","kind":"feishu","user":"ou_alice","project":"demo","chat":"oc_group","root":"om_other","bot":"app","issue_id":"other"}
 	}}`)
 	receipts := make(chan string, 8)
+	var msgSeq atomic.Int64
+	var rootMu sync.Mutex
+	autoRoots := map[string]bool{}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal" {
 			fmt.Fprint(w, `{"code":0,"tenant_access_token":"test-token","expire":7200}`)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/open-apis/im/v1/messages" {
+			// #1142: the dedicated auto topic anchors with a fresh message id.
+			id := fmt.Sprintf("om_auto_%d", msgSeq.Add(1))
+			rootMu.Lock()
+			autoRoots[id] = true
+			rootMu.Unlock()
+			fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
 			return
 		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply") {
@@ -75,8 +87,14 @@ func TestReviewChannelsRoundTrip816(t *testing.T) {
 			var content struct{ Text string }
 			if err := json.NewDecoder(r.Body).Decode(&payload); err == nil &&
 				json.Unmarshal([]byte(payload.Content), &content) == nil && strings.HasPrefix(content.Text, "Lead ·") {
-				if r.URL.Path != "/open-apis/im/v1/messages/om_topic/reply" || !payload.Thread {
-					t.Errorf("Lead reply escaped original topic: %s, in-thread=%t", r.URL.Path, payload.Thread)
+				root := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/"), "/reply")
+				rootMu.Lock()
+				auto := autoRoots[root]
+				rootMu.Unlock()
+				// #1142: the Lead reply belongs in the issue's dedicated auto
+				// topic, never back in the original demand topic om_topic.
+				if root == "om_topic" || !auto || !payload.Thread {
+					t.Errorf("Lead reply escaped the dedicated auto topic: %s, in-thread=%t", r.URL.Path, payload.Thread)
 				}
 				receipts <- content.Text
 			}

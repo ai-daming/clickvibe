@@ -45,11 +45,8 @@ func gateContext(t *testing.T, g *gateStub) context.Context {
 // exists but nothing references it.
 func gitObjectCount(t *testing.T, repo string) int {
 	t.Helper()
-	out, err := exec.Command("git", "-C", repo, "cat-file", "--batch-all-objects", "--batch-check").CombinedOutput()
-	if err != nil {
-		t.Fatalf("count git objects: %v: %s", err, out)
-	}
-	return len(strings.Fields(strings.TrimSpace(string(out)))) / 3
+	cmd := exec.Command("git", "-C", repo, "cat-file", "--batch-all-objects", "--batch-check")
+	return len(strings.Fields(gitStdout(t, cmd, "count git objects"))) / 3
 }
 
 func TestDeskGate955LocalCreateAllowedUnchanged(t *testing.T) {

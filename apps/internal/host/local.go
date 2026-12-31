@@ -629,8 +629,8 @@ func (h *localHost) Merge(ctx context.Context, pr protocol.PR) error {
 	current, curErr := gitOut(h.project.Path, "symbolic-ref", "--short", "HEAD")
 	switch {
 	case curErr == nil && current == h.project.Base:
-		if _, err := gitRun(h.project.Path, "merge", "--ff-only", pr.Head); err != nil {
-			return errCause("merge", fmt.Sprintf("fast-forward of branch %q in project %q failed: %s", h.project.Base, h.project.Name, err))
+		if out, err := gitRun(h.project.Path, "merge", "--ff-only", pr.Head); err != nil {
+			return errCause("merge", fmt.Sprintf("fast-forward of branch %q in project %q failed: %s: %s", h.project.Base, h.project.Name, err, out))
 		}
 	case worktreeHoldsBase(h.project.Path, h.project.Base, h.project.Path):
 		return errCause("merge", fmt.Sprintf("base branch %q of project %q is checked out in this worktree but HEAD is detached", h.project.Base, h.project.Name))
@@ -995,13 +995,27 @@ func gitOut(dir string, args ...string) (string, error) {
 }
 
 func gitRun(dir string, args ...string) (string, error) {
+	return gitRunEnv(dir, nil, args...)
+}
+
+// gitRunEnv runs one git command in dir, with an optional explicit process
+// environment (nil inherits the current one). Only stdout is returned: a
+// successful command may still print advisory diagnostics (e.g. xcrun shim
+// warnings on macOS) to stderr, and those must never pollute machine-read
+// facts such as commit SHAs. A failure carries the command's exit error and
+// its bounded, single-line, redacted stderr.
+func gitRunEnv(dir string, env []string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	cmd.Env = env
 	start := time.Now()
-	out, err := cmd.CombinedOutput()
+	out, err := cmd.Output()
 	obs.External(context.Background(), "git "+args[0], "", start, err)
 	if err != nil {
-		return redact(string(out)), err
+		if ee, ok := err.(*exec.ExitError); ok {
+			return redact(oneLine(string(ee.Stderr))), err
+		}
+		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
 }

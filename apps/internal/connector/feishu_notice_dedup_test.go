@@ -31,6 +31,7 @@ func dedupSetup(t *testing.T, dir string) (*notifyDesk, *fakeFeishu, *Engine, *c
 		t.Fatal(err)
 	}
 	c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", "original", "uid"), "group", "original")
+	c.Auto = true
 	c.IssueID = "7"
 	newFeishuHub(e, cfg.Feishu) // registers the notify path on d
 	return d, f, e, c

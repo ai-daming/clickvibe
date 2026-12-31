@@ -4,10 +4,9 @@ package connector
 // driving the real entry points (Engine.SettleDeliveries dispatch and the
 // hub's own NotifyDeliverySummary):
 //
-//   - a shared group destination renders only the items whose issue
-//     identity the Connector confirmed disclosed to that exact topic
-//     (#999); a same-group private item never leaks title, issue number
-//     or anchors, and stays an explicit aggregate line;
+//   - a settled multi-item group delivers nothing (#1142): its private
+//     delivery facts never enter any issue topic and the demand topic
+//     keeps only its creation receipt;
 //   - a conversation owned by a foreign bot or another project, or a
 //     non-Feishu conversation, is not this hub's delivery destination and
 //     performs no write at all;
@@ -28,12 +27,12 @@ func startGroup958(id string, items []ScopeItemOutcome) StartGroup {
 		Items: items, UpdatedAt: time.Unix(1700001000, 0).UTC()}
 }
 
-// TestDelivery958GroupOnlyRendersDisclosedFacts: one start group with two
-// delivered items in a shared group topic — issue 901 was confirmed
-// disclosed to this topic, issue 902 never was. The card names 901 with
-// its full facts; the private item stays a non-identifying aggregate line
-// without its issue number or title, and the redaction is stated.
-func TestDelivery958GroupOnlyRendersDisclosedFacts(t *testing.T) {
+// TestDelivery958MultiItemGroupNeverSends (#1142): a settled multi-item
+// group's private delivery facts never enter any issue topic, and the
+// demand topic keeps only its creation receipt — the dispatch performs no
+// write at all; each item's completion is covered by the per-issue
+// mechanism, and the settlement facts and the Web summary remain.
+func TestDelivery958MultiItemGroupNeverSends(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	desk.addItem("demo", deliveryItem958("demo", "901", "closed", true, "h901"))
@@ -47,7 +46,7 @@ func TestDelivery958GroupOnlyRendersDisclosedFacts(t *testing.T) {
 	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat958mix", "om_root958mix", "ou_a"), h.cfg.Project, "chat958mix")
 	c.Root = "om_root958mix"
 	c.StartGroups = []StartGroup{g}
-	markDisclosed958(h, c, StartGroup{Items: []ScopeItemOutcome{{IssueID: "901"}}})
+	markDisclosed958(h, c, g)
 	if err := h.eng.st.save(); err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -57,18 +56,13 @@ func TestDelivery958GroupOnlyRendersDisclosedFacts(t *testing.T) {
 	if newly := h.eng.SettleDeliveries(t.Context(), convID); len(newly) != 1 {
 		t.Fatalf("settlement = %v, want [sg-mixed]", newly)
 	}
-	post := waitChan(t, fake.cards)
-	raw := post.cardRaw
-	if !strings.Contains(raw, "901") || !strings.Contains(raw, "公开项") {
-		t.Fatalf("disclosed item must keep its identity: %s", raw)
-	}
-	if strings.Contains(raw, "902") || strings.Contains(raw, "私有项") || strings.Contains(raw, "h902") {
-		t.Fatalf("undisclosed item must not leak title, number or anchors: %s", raw)
-	}
-	if !strings.Contains(raw, "未在本会话披露的工单：已确认交付") || !strings.Contains(raw, "不入本群卡片") {
-		t.Fatalf("the redaction must be stated without identities: %s", raw)
-	}
+	// No card anywhere: not in the demand topic, not in any issue topic.
 	fake.assertNoCard(t)
+	select {
+	case r := <-fake.replyRoots:
+		t.Fatalf("the demand topic must not even be anchored for a multi-item group, got %q", r)
+	case <-time.After(150 * time.Millisecond):
+	}
 }
 
 // TestDelivery958ForeignDestinationNeverSends: a conversation owned by
@@ -88,7 +82,7 @@ func TestDelivery958ForeignDestinationNeverSends(t *testing.T) {
 		t.Fatalf("settlement = %v", newly)
 	}
 	post := waitChan(t, fake.cards) // the healthy first delivery
-	if post.root != "om_root958for" {
+	if post.root != autoRoot958(g) {
 		t.Fatalf("unexpected first destination %q", post.root)
 	}
 
@@ -265,71 +259,4 @@ func TestDelivery958SentinelUnprovableNoResend(t *testing.T) {
 	if slot.ID != deliveryCardSentinel || !settled {
 		t.Fatalf("an unprovable receipt must keep the reserved slot and the settled facts: slot=%+v settled=%v", slot, settled)
 	}
-}
-
-// TestDelivery958GroupCardGapsAndLinksRedacted: in a shared group topic the
-// card never carries raw settlement gap diagnostics (a gap line may name a
-// LocalID from the owner's own record) nor URLs embedded in disclosed
-// items' free-text evidence fields — only the item's own issue/PR anchors
-// stay, gated on the same disclosure as the issue identity.
-func TestDelivery958GroupCardGapsAndLinksRedacted(t *testing.T) {
-	fake := newCardFake()
-	h, desk := newCardHub(t, fake, t.TempDir())
-	desk.addItem("demo", deliveryItem958("demo", "941", "closed", true, "h941"))
-	desk.addItem("demo", deliveryItem958("demo", "942", "closed", true, "h942"))
-
-	// Private material embedded in the disclosed item's own evidence
-	// fields, and a settlement gap naming the private item's LocalID.
-	h.eng.SetDeliveryEvidenceSource(&stubEvidence{evs: map[string]protocol.DeliveryItemEvidence{
-		"941": {IssueID: "941", GroupID: "sg-gap", Merged: true,
-			PRHead: "h941", PRBase: "base-h941",
-			IssueURL: "https://desk.example/941", PRURL: "https://github.com/o/r/pull/941",
-			Description: "实现完成，详见 https://private.example/wiki/secret-page",
-			HowTo:       "打开 https://internal.example/staging/preview941 体验",
-			Tests:       "go test ./... 全绿；日志 https://logs.example/run/xyz"},
-	}})
-
-	g := startGroup958("sg-gap", []ScopeItemOutcome{
-		{LocalID: "pub-local", Title: "公开项", State: protocol.DeskItemReleased, IssueID: "941"},
-		{LocalID: "priv-local", Title: "私有项", State: protocol.DeskItemReleased, IssueID: "942"},
-	})
-	h.eng.mu.Lock()
-	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat958gap", "om_root958gap", "ou_a"), h.cfg.Project, "chat958gap")
-	c.Root = "om_root958gap"
-	c.StartGroups = []StartGroup{g}
-	markDisclosed958(h, c, StartGroup{Items: []ScopeItemOutcome{{IssueID: "941"}}})
-	_ = h.eng.st.save()
-	convID := c.ID
-	h.eng.mu.Unlock()
-
-	if newly := h.eng.SettleDeliveries(t.Context(), convID); len(newly) != 1 {
-		t.Fatalf("settlement = %v", newly)
-	}
-	post := waitChan(t, fake.cards)
-	raw := post.cardRaw
-	for _, want := range []string{"941", "公开项", "https://desk.example/941", "https://github.com/o/r/pull/941"} {
-		if !strings.Contains(raw, want) {
-			t.Fatalf("the disclosed item's identity and own anchors must stay: %q missing from %s", want, raw)
-		}
-	}
-	for _, leak := range []string{"942", "私有项", "priv-local", "private.example", "internal.example", "logs.example", "实现完成，详见", "staging/preview941", "run/xyz", "全绿"} {
-		if strings.Contains(raw, leak) {
-			t.Fatalf("the group card must not carry %q: %s", leak, raw)
-		}
-	}
-	// The free-text evidence fields never carry private-record fragments at
-	// all: each is replaced by the connector-authored public statement, not
-	// merely link-stripped.
-	for _, want := range []string{"使用说明仅保留在其工单会话", "测试依据仅保留在其工单会话", "配置要求仅保留在其工单会话"} {
-		if !strings.Contains(raw, want) {
-			t.Fatalf("the shared statement %q must replace the private free text: %s", want, raw)
-		}
-	}
-	if !strings.Contains(raw, "未在本会话披露") {
-		t.Fatalf("the disclosure redaction must be stated: %s", raw)
-	}
-	if strings.Contains(raw, "941") && strings.Count(raw, "https://") != 2 {
-		t.Fatalf("only the disclosed item's own issue and PR anchors may remain: %s", raw)
-	}
-	fake.assertNoCard(t)
 }

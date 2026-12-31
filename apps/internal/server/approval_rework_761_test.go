@@ -40,7 +40,7 @@ func TestProtectedApprovalRework761(t *testing.T) {
 			// Restore an existing original Feishu topic without opening a
 			// separate Intake conversation. Cards still go through the real connector.
 			writeWorkFile(t, connectorDir, "connector-state.json",
-				"{\"convs\":{\"c1\":{\"id\":\"c1\",\"kind\":\"feishu\",\"user\":\"ou_alice\",\"project\":\"demo\",\"chat\":\"oc_group\",\"root\":\"om_topic\",\"bot\":\"app\",\"issue_id\":\"667\"}}}")
+				"{\"convs\":{\"c1\":{\"id\":\"c1\",\"kind\":\"feishu\",\"user\":\"feishu:group:oc_group:om_topic:ou_alice\",\"project\":\"demo\",\"chat\":\"oc_group\",\"root\":\"om_topic\",\"bot\":\"app\",\"issue_id\":\"667\"}}}")
 			feishu := newFeishu761(t)
 			open := func() (*Server, http.Handler) {
 				t.Helper()
@@ -181,6 +181,13 @@ func TestProtectedApprovalRework761(t *testing.T) {
 				if got := gitTest(t, pr.Path, "rev-parse", "refs/heads/main"); got != fixed.Head {
 					t.Errorf("target branch is at %s, want %s", got, fixed.Head)
 				}
+			}
+
+			if n := feishu.demandCards.Load(); n != 0 {
+				t.Errorf("the demand topic must never receive approval cards (#1142), got %d", n)
+			}
+			if got, _ := feishu.autoRoot.Load().(string); got == "" {
+				t.Error("the connector never anchored a dedicated auto topic in the demand topic's group")
 			}
 
 			approvals := manualAuditLogs(t, s, pr.Name, issue, "approve")
@@ -324,17 +331,36 @@ type feishu761 struct {
 	url          string
 	approvals    atomic.Int64
 	scopeReasons atomic.Int64
-	messages     chan string
+	// demandCards counts approval cards replied onto the original demand
+	// topic: execution-time cards must never land there (#1142).
+	demandCards atomic.Int64
+	// autoRoot records the dedicated topic root message id the connector
+	// anchored into the demand topic's group, "" before the anchor.
+	autoRoot atomic.Value // string
+	messages chan string
 }
 
 func newFeishu761(t *testing.T) *feishu761 {
 	t.Helper()
 	f := &feishu761{messages: make(chan string, 32)}
+	f.autoRoot.Store("")
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
 			fmt.Fprint(w, "{\"code\":0,\"tenant_access_token\":\"test-token\",\"expire\":7200}")
-		case r.URL.Path == "/open-apis/im/v1/messages/om_topic/reply" && r.Method == http.MethodPost:
+		case r.URL.Path == "/open-apis/im/v1/messages" && r.Method == http.MethodPost:
+			// Top-level POST into the bound group: this is the dedicated
+			// auto-topic anchor (receive_id_type=chat_id). Assign a fresh
+			// root message id, like the real platform would.
+			if r.URL.Query().Get("receive_id_type") != "chat_id" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			seq := f.approvals.Load() + f.scopeReasons.Load() + f.demandCards.Load() + 1
+			root := fmt.Sprintf("om_auto_%d", seq)
+			f.autoRoot.Store(root)
+			fmt.Fprintf(w, "{\"code\":0,\"data\":{\"message_id\":%q}}", root)
+		case strings.HasSuffix(r.URL.Path, "/reply") && r.Method == http.MethodPost:
 			var msg struct {
 				Type    string `json:"msg_type"`
 				Content string
@@ -344,8 +370,14 @@ func newFeishu761(t *testing.T) *feishu761 {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			replyRoot := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/"), "/reply")
 			if msg.Type == "interactive" && strings.Contains(msg.Content, "\"action\":\"approve\"") {
 				n := f.approvals.Add(1)
+				if replyRoot == "om_topic" {
+					f.demandCards.Add(1)
+				} else if got, _ := f.autoRoot.Load().(string); got == "" || replyRoot != got {
+					t.Errorf("approval card must reply under the dedicated auto root %q, got %q", got, replyRoot)
+				}
 				fmt.Fprintf(w, "{\"code\":0,\"data\":{\"message_id\":\"om_approval_%d\"}}", n)
 				f.messages <- msg.Content
 				return

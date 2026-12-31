@@ -77,7 +77,7 @@ type deliveryIssueFact struct {
 // fsDeliverySendKey derives the per-group stable send key for the one
 // delivery summary of a start group (#958): one distinct provider message
 // with its own dedup uuid and audit RequestID, stable across restarts and
-// callback replays — the same discipline as fsScopeGroupSendKey, so a
+// callback replays — the same discipline as the per-issue progress card, so a
 // recovery after a lost or unconfirmed first send can never produce a
 // second summary for the same start.
 func fsDeliverySendKey(root, group string) string {
@@ -235,13 +235,14 @@ func (e *Engine) DeliveryEvidence(convID, groupID string) (string, []protocol.De
 }
 
 // deliveryNotifier is the channel consumption boundary for the one
-// per-start delivery summary (#958). Implementations deliver in the
-// original conversation of the group's own start, keyed by
+// per-start delivery summary (#958). Since #1142 the Feishu implementation
+// delivers a single-item group on its own dedicated auto topic (multi-item
+// groups deliver nowhere in Feishu: each item is covered by the existing
+// per-issue progress/completion mechanism), keyed by
 // fsDeliverySendKey(root, groupID) and gated on DeliverySummary.Version —
 // the same sentinel-slot + uuid-dedup + audit-attempt discipline as
-// sendScopeGroupCard and markDone, so a restart, a replayed trigger or a
-// lost notice recovers the same single message without ever flooding the
-// original conversation. Evidence is injected only as checkable anchors
+// markDone, so a restart, a replayed trigger or a lost notice recovers the
+// same single message. Evidence is injected only as checkable anchors
 // already public to that conversation (actual issue IDs and the per-issue
 // cards/records); private materials never enter a shared chat — the
 // shared-chat disclosure boundary (#999) governs any send into a shared
@@ -250,11 +251,12 @@ func (e *Engine) DeliveryEvidence(convID, groupID string) (string, []protocol.De
 // Server never calls a model) are the other two consumers.
 type deliveryNotifier interface {
 	// NotifyDeliverySummary delivers (or recovers) the one summary of the
-	// named start group into its original conversation. convID identifies
-	// the conversation, root the original topic anchor, groupID the exact
-	// StartGroup. A failed or unconfirmed write keeps the confirmed facts,
-	// records one bounded redacted attempt, and is retried by the same
-	// recovery path as every other card — never by a second key.
+	// named start group. convID identifies the conversation, root the
+	// legacy demand-topic anchor (no longer a delivery destination),
+	// groupID the exact StartGroup. A failed or unconfirmed write keeps
+	// the confirmed facts, records one bounded redacted attempt, and is
+	// retried by the same recovery path as every other card — never by a
+	// second key.
 	NotifyDeliverySummary(convID, root, groupID string)
 }
 
