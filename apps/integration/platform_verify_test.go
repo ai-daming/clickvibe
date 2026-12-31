@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -50,6 +51,7 @@ const (
 
 	pvPostTimeout = 10 * time.Second
 	pvPollEvery   = 300 * time.Millisecond
+	pvOnlinePoll  = 100 * time.Millisecond
 )
 
 // pvOriginFacts is what the original Team's run hands the test: the live
@@ -187,29 +189,68 @@ func (f *pvFixture) runner(name string) node.Config {
 		Models:       p.Models{Lead: []string{"/nonexistent/lead"}, Worker: []string{"/nonexistent/worker"}, Reviewer: []string{"/nonexistent/reviewer"}}}
 }
 
+// pvRunner is one real Serve loop started by the fixture. Its result is
+// closed once Serve returns so explicit stop/wait and the registered cleanup
+// observe the same exit without racing the runtime directory's TempDir
+// cleanup.
+type pvRunner struct {
+	name     string
+	stop     context.CancelFunc
+	ready    chan struct{}
+	err      error
+	stopOnce sync.Once
+	checked  bool
+}
+
+func (r *pvRunner) finish(timeout time.Duration) error {
+	select {
+	case <-r.ready:
+		return r.err
+	case <-time.After(timeout):
+		return fmt.Errorf("%s did not exit within %s", r.name, timeout)
+	}
+}
+
+func (r *pvRunner) halt(timeout time.Duration) error {
+	r.stopOnce.Do(r.stop)
+	return r.finish(timeout)
+}
+
 // startRunner launches one independent Runner process (a real Serve loop in
 // this test process, its own runtime root and runner identity, like every
-// remote-runner fixture). The returned channel carries Serve's exit error.
-func (f *pvFixture) startRunner(name string, once bool, run node.RunTeam) (<-chan error, context.CancelFunc) {
+// remote-runner fixture). Cleanup always stops and waits for it before its
+// TempDir runtime is removed.
+func (f *pvFixture) startRunner(name string, once bool, run node.RunTeam) *pvRunner {
 	f.t.Helper()
 	cfg := f.runner(name)
 	ctx, stop := context.WithCancel(f.ctx)
-	done := make(chan error, 1)
-	go func() { done <- node.Serve(ctx, cfg, "secret", "", once, run) }()
-	return done, stop
+	r := &pvRunner{name: name, stop: stop, ready: make(chan struct{})}
+	go func() { r.err = node.Serve(ctx, cfg, "secret", "", once, run); close(r.ready) }()
+	f.t.Cleanup(func() {
+		err := r.halt(10 * time.Second)
+		if !r.checked && err != nil && !errors.Is(err, context.Canceled) {
+			f.t.Errorf("%s exited with %v", name, err)
+		}
+	})
+	return r
 }
 
-// awaitStop stops a Runner and requires it to have exited in bounded time.
-func (f *pvFixture) awaitStop(stop context.CancelFunc, done <-chan error, what string) {
+// stopRunner stops a Runner and requires it to have exited in bounded time.
+func (f *pvFixture) stopRunner(r *pvRunner) {
 	f.t.Helper()
-	stop()
-	select {
-	case err := <-done:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			f.t.Errorf("%s exited with %v", what, err)
-		}
-	case <-time.After(10 * time.Second):
-		f.t.Fatalf("%s did not stop after cancellation", what)
+	r.checked = true
+	if err := r.halt(10 * time.Second); err != nil && !errors.Is(err, context.Canceled) {
+		f.t.Fatalf("%s exited with %v", r.name, err)
+	}
+}
+
+// finishRunner waits for a Runner to finish its script and requires it to
+// have exited in bounded time.
+func (f *pvFixture) finishRunner(r *pvRunner, timeout time.Duration) {
+	f.t.Helper()
+	r.checked = true
+	if err := r.finish(timeout); err != nil && !errors.Is(err, context.Canceled) {
+		f.t.Fatalf("%s exited with %v", r.name, err)
 	}
 }
 
@@ -252,18 +293,53 @@ func (f *pvFixture) postExec(op string, body any, header, value string) (int, []
 	return res.StatusCode, b
 }
 
-// request posts a verification request under the original claim.
+// submit posts one verification request over the real HTTP accept path and
+// returns the first status the Server answered, without assuming a state.
+func (f *pvFixture) submit(client *node.Client, req p.PlatformVerifyRequest) p.PlatformVerifyStatus {
+	f.t.Helper()
+	st, err := client.RequestPlatformVerify(f.ctx, req)
+	if err != nil {
+		f.t.Fatalf("request %s: %v", req.RequestID, err)
+	}
+	return st
+}
+
+// request posts a verification request under the original claim and requires
+// the accept path to answer pending (an independent matching Runner is
+// already online).
 func (f *pvFixture) request(client *node.Client, id string, binding p.PlatformVerifyBinding, target p.PlatformTarget, wait int, commands ...p.PlatformVerifyCommand) p.PlatformVerifyRequest {
 	f.t.Helper()
 	req := p.PlatformVerifyRequest{RequestID: id, Binding: binding, Target: target, Scope: "missing " + target.HostOS + " acceptance on the exact uploaded candidate", Commands: commands, WaitSeconds: wait}
-	st, err := client.RequestPlatformVerify(f.ctx, req)
-	if err != nil {
-		f.t.Fatalf("request %s: %v", id, err)
-	}
+	st := f.submit(client, req)
 	if st.State != p.PlatformVerifyPending {
 		f.t.Fatalf("request %s answered %s, want pending", id, st.State)
 	}
 	return req
+}
+
+// awaitRunnerOnline waits on the Server's public GET /api/status view until
+// the named helper is online and reports a platform matching target. That is
+// the same local heartbeat fact the accept path reads, so a request expected
+// to stay pending is posted only after its independent Runner is actually
+// online — never after a guessed sleep and never by retrying the write.
+func (f *pvFixture) awaitRunnerOnline(name string, target p.PlatformTarget) {
+	f.t.Helper()
+	for {
+		v := f.statusRaw()
+		for _, r := range v.Runners {
+			if r.Name != name || !r.Online || r.Capabilities == nil || r.Capabilities.Platform == nil {
+				continue
+			}
+			if target.Matches(r.Capabilities.Platform.GOOS, r.Capabilities.Platform.GOARCH) {
+				return
+			}
+		}
+		select {
+		case <-f.ctx.Done():
+			f.t.Fatalf("timed out waiting for Runner %q online on %s/%s; last Runners: %+v", name, target.HostOS, target.HostArch, v.Runners)
+		case <-time.After(pvOnlinePoll):
+		}
+	}
 }
 
 // await polls the original Team's query until until reports the wanted
@@ -411,25 +487,27 @@ func TestPlatformVerifyCrossRunnerDelivery(t *testing.T) {
 		release2: make(chan struct{}),
 		Second:   true,
 	}
-	originDone, _ := f.startRunner(pvOriginRunnerName, true, script.run())
+	origin := f.startRunner(pvOriginRunnerName, true, script.run())
 
 	var facts pvOriginFacts
 	select {
 	case facts = <-script.facts:
-	case err := <-originDone:
-		t.Fatalf("origin Runner ended before uploading a candidate: %v", err)
+	case <-origin.ready:
+		t.Fatalf("origin Runner ended before uploading a candidate: %v", origin.err)
 	case <-f.ctx.Done():
 		t.Fatal(f.ctx.Err())
 	}
 	client := f.client(facts.Claim)
 
 	// The helper joins after the origin holds the claim, so the issue can
-	// never be claimed by the wrong Runner.
-	helperDone, stopHelper := f.startRunner(pvHelperRunnerName, false, nil)
-	t.Cleanup(func() { f.awaitStop(stopHelper, helperDone, pvHelperRunnerName) })
+	// never be claimed by the wrong Runner. Wait on the public online view
+	// until its heartbeat has landed before posting the request expected to
+	// stay pending; the origin once-run does not heartbeat itself.
+	f.startRunner(pvHelperRunnerName, false, nil)
+	target := p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH}
+	f.awaitRunnerOnline(pvHelperRunnerName, target)
 
-	happy := f.request(client, "pv-happy-1", facts.Binding,
-		p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH}, 60,
+	happy := f.request(client, "pv-happy-1", facts.Binding, target, 60,
 		p.PlatformVerifyCommand{Name: "smoke", Argv: []string{"true"}})
 
 	st := f.await(client, happy.RequestID, func(st p.PlatformVerifyStatus) bool {
@@ -508,21 +586,19 @@ func TestPlatformVerifyCrossRunnerDelivery(t *testing.T) {
 	}
 
 	close(script.release2)
-	select {
-	case err := <-originDone:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("origin Runner: %v", err)
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("origin Runner did not finish after release")
-	}
+	f.finishRunner(origin, 30*time.Second)
 }
 
-// Without any Runner matching the requested platform, the bounded wait ends
-// in an explicit untested conclusion naming every requested command; nothing
-// passes and nothing waits forever.
+// Without any independent Runner matching the requested same-host platform,
+// the accept path concludes immediately as an explicit untested proven
+// absence naming every requested command; once an independent helper is
+// online the exact replay reopens the bounded wait and its real execution
+// delivers a receipt.
 func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX acceptance commands; the Windows stub path is covered by the runner's own unit tests")
+	}
 	f := newPvFixture(t)
 	script := &pvOriginScript{
 		facts:    make(chan pvOriginFacts, 1),
@@ -530,35 +606,84 @@ func TestPlatformVerifyNoMatchingRunner(t *testing.T) {
 		head2:    make(chan string, 1),
 		release2: make(chan struct{}),
 	}
-	originDone, _ := f.startRunner(pvOriginRunnerName, true, script.run())
+	origin := f.startRunner(pvOriginRunnerName, true, script.run())
 	var facts pvOriginFacts
 	select {
 	case facts = <-script.facts:
-	case err := <-originDone:
-		t.Fatalf("origin Runner ended early: %v", err)
+	case <-origin.ready:
+		t.Fatalf("origin Runner ended early: %v", origin.err)
 	case <-f.ctx.Done():
 		t.Fatal(f.ctx.Err())
 	}
 	client := f.client(facts.Claim)
 
-	req := f.request(client, "pv-absent-platform", facts.Binding, p.PlatformTarget{HostOS: "plan9"}, 2,
-		p.PlatformVerifyCommand{Name: "smoke", Argv: []string{"true"}})
-	st := f.await(client, req.RequestID, func(st p.PlatformVerifyStatus) bool {
-		return st.State == p.PlatformVerifyUntested
-	}, "untested conclusion")
-	if st.Reason != p.PlatformVerifyReasonNoMatchingRunner || st.Receipt != nil ||
-		len(st.Untested) != 1 || st.Untested[0] != "smoke" || !st.Applicable {
-		t.Fatalf("untested status must name the gap without a receipt: %+v", st)
+	// Same host platform as the live original Team; no independent helper
+	// is online yet, so the accept path must fail fast instead of pending.
+	target := p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH}
+	req := p.PlatformVerifyRequest{
+		RequestID: "pv-same-host-no-helper",
+		Binding:   facts.Binding,
+		Target:    target,
+		Scope:     "missing " + target.HostOS + " acceptance on the exact uploaded candidate",
+		Commands: []p.PlatformVerifyCommand{
+			{Name: "smoke", Argv: []string{"true"}},
+			{Name: "second", Argv: []string{"true"}},
+		},
+		WaitSeconds: 60,
 	}
-	close(script.release2)
-	select {
-	case err := <-originDone:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("origin Runner: %v", err)
+	first := f.submit(client, req)
+	if first.State != p.PlatformVerifyUntested || first.Reason != p.PlatformVerifyReasonNoMatchingRunner ||
+		first.Receipt != nil || first.Attempt != 0 || !first.Applicable || first.StaleReason != "" {
+		t.Fatalf("first accept must fail fast untested/no-matching-runner with no receipt or attempt: %+v", first)
+	}
+	if len(first.Untested) != len(req.Commands) {
+		t.Fatalf("every requested command must be untested: %+v", first.Untested)
+	}
+	for i, c := range req.Commands {
+		if first.Untested[i] != c.Name {
+			t.Fatalf("untested command %d = %q, want %q: %+v", i, first.Untested[i], c.Name, first.Untested)
 		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("origin Runner did not finish after release")
 	}
+
+	// An independent helper comes online on the same target platform. Only
+	// after the public online view observes its heartbeat is the exact same
+	// request replayed; the proven-absence reopen opens a fresh bounded wait
+	// and the real Runner claims, executes and receipts it.
+	f.startRunner(pvHelperRunnerName, false, nil)
+	f.awaitRunnerOnline(pvHelperRunnerName, target)
+	replayed := f.submit(client, req)
+	if replayed.State != p.PlatformVerifyPending || replayed.Reason != "" || len(replayed.Untested) != 0 ||
+		replayed.Receipt != nil || replayed.Attempt != 0 || !replayed.Deadline.After(time.Now()) {
+		t.Fatalf("exact replay with an online independent match must reopen pending: %+v", replayed)
+	}
+	st := f.await(client, req.RequestID, func(st p.PlatformVerifyStatus) bool {
+		return st.State == p.PlatformVerifyPassed
+	}, "reopened helper receipt")
+	r := st.Receipt
+	if r == nil || r.Binding.Head != facts.Head || r.Binding.Base != facts.Base || r.Binding.Digest != facts.Digest {
+		t.Fatalf("reopened receipt binding does not match the uploaded candidate: %+v", r)
+	}
+	if r.Actual.HostOS != runtime.GOOS || r.Actual.HostArch != runtime.GOARCH {
+		t.Fatalf("reopened receipt platform %v is not the executing Runner's real platform", r.Actual)
+	}
+	if r.Entry != p.PlatformVerifyEntry || r.Scope != req.Scope || r.Attempt != 1 {
+		t.Fatalf("reopened receipt entry/scope/attempt wrong: %+v", r)
+	}
+	if len(r.Commands) != len(req.Commands) {
+		t.Fatalf("reopened receipt must answer every requested command: %+v", r.Commands)
+	}
+	for i, c := range req.Commands {
+		got := r.Commands[i]
+		if got.Name != c.Name || got.Outcome != p.PlatformVerifyPassed || got.ExitCode == nil || *got.ExitCode != 0 {
+			t.Fatalf("reopened command %d wrong: %+v", i, got)
+		}
+	}
+	if !st.Applicable || st.StaleReason != "" || len(st.Untested) != 0 {
+		t.Fatalf("reopened passed status must be applicable and complete: %+v", st)
+	}
+
+	close(script.release2)
+	f.finishRunner(origin, 30*time.Second)
 }
 
 // A matching Runner that goes offline mid-execution leaves the request
@@ -578,27 +703,29 @@ func TestPlatformVerifyOfflineRecovery(t *testing.T) {
 		head2:    make(chan string, 1),
 		release2: make(chan struct{}),
 	}
-	originDone, _ := f.startRunner(pvOriginRunnerName, true, script.run())
+	origin := f.startRunner(pvOriginRunnerName, true, script.run())
 	var facts pvOriginFacts
 	select {
 	case facts = <-script.facts:
-	case err := <-originDone:
-		t.Fatalf("origin Runner ended early: %v", err)
+	case <-origin.ready:
+		t.Fatalf("origin Runner ended early: %v", origin.err)
 	case <-f.ctx.Done():
 		t.Fatal(f.ctx.Err())
 	}
 	client := f.client(facts.Claim)
 
+	target := p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH}
+
+	// The helper joins after the origin holds the claim and its heartbeat is
+	// observed online before the request expected to stay pending is posted.
+	helper := f.startRunner(pvHelperRunnerName, false, nil)
+	f.awaitRunnerOnline(pvHelperRunnerName, target)
+
 	// 90s of wait so the claimed lease (bounded by the request deadline)
 	// keeps more than the runner's 15s execution margin after the first
 	// poll tick, and the blocked command is killed by us, not by the bound.
-	offline := f.request(client, "pv-offline-1", facts.Binding,
-		p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH}, 90,
+	offline := f.request(client, "pv-offline-1", facts.Binding, target, 90,
 		p.PlatformVerifyCommand{Name: "hang", Argv: []string{"sleep", "300"}})
-
-	// The helper joins after the origin holds the claim and the request is
-	// pending; it polls, claims and blocks inside the command.
-	helperDone, stopHelper := f.startRunner(pvHelperRunnerName, false, nil)
 
 	claimed := f.awaitHelperClaimed(client, offline.RequestID)
 	lease := *claimed.LeaseUntil
@@ -607,7 +734,7 @@ func TestPlatformVerifyOfflineRecovery(t *testing.T) {
 	}
 
 	// The Runner dies mid-execution; no receipt ever travels.
-	f.awaitStop(stopHelper, helperDone, pvHelperRunnerName)
+	f.stopRunner(helper)
 
 	// The lease expiry returns the request to pending and the reached
 	// deadline ends it as an explicit untested/no-result conclusion.
@@ -633,13 +760,13 @@ func TestPlatformVerifyOfflineRecovery(t *testing.T) {
 		t.Fatalf("late receipt changed the conclusion: %+v %v", again, err)
 	}
 
-	// Recovery: a fresh helper takes a fresh request and the accepted
-	// result is bound to the same candidate.
-	recover := f.request(client, "pv-recover-1", facts.Binding,
-		p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH}, 90,
+	// Recovery: a fresh helper's heartbeat is observed online before the
+	// fresh request is posted; it takes the request and the accepted result
+	// is bound to the same candidate.
+	rec := f.startRunner(pvHelperRunnerName, false, nil)
+	f.awaitRunnerOnline(pvHelperRunnerName, target)
+	recover := f.request(client, "pv-recover-1", facts.Binding, target, 90,
 		p.PlatformVerifyCommand{Name: "smoke", Argv: []string{"true"}})
-	recDone, stopRec := f.startRunner(pvHelperRunnerName, false, nil)
-	defer func() { f.awaitStop(stopRec, recDone, "recovered "+pvHelperRunnerName) }()
 	rst := f.await(client, recover.RequestID, func(st p.PlatformVerifyStatus) bool {
 		return st.State == p.PlatformVerifyPassed
 	}, "recovered receipt")
@@ -659,13 +786,7 @@ func TestPlatformVerifyOfflineRecovery(t *testing.T) {
 
 	// The original Team's claim ownership survived the whole detour.
 	f.assertOwnership()
+	f.stopRunner(rec)
 	close(script.release2)
-	select {
-	case err := <-originDone:
-		if err != nil && !errors.Is(err, context.Canceled) {
-			t.Fatalf("origin Runner: %v", err)
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("origin Runner did not finish after release")
-	}
+	f.finishRunner(origin, 30*time.Second)
 }
