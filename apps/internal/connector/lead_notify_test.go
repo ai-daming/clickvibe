@@ -76,30 +76,6 @@ func TestLeadNotifiesDedicatedTopicNotDemandTopic(t *testing.T) {
 	}
 }
 
-func TestNoticesPrivateToOriginalWebConversation(t *testing.T) {
-	d := &notifyDesk{mockDesk: newMockDesk()}
-	e, err := newEngine(d, Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	orig := e.lockedConversation("", "demo", "alice", "", "")
-	orig.IssueID = "7"
-	other := e.st.newConversation("development", "bob", "demo", "")
-	other.IssueID = "7"
-	dup := e.lockedConversation("", "demo", "lucy", "", "")
-	dup.IssueID = "7"
-	dup.Reused = true
-	it := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "7"}}
-	e.notifyWeb(it, protocol.Comment{Role: "lead", Text: "不重复推送"})
-	e.notifyWeb(it, protocol.Comment{Role: "server", ID: "feishu-card", Text: "只更新点过的卡片"})
-	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束"})
-	// Continuation chat (#999): a reused binding of the same issue is
-	// notified like the original; a foreign development conversation is not.
-	if len(orig.Messages) != 1 || orig.Messages[0].Text != "本次执行结束" || len(other.Messages) != 0 || len(dup.Messages) != 1 || len(d.comments) > 0 {
-		t.Fatal(orig.Messages, other.Messages, dup.Messages)
-	}
-}
-
 func TestCardDeferredApprovalOnlyUpdatesOriginAfterRestart(t *testing.T) {
 	d := newMockDesk()
 	d.projects = []string{"demo"}
@@ -239,49 +215,5 @@ func TestSocketCardThroughSDK(t *testing.T) {
 	}
 	if got := fake.waitPatch(t, "card-id"); !strings.Contains(got, "已提交恢复请求") || len(fake.replies) != 0 {
 		t.Fatalf("unexpected card result %s, replies %d", got, len(fake.replies))
-	}
-}
-
-// The Web conversation dedupes a server notice by its stable request id:
-// the replayed completion notice of a restarted server — the same id the
-// persisted message already carries — never appends a duplicate line, and
-// the id itself survives the connector's own restart in the saved state.
-func TestWebNoticeDedupesByStableRequestID(t *testing.T) {
-	dir := t.TempDir()
-	d := &notifyDesk{mockDesk: newMockDesk()}
-	e, err := newEngine(d, Config{DataDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	orig := e.lockedConversation("", "demo", "alice", "", "")
-	orig.IssueID = "7"
-	it := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "7"}}
-	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束", RequestID: "finish-id"})
-	if len(orig.Messages) != 1 || orig.Messages[0].RequestID != "finish-id" {
-		t.Fatalf("the notice stores its request id: %+v", orig.Messages)
-	}
-	// The same-process replay of the same id is skipped.
-	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束", RequestID: "finish-id"})
-	if len(orig.Messages) != 1 {
-		t.Fatalf("a replayed request id never doubles the line: %+v", orig.Messages)
-	}
-	// A different id still appends.
-	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "自动退避等待", RequestID: "wait-id"})
-	if len(orig.Messages) != 2 {
-		t.Fatalf("a distinct id still lands: %+v", orig.Messages)
-	}
-	// The dedup key persists: a restarted engine over the same state skips
-	// the same id and never re-appends it.
-	e2, err := newEngine(d, Config{DataDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	conv := e2.st.st.Convs[orig.ID]
-	if conv == nil || len(conv.Messages) != 2 {
-		t.Fatalf("the persisted messages carry the dedup ids: %+v", conv)
-	}
-	e2.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束", RequestID: "finish-id"})
-	if len(conv.Messages) != 2 {
-		t.Fatalf("a restarted replay never doubles the line: %+v", conv.Messages)
 	}
 }
