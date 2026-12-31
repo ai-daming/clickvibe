@@ -80,7 +80,13 @@ export default function App() {
   // shell conveniences re-derived from URL routes, never authority.
   const entryPageMemory = useRef<Record<OpsEntry, OpsSubview>>({ ...DEFAULT_ENTRY_PAGES })
   const systemProject = useRef('')
-  const lastProject = useRef('')
+  // Issue #1081/#1135: the workbench top-bar entry returns to the last
+  // visited project address — the full ProjectRoute the URL names, not a
+  // reconstructed home page — so switching away and back keeps the exact
+  // conversation/issue/filter the user left. Navigating to the address
+  // already shown is dropped by `navigate`, so a return without a move
+  // never pushes a duplicate history entry.
+  const lastProjectRoute = useRef<ProjectRoute | null>(null)
   const [fromEntry, setFromEntry] = useState<OpsEntry | null>(null)
   const [boardScope, setBoardScope] = useState(DEFAULT_BOARD_SCOPE)
   const [opsEntry, setOpsEntry] = useState<{ target: OpsLocateTarget; nonce: number } | null>(null)
@@ -153,7 +159,7 @@ export default function App() {
     systemProject.current = project ?? ''
   }, [])
   useEffect(() => {
-    if (route.kind === 'project') lastProject.current = route.project
+    if (route.kind === 'project') lastProjectRoute.current = route
     // A URL-driven system route carries the actual project filter (cold
     // open or popstate); top-bar switches must keep following it.
     if (route.kind === 'system') systemProject.current = route.project ?? ''
@@ -207,8 +213,8 @@ export default function App() {
       } else if (next === 'workbench') {
         setTeamOpen(false)
         navigate(
-          lastProject.current
-            ? { kind: 'project', project: lastProject.current, page: 'home' }
+          lastProjectRoute.current
+            ? lastProjectRoute.current
             : { kind: 'root' },
         )
       } else {
