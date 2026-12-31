@@ -9,6 +9,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
@@ -197,7 +200,45 @@ func jdkSource(spec toolenv.Spec) (distSource, error) {
 			return sum, nil
 		},
 		checksumSource: checksumSource,
+	// The official macOS Temurin archives wrap the JDK home one level
+	// deeper than the other platforms: after the distribution wrapper
+	// (jdk-<token>/) is stripped, bin/ and the rest of the JDK live under
+	// Contents/Home/. Normalize to the shared release layout (bin/ at the
+	// release root) so the probe, validation and every consumer see the
+	// same canonical JAVA_HOME on every platform. Archives that already
+	// carry bin/ at the stripped root are left untouched and still fail
+	// the probe if javac is genuinely absent.
+	postExtract: normalizeMacOSHomeLayout,
 	}, nil
+}
+
+// normalizeMacOSHomeLayout relocates staged/Contents/Home/* to the staged
+// release root on macOS. Non-darwin hosts and archives without the
+// Contents/Home layout are returned unchanged.
+func normalizeMacOSHomeLayout(staged string, spec toolenv.Spec) error {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	home := filepath.Join(staged, "Contents", "Home")
+	if _, err := os.Stat(home); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("inspect staged Contents/Home directory: %w", err)
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		return fmt.Errorf("read staged Contents/Home directory: %w", err)
+	}
+	for _, e := range entries {
+		if err := os.Rename(filepath.Join(home, e.Name()), filepath.Join(staged, e.Name())); err != nil {
+			return fmt.Errorf("relocate staged %s from Contents/Home: %w", e.Name(), err)
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(staged, "Contents")); err != nil {
+		return fmt.Errorf("remove empty staged Contents directory: %w", err)
+	}
+	return nil
 }
 
 func jdkSourceURLFor(version, artifact string) string {
