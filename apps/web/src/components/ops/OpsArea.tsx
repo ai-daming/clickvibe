@@ -4,6 +4,7 @@ import { apiGet } from '../../api/client'
 import type { ProjectsResponse } from '../../api/types'
 import type { LogLocate, UsageLocate } from './locate'
 import { OPS_SUBVIEWS, RUNTIME_SUBVIEWS, type BoardScope, type OpsEntry, type OpsLocateTarget, type OpsSubview, type OpsViewProps, type RuntimeSubview } from './contracts'
+import { buildConsoleRoute } from '../../consoleRoute'
 import OpsLogs from './OpsLogs'
 import OpsOverview from './OpsOverview'
 import OpsPosts from './OpsPosts'
@@ -126,6 +127,14 @@ export default function OpsArea({
     const next = { page: scope.page, project: scope.project ?? '' }
     const last = reportedScope.current
     if (last && last.page === next.page && last.project === next.project) return
+    // #1135: the URL is the location authority. A delivery naming an
+    // address other than the current history entry is the stale route
+    // snapshot of a navigation still in flight — adopting it would revert
+    // the mount and re-report, forever ping-ponging the scope. Only a
+    // delivery matching the live address (a landing, a popstate, or the
+    // echo of this mount's own report) is adopted.
+    const href = buildConsoleRoute({ kind: 'system', page: next.page, ...(next.project ? { project: next.project } : {}) })
+    if (window.location.pathname + window.location.search !== href) return
     reportedScope.current = next
     setSubview((cur) => (cur === next.page ? cur : next.page))
     setProject((cur) => (cur === next.project ? cur : next.project))
