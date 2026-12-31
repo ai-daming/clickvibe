@@ -36,9 +36,12 @@ func repo(t *testing.T) p.Project {
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	c := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	out, e := c.CombinedOutput()
+	out, e := c.Output()
 	if e != nil {
-		t.Fatal(args, e, string(out))
+		if ee, ok := e.(*exec.ExitError); ok {
+			t.Fatal(args, e, string(ee.Stderr))
+		}
+		t.Fatal(args, e)
 	}
 	return strings.TrimSpace(string(out))
 }

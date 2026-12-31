@@ -114,6 +114,7 @@ func TestAppSPAFallback(t *testing.T) {
 		"/",
 		"/?tab=chats",
 		"/projects/demo",
+		"/projects/demo/workbench",
 		"/projects/demo?x=1",
 		"/projects/demo/chats",
 		"/projects/demo/issues",

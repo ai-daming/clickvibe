@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import ProjectPage from './components/ProjectPage'
@@ -42,11 +43,18 @@ const base = {
   openIssue: vi.fn(),
 }
 
+// #1135: the list/graph view belongs to the 工单列表 route, so the fixture
+// owns the view state exactly like the real route contract does (toggle is a
+// controlled view report, not internal ProjectPage state).
+function GraphFixture(props: Partial<React.ComponentProps<typeof ProjectPage>>) {
+  const [view, setView] = useState<'list' | 'graph'>('list')
+  return <ProjectPage {...base} page="list" view={view} onViewChange={setView} {...props} />
+}
+
 describe('ProjectPage dependency graph entry (#844 rework)', () => {
   it('opens the workspace team dialog from a node card without moving the selection', () => {
     const onOpenTeam = vi.fn()
-    const { rerender } = render(<ProjectPage {...base} page="list" onOpenTeam={onOpenTeam} />)
-    void rerender
+    render(<GraphFixture onOpenTeam={onOpenTeam} />)
     fireEvent.click(screen.getByTestId('project-toggle-graph'))
     expect(screen.getByTestId('dependency-graph')).toBeTruthy()
     fireEvent.click(screen.getByTestId('graph-node-demo#1'))
@@ -58,14 +66,14 @@ describe('ProjectPage dependency graph entry (#844 rework)', () => {
   })
 
   it('switching from the list page to 项目配置 does not violate hook order', () => {
-    const { rerender } = render(<ProjectPage {...base} page="list" />)
+    const { rerender } = render(<GraphFixture />)
     expect(screen.getByTestId('project-toggle-graph')).toBeTruthy()
     // ProjectPage mounts once across page switches; a hook-count change
     // between renders would throw "Rendered more hooks than during the
     // previous render" here.
-    rerender(<ProjectPage {...base} page="config" />)
+    rerender(<GraphFixture page="config" />)
     expect(screen.getByTestId('project-config')).toBeTruthy()
-    rerender(<ProjectPage {...base} page="list" />)
+    rerender(<GraphFixture page="list" />)
     fireEvent.click(screen.getByTestId('project-toggle-graph'))
     awaitWait()
     expect(screen.getByTestId('dependency-graph')).toBeTruthy()
