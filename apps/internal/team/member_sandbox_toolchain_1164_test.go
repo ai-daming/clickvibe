@@ -19,34 +19,31 @@ package team
 //     exercised without network. A re-download attempt would fail these
 //     tests: the pre-published release directory makes real Acquire
 //     refuse to overwrite instead of downloading.
-//   - The member model-CLI launch boundary that should derive these
-//     families from declarations alone (wave 2) does not exist yet in
-//     this base: the launch preparation below runs through the existing
-//     per-command entry (toolchainEnv, the same preparation execution.go
-//     composes sandboxCommandReadOnly from). The declaration source is
-//     proven through checkenv.DiscoverDeclarations. Full member-launch
-//     integration and the Docker availability fact are unverified here;
-//     the Docker fact seam is explicitly recorded as absent by
-//     Test1164DockerEnvironmentFactSeamAbsentOnBase below.
-//   - REAL ISOLATION IS NOT CLAIMED HERE. The tests in this file prove
-//     toolchain content and preparation; when the host denies
-//     sandbox-exec they log "sandbox boundary NOT exercised here" and
-//     still pass because the boundary itself is out of scope for them.
-//     The host-file isolation assertions (write into a host path from
-//     inside the sandbox, then read the file back unchanged) live in
-//     member_sandbox_toolchain_1164_accept_test.go behind the
-//     CV1164_SANDBOX_ACCEPT gate: they probe the boundary first and FAIL
-//     explicitly on a host that denies sandbox-exec, so a rerun outside
-//     a real sandbox can never satisfy the isolation assertion.
+//   - The member model-CLI launch boundary that derives these families
+//     from declarations alone (wave 2, assembleMemberToolchains in
+//     member_toolchain.go) is not integrated on this base yet; the per-
+//     command entry below (preparePlanToolchain / toolchainEnv) is the
+//     same preparation execution.go composes sandboxCommandReadOnly
+//     from, and the declaration source is proven through
+//     checkenv.DiscoverDeclarations. The member-launch integration test
+//     against assembleMemberToolchains follows once assembly lands — no
+//     substitute seam is invented here.
+//   - SHELL FIXTURE SCOPE. The pre-published fixture JDK validates
+//     assembly only (PATH/JAVA_HOME additions, argv preservation, read
+//     grants) and sandbox isolation. Real JDK compile evidence must come
+//     from the official binaries; this fixture never claims it.
+//   - ISOLATION. The real sandbox isolation assertions (a release-internal
+//     sentinel is readable from inside the boundary while a write to the
+//     same path fails and the parent reads it back unchanged) live in
+//     member_sandbox_toolchain_1164_accept_test.go and run by default:
+//     no gate, no direct-exec fallback — on a host that denies the
+//     boundary they fail with the recorded cause (the project's existing
+//     boundary premise).
 
 import (
 	"context"
 	"fmt"
-	goast "go/ast"
-	"go/parser"
-	"go/token"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -57,13 +54,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
-
-// acceptGate is the environment gate separating the always-runnable unit
-// tests in this file from the truly restricted acceptance tests in
-// member_sandbox_toolchain_1164_accept_test.go: the latter assert the real
-// sandbox boundary and must fail loudly on a host that denies it instead
-// of passing a fallback run.
-const acceptGate = "CV1164_SANDBOX_ACCEPT"
 
 // stagingPrefix mirrors provision's staging prefix: reuse must leave none.
 const test1164StagingPrefix = ".toolchain-staging-"
@@ -84,10 +74,13 @@ func countAcquire(t *testing.T) *int {
 	return &calls
 }
 
-// publishFixtureJDK writes a complete fixture JDK release (bin/java,
-// bin/javac, manifest) for the exact version. java handles `-version` and
-// executes the class file given as its first argument; javac writes an
-// artifact into the -d directory. Real executables, controlled content.
+// publishFixtureJDK writes a fixture JDK release (bin/java, bin/javac,
+// manifest) for the exact version. java handles `-version` and prints the
+// file given as its first argument; javac only stamps an execution marker
+// (the supply path validates a complete JDK: java and javac). SCOPE: the
+// fixture validates assembly (PATH/JAVA_HOME additions, argv preservation,
+// read grants) and sandbox isolation only — it is not compile evidence,
+// which must come from the official binaries.
 func publishFixtureJDK(t *testing.T, root, version string) string {
 	t.Helper()
 	spec := toolenv.Spec{Tool: toolenv.JDK, Version: version}
@@ -101,8 +94,8 @@ func publishFixtureJDK(t *testing.T, root, version string) string {
 		`if [ -f "$1" ]; then cat "$1"; exit 0; fi` + "\n" +
 		"echo \"fixture java unexpected args: $*\" >&2; exit 1\n"
 	javac := "#!/bin/sh\n" +
-		`if [ "$1" = "-d" ]; then mkdir -p "$2" && printf 'compiled by fixture javac ` + version + `\n' > "$2/Probe.class"; exit 0; fi` + "\n" +
-		"exit 1\n"
+		`if [ "$1" = "-version" ]; then echo 'javac ` + version + `'; exit 0; fi` + "\n" +
+		"echo \"fixture javac is not a compiler: $*\" >&2; exit 1\n"
 	for name, body := range map[string]string{"java": java, "javac": javac} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
@@ -187,9 +180,9 @@ func Test1164GitOnlyChecksWorktreeDeclaresNestedGradleJDK(t *testing.T) {
 // member launch preparation for `./gradlew test` in the git-only-checks
 // repository with an empty host PATH (no system JDK): the wrapper argv is
 // preserved, PATH leads with the managed release bin, JAVA_HOME names the
-// release, and the released java/javac actually compile and execute an
-// artifact through the sandbox boundary when the platform sandbox tool is
-// available (direct exec fallback is recorded as such).
+// release, and the release java runs through the real sandbox boundary. On
+// a host that denies the boundary the run fails with the recorded cause
+// (the project's boundary premise); no direct-exec fallback exists.
 func Test1164DeclaredJDKLaunchSuppliesPathJavaHomeAndRunsArtifacts(t *testing.T) {
 	clearToolchainTestEnv(t)
 	wt := t.TempDir()
@@ -231,47 +224,32 @@ func Test1164DeclaredJDKLaunchSuppliesPathJavaHomeAndRunsArtifacts(t *testing.T)
 	}
 
 	finalEnv := append(append([]string{}, env...), add...)
-	runJavaToolchain(t, releaseDir, tmp, finalEnv, launch)
+	runReleaseVersion(t, releaseDir, tmp, finalEnv)
 }
 
-// runJavaToolchain executes the fixture java/javac of the release through
-// the sandbox boundary when available (the real member sandbox entry uses
-// the same construction), otherwise directly, and verifies java/javac
-// compile and run an artifact.
-// runJavaToolchain executes the fixture java/javac of the release through
-// the sandbox boundary when available (the real member sandbox entry uses
-// the same construction), otherwise directly, and verifies java/javac
-// compile and run an artifact. It never asserts host-file isolation: that
-// belongs to the gated acceptance tests, which fail loudly when the host
-// denies the boundary instead of accepting this direct-exec fallback.
-func runJavaToolchain(t *testing.T, releaseDir, tmp string, env, launch []string) {
+// runReleaseVersion executes the release java entry of the fixture through
+// the real sandbox boundary — the same construction the production member
+// launch uses — and verifies the entry reports the release version. This is
+// assembly evidence only: real JDK compile evidence must come from the
+// official binaries. There is no direct-exec fallback: a host that denies
+// the boundary fails the run with the recorded cause.
+func runReleaseVersion(t *testing.T, releaseDir, tmp string, env []string) {
 	t.Helper()
-	bin := toolenv.BinDir(releaseDir)
-	out := filepath.Join(tmp, "classes")
-	run := func(argv []string) string {
-		c, waitStarted, sandboxErr := sandboxCommand(context.Background(), argv, tmp, []string{tmp}, env, false)
-		if sandboxErr != nil {
-			t.Fatalf("sandbox launch construction %v: %v", argv, sandboxErr)
-		}
-		_ = waitStarted
-		outBytes, err := c.CombinedOutput()
-		if err != nil && isSandboxDenied(fmt.Errorf("%v %s", err, outBytes)) {
-			// This host denies sandbox-exec (sandbox_apply: Operation not
-			// permitted): the isolation boundary itself is unexercised in
-			// this environment; the toolchain content proof still runs.
-			t.Logf("platform sandbox refused by the host (%v: %s); ran %v directly — sandbox boundary NOT exercised here", err, outBytes, argv)
-			fallback := exec.Command(argv[0], argv[1:]...)
-			fallback.Env = env
-			outBytes, err = fallback.CombinedOutput()
-		}
-		if err != nil {
-			t.Fatalf("run %v: %v\n%s", argv, err, outBytes)
-		}
-		return string(outBytes)
+	argv := []string{filepath.Join(toolenv.BinDir(releaseDir), "java"), "-version"}
+	c, _, err := sandboxCommand(context.Background(), argv, tmp, []string{tmp}, env, false)
+	if err != nil {
+		t.Fatalf("sandbox launch construction %v: %v", argv, err)
 	}
-	run([]string{filepath.Join(bin, "javac"), "-d", out})
-	run([]string{filepath.Join(bin, "java"), filepath.Join(out, "Probe.class")})
-	run([]string{filepath.Join(bin, "java"), "-version"})
+	out, err := c.CombinedOutput()
+	if err != nil && isSandboxDenied(fmt.Errorf("%v %s", err, out)) {
+		t.Fatalf("platform sandbox refused by the host (%v: %s): boundary NOT exercised — project premise: hard failure, never a fallback pass", err, out)
+	}
+	if err != nil {
+		t.Fatalf("run %v: %v\n%s", argv, err, out)
+	}
+	if !strings.Contains(string(out), "21.0.5") {
+		t.Fatalf("release java must report the release version, got %q", out)
+	}
 }
 
 // isSandboxDenied reports whether the platform sandbox boundary itself is
@@ -467,76 +445,6 @@ func Test1164ProvisionFailureLeavesBoundedDiagnosticAndCleanCache(t *testing.T) 
 	if filepath.Base(launch[0]) != "node" {
 		t.Fatalf("post-failure launch must select the managed node entry, got %v", launch)
 	}
-}
-
-// Test1164DockerEnvironmentFactSeamAbsentOnBase records, as an explicit
-// result rather than silence, that the Docker availability fact seam of
-// the member sandbox model (wave 2) does not exist in this base: no
-// production symbol composes it and nothing below may claim the fact was
-// verified. (Windows' ProbeMXCContainer predates this wave and is out of
-// scope; the check names the wave-2 member seam, and will fail loudly once
-// assembly lands it.) When the seam lands, this test must be replaced by
-// a real assertion against that entry.
-func Test1164DockerEnvironmentFactSeamAbsentOnBase(t *testing.T) {
-	for _, name := range []string{"dockerFact", "dockerEnvironment", "containerFact", "memberDockerFact", "dockerEnvironmentFact"} {
-		if symbolExists(name) {
-			t.Fatalf("a Docker fact seam (%s) now exists on this base: replace this recording test with a real acceptance assertion", name)
-		}
-	}
-	t.Skip("Docker environment fact seam is absent on this base (wave 2); recorded explicitly — NOT verified, not claimed")
-}
-
-// symbolExists reports whether a top-level declaration with this name
-// exists in the team package sources on disk (excluding tests), so the
-// Docker-fact recording test fails loudly once wave 2 lands the seam.
-func symbolExists(name string) bool {
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		return false
-	}
-	fset := token.NewFileSet()
-	for _, e := range entries {
-		file := e.Name()
-		if e.IsDir() || !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
-			continue
-		}
-		f, perr := parser.ParseFile(fset, file, nil, 0)
-		if perr != nil {
-			continue
-		}
-		for _, d := range f.Decls {
-			for _, ident := range declNames(d) {
-				if ident == name {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-// declNames lists the names a top-level declaration introduces.
-func declNames(d goast.Decl) []string {
-	switch d := d.(type) {
-	case *goast.FuncDecl:
-		if d.Recv == nil {
-			return []string{d.Name.Name}
-		}
-	case *goast.GenDecl:
-		names := make([]string, 0, len(d.Specs))
-		for _, s := range d.Specs {
-			switch s := s.(type) {
-			case *goast.TypeSpec:
-				names = append(names, s.Name.Name)
-			case *goast.ValueSpec:
-				for _, n := range s.Names {
-					names = append(names, n.Name)
-				}
-			}
-		}
-		return names
-	}
-	return nil
 }
 
 type boundedError struct{ tool, version string }
