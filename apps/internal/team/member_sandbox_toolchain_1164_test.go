@@ -25,11 +25,26 @@ package team
 //     per-command entry (toolchainEnv, the same preparation execution.go
 //     composes sandboxCommandReadOnly from). The declaration source is
 //     proven through checkenv.DiscoverDeclarations. Full member-launch
-//     integration and the Docker availability fact are unverified here.
+//     integration and the Docker availability fact are unverified here;
+//     the Docker fact seam is explicitly recorded as absent by
+//     Test1164DockerEnvironmentFactSeamAbsentOnBase below.
+//   - REAL ISOLATION IS NOT CLAIMED HERE. The tests in this file prove
+//     toolchain content and preparation; when the host denies
+//     sandbox-exec they log "sandbox boundary NOT exercised here" and
+//     still pass because the boundary itself is out of scope for them.
+//     The host-file isolation assertions (write into a host path from
+//     inside the sandbox, then read the file back unchanged) live in
+//     member_sandbox_toolchain_1164_accept_test.go behind the
+//     CV1164_SANDBOX_ACCEPT gate: they probe the boundary first and FAIL
+//     explicitly on a host that denies sandbox-exec, so a rerun outside
+//     a real sandbox can never satisfy the isolation assertion.
 
 import (
 	"context"
 	"fmt"
+	goast "go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,6 +57,13 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
+
+// acceptGate is the environment gate separating the always-runnable unit
+// tests in this file from the truly restricted acceptance tests in
+// member_sandbox_toolchain_1164_accept_test.go: the latter assert the real
+// sandbox boundary and must fail loudly on a host that denies it instead
+// of passing a fallback run.
+const acceptGate = "CV1164_SANDBOX_ACCEPT"
 
 // stagingPrefix mirrors provision's staging prefix: reuse must leave none.
 const test1164StagingPrefix = ".toolchain-staging-"
@@ -216,6 +238,12 @@ func Test1164DeclaredJDKLaunchSuppliesPathJavaHomeAndRunsArtifacts(t *testing.T)
 // the sandbox boundary when available (the real member sandbox entry uses
 // the same construction), otherwise directly, and verifies java/javac
 // compile and run an artifact.
+// runJavaToolchain executes the fixture java/javac of the release through
+// the sandbox boundary when available (the real member sandbox entry uses
+// the same construction), otherwise directly, and verifies java/javac
+// compile and run an artifact. It never asserts host-file isolation: that
+// belongs to the gated acceptance tests, which fail loudly when the host
+// denies the boundary instead of accepting this direct-exec fallback.
 func runJavaToolchain(t *testing.T, releaseDir, tmp string, env, launch []string) {
 	t.Helper()
 	bin := toolenv.BinDir(releaseDir)
@@ -421,6 +449,94 @@ func Test1164ProvisionFailureLeavesBoundedDiagnosticAndCleanCache(t *testing.T) 
 	if entries, rerr := os.ReadDir(filepath.Join(root, "jdk")); rerr == nil && len(entries) != 0 {
 		t.Fatalf("a failed supply must leave no release directory, found %+v", entries)
 	}
+
+	// The same member instance continues running after the failure: the
+	// next launch on this very team (not a fresh one) resolves normally.
+	stubProvision(t, func(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
+		if spec.Tool != toolenv.Node {
+			return nil, toolenv.ErrMismatch
+		}
+		dir := writeFakeRelease(t, layout.Path, spec, "#!/bin/sh\n[ \"$1\" = \"--version\" ] && echo v26.13.0 && exit 0\nexit 1\n")
+		return &provision.Installation{Dir: dir}, nil
+	})
+	launch, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, wt, tmp, []string{"TMPDIR=" + tmp, "PATH=" + emptyHostPath(t)}, nil)
+	if err != nil {
+		t.Fatalf("the member must keep launching after a supply failure: %v", err)
+	}
+	closeFn()
+	if filepath.Base(launch[0]) != "node" {
+		t.Fatalf("post-failure launch must select the managed node entry, got %v", launch)
+	}
+}
+
+// Test1164DockerEnvironmentFactSeamAbsentOnBase records, as an explicit
+// result rather than silence, that the Docker availability fact seam of
+// the member sandbox model (wave 2) does not exist in this base: no
+// production symbol composes it and nothing below may claim the fact was
+// verified. (Windows' ProbeMXCContainer predates this wave and is out of
+// scope; the check names the wave-2 member seam, and will fail loudly once
+// assembly lands it.) When the seam lands, this test must be replaced by
+// a real assertion against that entry.
+func Test1164DockerEnvironmentFactSeamAbsentOnBase(t *testing.T) {
+	for _, name := range []string{"dockerFact", "dockerEnvironment", "containerFact", "memberDockerFact", "dockerEnvironmentFact"} {
+		if symbolExists(name) {
+			t.Fatalf("a Docker fact seam (%s) now exists on this base: replace this recording test with a real acceptance assertion", name)
+		}
+	}
+	t.Skip("Docker environment fact seam is absent on this base (wave 2); recorded explicitly — NOT verified, not claimed")
+}
+
+// symbolExists reports whether a top-level declaration with this name
+// exists in the team package sources on disk (excluding tests), so the
+// Docker-fact recording test fails loudly once wave 2 lands the seam.
+func symbolExists(name string) bool {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		return false
+	}
+	fset := token.NewFileSet()
+	for _, e := range entries {
+		file := e.Name()
+		if e.IsDir() || !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		f, perr := parser.ParseFile(fset, file, nil, 0)
+		if perr != nil {
+			continue
+		}
+		for _, d := range f.Decls {
+			for _, ident := range declNames(d) {
+				if ident == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// declNames lists the names a top-level declaration introduces.
+func declNames(d goast.Decl) []string {
+	switch d := d.(type) {
+	case *goast.FuncDecl:
+		if d.Recv == nil {
+			return []string{d.Name.Name}
+		}
+	case *goast.GenDecl:
+		names := make([]string, 0, len(d.Specs))
+		for _, s := range d.Specs {
+			switch s := s.(type) {
+			case *goast.TypeSpec:
+				names = append(names, s.Name.Name)
+			case *goast.ValueSpec:
+				for _, n := range s.Names {
+					names = append(names, n.Name)
+				}
+			}
+		}
+		return names
+	}
+	return nil
 }
 
 type boundedError struct{ tool, version string }
