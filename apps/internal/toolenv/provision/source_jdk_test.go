@@ -191,6 +191,40 @@ func Test1164MacOSHomePromotionCollisionRefused(t *testing.T) {
 	}
 }
 
+func Test1164MacOSAnchorSymlinkRefused(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only promotion boundary")
+	}
+	version := "21.0.13.1+2"
+	// An archive whose bundle level is itself a link inside the staged
+	// root: extraction accepts Contents/Home -> realhome (it resolves
+	// inside the distribution), but promoting through the link would
+	// move realhome's entries with no link proof over them. The
+	// promotion must refuse instead of following the anchor link.
+	files := jdkFixtureFiles(t, version)
+	for i := range files {
+		files[i].name = "realhome/" + files[i].name
+	}
+	files = append(files,
+		fixtureFile{name: "realhome/release", body: "JAVA_VERSION=\"" + version + "\"\n"},
+		fixtureFile{name: "realhome/lib/src.zip", body: "zip"},
+		fixtureFile{name: "Contents", dir: true},
+		fixtureFile{name: "Contents/Home", link: "../realhome"},
+	)
+	src := jdkFixtureSourceWithFiles(t, version, files...)
+	layout := newToolsLayout(t)
+	pinFamilySeams(t, map[string]distSource{"jdk/" + version: src}, nil)
+
+	_, err := Acquire(t.Context(), layout, toolenv.Spec{Tool: toolenv.JDK, Version: version})
+	if err == nil || !strings.Contains(err.Error(), "not a real directory") {
+		t.Fatalf("acquire must refuse a symlinked Contents/Home anchor, got %v", err)
+	}
+	published := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.JDK, Version: version})
+	if _, err := os.Lstat(published); !os.IsNotExist(err) {
+		t.Fatalf("refused distribution must not publish a release, found %s", published)
+	}
+}
+
 func jdkFixtureSourceWithFiles(t *testing.T, version string, files ...fixtureFile) distSource {
 	t.Helper()
 	archive := fixtureArchive(t, "jdk-"+version, files...)

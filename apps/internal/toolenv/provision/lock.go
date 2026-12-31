@@ -92,9 +92,12 @@ func openLockFile(path string) (*os.File, error) {
 		return nil, fmt.Errorf("inspect lock directory %s: %w", dir, err)
 	}
 	// Concurrent first publishers of one release race on creating the
-	// same lock name through independent os.Root handles: the freshly
-	// created name can be observed as a transient ENOENT, and an
-	// immediate retry against a freshly opened root always succeeds.
+	// same lock name through independent os.Root handles: on the darwin
+	// baseline the freshly created name was observed as a transient
+	// ENOENT (TestAcquireConcurrentSameVersionPublishesOnce failed
+	// deterministically; a retry against a freshly opened root cleared
+	// it in every observed run, which is not a documented kernel
+	// guarantee).
 	// Retry only while the lock directory remains a real directory; any
 	// other error, or a directory that turned into something else, is
 	// reported as-is.

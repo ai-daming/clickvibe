@@ -216,11 +216,28 @@ func normalizeMacOSHomeLayout(staged string, _ toolenv.Spec) error {
 		return nil
 	}
 	home := filepath.Join(staged, "Contents", "Home")
-	if _, err := os.Lstat(home); err != nil {
+	// Both bundle levels must be real directories before promotion: a
+	// symlinked Contents or Home changes the effective root of the
+	// promotion and its link proofs, and ReadDir below would follow the
+	// link while verifyPromotableHome's WalkDir would not traverse a root
+	// link, skipping verification entirely. Archives without the bundle
+	// (flat layout) keep the not-exist probe.
+	if fi, err := os.Lstat(home); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return fmt.Errorf("inspect staged Contents/Home directory: %w", err)
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("staged Contents/Home is not a real directory (mode %s), refusing to promote", fi.Mode())
+	}
+	if fi, err := os.Lstat(filepath.Dir(home)); err != nil {
+		return fmt.Errorf("inspect staged Contents directory: %w", err)
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("staged Contents is not a real directory (mode %s), refusing to promote", fi.Mode())
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		return fmt.Errorf("read staged Contents/Home directory: %w", err)
 	}
 	// extractArchive verified every symlink against the staged root
 	// anchored at Contents/. Promoting Contents/Home/* two levels up
@@ -230,12 +247,8 @@ func normalizeMacOSHomeLayout(staged string, _ toolenv.Spec) error {
 	// anything. Links must stay relative, resolve strictly inside the
 	// promoted home, never point at a directory, and not collide with an
 	// existing staged entry.
-	if err := verifyPromotableHome(home, staged); err != nil {
+	if err := verifyPromotableHome(home, staged, entries); err != nil {
 		return err
-	}
-	entries, err := os.ReadDir(home)
-	if err != nil {
-		return fmt.Errorf("read staged Contents/Home directory: %w", err)
 	}
 	for _, e := range entries {
 		if err := os.Rename(filepath.Join(home, e.Name()), filepath.Join(staged, e.Name())); err != nil {
@@ -252,13 +265,9 @@ func normalizeMacOSHomeLayout(staged string, _ toolenv.Spec) error {
 // Contents/Home directory) onto the staged release root keeps every
 // symlink confined to the promoted home: only relative links resolving
 // inside home to an existing non-directory entry may be promoted, and no
-// promoted top-level entry may collide with an entry already at the
-// staged root.
-func verifyPromotableHome(home, staged string) error {
-	entries, err := os.ReadDir(home)
-	if err != nil {
-		return fmt.Errorf("read staged Contents/Home directory: %w", err)
-	}
+// promoted top-level entry (entries, read once by the caller) may
+// collide with an entry already at the staged root.
+func verifyPromotableHome(home, staged string, entries []os.DirEntry) error {
 	for _, e := range entries {
 		if e.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("staged Contents/Home entry %s is a symlink, refusing to promote", e.Name())
