@@ -189,6 +189,7 @@ func cv1164Run(t *testing.T, tm *team, id, bin, wt string) error {
 	if m == nil {
 		t.Fatalf("no member %s", id)
 	}
+	m.wt = wt
 	m.argv = []string{bin, id}
 	_, _, err := newSession(t.Context(), tm, m, false).run(m.argv, wt, "", launchSwitch{})
 	return err
