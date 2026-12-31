@@ -72,9 +72,18 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 
 	// Feishu provider double: it records outbound replies/cards and answers
 	// token, reply, root and in-place patch requests the connector makes.
+	// fsReplyRecord is one reply the fake acknowledged under a dedicated
+	// topic root.
+	type fsReplyRecord struct{ id, content string }
 	var fsMu sync.Mutex
 	var fsReplies []string
 	var fsPatches []string
+	// #1142 route records: fsRoots holds the ids the fake returned for
+	// top-level anchor POSTs (the dedicated topics), fsByRoot holds each
+	// reply (id + content) keyed by the topic root it was posted under —
+	// "topic" is the demand conversation, an anchor id a dedicated topic.
+	var fsRoots []string
+	fsByRoot := map[string][]fsReplyRecord{}
 	var fsSeq atomic.Int32
 	fs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -90,13 +99,29 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 				http.Error(w, "invalid reply", http.StatusBadRequest)
 				return
 			}
+			id := fmt.Sprintf("om_msg_%d", fsSeq.Add(1))
+			root := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/"), "/reply")
 			fsMu.Lock()
 			fsReplies = append(fsReplies, m.Content)
+			if root == "topic" && m.Type == "interactive" {
+				// #1142 the demand topic never carries execution cards; only
+				// the text creation receipt replies there.
+				fsMu.Unlock()
+				t.Errorf("demand topic received an execution card: %s", m.Content)
+				http.Error(w, "execution card on demand topic", http.StatusBadRequest)
+				return
+			}
+			if root != "topic" {
+				fsByRoot[root] = append(fsByRoot[root], fsReplyRecord{id: id, content: m.Content})
+			}
 			fsMu.Unlock()
-			fmt.Fprintf(w, `{"code":0,"data":{"message_id":"om_msg_%d"}}`, fsSeq.Add(1))
+			fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
 		case r.Method == http.MethodPost && r.URL.Path == "/open-apis/im/v1/messages":
-			fsSeq.Add(1)
-			fmt.Fprintf(w, `{"code":0,"data":{"message_id":"om_msg_%d"}}`, fsSeq.Load())
+			id := fmt.Sprintf("om_msg_%d", fsSeq.Add(1))
+			fsMu.Lock()
+			fsRoots = append(fsRoots, id)
+			fsMu.Unlock()
+			fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
 		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/"):
 			fsMu.Lock()
 			fsPatches = append(fsPatches, filepath.Base(r.URL.Path))
@@ -119,15 +144,17 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 	// the Server's durable channel audit (the same per-finish-request
 	// correlation connector exercises in
 	// TestFeishuAuditNotificationCorrelatesFinishRequestID) and waits for
-	// the terminal fact of the end-of-run delivery. Empirically the finish
+	// the terminal fact of the end-of-run delivery. Under #1142 the finish
 	// request R serializes: topic_reply (attempt→sent), then the progress
-	// card patch (attempt→confirmed on om_msg_3), then the work-order
-	// action card send (attempt→sent, request id R/actions) — the last
-	// provider write of the run. A terminal audit fact is archived only
-	// after its provider write returned, so waiting for the action card's
-	// terminal fact proves the reply, the patch and the card send all
-	// finished and their audit landed while the provider and TempDirs are
-	// still alive.
+	// card patch (attempt→confirmed), then the work-order action card send
+	// (attempt→sent, request id R/actions) — the last provider write of the
+	// run. A terminal audit fact is archived only after its provider write
+	// returned, so waiting for the action card's terminal fact proves the
+	// reply, the patch and the card send all finished and their audit landed
+	// while the provider and TempDirs are still alive. Which provider
+	// message ids carry the dedicated topic root and the progress card is
+	// read from this fake's own route records (waitFeishuFinished), never
+	// assumed from send sequencing.
 	auditFacts := func() []p.Event {
 		t.Helper()
 		var facts []p.Event
@@ -173,13 +200,52 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 	// drained through the connector: its topic reply is sent, the final
 	// progress-card patch is confirmed and the terminal action-card fact —
 	// the run's last provider write — is archived.
-	waitFeishuFinished := func(finishReq string) {
+	waitFeishuFinished := func(finishReq, issueID string) {
 		t.Helper()
+		// #1142 the dedicated topic root (the anchor POST's returned id) and
+		// the first progress-card message id (the first progress reply under
+		// that root) come from the fake provider's route records — never from
+		// assumed allocation order. Exactly one anchor must exist for the
+		// issue; a second would mean the RootPending dedup failed.
+		var root, cardID string
+		for deadline := time.Now().Add(15 * time.Second); ; {
+			fsMu.Lock()
+			anchors := append([]string(nil), fsRoots...)
+			if len(anchors) == 1 {
+				root = anchors[0]
+				for _, rp := range fsByRoot[root] {
+					if strings.Contains(rp.content, "阶段：") {
+						cardID = rp.id
+						break
+					}
+				}
+			}
+			fsMu.Unlock()
+			if root != "" && cardID != "" {
+				break
+			}
+			if len(anchors) > 1 {
+				t.Fatalf("expected exactly one auto-topic anchor, got %v", anchors)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("provider never recorded the auto-topic anchor and first progress card: anchors=%v", anchors)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 		waitAuditFact(fmt.Sprintf("topic_reply sent for finish request %s", finishReq), func(ev p.Event) bool {
 			return ev.Audit.Entry == "topic_reply" && ev.Audit.RequestID == finishReq && ev.Audit.Outcome == "sent"
 		})
-		waitAuditFact("confirmed final progress card patch", func(ev p.Event) bool {
-			return ev.Audit.Entry == "progress_card_patch" && ev.Audit.MessageID == "om_msg_3" && ev.Audit.Outcome == "confirmed"
+		waitAuditFact(fmt.Sprintf("confirmed terminal progress card patch (closed stage) on the first progress card %s under auto root %s", cardID, root), func(ev p.Event) bool {
+			// The per-issue card is patched repeatedly during the run, so an
+			// earlier pulse must never satisfy this wait: the final patch both
+			// targets the provider message the fake issued for the first
+			// progress card and carries the terminal closed stage (this
+			// scenario closes without a merge, so its stage is 已关闭; a
+			// merged close would render 已完成 — both are the closed family,
+			// no running stage contains either name).
+			return ev.Audit.Entry == "progress_card_patch" && ev.Audit.MessageID == cardID &&
+				ev.Audit.RequestID == "progress-"+root+"/"+issueID && ev.Audit.Outcome == "confirmed" &&
+				(strings.Contains(ev.Audit.Effect, "已关闭") || strings.Contains(ev.Audit.Effect, "已完成"))
 		})
 		waitAuditFact("terminal action card send for finish request "+finishReq, func(ev p.Event) bool {
 			return ev.Audit.Entry == "card_send" && ev.Audit.RequestID == finishReq+"/actions" && ev.Audit.Outcome == "skipped" && ev.Audit.Reason == "status_has_no_card"
@@ -981,7 +1047,7 @@ echo 'Completed the tool request'
 	// must have its topic reply, final progress-card patch and terminal
 	// work-order action-card fact in the Server's durable channel audit —
 	// no duration inference — while the provider and TempDirs are alive.
-	waitFeishuFinished(finishReq)
+	waitFeishuFinished(finishReq, issueID)
 	final, err := desk.Item(ctx, pr.Name, issueID)
 	if err != nil || final.Status != "closed" || final.Progress.NeedsAction || !final.Issue.Closed || final.PR.Merged || !strings.Contains(final.Detail, "HEIC") {
 		t.Fatalf("the answered no-change issue should close without another human action: %+v %v", final, err)
