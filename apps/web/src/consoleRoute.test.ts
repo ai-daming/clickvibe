@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildConsoleRoute, parseConsoleRoute, type ConsoleRoute } from './consoleRoute'
+import { buildConsoleRoute, parseConsoleRoute, sameSystemRoute, type ConsoleRoute } from './consoleRoute'
 
 describe('console route contract', () => {
   const routes: [string, Exclude<ConsoleRoute, { kind: 'invalid' }>][] = [
@@ -56,6 +56,16 @@ describe('console route contract', () => {
     expect(parseConsoleRoute('/%73ystem/runner%2Dconfig')).toEqual({
       kind: 'system', page: 'runner-config',
     })
+  })
+
+  it('compares system route identity by decoded page and project, not raw query text (#1135)', () => {
+    const live = parseConsoleRoute('/system/logs', '?project=a%20b&team=x')
+    expect(sameSystemRoute(live, 'logs', 'a b')).toBe(true)
+    expect(sameSystemRoute(live, 'logs', 'a b ')).toBe(false)
+    expect(sameSystemRoute(live, 'usage', 'a b')).toBe(false)
+    expect(sameSystemRoute(live, 'logs', '')).toBe(false)
+    expect(sameSystemRoute(parseConsoleRoute('/system', '?project=a+b'), undefined, 'a b')).toBe(true)
+    expect(sameSystemRoute(parseConsoleRoute('/projects/demo', ''), 'logs', 'a b')).toBe(false)
   })
 
   it.each([

@@ -76,6 +76,19 @@ function encodeSegment(value: string): string {
   return encodeURIComponent(value)
 }
 
+/**
+ * Route identity for system scopes (issue #1135): two live addresses name
+ * the same system position when they resolve to the same page and project,
+ * however the project query is percent-encoded (`a%20b` vs the built
+ * `a+b`) or extended with unrelated parameters. Comparing raw href strings
+ * would reject a legitimate history entry and force a history rewrite.
+ */
+export function sameSystemRoute(live: ConsoleRoute, page?: OpsSubview, project?: string): boolean {
+  if (live.kind !== 'system' && live.kind !== 'system-root') return false
+  const livePage = live.kind === 'system' ? live.page : undefined
+  return livePage === page && (live.project ?? '') === (project ?? '')
+}
+
 /** Build a console address from decoded route values. Landing decisions belong to the caller. */
 export function buildConsoleRoute(route: ConsoleDestination): string {
   if (route.kind === 'root') return '/'
