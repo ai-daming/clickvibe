@@ -110,13 +110,14 @@ func TestCollectInputsJoinFreshAsksAddressOnce(t *testing.T) {
 	if got.JoinServerURL != "http://127.0.0.1:8787" {
 		t.Fatalf("JoinServerURL = %q", got.JoinServerURL)
 	}
+	wantRole := []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"}
 	want := map[string][]string{
-		"lead":     documentedCodexLead,
-		"worker":   documentedCodexWorker,
-		"reviewer": documentedCodexReviewer,
+		"lead":     wantRole,
+		"worker":   wantRole,
+		"reviewer": wantRole,
 	}
 	if !reflect.DeepEqual(got.RoleCommands, want) {
-		t.Fatalf("RoleCommands = %v, want the documented codex defaults", got.RoleCommands)
+		t.Fatalf("RoleCommands = %v, want explicit codex argv %v for every role", got.RoleCommands, wantRole)
 	}
 	if !strings.Contains(out.String(), "not a usable Server address") {
 		t.Fatalf("invalid address was not re-asked with guidance:\n%s", out.String())

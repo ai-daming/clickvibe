@@ -655,7 +655,7 @@ func TestPlatformVerifyNormalizeSaveFailureRetries(t *testing.T) {
 	t.Parallel()
 	s, _, _, _, binding := verifyFixture(t)
 	key := s.owner(binding.Project, binding.Issue)
-	req := verifyRequest(binding, p.PlatformTarget{HostOS: "plan9", HostArch: "mips"})
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: "linux", HostArch: "arm64"})
 	req.WaitSeconds = 2
 	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
 		t.Fatal(w.Code, w.Body.String())

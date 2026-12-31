@@ -46,8 +46,8 @@ func fullInputs() InitConfigInputs {
 		JoinServerURL: "http://127.0.0.1:8787",
 		RoleCommands: map[string][]string{
 			"lead":     {"codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"},
-			"worker":   {"codex", "exec", "--sandbox", "runner", "-"},
-			"reviewer": {"codex", "exec", "--sandbox", "runner", "-"},
+			"worker":   {"codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"},
+			"reviewer": {"codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-"},
 		},
 		IntakeModel: []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"},
 		CommitName:  "ClickVibe Init",
