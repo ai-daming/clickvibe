@@ -1,5 +1,7 @@
 package connector
 
+import "bytes"
+
 // Joint acceptance for #783 over the real wire: a real Server — with the
 // hosted-CI merge gate, the persisted decision records and the settlement
 // protocol all live — is wired to the real Feishu connector through
@@ -118,9 +120,11 @@ func (h *jointHost) CIVerdict(_ context.Context, _ protocol.PR) error { return h
 func jointGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	c := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Joint", "-c", "user.email=joint@example.org", "-c", "commit.gpgsign=false"}, args...)...)
-	out, e := c.CombinedOutput()
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
+	out, e := c.Output()
 	if e != nil {
-		t.Fatal(args, e, string(out))
+		t.Fatal(args, e, stderr.String())
 	}
 	return strings.TrimSpace(string(out))
 }
@@ -257,9 +261,11 @@ func jointShiftWaitNext(t *testing.T, pr protocol.Project, ref string) {
 	updated := blob[:i] + time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano) + blob[i+j:]
 	c := exec.Command("git", "-C", pr.Path, "hash-object", "-w", "--stdin")
 	c.Stdin = strings.NewReader(updated)
-	out, e := c.CombinedOutput()
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
+	out, e := c.Output()
 	if e != nil {
-		t.Fatal(e, string(out))
+		t.Fatal(e, stderr.String())
 	}
 	jointGit(t, pr.Path, "update-ref", ref, strings.TrimSpace(string(out)))
 }
