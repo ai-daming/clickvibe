@@ -182,6 +182,35 @@ func TestRecognizeCodexCredentialConfigToml(t *testing.T) {
 	}
 }
 
+// TestRecognizeCodexCredentialServiceAffectingConfigKeys proves the
+// conservative handling of root-level config.toml keys that could change
+// the effective service or which credential governs but are outside the
+// recognized set: recognition stays unknown instead of attributing the
+// builtin openai default, while unrelated keys keep the builtin recognized.
+func TestRecognizeCodexCredentialServiceAffectingConfigKeys(t *testing.T) {
+	const key = "sk-fixture-codex-affecting"
+	clearCredentialEnv(t)
+	for _, tc := range []struct{ name, raw string }{
+		{"profile selector", "profile = \"team\"\n\n[profiles.team]\nmodel_provider = \"relay\"\n"},
+		{"chatgpt endpoint override", "chatgpt_base_url = \"https://chatgpt.example.com\"\n"},
+		{"preferred auth method", "preferred_auth_method = \"apikey\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixtureCLIState(t, NativeCodex, map[string]string{
+				"auth.json":   `{"OPENAI_API_KEY": "` + key + `"}`,
+				"config.toml": tc.raw,
+			})
+			ev := Recognize([]string{"codex", "exec"})
+			if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized {
+				t.Fatalf("state=%q reason=%q", ev.State, ev.Reason)
+			}
+			if ev.material != "" || ev.Subject != "" || ev.Service.Kind != "" {
+				t.Fatalf("service-affecting key misattributed: %+v", ev)
+			}
+		})
+	}
+}
+
 // TestRecognizeCodexCredentialOverrides covers the argv ways the service and
 // model are actually selected: `-c` overrides and `--profile`.
 func TestRecognizeCodexCredentialOverrides(t *testing.T) {
