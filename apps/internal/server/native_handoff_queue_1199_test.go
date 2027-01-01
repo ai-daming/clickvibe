@@ -733,3 +733,128 @@ func TestHandoffQueue1199ProjectGateKeepsReasonVisible(t *testing.T) {
 		t.Fatalf("gate refusal started teams: %+v", teams)
 	}
 }
+
+// The heartbeat's load report lags the Runner's real slots: a node updates
+// its stats and claims its slots synchronously while the heartbeat travels
+// separately. Under a stale 5/5 full report the target Runner's own poll
+// still hands out exactly one lease — the actual claim rules decide — and
+// no second Runner starts a second Team.
+func TestHandoffQueue1199StaleFullHeartbeatStillClaimsOnce(t *testing.T) {
+	h := newQ1199(t)
+	h.armQueued()
+
+	// The heartbeat still says 5/5 full: the target Runner's real claim is
+	// never refused on that stale count alone.
+	j := h.claimMust(q1199linuxID, "linux/amd64")
+	if j.Issue.ID != "opaque" || j.NativeCheck != "native linux check" {
+		t.Fatalf("stale-full claim lost the handoff: %+v", j)
+	}
+	// A second target Runner and the original platform must both come away
+	// empty: the lease is unique.
+	h.beat(q1199linuxB, 5, 0, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
+	h.claimEmpty(q1199linuxB, "linux/amd64")
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	if teams := h.teams(); len(teams) != 1 || teams[0].RunnerID != q1199linuxID {
+		t.Fatalf("teams after the stale-full claim: %+v", teams)
+	}
+}
+
+// A proved refusal of the target-platform request — here a dependency the
+// target reads on its claim — never dissolves the handoff binding: the
+// wait keeps its target identity, the original platform's polls stay
+// isolated, and once the block clears the same target completes the
+// handoff without any human step.
+func TestHandoffQueue1199TargetRefusalKeepsBinding(t *testing.T) {
+	h := newQ1199(t)
+	h.armQueued()
+	if _, err := h.fix.Create(t.Context(), "dep", "blocking dependency", "depq"); err != nil {
+		t.Fatal(err)
+	}
+	// The blocker stays open but never claimable itself: one exclusion label
+	// keeps it out of dispatch while its dependency still blocks the target.
+	h.fix.mu.Lock()
+	for i := range h.fix.issues {
+		if h.fix.issues[i].ID == "depq" {
+			h.fix.issues[i].Labels = []string{"draft"}
+		}
+	}
+	h.fix.mu.Unlock()
+	var body string
+	h.fix.mu.Lock()
+	for i := range h.fix.issues {
+		if h.fix.issues[i].ID == "opaque" {
+			body = h.fix.issues[i].Body
+			h.fix.issues[i].Body = body + "\n\nDepends-on: #depq\n"
+		}
+	}
+	h.fix.mu.Unlock()
+
+	// The target's claim request is refused by the dependency block, and
+	// the persisted wait keeps the handoff's identity on the refusal chain.
+	h.beat(q1199linuxID, 5, 4, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
+	h.claimEmpty(q1199linuxID, "linux/amd64")
+	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" {
+		t.Fatalf("hold %q, want the queued handoff preserved", d.Hold)
+	}
+	w := d.Wait
+	if w == nil || w.Count != 2 || w.Stage != p.WaitStagePlatform || w.Platform != "linux/amd64" ||
+		w.Reason != "native linux check" || w.Kind != "model" {
+		t.Fatalf("refused claim lost the handoff binding: %+v", w)
+	}
+	// The original platform stays isolated while the target blocks.
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	if d2 := readDecisionOr(t, t.Context(), h.pr, "opaque"); d2.Wait == nil || d2.Wait.Platform != "linux/amd64" {
+		t.Fatalf("original-platform poll dissolved the binding: %+v", d2.Wait)
+	}
+
+	// The block clears: the same target completes the handoff — no human
+	// step, summary preserved.
+	h.fix.mu.Lock()
+	for i := range h.fix.issues {
+		if h.fix.issues[i].ID == "opaque" {
+			h.fix.issues[i].Body = body
+		}
+	}
+	h.fix.mu.Unlock()
+	h.advance(waitBackoff(2, "model") + time.Second)
+	h.beat(q1199linuxID, 5, 4, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	j := h.claimMust(q1199linuxID, "linux/amd64")
+	if j.Issue.ID != "opaque" || j.NativeCheck != "native linux check" {
+		t.Fatalf("recovered claim lost the handoff: %+v", j)
+	}
+	if teams := h.teams(); len(teams) != 1 {
+		t.Fatalf("teams after recovery: %+v", teams)
+	}
+}
+
+// A target platform nobody has observed — the registry holds only other
+// platforms — is an unknown state, not a满载 or a mismatch: the queue says
+// the platform is unobserved, stays on the persisted target, and completes
+// the moment the target appears.
+func TestHandoffQueue1199UnobservedPlatformStaysUnknown(t *testing.T) {
+	h := newQ1199(t)
+	h.armQueued()
+	// The linux Runner's heartbeat lapses; only the darwin Runner stays
+	// registered. The target platform is now unobserved.
+	h.advance(runnerOfflineAfter + time.Second)
+	h.beat(q1199macID, 1, 0, &p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"})
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" {
+		t.Fatalf("hold %q, want the automatic wait", d.Hold)
+	}
+	if d.Wait == nil || d.Wait.Platform != "linux/amd64" || d.Wait.Reason != "native linux check" {
+		t.Fatalf("unobserved platform lost the target: %+v", d.Wait)
+	}
+	if !strings.Contains(d.Detail, "离线") || strings.Contains(d.Detail, "满载") || strings.Contains(d.Detail, "不符") {
+		t.Fatalf("unobserved platform was misjudged: %s", d.Detail)
+	}
+	// The target platform appears and completes the handoff directly.
+	h.beat(q1199linuxID, 5, 0, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
+	j := h.claimMust(q1199linuxID, "linux/amd64")
+	if j.NativeCheck != "native linux check" {
+		t.Fatalf("appearing target lost the summary: %+v", j)
+	}
+}

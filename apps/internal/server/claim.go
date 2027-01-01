@@ -444,11 +444,13 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	// into the idle loop (#1128 core), and no missing-target cause pauses
 	// for a human: offline, provably ineligible, fact-thin and eligible-but-
 	// busy Runners are automatic waits; only an explicit human pause or
-	// cancel ends the handoff early. An eligible Runner with a confirmed
-	// free slot and a target-platform request proceeds to the ordinary
-	// claim below, whose slot gate, admission gates and issue lease stay
-	// the only authority over the real handout. Capability waits keep their
-	// own strict matching (#1064) and external or CI retries their chains.
+	// cancel ends the handoff early. An online target Runner the snapshot did
+	// not prove ineligible may proceed to the ordinary claim with its
+	// target-platform request — the heartbeat's full/free split is display
+	// evidence only, and the actual claim's slot gate, admission gates and
+	// issue lease stay the only authority over the real handout. Capability
+	// waits keep their own strict matching (#1064) and external or CI retries
+	// their chains.
 	if w := d.Wait; w != nil && !gapLive && w.Stage == p.WaitStagePlatform &&
 		w.Capability == nil && w.Platform != "" {
 		proceed, err := s.adjudicatePlatformHandoff(ctx, pr, i, &d, base, w)
@@ -524,6 +526,25 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 			refs = blocked.refs
 		}
 		s.setBlockedWait(pr, i.ID, Safe(err), refs)
+		if d.Wait != nil && d.Wait.Capability == nil &&
+			d.Wait.Stage == p.WaitStagePlatform && d.Wait.Platform != "" {
+			// A proved refusal of the target-platform request never dissolves
+			// the handoff binding (#1199): the wait keeps its target identity —
+			// stage, platform and the saved summary the taking-over Team
+			// receives — and the bounded refusal re-drives the same schedule,
+			// so the original platform's later polls can never reclaim the
+			// issue into the idle loop (#1128 core) while the target blocks.
+			// Only an explicit human pause or cancel ends the handoff early.
+			s.auditDelivery(pr, i, &d, d.Wait.Kind, attemptWaiting,
+				"目标领取请求被拒绝，保留原交接目标："+p.Diagnostic(Safe(err)))
+			failure := p.WaitFailure{Stage: p.WaitStagePlatform, Platform: d.Wait.Platform, Reason: d.Wait.Reason}
+			if e := s.armWaitUntil(ctx, pr, i, &d, d.Wait.Kind, failure, proofUnknown, time.Time{}, false, false); e != nil {
+				unlock()
+				return p.Job{}, e
+			}
+			unlock()
+			return p.Job{}, nil
+		}
 		if d.Wait != nil && d.Wait.Capability == nil {
 			d.Wait = nil
 			if e := d.save(ctx, pr, i.ID); e != nil {
