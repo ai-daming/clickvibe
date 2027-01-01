@@ -43,6 +43,13 @@ func modelLabel(argv []string) string {
 	}
 }
 
+// isOptionToken reports whether a token is an option or a separator (for
+// example "-", "--", or "-x") rather than a value, so short flags like
+// "-m" never consume input or delimiters as their argument.
+func isOptionToken(arg string) bool {
+	return strings.HasPrefix(arg, "-")
+}
+
 // modelPartsOf extracts the secret-safe provider and model labels of a
 // model command argv — the same fields modelLabel composes and the same
 // fields a fallback switch record cites.
@@ -63,6 +70,9 @@ func modelPartsOf(argv []string) (provider, model string) {
 			i++
 		case strings.HasPrefix(arg, "--model="):
 			model = strings.TrimPrefix(arg, "--model=")
+		case arg == "-m" && i+1 < len(argv) && !isOptionToken(argv[i+1]):
+			model = argv[i+1]
+			i++
 		}
 	}
 	return redactSecrets(strings.TrimSpace(provider)), redactSecrets(strings.TrimSpace(model))
