@@ -1,0 +1,155 @@
+package node
+
+import (
+	"encoding/json"
+	"reflect"
+	"testing"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+func pushedConfig(rev int64, paths ...p.ExpectedPath) *p.ExpectedPathConfig {
+	return &p.ExpectedPathConfig{Revision: rev, Paths: paths}
+}
+
+func tcPath(index int, path string) p.ExpectedPath {
+	return p.ExpectedPath{Kind: p.PathKindToolchain, Index: index, Path: path}
+}
+
+func cliPath(index int, path string) p.ExpectedPath {
+	return p.ExpectedPath{Kind: p.PathKindCLI, Index: index, Path: path}
+}
+
+// Ordering: the console's current toolchain entries come first in their
+// pushed order, the local declarations follow in configured order, and
+// home-anchored declarations resolve against the Runner's home.
+func TestToolchainDirsSnapshotOrdering(t *testing.T) {
+	cfg := Config{ToolchainPaths: []string{"~/tools/local-jdk/bin", "/opt/local/bin"}}
+	pushed := pushedConfig(7,
+		tcPath(0, "/console/first"),
+		cliPath(0, "/console/cli"),
+		tcPath(1, "~/tools/console-jdk/bin"),
+	)
+	home := "/home/runner"
+	got := toolchainDirsSnapshot(cfg, pushed, home)
+	want := []string{"/console/first", "/home/runner/tools/console-jdk/bin", "/home/runner/tools/local-jdk/bin", "/opt/local/bin"}
+	if got == nil || got.Revision != 7 || !reflect.DeepEqual(got.Dirs, want) {
+		t.Fatalf("snapshot = %+v, want revision 7 dirs %q", got, want)
+	}
+}
+
+// No pushed configuration: only the local declarations apply, revision 0.
+func TestToolchainDirsSnapshotNoConfig(t *testing.T) {
+	cfg := Config{ToolchainPaths: []string{"/opt/local/bin"}}
+	got := toolchainDirsSnapshot(cfg, nil, "/home/runner")
+	if got == nil || got.Revision != 0 || !reflect.DeepEqual(got.Dirs, []string{"/opt/local/bin"}) {
+		t.Fatalf("snapshot = %+v, want revision 0 local dirs only", got)
+	}
+	if got.Dirs == nil {
+		t.Fatal("snapshot dirs must be non-nil for a local-only configuration")
+	}
+}
+
+// Console clear: a newer revision with an empty Paths list removes only the
+// console entries; the local declarations keep applying under the new
+// revision.
+func TestToolchainDirsSnapshotClear(t *testing.T) {
+	cfg := Config{ToolchainPaths: []string{"/opt/local/bin"}}
+	c := NewClient("http://127.0.0.1:1", "t", "", t.TempDir())
+	c.pathsCfg.Store(pushedConfig(3, tcPath(0, "/console/jdk/bin")))
+	if got := c.toolchainDirs(cfg); !reflect.DeepEqual(got.Dirs, []string{"/console/jdk/bin", "/opt/local/bin"}) || got.Revision != 3 {
+		t.Fatalf("before clear: snapshot = %+v", got)
+	}
+	// The console clears its entries: revision advances, console
+	// contributes nothing, local declarations survive.
+	c.pathsCfg.Store(pushedConfig(4))
+	got := c.toolchainDirs(cfg)
+	if got.Revision != 4 || !reflect.DeepEqual(got.Dirs, []string{"/opt/local/bin"}) {
+		t.Fatalf("after clear: snapshot = %+v, want revision 4 local-only", got)
+	}
+}
+
+// Update: a newer revision replaces the console entries; the snapshot a
+// fresh dispatch reads reflects the latest revision only.
+func TestToolchainDirsSnapshotUpdate(t *testing.T) {
+	cfg := Config{ToolchainPaths: []string{"/opt/local/bin"}}
+	c := NewClient("http://127.0.0.1:1", "t", "", t.TempDir())
+	c.pathsCfg.Store(pushedConfig(1, tcPath(0, "/console/old/bin")))
+	got := c.toolchainDirs(cfg)
+	want := []string{"/console/old/bin", "/opt/local/bin"}
+	if got.Revision != 1 || !reflect.DeepEqual(got.Dirs, want) {
+		t.Fatalf("old revision snapshot = %+v", got)
+	}
+	c.pathsCfg.Store(pushedConfig(2, tcPath(0, "/console/new-jdk/bin"), tcPath(1, "/console/new-mvn/bin")))
+	got = c.toolchainDirs(cfg)
+	want = []string{"/console/new-jdk/bin", "/console/new-mvn/bin", "/opt/local/bin"}
+	if got.Revision != 2 || !reflect.DeepEqual(got.Dirs, want) {
+		t.Fatalf("updated snapshot = %+v, want revision 2 dirs %q", got, want)
+	}
+}
+
+// Isolation: pushed CLI paths never enter the toolchain snapshot, whatever
+// the local declarations hold.
+func TestToolchainDirsSnapshotCLIIsolation(t *testing.T) {
+	cfg := Config{CLIPaths: []string{"/local/cli-dir"}, ToolchainPaths: []string{"/local/jdk/bin"}}
+	pushed := pushedConfig(5, cliPath(0, "/console/cli-dir"), tcPath(0, "/console/jdk/bin"))
+	got := toolchainDirsSnapshot(cfg, pushed, "/home/runner")
+	want := []string{"/console/jdk/bin", "/local/jdk/bin"}
+	if got.Revision != 5 || !reflect.DeepEqual(got.Dirs, want) {
+		t.Fatalf("snapshot = %+v, want %q (no CLI paths)", got, want)
+	}
+}
+
+// Unresolvable declarations contribute nothing; a resolvable but
+// nonexistent directory still appears — the snapshot never depends on the
+// probe's results.
+func TestToolchainDirsSnapshotResolution(t *testing.T) {
+	cfg := Config{ToolchainPaths: []string{"relative/bin", "~other/x", "", "/abs/missing/bin"}}
+	pushed := pushedConfig(2, tcPath(0, "~"), tcPath(1, "not-absolute"))
+	got := toolchainDirsSnapshot(cfg, pushed, "/home/runner")
+	want := []string{"/home/runner", "/abs/missing/bin"}
+	if !reflect.DeepEqual(got.Dirs, want) {
+		t.Fatalf("snapshot = %q, want %q", got.Dirs, want)
+	}
+}
+
+// The snapshot owns its slices: mutating a returned snapshot or the
+// configuration later never changes one already handed out.
+func TestToolchainDirsSnapshotImmutable(t *testing.T) {
+	cfg := Config{ToolchainPaths: []string{"/opt/local/bin"}}
+	pushed := pushedConfig(1, tcPath(0, "/console/jdk/bin"))
+	got := toolchainDirsSnapshot(cfg, pushed, "/home/runner")
+	got.Dirs[0] = "/mutated"
+	if pushed.Paths[0].Path != "/console/jdk/bin" {
+		t.Fatalf("snapshot mutation reached the pushed configuration: %+v", pushed)
+	}
+	fresh := toolchainDirsSnapshot(cfg, pushed, "/home/runner")
+	if fresh.Dirs[0] != "/console/jdk/bin" {
+		t.Fatalf("fresh snapshot = %q, want the unmutated configuration", fresh.Dirs)
+	}
+}
+
+// The job field crosses the Runner→team process boundary: the snapshot
+// survives the JSON encode/decode of the hidden team handoff, and an older
+// payload without the field decodes as absent.
+func TestJobToolchainDirsJSONRoundTrip(t *testing.T) {
+	j := p.Job{Claim: "c1", ToolchainDirs: &p.ToolchainDirs{Revision: 7, Dirs: []string{"/console/jdk/bin", "/opt/local/bin"}}}
+	b, err := json.Marshal(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out p.Job
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.ToolchainDirs == nil || out.ToolchainDirs.Revision != 7 || !reflect.DeepEqual(out.ToolchainDirs.Dirs, j.ToolchainDirs.Dirs) {
+		t.Fatalf("round trip = %+v", out.ToolchainDirs)
+	}
+	var legacy p.Job
+	if err := json.Unmarshal([]byte(`{"claim":"c1"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.ToolchainDirs != nil {
+		t.Fatalf("legacy payload decoded a snapshot: %+v", legacy.ToolchainDirs)
+	}
+}

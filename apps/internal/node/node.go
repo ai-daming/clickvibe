@@ -309,6 +309,12 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			}
 			logger.Warn("claim failed", "err", err)
 		} else if job.Claim != "" {
+			// #1198 wave 1: freeze the effective development-tool directories at
+			// dispatch time, so the Team reads the latest pushed revision when it
+			// starts, never a snapshot captured before this claim. One decoration
+			// point serves both the resident child handoff (the job is marshaled
+			// below) and the -once in-process run.
+			job.ToolchainDirs = client.toolchainDirs(c)
 			if once {
 				defer lock.Close()
 				e := execute(ctx, c, token, job, run, enterTeamScopeFn(c, ctx))
