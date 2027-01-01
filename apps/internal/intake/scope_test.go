@@ -419,6 +419,7 @@ func TestScopeStartVerifierBoundToSubmittedScope(t *testing.T) {
 		dialog.Message{ID: "m-narrow", Role: "user", Text: "开工吧，这次先只做工作台"})
 	q.ProposalScope = &scope
 	t.Setenv("JUDGE_DUMP", dump)
+	grantTestOutput(t, script, filepath.Dir(dump))
 	resp := issueTestPostOK(t, h, issueTestToken, q)
 	raw, err := os.ReadFile(dump)
 	if err != nil {
@@ -532,6 +533,7 @@ func TestScopeFollowUpCarriesPendingScopeWithoutShrinking(t *testing.T) {
 		dialog.Message{ID: "m-followup", Role: "user", Text: "工作台那张沿用 #100"})
 	q.ProposalScope = &scope
 	t.Setenv("PROMPT_DUMP", dump)
+	grantTestOutput(t, script, filepath.Dir(dump))
 	resp := issueTestPostOK(t, h, issueTestToken, q)
 	raw, err := os.ReadFile(dump)
 	if err != nil {
@@ -796,6 +798,7 @@ func TestReadyContextScopeRoundTrips(t *testing.T) {
 		dialog.Message{ID: "m-v0", Role: "user", Text: "补充一下：运维区的验收要覆盖告警"})
 	q.ProposalScope = &scope
 	t.Setenv("PROMPT_DUMP", dump)
+	grantTestOutput(t, script, filepath.Dir(dump))
 	resp := issueTestPostOK(t, h, issueTestToken, q)
 	if resp.Conflict != "" || resp.Draft != nil {
 		t.Fatalf("a v0 context scope must round-trip as plain discussion: %+v", resp)
@@ -839,6 +842,7 @@ func TestScopeFollowUpCorrectionPreservesDecisionsAndBodies(t *testing.T) {
 		dialog.Message{ID: "m-corr", Role: "user", Text: "运维区的正文改成：运维区拆分，含告警验收"})
 	q.ProposalScope = &scope
 	t.Setenv("PROMPT_DUMP", dump)
+	grantTestOutput(t, script, filepath.Dir(dump))
 	resp := issueTestPostOK(t, h, issueTestToken, q)
 	raw, err := os.ReadFile(dump)
 	if err != nil {

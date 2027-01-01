@@ -41,6 +41,7 @@ type scopeHost struct {
 	conflictPrepare []p.DeskConflict
 	// trackedKeys is the ordered item-key list the fake reports on
 	// prepare, mirroring the accepted revision's intents.
+	keep        map[string]bool
 	trackedKeys []string
 }
 
@@ -75,8 +76,10 @@ func (h *scopeHost) DeskSubmit(_ context.Context, req p.DeskSubmitRequest) (p.De
 	for _, it := range req.Items {
 		items = append(items, p.DeskItemResult{Key: it.Key, State: p.DeskItemPending})
 	}
+	h.keep = map[string]bool{}
 	h.trackedKeys = nil
 	for _, it := range req.Items {
+		h.keep[it.Key] = it.KeepIgnored
 		h.trackedKeys = append(h.trackedKeys, it.Key)
 	}
 	return p.DeskSubmitResult{Revision: req.Revision, Items: items}, nil
@@ -123,6 +126,10 @@ func (h *scopeHost) DeskRelease(_ context.Context, req p.DeskReleaseRequest) (p.
 		id, ok := h.byReq[key]
 		if !ok {
 			items = append(items, p.DeskItemResult{Key: key, State: p.DeskItemCreated})
+			continue
+		}
+		if h.keep[key] {
+			items = append(items, p.DeskItemResult{Key: key, State: p.DeskItemCreated, IssueID: id, KeptIgnored: true})
 			continue
 		}
 		iss := h.issues[id]
@@ -619,5 +626,20 @@ func TestScope957JointDupFillKeptShape(t *testing.T) {
 	ok := stored
 	if err := applyScopeOutcomeLocked(c, &turn, &dialog.ScopeOutcome{Disposition: dialog.ScopeKept, Scope: &ok, Authorized: true}); err != nil {
 		t.Fatalf("byte-exact Kept+Authorized must be accepted: %v", err)
+	}
+}
+
+func TestDeskKeptIgnoredReceipt(t *testing.T) {
+	h := newScopeHost()
+	e := stubEngineDesk(t, h, readyStub(false, ""), "")
+	c, token := scopeConv(t, e, h)
+	c.ActiveScope.Scope.Items[1].KeepIgnored = true
+	turn, err := e.StartDevelopment(t.Context(), c.User, c.ID, token, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := groupState(t, e, c.ID)
+	if g.Phase != RoundDone || g.CountReleased() != 1 || !h.ignored(g.Items[1].IssueID) || !strings.Contains(turn.Reply, "保留忽略") {
+		t.Fatalf("%+v %s", g, turn.Reply)
 	}
 }

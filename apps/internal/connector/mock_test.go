@@ -37,7 +37,7 @@ type mockDesk struct {
 	createErr   error
 	itemErr     error
 	actErr      error
-	commentErr   error
+	commentErr  error
 	// commentAttempts records EVERY Comment call, including failed ones, so
 	// tests can distinguish write attempts from landed comments.
 	commentAttempts []protocol.Comment
@@ -45,11 +45,15 @@ type mockDesk struct {
 	// commentErr: a write whose receipt the caller never received.
 	commentFailAfterWrite bool
 	pinErr                error
-	pinned      []string
-	createHook  func()
-	itemGate    chan struct{}           // when set, every Item call blocks until it closes
-	actHook     func(a protocol.Action) // when set, runs inside Act after a successful write
-	progressFn  func(project, issue string, summary protocol.ProgressSummary, started bool)
+	pinned                []string
+	createHook            func()
+	itemGate              chan struct{}           // when set, every Item call blocks until it closes
+	actHook               func(a protocol.Action) // when set, runs inside Act after a successful write
+	progressFn            func(project, issue string, summary protocol.ProgressSummary, started bool)
+}
+
+func (*mockDesk) IntakeSource(context.Context, string) (protocol.Source, error) {
+	return &fakeShareSource{}, nil
 }
 
 func newMockDesk() *mockDesk {

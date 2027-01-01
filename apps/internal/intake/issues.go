@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,7 +37,8 @@ type issueAccess struct {
 	// listItems returns the current open-issue items of the round's fixed
 	// project. The callback carries the round context; failures surface to
 	// the model as a retriable tool error without ending the round.
-	listItems func(ctx context.Context) ([]protocol.Item, error)
+	openSource func(context.Context) (protocol.Source, error)
+	listItems  func(ctx context.Context) ([]protocol.Item, error)
 	// readItem returns one issue of the fixed project by ID plus the
 	// optional read-only delivery/runtime evidence sidecar (#952). Unknown,
 	// closed or cross-project IDs follow the same project-isolation rules
@@ -88,9 +90,10 @@ type preparedSnapshot struct {
 // round, it surfaces to the model as a retriable tool error.
 func newIssueAccess(ctx context.Context, project string, desk *intakeapi.Client, associated []string) *issueAccess {
 	return &issueAccess{
-		ctx:       ctx,
-		project:   project,
-		listItems: func(_ context.Context) ([]protocol.Item, error) { return desk.Items(ctx, project) },
+		ctx:        ctx,
+		project:    project,
+		openSource: func(ctx context.Context) (protocol.Source, error) { return desk.IntakeSource(ctx, project) },
+		listItems:  func(_ context.Context) ([]protocol.Item, error) { return desk.Items(ctx, project) },
 		readItem: func(_ context.Context, id string) (protocol.Item, *intakeapi.IssueEvidence, error) {
 			return desk.ItemWithEvidence(ctx, project, id)
 		},
@@ -119,14 +122,28 @@ func (a *issueAccess) snapshot() *preparedSnapshot {
 // and create paths check against, and returns the rendered full contract
 // content for the model.
 func (a *issueAccess) prepare() (string, error) {
+	a.mu.Lock()
+	a.prepared = nil
+	a.mu.Unlock()
 	items, err := a.listItems(a.ctx)
 	if err != nil {
 		return "", err
 	}
+	contract := draftingGuide + "\n" + fallbackTemplate
+	if a.openSource != nil {
+		src, err := a.openSource(a.ctx)
+		if err != nil {
+			return "", fmt.Errorf("读取项目建单快照: %w", err)
+		}
+		contract, err = projectDrafting(a.ctx, src)
+		if err != nil {
+			return "", err
+		}
+	}
 	a.mu.Lock()
 	a.prepared = &preparedSnapshot{Items: items, Digest: issueDigest(items)}
 	a.mu.Unlock()
-	return buildPreparePrompt(a.project, items, nil, "", nil, issueContract), nil
+	return buildPreparePrompt(a.project, items, nil, "", nil, contract), nil
 }
 
 // associatedContext renders the round's associated-issue context section
@@ -482,7 +499,7 @@ func writeEvidenceSection(b *strings.Builder, ev *intakeapi.IssueEvidence) {
 
 var issuesTool = modeltools.Definition{Name: "cv_issues", Description: "List the open issues of this project on demand: ID, title, status and a short body excerpt for deduplication. Pass an issue ID to read one issue's full contract instead; closed and merged issues stay readable by ID even though they are absent from the list.", Schema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"Read this one issue's full content instead of listing"}},"additionalProperties":false}`)}
 
-var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Description: "Load the full issue contract plus the current open-issue deduplication snapshot. Reserve cv_prepare_issue for rounds that will submit a preview (cv_draft) or a build request (cv_create_issue); preparing alone creates nothing and does not allow a creation claim in the reply. Accepts no arguments (no project, sender or identity can be supplied).", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
+var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Description: "Load project templates, domain guidance plus the current open-issue deduplication snapshot. Use before attaching items to cv_ready, submitting a preview (cv_draft) or a build request (cv_create_issue); preparing alone creates nothing and does not allow a creation claim in the reply. Accepts no arguments (no project, sender or identity can be supplied).", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
 
 // tools wires cv_issues and cv_prepare_issue into the round's tool chain.
 // Both calls read through the round's fixed-project callbacks; failures come

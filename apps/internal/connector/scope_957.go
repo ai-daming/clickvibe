@@ -76,14 +76,15 @@ type StartGroup struct {
 // stable Desk item key of the submitted revision; IssueID is the actual
 // backend issue ID after a confirmed readback (empty until then).
 type ScopeItemOutcome struct {
-	LocalID string                 `json:"local_id"`
-	Key     string                 `json:"key,omitempty"`
+	KeptIgnored bool   `json:"kept_ignored,omitempty"`
+	LocalID     string `json:"local_id"`
+	Key         string `json:"key,omitempty"`
 	// Title is the durable item title captured from the exact authorizing
 	// scope at group append. Groups never join the current ActiveScope by
 	// local ID (IDs repeat across starts); adapters use this title, else
 	// the issue title by the actual issue ID.
-	Title string `json:"title,omitempty"`
-	State   protocol.DeskItemState `json:"state"`
+	Title string                 `json:"title,omitempty"`
+	State protocol.DeskItemState `json:"state"`
 	// IssueID is the actual issue this item created or reused.
 	IssueID string `json:"issue_id,omitempty"`
 	// Reused marks an item that adopted an existing issue instead of

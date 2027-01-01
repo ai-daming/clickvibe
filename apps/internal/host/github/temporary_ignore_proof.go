@@ -102,7 +102,7 @@ func proofFromReceipt(created *ghCreatedIssue) string {
 //
 // Nothing is created when this fails: the error is a PreflightError the
 // caller may report and retry after fixing.
-func (h *Host) temporaryIgnoreCreatePreflight(ctx context.Context) (string, []string, error) {
+func (h *Host) temporaryIgnoreCreatePreflight(ctx context.Context, requestID string) (string, []string, error) {
 	owner, name, oerr := repoOwnerName(h.project.Repo)
 	if oerr != nil {
 		return "", nil, &protocol.PreflightError{Err: oerr}
@@ -125,9 +125,7 @@ func (h *Host) temporaryIgnoreCreatePreflight(ctx context.Context) (string, []st
 				Req              *struct {
 					ID string `json:"id"`
 				} `json:"req"`
-				Ign *struct {
-					ID string `json:"id"`
-				} `json:"ign"`
+				Ign json.RawMessage `json:"ign"`
 			} `json:"repository"`
 		} `json:"data"`
 	}
@@ -142,11 +140,30 @@ func (h *Host) temporaryIgnoreCreatePreflight(ctx context.Context) (string, []st
 		return "", nil, &protocol.PreflightError{Err: &failure{phase: "verify temporary-ignore create capability",
 			cause: fmt.Sprintf("this token's identity holds %q on the repository, not the push-level access the label-carrying create needs, so the operation was refused before any write", repo.ViewerPermission)}}
 	}
-	if repo.Ign == nil || repo.Ign.ID == "" {
+	// Only an authorized desk create can provision an explicitly absent
+	// label. An omitted field or unreadable repository never authorizes it.
+	if repo.ID == "" {
+		return "", nil, &protocol.PreflightError{Err: fmt.Errorf("missing repository ID")}
+	}
+	if string(repo.Ign) == "null" && requestID != "" && protocol.DeskWriteGateOf(ctx) != nil &&
+		(h.project.RequiredLabel == "" || (repo.Req != nil && repo.Req.ID != "")) {
+		if err := protocol.DeskWriteRefusal(ctx, protocol.DeskWriteCreate, requestID); err != nil {
+			return "", nil, err
+		}
+		_, writeErr := h.gh(ctx, "provision temporary-ignore label", "api", "-X", "POST", "repos/"+h.project.Repo+"/labels", "-f", "name="+protocol.TemporaryIgnoreLabel, "-f", "color=ededed")
+		// Reconcile even on a lost response or concurrent label creation.
+		id, labels, err := h.temporaryIgnoreCreatePreflight(ctx, "")
+		if err != nil && writeErr != nil {
+			return "", nil, &protocol.PreflightError{Err: fmt.Errorf("could not confirm %s: %w", protocol.TemporaryIgnoreLabel, writeErr)}
+		}
+		return id, labels, err
+	}
+	var ign struct{ ID string }
+	if json.Unmarshal(repo.Ign, &ign) != nil || ign.ID == "" {
 		return "", nil, &protocol.PreflightError{Err: &failure{phase: "verify temporary-ignore create capability",
 			cause: "the label " + protocol.TemporaryIgnoreLabel + " does not exist in the repository; creating an issue without it would leave the issue claimable, so nothing was created"}}
 	}
-	labelIDs := []string{repo.Ign.ID}
+	labelIDs := []string{ign.ID}
 	if h.project.RequiredLabel != "" {
 		if repo.Req == nil || repo.Req.ID == "" {
 			return "", nil, &protocol.PreflightError{Err: &failure{phase: "verify temporary-ignore create capability",
@@ -203,7 +220,7 @@ func (h *Host) CreateWithTemporaryIgnoreProof(ctx context.Context, title, body, 
 		return protocol.Issue{}, "", &protocol.PreflightError{Err: err}
 	}
 
-	repoID, labelIDs, perr := h.temporaryIgnoreCreatePreflight(ctx)
+	repoID, labelIDs, perr := h.temporaryIgnoreCreatePreflight(ctx, requestID)
 	if perr != nil {
 		return protocol.Issue{}, "", perr
 	}
