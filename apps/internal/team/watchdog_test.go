@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -419,6 +420,57 @@ func TestWatchdogSparesSilentActiveProcessTree(t *testing.T) {
 	}
 	if !sink.hasEvent("model_out", "Plain text claude output") {
 		t.Fatalf("expected plain text model_out preserved, events=%v", sink.kinds())
+	}
+}
+
+// TestWatchdogSparesSubThresholdGrowingTree: a process tree accumulating
+// real but sub-threshold CPU per tick (e.g. starved by CPU contention) is
+// genuine work and must not be terminated at the idle boundary before its
+// credit can cross minCPUProgressDelta; once its growth stops it is killed
+// like any hung tree.
+func TestWatchdogSparesSubThresholdGrowingTree(t *testing.T) {
+	t.Parallel()
+	tr := &team{guard: guard{noProgress: 400 * time.Millisecond}}
+	cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	prog := newProgressTracker()
+	prog.setPGID(100)
+	var samples int
+	var growing atomic.Bool
+	growing.Store(true)
+	act := processTreeActivity{probe: func(int) (map[int]time.Duration, error) {
+		samples++
+		cpu := 100 * time.Millisecond
+		if growing.Load() {
+			// 20ms per tick: real CPU growth, below minCPUProgressDelta.
+			cpu += time.Duration(samples) * 20 * time.Millisecond
+		}
+		return map[int]time.Duration{100: cpu}, nil
+	}}
+	var killed atomic.Bool
+	stopWatch := tr.watchRoundWithProbe(cctx, func() { killed.Store(true); cancel() }, prog, act.probe)
+	// Hold the tree in sub-threshold growth well past the 400ms no-progress
+	// bound: the watchdog must not fire while the tree keeps advancing.
+	time.Sleep(1200 * time.Millisecond)
+	if killed.Load() {
+		t.Fatal("sub-threshold growing tree must not be watchdog-killed")
+	}
+	if _, busy := prog.idle(time.Now()); busy {
+		t.Fatal("expected no tool call in flight")
+	}
+	growing.Store(false)
+	// Wait for the kill itself (bounded); stopWatch cancels first, so the
+	// kill must be observed through the wrapped cancel before stopping.
+	deadline := time.Now().Add(3 * time.Second)
+	for !killed.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("watchdog did not terminate the tree after its growth stopped")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cause := stopWatch()
+	if !strings.Contains(cause, "watchdog: no progress") {
+		t.Fatalf("expected watchdog kill once growth stops, got %q", cause)
 	}
 }
 

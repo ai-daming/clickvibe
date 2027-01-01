@@ -147,6 +147,15 @@ func (t *team) watchRoundWithProbe(cctx context.Context, cancel context.CancelFu
 				if busy || idle < t.guard.noProgress {
 					continue
 				}
+				// A tree still showing nonzero CPU growth is not verifiably
+				// hung: under CPU contention genuine work can advance slower
+				// than minCPUProgressDelta per tick, so hold the kill until a
+				// full no-progress window passes with zero observed growth. A
+				// hung tree (zero deltas, no new children) is still terminated
+				// at noProgress measured from its last evidence of progress.
+				if grew := activity.lastTreeGrowth(); !grew.IsZero() && time.Since(grew) < t.guard.noProgress {
+					continue
+				}
 				cause = fmt.Sprintf("watchdog: no progress for %s (no tool call or activity); terminated the member process group", idle.Round(time.Second))
 				cancel()
 				return
