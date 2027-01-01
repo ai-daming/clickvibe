@@ -57,6 +57,7 @@ func writeEnvAssertingJDK(t *testing.T, home, version string) string {
 }
 
 func TestResolveHostJDKSelectsCompleteHostUnderEffectiveEnv(t *testing.T) {
+	useDirectHostProbe(t)
 	base := t.TempDir()
 	home := filepath.Join(base, "jdk-21")
 	bin := writeEnvAssertingJDK(t, home, "21.0.5")
@@ -70,7 +71,7 @@ func TestResolveHostJDKSelectsCompleteHostUnderEffectiveEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := &toolRequirement{tool: toolenv.JDK, entry: "java", request: "21"}
-	res, err := resolveHostJDK(context.Background(), nil, "java", req, nil)
+	res, err := resolveHostJDK(context.Background(), nil, "java", req, nil, "", "", nil, &candidateAttempts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +88,7 @@ func TestResolveHostJDKSelectsCompleteHostUnderEffectiveEnv(t *testing.T) {
 	// The javac entry of the same selection: both binaries are probed, the
 	// requested entry is the one that launches.
 	req.entry = "javac"
-	res, err = resolveHostJDK(context.Background(), nil, "java", req, nil)
+	res, err = resolveHostJDK(context.Background(), nil, "java", req, nil, "", "", nil, &candidateAttempts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +122,7 @@ func TestResolveHostJDKSelectsCompleteHostUnderEffectiveEnv(t *testing.T) {
 	}
 	t.Setenv("PATH", linkBin)
 	req.entry = "java"
-	res, err = resolveHostJDK(context.Background(), nil, "java", req, nil)
+	res, err = resolveHostJDK(context.Background(), nil, "java", req, nil, "", "", nil, &candidateAttempts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,6 +132,7 @@ func TestResolveHostJDKSelectsCompleteHostUnderEffectiveEnv(t *testing.T) {
 }
 
 func TestResolveHostJDKRecordsPhaseCausesForUnusableHosts(t *testing.T) {
+	useDirectHostProbe(t)
 	base := t.TempDir()
 	// A JRE-only host: java works, javac is absent.
 	jreBin := filepath.Join(base, "jre", "bin")
@@ -143,7 +145,7 @@ func TestResolveHostJDKRecordsPhaseCausesForUnusableHosts(t *testing.T) {
 	}
 	t.Setenv("PATH", jreBin)
 	req := &toolRequirement{tool: toolenv.JDK, entry: "java", request: "21"}
-	_, err := resolveHostJDK(context.Background(), nil, "java", req, nil)
+	_, err := resolveHostJDK(context.Background(), nil, "java", req, nil, "", "", nil, &candidateAttempts{})
 	if err == nil {
 		t.Fatal("a JRE-only host must not satisfy the JDK selection")
 	}
@@ -165,7 +167,7 @@ func TestResolveHostJDKRecordsPhaseCausesForUnusableHosts(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", oldBin)
-	_, err = resolveHostJDK(context.Background(), nil, "java", req, nil)
+	_, err = resolveHostJDK(context.Background(), nil, "java", req, nil, "", "", nil, &candidateAttempts{})
 	if err == nil {
 		t.Fatal("an incompatible host version must not satisfy the JDK selection")
 	}
@@ -179,7 +181,7 @@ func TestResolveHostJDKRecordsPhaseCausesForUnusableHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", emptyBin)
-	_, err = resolveHostJDK(context.Background(), nil, "java", req, nil)
+	_, err = resolveHostJDK(context.Background(), nil, "java", req, nil, "", "", nil, &candidateAttempts{})
 	if err == nil {
 		t.Fatal("a host without java must not satisfy the JDK selection")
 	}
@@ -282,6 +284,7 @@ func TestJdkHomeFromBinaryOnHostPaths(t *testing.T) {
 // the named phase and cause, and neither the looping launcher nor its
 // spawned children survive the bounded probe.
 func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
+	useDirectHostProbe(t)
 	base := t.TempDir()
 	bin := filepath.Join(base, "bin")
 	if err := os.MkdirAll(bin, 0o755); err != nil {
@@ -307,15 +310,15 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 
 	req := &toolRequirement{tool: toolenv.JDK, entry: "java", request: "21"}
 	start := time.Now()
-	_, err := resolveHostJDK(context.Background(), nil, "java", req, nil)
+	_, err := resolveHostJDK(context.Background(), nil, "java", req, nil, "", "", nil, &candidateAttempts{})
 	if err == nil {
 		t.Fatal("a self-re-executing launcher must not satisfy the JDK selection")
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("selection took %v; the bounded probe must stop far earlier", elapsed)
 	}
-	if !containsAll(err.Error(), "no usable host java", "did not report a usable version") {
-		t.Fatalf("timeout refusal must name the phase, got: %v", err)
+	if !containsAll(err.Error(), "no usable host java", "signal: killed") {
+		t.Fatalf("timeout refusal must name the phase and cause, got: %v", err)
 	}
 
 	// No leftover process survives the bounded cleanup: the spawned
@@ -385,6 +388,7 @@ func waitFor(done func() bool, within time.Duration) {
 // TestResolveHostJDKBoundedByContext pins that a probe honours the caller's
 // deadline, not only its own probeTimeout.
 func TestResolveHostJDKBoundedByContext(t *testing.T) {
+	useDirectHostProbe(t)
 	bin := t.TempDir()
 	hang := "#!/bin/sh\nsleep 300\n"
 	for _, name := range []string{"java", "javac"} {
@@ -392,21 +396,23 @@ func TestResolveHostJDKBoundedByContext(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("PATH", bin)
+	// The hang script needs sleep beside the fixture PATH; the effective
+	// probe PATH leads with the candidate bin directory over this base.
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
 	saved := probeTimeout
 	probeTimeout = 400 * time.Millisecond
 	t.Cleanup(func() { probeTimeout = saved })
 	req := &toolRequirement{tool: toolenv.JDK, entry: "java", request: "21"}
 	start := time.Now()
-	_, err := resolveHostJDK(context.Background(), nil, "java", req, nil)
+	_, err := resolveHostJDK(context.Background(), nil, "java", req, nil, "", "", nil, &candidateAttempts{})
 	if err == nil {
 		t.Fatal("a hanging host java must not satisfy the JDK selection")
 	}
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Fatalf("selection took %v; the bounded probe must stop far earlier", elapsed)
 	}
-	if !containsAll(err.Error(), "no usable host java", "did not report a usable version") {
-		t.Fatalf("timeout refusal must name the phase, got: %v", err)
+	if !containsAll(err.Error(), "no usable host java", "signal: killed") {
+		t.Fatalf("timeout refusal must name the phase and cause, got: %v", err)
 	}
 	// No hang child survives the deadline kill.
 	time.Sleep(200 * time.Millisecond)
@@ -417,6 +423,7 @@ func TestResolveHostJDKBoundedByContext(t *testing.T) {
 // cache must fail with the recorded probe phase and cause and the managed
 // recovery hint, never spin and never fake a pass.
 func TestEntryLauncherLoopFallbackRetainsCause(t *testing.T) {
+	useDirectHostProbe(t)
 	base := t.TempDir()
 	bin := filepath.Join(base, "bin")
 	if err := os.MkdirAll(bin, 0o755); err != nil {
@@ -437,7 +444,7 @@ func TestEntryLauncherLoopFallbackRetainsCause(t *testing.T) {
 	if err == nil {
 		t.Fatal("a launcher-loop host without a managed cache must fail")
 	}
-	for _, want := range []string{"no usable host java", "did not report a usable version", "managed tool cache", "go_build_cache"} {
+	for _, want := range []string{"no usable host java", "signal: killed", "managed tool cache", "go_build_cache"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("fallback error missing %q: %v", want, err)
 		}

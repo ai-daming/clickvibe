@@ -52,13 +52,16 @@ func planNeedsTeamFamilies(argv []string, extra []toolenv.Tool) bool {
 	return teamFamilyBase(argv[0])
 }
 
-// teamFamilyBase reports whether a command word names a Team-plan family.
+// teamFamilyBase reports whether a command word names a Team-plan family:
+// a managed family or a supported development tool (#1198) the frozen
+// directories may carry.
 func teamFamilyBase(word string) bool {
 	switch commandBase(toolchainCommandName(word)) {
 	case "java", "javac", "python", "python3", "pnpm", "gradlew", "gradle":
 		return true
 	}
-	return false
+	_, ok := toolenv.DevToolFor(commandBase(toolchainCommandName(word)))
+	return ok
 }
 
 // preparePlanToolchain resolves one command through the Team plan flow and
@@ -74,7 +77,7 @@ func (t *team) preparePlanToolchain(ctx context.Context, argv []string, wt, tmp 
 	if err != nil {
 		return execprep.Result{}, err
 	}
-	if plan == nil || len(plan.required) == 0 {
+	if plan == nil || (len(plan.required) == 0 && len(plan.devTools) == 0) {
 		return execprep.Result{Launch: append([]string(nil), argv...), Close: func() {}}, nil
 	}
 	// Overlapping Go/Node families are selected by the same shared
@@ -147,5 +150,9 @@ func (t *team) preparePlanToolchain(ctx context.Context, argv []string, wt, tmp 
 			Release:       res.releaseDir,
 		})
 	}
+	// The command-named supported development tools (#1198): one host
+	// selection each, with the probed actual version and the exact entry
+	// file as the read grant.
+	selections = append(selections, devToolSelections(plan)...)
 	return execprep.Result{Launch: launch, Additions: additions, Selections: selections, Close: closeFn}, nil
 }

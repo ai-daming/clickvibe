@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
@@ -48,6 +49,52 @@ func clearToolchainTestEnv(t *testing.T) {
 	} {
 		t.Setenv(k, "")
 	}
+	// Unit fixtures do not drive the platform boundary; the sandboxed
+	// candidate verification keeps its dedicated real-boundary fixtures.
+	useDirectHostProbe(t)
+}
+
+// useDirectHostProbe substitutes the direct host probe for the sandboxed
+// candidate verification in a non-boundary unit fixture: the fixture's
+// fake binaries prove version/compatibility selection, not the platform
+// boundary. The real sandbox launch is exercised by the dedicated
+// sandboxed-probe fixtures (toolentry_probe_sandbox_test.go), which never
+// install this substitution.
+func useDirectHostProbe(t *testing.T) {
+	t.Helper()
+	old := toolchainProbeSandbox
+	toolchainProbeSandbox = func(ctx context.Context, argv []string, parse func(string) string, probeEnv, baseEnv []string, wt, tmp string, extraWritable []string, sels []execprep.Selection) (version, phase, cause string) {
+		if len(argv) == 0 {
+			return "", "probe", "empty argv"
+		}
+		pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(pctx, argv[0], argv[1:]...)
+		if probeEnv != nil {
+			cmd.Env = probeEnv
+		}
+		setProbeProcessGroup(cmd)
+		cmd.Cancel = func() error {
+			killProbeGroup(cmd)
+			return nil
+		}
+		cmd.WaitDelay = time.Second
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return "", "direct probe", oneLine(redactSecrets(probeWaitCause(err, out)))
+		}
+		return parse(string(out)), "", ""
+	}
+	t.Cleanup(func() { toolchainProbeSandbox = old })
+}
+
+// useRealSandboxProbe re-arms the production sandboxed candidate probe
+// after clearToolchainTestEnv substituted the direct probe: the real-host
+// and real-boundary fixtures verify candidates through the actual platform
+// boundary.
+func useRealSandboxProbe(t *testing.T) {
+	t.Helper()
+	toolchainProbeSandbox = probeCandidateUnderSandbox
 }
 
 // fakeHostBin writes a fake executable that reports the given version.

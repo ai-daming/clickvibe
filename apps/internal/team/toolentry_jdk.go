@@ -28,8 +28,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
@@ -43,36 +43,25 @@ type jdkHostHome struct {
 	Real string
 }
 
-// jdkMaxRecordedAttempts bounds the recorded candidate attempts: the
-// failure cause stays a bounded, single-line diagnostic that names the
-// phases that failed and counts any further attempts instead of growing
-// with the number of installations on the host.
-const jdkMaxRecordedAttempts = 8
-
 // resolveHostJDK selects a complete, compatible host JDK for the effective
 // environment of this run. req carries the requested version/compatibility
 // line and the entry (java or javac) the command must launch; env carries
 // the environment additions already composed for this run; dirCandidates
 // are the java executables the run's frozen development-tool directories
-// offer, in the snapshot's precedence order.
-func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string, req *toolRequirement, env []string) (*resolvedTool, error) {
+// offer, in the snapshot's precedence order. attempts records every
+// candidate's failing phase and bounded cause for the fallback error.
+func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string, req *toolRequirement, env []string, wt, tmp string, extraWritable []string, attempts *candidateAttempts) (*resolvedTool, error) {
 	var selected *resolvedTool
-	var attempts []string
-	record := func(format string, args ...any) {
-		if len(attempts) < jdkMaxRecordedAttempts {
-			attempts = append(attempts, fmt.Sprintf(format, args...))
-			return
-		}
-		if len(attempts) == jdkMaxRecordedAttempts {
-			attempts = append(attempts, "further host JDK attempts omitted")
-		}
-	}
 
 	// try probes one candidate JDK home. javaPath is the java executable
 	// the candidate offers; origin names the candidate for the recorded
 	// evidence. Every probe runs with the candidate's JAVA_HOME and bin
-	// directory applied over the run's effective environment, so the probe
-	// verifies the exact environment the task will launch under.
+	// directory applied over the run's effective environment, inside the
+	// real sandbox launch the task will use, with exactly the read grants
+	// the selection travels with (the resolved JDK home): a launcher that
+	// would re-execute itself, a JRE-only installation or a JVM that
+	// cannot load under the actual boundary fails here, inside the bounded
+	// probe, instead of spinning inside the task.
 	try := func(javaPath, origin string) {
 		if selected != nil {
 			return
@@ -82,30 +71,53 @@ func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string
 			real = r
 		}
 		if jdkSystemLauncherPath(real) {
-			record("host probe %s: %s is the macOS system Java launcher, not a real JDK installation", javaPath, real)
+			attempts.record("host probe %s: %s is the macOS system Java launcher, not a real JDK installation", javaPath, real)
 			return
 		}
 		home := jdkHomeFromBinary(real)
 		if home == "" {
-			record("host probe %s: %s does not name a JDK installation home", origin, real)
+			attempts.record("host probe %s: %s does not name a JDK installation home", origin, real)
 			return
 		}
-		binDir := filepath.Join(home, "bin")
-		javaEntry := filepath.Join(binDir, "java"+exeSuffix())
+		binDir := filepath.Dir(real)
+		javaEntry := real
 		probeEnv := jdkEffectiveProbeEnv(env, home, binDir)
-		javaVersion := toolchainProbeVersionEnv(ctx, javaEntry, "java", toolenv.JDK, probeEnv)
+		// The probe's read grants are exactly the selection's: the resolved
+		// JDK home (the JVM loads lib/modules and libjvm from its own home).
+		sel := execprep.Selection{Tool: toolenv.JDK, Entry: javaEntry, Version: req.request, Source: execprep.SourceHost}
+		javaVersion, phase, cause := toolchainProbeSandbox(ctx, []string{javaEntry, "-version"}, parseJDKProbe, probeEnv, env, wt, tmp, extraWritable, []execprep.Selection{sel})
+		if cause != "" {
+			attempts.record("host probe %s: java %s: %s", origin, phase, cause)
+			return
+		}
 		if javaVersion == "" {
-			record("host probe %s: java did not report a usable version under the effective environment", origin)
+			attempts.record("host probe %s: java did not report a usable version under the effective environment", origin)
 			return
 		}
 		if !hostToolCompatible(toolenv.JDK, javaVersion, req.request) || !versionRangesAccept(req.ranges, javaVersion) {
-			record("host probe %s: java version %s does not satisfy the requested %s", origin, javaVersion, req.request)
+			attempts.record("host probe %s: java version %s does not satisfy the requested %s", origin, javaVersion, req.request)
 			return
 		}
 		javacEntry := filepath.Join(binDir, "javac"+exeSuffix())
-		javacVersion := toolchainProbeVersionEnv(ctx, javacEntry, "javac", toolenv.JDK, probeEnv)
+		if _, err := os.Stat(javacEntry); err != nil {
+			attempts.record("host probe %s: javac is missing or did not report a version; only a complete JDK with a working compiler satisfies compilation", origin)
+			return
+		}
+		// The dual probe verifies javac from the same JDK home against the
+		// project requirement too: a compiler that is missing, incompatible
+		// with the requested line or unable to run under the actual boundary
+		// never satisfies compilation.
+		javacVersion, javacPhase, javacCause := toolchainProbeSandbox(ctx, []string{javacEntry, "-version"}, parseJDKProbe, probeEnv, env, wt, tmp, extraWritable, []execprep.Selection{sel})
+		if javacCause != "" {
+			attempts.record("host probe %s: javac %s: %s", origin, javacPhase, javacCause)
+			return
+		}
 		if javacVersion == "" {
-			record("host probe %s: javac is missing or did not report a version; only a complete JDK with a working compiler satisfies compilation", origin)
+			attempts.record("host probe %s: javac is missing or did not report a version; only a complete JDK with a working compiler satisfies compilation", origin)
+			return
+		}
+		if javacVersion != javaVersion || !hostToolCompatible(toolenv.JDK, javacVersion, req.request) || !versionRangesAccept(req.ranges, javacVersion) {
+			attempts.record("host probe %s: javac version %s does not match java %s of the same JDK or the requested %s", origin, javacVersion, javaVersion, req.request)
 			return
 		}
 		entry := javaEntry
@@ -114,7 +126,7 @@ func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string
 		}
 		selected = &resolvedTool{
 			tool:     toolenv.JDK,
-			binDir:   binDir,
+			binDir:   filepath.Join(home, "bin"),
 			entry:    entry,
 			javaHome: home,
 			actual:   javaVersion,
@@ -150,10 +162,10 @@ func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string
 	}
 
 	if selected == nil {
-		if len(attempts) == 0 {
+		if len(attempts.attempts) == 0 {
 			return nil, fmt.Errorf("no usable host %s: no host JDK installation was found", probeBin)
 		}
-		return nil, fmt.Errorf("no usable host %s: %s", probeBin, strings.Join(attempts, "; "))
+		return nil, fmt.Errorf("no usable host %s: %s", probeBin, attempts.join())
 	}
 	return selected, nil
 }

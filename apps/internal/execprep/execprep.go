@@ -152,6 +152,14 @@ type Request struct {
 	// requirement demands for a family; ok=false (or a nil Requirement)
 	// keeps the built-in default release for that family.
 	Requirement Requirement
+	// HostDirs are the run's frozen development-tool directories (#1198):
+	// the console's pushed entries first, then the Runner's local
+	// declarations, in configured order. The shared Go/Node host selection
+	// looks in them ahead of the controlled PATH, through the same
+	// authorized-directory lookup, so a host tool the configured directories
+	// carry is selected even when the ambient PATH cannot supply it. nil
+	// keeps the unchanged controlled-PATH-only behavior.
+	HostDirs []string
 }
 
 // Selection is one family's selected tool fact for the command.
@@ -324,11 +332,14 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 	}
 	exe := entryName(tool, requested)
 	// Host selection searches only authorized controlled directories: the
+	// run's frozen development-tool directories first (#1198), then the
 	// caller's explicit PATH if supplied, otherwise the host PATH filtered
 	// like procenv.ControlledPath (absolute, non-working-directory entries),
 	// never raw exec.LookPath.
 	host, hostVersion := "", ""
-	if found, err := procenv.ExecutableLookup(bin, controlledPathDirs(req.Worktree, req.Env)); err == nil {
+	lookupDirs := procenv.ControlledPath(req.Worktree, nil, req.HostDirs)
+	lookupDirs = append(lookupDirs, controlledPathDirs(req.Worktree, req.Env)...)
+	if found, err := procenv.ExecutableLookup(bin, lookupDirs); err == nil {
 		if abs, absErr := filepath.Abs(found); absErr == nil {
 			found = abs
 		}
