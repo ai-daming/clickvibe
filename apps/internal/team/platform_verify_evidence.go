@@ -51,12 +51,18 @@ type platformVerifyCaseRecord struct {
 // platformVerifyCommandRecord is one requested command's classified result,
 // copied from the receipt when one arrived.
 type platformVerifyCommandRecord struct {
-	Name     string                     `json:"name"`
-	Argv     string                     `json:"argv"`
-	Outcome  string                     `json:"outcome"`
-	ExitCode *int                       `json:"exit_code,omitempty"`
-	Cause    string                     `json:"cause,omitempty"`
-	Cases    []platformVerifyCaseRecord `json:"cases,omitempty"`
+	Name     string `json:"name"`
+	Argv     string `json:"argv"`
+	Outcome  string `json:"outcome"`
+	ExitCode *int   `json:"exit_code,omitempty"`
+	Cause    string `json:"cause,omitempty"`
+	// Incomplete carries the receipt's bounded, redacted command-level note
+	// (#1190) that the case evidence stream was known to be incomplete —
+	// present exactly when the per-case facts cannot be trusted as a
+	// complete observation even where they read as passed. Empty when the
+	// receipt reported a complete stream.
+	Incomplete string                     `json:"incomplete,omitempty"`
+	Cases      []platformVerifyCaseRecord `json:"cases,omitempty"`
 }
 
 // platformVerifyRecord is the bounded, structured body of one
@@ -204,7 +210,7 @@ func (s *toolSession) platformVerifyEvidence(outcome, cause string, startedAt ti
 		for _, c := range req.Commands {
 			cr := platformVerifyCommandRecord{Name: oneLine(c.Name), Argv: oneLine(strings.Join(c.Argv, " ")), Outcome: "no result"}
 			if r, ok := results[c.Name]; ok {
-				cr.Outcome, cr.ExitCode, cr.Cause = oneLine(r.Outcome), r.ExitCode, oneLine(r.Cause)
+				cr.Outcome, cr.ExitCode, cr.Cause, cr.Incomplete = oneLine(r.Outcome), r.ExitCode, oneLine(r.Cause), oneLine(r.GoCasesIncomplete)
 			}
 			facts := map[protocol.PlatformVerifyGoCase]protocol.PlatformVerifyGoCaseResult{}
 			if r, ok := results[c.Name]; ok {
@@ -339,6 +345,12 @@ func platformVerifyHandoffNotes(recs []platformVerifyRecord) string {
 				s := c.Name + ":" + oneLine(c.Outcome)
 				if c.ExitCode != nil {
 					s += fmt.Sprintf(" (exit %d)", *c.ExitCode)
+				}
+				// #1190: the bounded, redacted incompleteness note stays visible
+				// next to the outcome, so a pass over an incomplete case stream is
+				// never read as a proven pass in the brief.
+				if c.Incomplete != "" {
+					s += " (case evidence incomplete: " + oneLine(c.Incomplete) + ")"
 				}
 				cmds = append(cmds, s)
 			}

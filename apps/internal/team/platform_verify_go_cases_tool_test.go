@@ -268,6 +268,73 @@ func TestPlatformVerifyGoCasesPassedEvidence(t *testing.T) {
 	}
 }
 
+// An incomplete case stream keeps a zero-exit command whose every observed
+// required case fact passed nonpassing: the bounded redacted incompleteness
+// note is shown in the tool result, kept in the durable journal record and
+// the Reviewer handoff, the effective state stays untested, and the
+// recovery guidance covers the request even though no case is missing.
+func TestPlatformVerifyGoCasesIncompleteAllFactsPass(t *testing.T) {
+	tm, sess, fake, j := pvEvidenceFixture(t)
+	const note = "case evidence stream incomplete: the stream ended mid-line"
+	fake.requestFn = func(req protocol.PlatformVerifyRequest) protocol.PlatformVerifyStatus {
+		return pvGoTerminal(t, req, protocol.PlatformVerifyUntested, func(results []protocol.PlatformVerifyCommandResult) []protocol.PlatformVerifyCommandResult {
+			zero := 0
+			start, end := time.Now().Add(-time.Minute), time.Now()
+			results[0].Outcome, results[0].ExitCode, results[0].StartedAt, results[0].EndedAt = protocol.PlatformVerifyPassed, &zero, start, end
+			results[0].GoCases = []protocol.PlatformVerifyGoCaseResult{
+				pvCaseFact("example.com/m/pkg", "TestSandboxSkip", protocol.PlatformVerifyPassed, ""),
+			}
+			results[0].GoCasesIncomplete = note
+			return results
+		})
+	}
+	out, err := sess.invoke("cv_platform_verify", pvGoArgs(t, `[["go","test","-run","TestSandboxSkip","./..."]]`,
+		`1|example.com/m/pkg|TestSandboxSkip`))
+	if err != nil {
+		t.Fatalf("invoke: %v", err)
+	}
+	for _, want := range []string{
+		"Platform verify untested",
+		"required case example.com/m/pkg/TestSandboxSkip on cmd1: passed",
+		"(exit 0)",
+		"case evidence: " + note,
+		"Case evidence stream incomplete on 1 command(s)",
+		"keep the identical case set under a new scope",
+		"nothing reruns automatically",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("report missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "verify passed") || strings.Contains(out, "Required case evidence incomplete (") {
+		t.Fatalf("an incomplete stream must stay untested without a missing-case count:\n%s", out)
+	}
+	// The effective state derives untested from the passed facts plus the
+	// incomplete marker, whatever the command exit says.
+	fake.mu.Lock()
+	req := fake.requests[len(fake.requests)-1]
+	fake.mu.Unlock()
+	results := []protocol.PlatformVerifyCommandResult{{
+		Name: req.Commands[0].Name, Argv: req.Commands[0].Argv,
+		Outcome: protocol.PlatformVerifyPassed, ExitCode: func() *int { z := 0; return &z }(),
+		GoCases:           []protocol.PlatformVerifyGoCaseResult{pvCaseFact("example.com/m/pkg", "TestSandboxSkip", protocol.PlatformVerifyPassed, "")},
+		GoCasesIncomplete: note,
+	}}
+	if got := protocol.PlatformVerifyEffectiveOutcome(req, results); got != protocol.PlatformVerifyUntested {
+		t.Fatalf("effective outcome with passed facts over an incomplete stream must stay untested, got %q", got)
+	}
+	// The durable journal record keeps the note next to the outcome.
+	recs := pvToolRecords(t, j)
+	if len(recs) != 1 || len(recs[0].Commands) != 1 || recs[0].Commands[0].Incomplete != note {
+		t.Fatalf("journal record must carry the incompleteness note: %+v", recs)
+	}
+	// The Reviewer handoff shows the note next to the command outcome.
+	notes := platformVerifyHandoffNotes(tm.recheckPlatformVerifyEvidence(pvWindow(tm)))
+	if !strings.Contains(notes, "cmd1:passed (exit 0) (case evidence incomplete: "+note+")") {
+		t.Fatalf("handoff missing the incompleteness note:\n%s", notes)
+	}
+}
+
 // A zero-exit command with a failed, a skipped and an unreported required
 // case never reads as passed: each item is shown with its own reason, the
 // overall verdict follows the bound status, and the recovery note names how

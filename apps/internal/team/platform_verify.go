@@ -440,6 +440,7 @@ func platformVerifyReport(req protocol.PlatformVerifyRequest, st protocol.Platfo
 	missing := 0
 	requiredTotal := 0
 	omitted := 0
+	incomplete := 0
 	for _, c := range req.Commands {
 		r, ok := results[c.Name]
 		if !ok {
@@ -457,9 +458,15 @@ func platformVerifyReport(req protocol.PlatformVerifyRequest, st protocol.Platfo
 			line += ": " + r.Cause
 		}
 		fmt.Fprintf(&b, "- %s [%s]: %s\n", c.Name, strings.Join(c.Argv, " "), line)
+		if r.GoCasesIncomplete != "" {
+			fmt.Fprintf(&b, "  case evidence: %s\n", oneLine(r.GoCasesIncomplete))
+		}
 		m, o := writeCaseLines(&b, c.Name, c.Required, r.GoCases, &caseBudget)
 		missing, omitted = missing+m, omitted+o
 		requiredTotal += len(c.Required)
+		if r.GoCasesIncomplete != "" {
+			incomplete++
+		}
 		for _, t := range r.Tools {
 			fact := fmt.Sprintf("%s %s (actual %s", t.Tool, t.Version, t.Actual)
 			if t.NPM != "" {
@@ -491,6 +498,15 @@ func platformVerifyReport(req protocol.PlatformVerifyRequest, st protocol.Platfo
 	// prior records or triggering a default rerun.
 	if missing > 0 && st.Applicable {
 		fmt.Fprintf(&b, "Required case evidence incomplete (%d of %d required cases without a passed fact): those items stay unverified and the command's exit status does not prove them. To recover, invoke cv_platform_verify again with identical arguments to re-query the recorded result without rerunning; for fresh evidence post a recovery request bound to the same commands — list only the still-missing cases in go_cases (the required-case spec is part of the request identity, so a subset names a new request), or keep the identical case set and restate a new scope. Earlier records stay in the evidence and the Reviewer handoff; nothing reruns automatically.\n", missing, requiredTotal)
+	}
+	// #1190: an incomplete case stream can leave a request nonpassing even
+	// when every observed required case fact passed — the command exit and
+	// the per-case passes never prove what the stream could not carry. Such
+	// an applicable request joins the recovery guidance too, naming that a
+	// subset is pointless here because no case is missing: fresh evidence
+	// needs the identical case set under a new scope.
+	if missing == 0 && incomplete > 0 && st.Applicable {
+		fmt.Fprintf(&b, "Case evidence stream incomplete on %d command(s): every observed required case passed, but the evidence stream ended before the executing Runner could prove them all, so the outcome stays untested and the command's exit status does not prove them. To recover, invoke cv_platform_verify again with identical arguments to re-query the recorded result without rerunning; for fresh evidence post a recovery request bound to the same commands and keep the identical case set under a new scope (no case is missing, so listing a subset names a different request without adding evidence). Earlier records stay in the evidence and the Reviewer handoff; nothing reruns automatically.\n", incomplete)
 	}
 	switch st.State {
 	case protocol.PlatformVerifyPending, protocol.PlatformVerifyClaimed:
