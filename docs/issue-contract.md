@@ -8,7 +8,7 @@ The Server admits Issues according to the project rules in Section 3; ordinary, 
 
 - Feishu and the Web Console access requirement discussion before filing through the same conversation service; the standalone edition relies on the optional `clickvibe-intake` (see `docs/design/standalone.md` for the design). Filing, reusing, merging, or closing an Issue does not end the conversation: ordinary messages in the original private discussion keep going to Intake for understanding and replies, a conversation can hold several associated Issues, and each explicit start authorization is scoped to its own round only. Work-item discussion lives outside the requirement conversation: the working chat of an existing Issue is its own per-(project, issue) channel — the independent Web issue work page, or on Feishu the Issue's dedicated `ensureAutoRoot` auto topic — and user messages there go straight to the Server desk as Issue comments for the active Lead, fully isolated from Intake. The requirement conversation itself never writes work-item comments and never receives execution-period notices or approval cards; it keeps only the read-only weak record of the Issues it produced for evidence, debugging, jumps and read-only evidence queries. Ordinary messages never clear pending questions or options. Unfinished legacy pending writes reconcile with their original identifiers. Legacy `web_discussion` / `feishu_discussion` configuration fields are tolerated and ignored at startup with a deprecation warning; persistent requirement conversation is the only normal route for ordinary messages on both Web and Feishu outside an issue's working chat, with no per-channel opt-in and no post-filing Team takeover. When the discussion service is unavailable, typed input is preserved, records and explicit operations stay usable, and ordinary text never degrades into a public comment. Plain questions and answers use natural language directly. Once the original proposer confirms filing, the Issue is handled automatically according to the project rules by default.
 - Intake provides the minimal business draft described in Section 1 based on the confirmed scope, attachments, and verifiable facts, queries candidates as needed, and asks the user to choose when a possibly duplicate Issue exists. When the user's confirmed scope covers multiple independently deliverable results, Intake forms one complete Section 1 contract per result instead of squeezing them into one Issue; discussing or splitting a scope is only drafting, and filing happens only under the proposer's explicit authorization of that scope (single-item authorization stays valid without forcing a combined filing). Intake submits the filing request; the Server verifies the sender and authorization before executing the write, and when the write result is unknown, reads back to verify first.
-- A new Issue and the filing preview use the full content of the Section 6 template, including the Architecture & Technical Constraints block. Describe architecture impact and technical risk based on known facts: write `Architecture impact: none` when it is known that there is no impact, write `unknown` when the basis for judgment is missing, and `unknown` does not mean omitting known constraints. Confirmed technical, verification, and project constraints are preserved in full according to their scope of application; the remaining choices are left to the member taking the task. In Verification, state what objective evidence determines each result; do not prescribe operations or simulation methods on the proposer's behalf.
+- A new Issue and the filing preview follow the Section 6 template, including the Architecture & Technical Constraints block. Include the domain section only where applicable. Describe architecture impact and technical risk based on known facts: write `Architecture impact: none` when it is known that there is no impact, write `unknown` when the basis for judgment is missing, and `unknown` does not mean omitting known constraints. Confirmed technical, verification, and project constraints are preserved in full according to their scope of application; the remaining choices are left to the member taking the task. In Verification, state what objective evidence determines each result; do not prescribe operations or simulation methods on the proposer's behalf.
 - The project being filed for is subject only to its own existing engineering constraints, conditions confirmed by the proposer, and objective technical conditions indispensable to reaching the goal. ClickVibe's own delivery governance (external operation reconciliation, retry policies, approval and review gates, recovery instructions, etc.) is a platform responsibility governed by ClickVibe's own design documents; it is not written into the constraint block of the project being filed for, and no additional rules are required for situations unrelated to the requirement.
 - Business acceptance follows the wording already confirmed by the proposer; completing the necessary scenarios and observable evidence suffices, without supplementing the results themselves. Assert only the results the original intent clearly requires; implementation choices the user did not specify remain open, and a solution faithful to the original intent is not rejected because other optional behaviors differ. Non-goals list only explicitly excluded matters; anything not mentioned is treated as `unknown`.
 - In projects with `require_spec` enabled, the Lead records the design and evidence before implementation begins. For hand-written Issues, implementation starts from the current Issue. Already-started tasks continue to use their original task.
@@ -33,13 +33,17 @@ When creating an Issue or on the first `contractAffecting` escalation, the body 
    - State the result to be delivered in clear, actionable sentences.
    - Explicitly list **Non-goals** (what this work explicitly does not do) to avoid scope expansion.
 3. **Verifiable acceptance criteria (Acceptance Criteria)**
-   - Use GitHub Markdown checkboxes (`- [ ]`).
+   - Write each scenario as one GitHub Markdown checkbox (`- [ ]`) using Given (relevant context), When (action or event), Then (observable outcome). Use the same domain terms throughout the Issue. A short scenario fits on one line. No specific test framework is required.
    - Every AC must be **objectively verifiable** (checkable via tests, command output, state machine behavior, or explicit artifacts); avoid unverifiable descriptions such as "code is more elegant" or "performance is better".
    - **Failure paths**: whenever external calls (GitHub/CLI/HTTP/notification channels) or paused-state/manual-intervention flows are involved, at least one **Failure Path** AC is required, making explicit the diagnosability of errors and the user-visible message on failure; other failure cases follow the requirement's applicability.
 4. **Direct dependencies (Dependencies)**
    - When there are no blocking prerequisites, write `None` explicitly.
    - When prerequisites exist, use a standalone `Depends-on: #N` line the Server can parse (cross-repo: `Depends-on: owner/repo#N`) and/or the platform's native blocking relations; the Server checks dependency gating at claim and delivery time (see Section 3).
    - Dependencies record real prerequisites only (the item cannot be delivered or accepted without them); independent items are not chained for sequencing's sake, and issue numbers are not guessed. While a prerequisite exists only as an unfiled draft in the same proposal, refer to it by its draft scope instead of a fabricated `#N`, and write the real `Depends-on: #N` once that issue exists.
+
+### Domain Model & Business Rules (lightweight DDD)
+
+Use the project's existing business vocabulary. Where a rule or boundary matters, describe who owns the decision, which business objects are involved and what must hold or change after an event. Include only relevant, confirmed details. Express the observable consequences in the acceptance scenarios. Leave implementation choices to the team. Omit this section when it adds nothing, for example for a typo fix.
 
 ### Split granularity
 
@@ -102,7 +106,7 @@ The intent to start work or file an Issue is explicitly expressed by the origina
 | Impact class | Typical triggers in ClickVibe | Downstream impact |
 | :--- | :--- | :--- |
 | `framingAffecting` | Changes the problem motivation, overturns the original problem evidence or business goal | Requires re-confirming the requirement's validity; existing designs/implementations/reviews are all invalidated |
-| `contractAffecting` | Modifies the Goal, Non-goals, AC semantics, direct dependencies (`Depends-on` or platform-native blocking relations), exclusion/admission labels, or adds/removes/modifies a `Base Branch` declaration (declarations in historical bodies; the project's target branch is determined by project configuration) | Existing unmerged implementations and independent reviews must be re-verified or reworked |
+| `contractAffecting` | Modifies the Goal, Non-goals, business rules, AC semantics, direct dependencies (`Depends-on` or platform-native blocking relations), exclusion/admission labels, or adds/removes/modifies a `Base Branch` declaration (declarations in historical bodies; the project's target branch is determined by project configuration) | Existing unmerged implementations and independent reviews must be re-verified or reworked |
 | `designAffecting` | Modifies the architecture impact level, Design Doc anchors, engineering invariants, or Schema/API/CLI contracts | Existing architecture confirmations and unmerged implementations/reviews must be re-aligned |
 | `acceptanceEvidence` | Checks an AC checkbox and adds the corresponding PR/test/log evidence (without changing AC semantics), including checking off delivered acceptance items after a partial delivery | Does not invalidate existing reviews |
 | `historyOnly` | Only appends investigation records, progress, risks, or decision-context comments | Does not change the body contract, does not force upgrading old Issue formats |
@@ -142,10 +146,15 @@ An issue's work may be delivered across several rounds. When one round cannot co
 <!-- Distinguish confirmed facts from unverified speculation; mark missing facts as unknown -->
 
 ## Goal
-- <The clear delivery goal to achieve this time>
+- <Who benefits and what outcome they need>
 
 ## Non-goals
 - <Matters explicitly excluded; mark as unknown anything not confirmed as excluded>
+
+## Domain Model & Business Rules
+<!-- Omit this section if no domain clarification is needed. Use existing terms and only confirmed rules. -->
+- <Relevant business objects, their responsibilities and boundaries>
+- <Business rules, invariants or state transitions that govern the scenarios>
 
 ## Architecture & Technical Constraints
 <!-- If no cross-module/Schema/protocol/state machine/external call/core invariant is involved, write directly: Architecture impact: none -->
@@ -156,11 +165,12 @@ An issue's work may be delivered across several rounds. When one round cannot co
 - **Contract & Compatibility**: <Schema / API / CLI / configuration changes and migration compatibility requirements; write None if none>
 
 ## Acceptance Criteria
-- [ ] <In the confirmed scenarios, the result confirmed by the proposer should be observable, with observable evidence attached>
+- [ ] Given <business context>, When <action or event>, Then <observable outcome confirmed by the proposer>.
+<!-- One checkbox per scenario. Use the same form for applicable failure paths. -->
 <!-- Results follow the proposer's confirmed wording; completing the necessary scenarios and observable evidence suffices, without supplementing the results themselves; a solution faithful to the original intent is not rejected because other optional behaviors differ. When external calls or manual-intervention flows are involved, include at least one Failure Path: errors diagnosable and messages clear on failure -->
 
 ## Verification
-- <Verification guidance for the independent Reviewer: acceptance scenarios to cover, expected results, and the basis for judgment (including failure paths); preserve user-specified verification methods or commands faithfully, and do not prescribe on the user's behalf when none were specified>
+- <For each scenario, identify the evidence an independent Reviewer can use to verify its Then outcome (including failure paths); preserve user-specified verification methods or commands faithfully, and do not prescribe on the user's behalf when none were specified>
 
 ## Dependencies
 None
