@@ -12,11 +12,11 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
@@ -40,7 +40,7 @@ type resolvedTool struct {
 // resolveCommandTool resolves one planned tool to its absolute entry and
 // environment root. resolved holds tools already selected for this command
 // (Node is resolved before Pnpm so its bin directory can lead PATH).
-func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolRequirement, resolved map[toolenv.Tool]*resolvedTool, wt, tmp string, env, extraWritable []string) (*resolvedTool, error) {
+func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolRequirement, resolved map[toolenv.Tool]*resolvedTool, wt, tmp string, env, extraWritable []string, dirs []string) (*resolvedTool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -52,54 +52,105 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 	}
 
 	var hostPartial error
-	if host, hostErr := exec.LookPath(probeBin); hostErr == nil {
-		if abs, absErr := filepath.Abs(host); absErr == nil {
-			host = abs
+	var attempts candidateAttempts
+	if tool == toolenv.JDK {
+		// #1198: the JDK host selection rejects the macOS system launchers
+		// before any execution, discovers real installations and probes java
+		// and javac inside the real sandbox launch under the run's effective
+		// environment; the recorded causes follow into the managed fallback's
+		// error when it also fails. The run's frozen development-tool
+		// directories lead the candidate order, ahead of the ambient PATH.
+		if res, err := resolveHostJDK(ctx, toolchainDirJavaCandidates(dirs), probeBin, req, env, wt, tmp, extraWritable, &attempts); err == nil {
+			return res, nil
+		} else {
+			hostPartial = err
 		}
-		probeEnv := os.Environ()
-		if tool == toolenv.Pnpm {
-			node := resolved[toolenv.Node]
-			if node == nil {
-				return nil, fmt.Errorf("pnpm: the selected Node.js runtime is unavailable for the pnpm probe")
+	} else {
+		// #1198: the configured development-tool directories decide first, in
+		// the Runner's frozen precedence order; the ambient PATH is only the
+		// fallback for a tool no configured directory carries. Every candidate
+		// is verified by the same real sandbox launch the command itself will
+		// use, with exactly the read grants the selection travels with; an
+		// incompatible or unusable candidate records its phase and cause and
+		// falls through to the next one and then to PATH. A compatible host
+		// lacking a required sibling stays a concrete prerequisite failure
+		// (the unchanged existing rule).
+		for _, host := range toolchainHostCandidates(dirs, probeBin) {
+			probeEnv := os.Environ()
+			if tool == toolenv.Pnpm {
+				node := resolved[toolenv.Node]
+				if node == nil {
+					return nil, fmt.Errorf("pnpm: the selected Node.js runtime is unavailable for the pnpm probe")
+				}
+				// The pnpm launcher runs under the selected Node; probe the host
+				// pnpm with that Node leading PATH so the pairing is verified.
+				path := toolchainPath(node.binDir, toolEnvPath(nil))
+				pathEntry := "PATH=" + path
+				probeEnv = append(overrideEnv(probeEnv, []string{pathEntry}), pathEntry)
 			}
-			// The pnpm launcher runs under the selected Node; probe the host
-			// pnpm with that Node leading PATH so the pairing is verified.
-			path := toolchainPath(node.binDir, toolEnvPath(nil))
-			probeEnv = append(overrideEnv(probeEnv, []string{"PATH=" + path}), "PATH="+path)
-		}
-		hostVersion := toolchainProbeVersionEnv(ctx, host, probeBin, tool, probeEnv)
-		if hostVersion != "" && hostToolCompatible(tool, hostVersion, req.request) && versionRangesAccept(req.ranges, hostVersion) {
+			hostVersion := toolchainProbeVersionEnv(ctx, host, probeBin, tool, probeEnv)
+			if hostVersion == "" {
+				attempts.record("%s: host probe did not report a usable version", host)
+				// An unprovable configured or PATH candidate is not usable: the
+				// next candidate decides, and the managed fallback follows when
+				// none is usable.
+				continue
+			}
+			if !hostToolCompatible(tool, hostVersion, req.request) || !versionRangesAccept(req.ranges, hostVersion) {
+				attempts.record("%s: version %s does not satisfy the requested %s", host, hostVersion, req.request)
+				continue
+			}
 			res, err := resolveHostEntry(host, probeBin, req.entry, tool)
-			if err == nil {
-				res.actual = hostVersion
-				return res, nil
-			}
-			if tool == toolenv.JDK {
-				// A host JRE is not a usable JDK: keep going so a managed
-				// complete JDK can satisfy the compilation requirement.
-				hostPartial = err
-			} else {
-				// A compatible host lacking a required sibling (for example
-				// node without npm) is a concrete prerequisite failure, not
-				// a reason to silently use a partial host distribution.
+			if err != nil {
+				// A compatible host lacking a required sibling (for example node
+				// without npm) is a concrete prerequisite failure, not a reason
+				// to silently use a partial host distribution.
 				return nil, err
 			}
+			// The real sandbox launch verifies the candidate with exactly the
+			// read grants the selection travels with: the exact entry file, or
+			// pnpm's already-selected Node runtime beside it. A candidate that
+			// cannot load or run under the actual boundary records its phase
+			// and cause and the next candidate decides.
+			sels := []execprep.Selection{{Tool: tool, Entry: res.entry, Version: req.request, Source: execprep.SourceHost}}
+			if tool == toolenv.Pnpm {
+				if node := resolved[toolenv.Node]; node != nil {
+					sels = append(sels, execprep.Selection{Tool: toolenv.Node, Entry: node.entry, Release: node.releaseDir, Source: execprep.SourceHost})
+				}
+			}
+			probeArgv := append([]string{res.entry}, probeVersionArg(tool))
+			if v, phase, cause := toolchainProbeSandbox(ctx, probeArgv, func(text string) string { return parseProbeVersion(tool, text) }, probeEnv, env, wt, tmp, extraWritable, sels); cause != "" {
+				attempts.record("%s: %s: %s", host, phase, cause)
+				continue
+			} else if v != "" {
+				hostVersion = v
+			}
+			res.actual = hostVersion
+			return res, nil
 		}
 	}
 
 	// No usable compatible host: provision through the shared managed cache.
+	// The recorded candidate causes follow into the fallback's error so the
+	// failure names what was wrong at which stage.
+	unusable := func(defaultCause string) error {
+		if causes := attempts.join(); causes != "" {
+			return fmt.Errorf("%s: %s; %s", tool, causes, defaultCause)
+		}
+		return fmt.Errorf("%s: %s", tool, defaultCause)
+	}
 	if t.cachePath == "" {
 		if hostPartial != nil {
-			return nil, fmt.Errorf("%s: %v; install a complete host JDK or configure the Runner's go_build_cache", tool, hostPartial)
+			return nil, fmt.Errorf("%s: %v; no managed tool cache is configured, so install a complete host JDK or configure the Runner's go_build_cache", tool, hostPartial)
 		}
-		return nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, probeBin)
+		return nil, unusable(fmt.Sprintf("no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", probeBin))
 	}
 	root := t.resolveSharedToolCache()
 	if root == "" {
 		if reason := t.toolCacheIssueText(); reason != "" {
 			return nil, fmt.Errorf("%s: managed tool cache unavailable: %s", tool, reason)
 		}
-		return nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, probeBin)
+		return nil, unusable(fmt.Sprintf("no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", probeBin))
 	}
 	layout := gocache.ToolsLayout(t.cachePath)
 	if layout.Path != root {

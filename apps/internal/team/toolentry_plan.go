@@ -55,6 +55,12 @@ type toolPlan struct {
 	wrapper  bool
 	shell    bool
 	snapshot checkenv.Snapshot
+	// devTools are the supported development tools (#1198) the command
+	// names and the run's frozen directories carry; they resolve through
+	// the same frozen precedence and sandboxed probe as the managed
+	// families but have no release, cache or version requirement.
+	devTools []*devToolRequirement
+	pinDev   *devToolRequirement // non-nil: launch[0] becomes the resolved entry
 }
 
 func (p *toolPlan) add(tool toolenv.Tool, entry string, primary bool) *toolRequirement {
@@ -229,6 +235,11 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 		if tool == toolenv.Pnpm {
 			plan.add(toolenv.Node, "node", false)
 		}
+	} else {
+		// No managed family: a supported development tool (#1198) the run's
+		// frozen directories carry is prepared through the same frozen
+		// precedence and verified probe; anything else runs untouched.
+		plan.devTools = planDevTools(rawTarget, t.toolchainDirs())
 	}
 
 	// Version facts come from the real entry argv and its effective working
@@ -272,7 +283,7 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 			plan.add(toolenv.Node, "node", false)
 		}
 	}
-	if len(plan.required) == 0 {
+	if len(plan.required) == 0 && len(plan.devTools) == 0 {
 		return nil, nil
 	}
 	// pnpm always runs under the selected Node.js runtime: when pnpm is
@@ -284,8 +295,12 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 			nodeReq.entry = "node"
 		}
 	}
-	if direct && !wrapper && primary != nil {
-		plan.pinTool = primary.tool
+	if direct && !wrapper {
+		if primary != nil {
+			plan.pinTool = primary.tool
+		} else if len(plan.devTools) == 1 {
+			plan.pinDev = plan.devTools[0]
+		}
 	}
 	if err := plan.chooseVersions(); err != nil {
 		return nil, err

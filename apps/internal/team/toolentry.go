@@ -63,8 +63,9 @@ const (
 
 // probeTimeout bounds one host toolchain version/functional probe of the
 // Team families entry (execprep's shared Go/Node probe keeps its own
-// bound).
-const probeTimeout = 10 * time.Second
+// bound). It is a variable only so failure-path tests can bound the
+// launcher-loop recovery; production always uses the 10s bound.
+var probeTimeout = 10 * time.Second
 
 // provisionAcquire is the supply wave's entry. It is a variable only so
 // tests can replace it; production always uses provision.Acquire.
@@ -188,7 +189,7 @@ func (t *team) planAndResolveToolchain(ctx context.Context, argv []string, wt, t
 	if err != nil {
 		return nil, nil, nil, func() {}, err
 	}
-	if plan == nil || len(plan.required) == 0 {
+	if plan == nil || (len(plan.required) == 0 && len(plan.devTools) == 0) {
 		// No managed family: the command runs untouched, and the launch
 		// argv must stay the complete original argv (including explicit
 		// path-qualified entries) so the sandbox build never sees an
@@ -220,6 +221,12 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 			_ = closes[i]()
 		}
 	}
+	// One read of the frozen development-tool directories per command
+	// execution (#1198 wave 2): every family of this command selects under
+	// the same effective snapshot, through the team.toolchainDirs()
+	// consumption entry. The live configuration refresh updates the entry's
+	// source between executions; a command never mixes two configurations.
+	dirs := t.toolchainDirs()
 	resolved := map[toolenv.Tool]*resolvedTool{}
 	for tool, res := range preResolved {
 		resolved[tool] = res
@@ -230,7 +237,7 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 		if _, done := resolved[req.tool]; done {
 			continue
 		}
-		res, rerr := t.resolveCommandTool(ctx, argv, req, resolved, wt, tmp, env, extraWritable)
+		res, rerr := t.resolveCommandTool(ctx, argv, req, resolved, wt, tmp, env, extraWritable, dirs)
 		if rerr != nil {
 			if plan.needs(toolenv.Pnpm) && req.tool == toolenv.Node {
 				rerr = fmt.Errorf("pnpm requires a selected Node.js runtime: %w", rerr)
@@ -243,7 +250,18 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 		}
 		resolved[req.tool] = res
 	}
+	// The command-named supported development tools (#1198) verify through
+	// the same sandboxed candidate flow; a configured candidate that cannot
+	// run under the real boundary fails the command pre-start with the
+	// recorded phase and cause.
+	if len(plan.devTools) > 0 {
+		if err := resolveDevTools(ctx, plan.devTools, argv, wt, tmp, env, extraWritable); err != nil {
+			closeAll()
+			return nil, nil, func() {}, err
+		}
+	}
 	additions := toolchainAdditions(plan, resolved, tmp, env)
+	additions = devToolAdditions(plan, additions)
 	// Final guard against the real Acquire Dir and the complete normalized
 	// writable set that sandboxPaths derives (including wt and the stage
 	// dir). Any refusal closes every installation acquired for this command.
@@ -272,6 +290,9 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 		if res := resolved[plan.pinTool]; res != nil && res.entry != "" {
 			launch[0] = res.entry
 		}
+	}
+	if len(launch) > 0 && plan.pinDev != nil && plan.pinDev.entry != "" {
+		launch[0] = plan.pinDev.entry
 	}
 	plan.resolved = resolved
 	return launch, additions, closeAll, nil
@@ -307,6 +328,7 @@ func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWri
 		Env:           env,
 		ExtraWritable: extraWritable,
 		ExtraFamilies: extra,
+		HostDirs:      t.toolchainDirs(),
 		Cache: func() (path, root, issue string) {
 			if t.cachePath == "" {
 				return "", "", ""
