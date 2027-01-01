@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -317,10 +318,18 @@ func waitRemoteResume(ctx context.Context, wake <-chan struct{}) error {
 	}
 }
 
+// remoteGit runs git in dir and returns its trimmed stdout. Stdout and stderr
+// are captured separately so diagnostics that some hosts print on stderr (for
+// example macOS xcrun cache warnings from the git shim) never contaminate the
+// returned output; stderr is preserved verbatim on failures.
 func remoteGit(ctx context.Context, dir string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
 	if err != nil {
-		return "", fmt.Errorf("fixture git %s: %w: %s", args[0], err, out)
+		return "", fmt.Errorf("fixture git %s: %w: stdout %q stderr %q", args[0], err, stdout.String(), stderr.String())
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSpace(stdout.String()), nil
 }
