@@ -31,9 +31,10 @@ type resolvedTool struct {
 	tool       toolenv.Tool
 	releaseDir string // non-empty for a managed release (holds the lease)
 	binDir     string
-	entry      string // absolute executable for the requested command
-	javaHome   string // JDK home for JAVA_HOME
-	actual     string // actual probed/published version of the selected release
+	entry      string   // absolute executable for the requested command
+	javaHome   string   // JDK home for JAVA_HOME
+	actual     string   // actual probed/published version of the selected release
+	companions []string // verified auxiliary entries for member PATH
 	closeFn    func() error
 }
 
@@ -76,58 +77,37 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 		// lacking a required sibling stays a concrete prerequisite failure
 		// (the unchanged existing rule).
 		for _, host := range toolchainHostCandidates(dirs, probeBin, wt, env) {
-			// One probe composition for every candidate flow: the environment
-			// the launch itself will effectively run under.
 			probeEnv := toolchainProbeEnv(env)
+			sels := []execprep.Selection{{Tool: tool, Entry: host, Source: execprep.SourceHost}}
 			if tool == toolenv.Pnpm {
 				node := resolved[toolenv.Node]
 				if node == nil {
 					return nil, fmt.Errorf("pnpm: the selected Node.js runtime is unavailable for the pnpm probe")
 				}
-				// The pnpm launcher runs under the selected Node; probe the host
-				// pnpm with that Node leading PATH so the pairing is verified.
-				path := toolchainPath(node.binDir, toolEnvPath(nil))
-				pathEntry := "PATH=" + path
+				pathEntry := "PATH=" + toolchainPath(node.binDir, toolEnvPath(env))
 				probeEnv = append(overrideEnv(probeEnv, []string{pathEntry}), pathEntry)
+				sels = append(sels, execprep.Selection{Tool: toolenv.Node, Entry: node.entry, Release: node.releaseDir})
 			}
-			hostVersion := toolchainProbeVersionEnv(ctx, host, probeBin, tool, probeEnv)
-			if hostVersion == "" {
-				attempts.record("%s: host probe did not report a usable version", host)
-				// An unprovable configured or PATH candidate is not usable: the
-				// next candidate decides, and the managed fallback follows when
-				// none is usable.
+			version, phase, cause := probeToolEntry(ctx, tool, host, probeEnv, env, wt, tmp, extraWritable, sels)
+			if cause != "" {
+				attempts.record("%s: %s: %s", host, phase, cause)
 				continue
 			}
-			if !hostToolCompatible(tool, hostVersion, req.request) || !versionRangesAccept(req.ranges, hostVersion) {
-				attempts.record("%s: version %s does not satisfy the requested %s", host, hostVersion, req.request)
+			if !hostToolCompatible(tool, version, req.request) || !versionRangesAccept(req.ranges, version) {
+				attempts.record("%s: version %q does not satisfy the requested %s", host, version, req.request)
 				continue
 			}
 			res, err := resolveHostEntry(host, probeBin, req.entry, tool)
 			if err != nil {
-				// A compatible host lacking a required sibling (for example node
-				// without npm) is a concrete prerequisite failure, not a reason
-				// to silently use a partial host distribution.
 				return nil, err
 			}
-			// The real sandbox launch verifies the candidate with exactly the
-			// read grants the selection travels with: the exact entry file, or
-			// pnpm's already-selected Node runtime beside it. A candidate that
-			// cannot load or run under the actual boundary records its phase
-			// and cause and the next candidate decides.
-			sels := []execprep.Selection{{Tool: tool, Entry: res.entry, Version: req.request, Source: execprep.SourceHost}}
-			if tool == toolenv.Pnpm {
-				if node := resolved[toolenv.Node]; node != nil {
-					sels = append(sels, execprep.Selection{Tool: toolenv.Node, Entry: node.entry, Release: node.releaseDir, Source: execprep.SourceHost})
+			if res.entry != host {
+				if _, phase, cause := verifyHostCandidate(ctx, tool, res.entry, probeBin, env, env, wt, tmp, extraWritable); cause != "" {
+					attempts.record("%s: %s: %s", res.entry, phase, cause)
+					continue
 				}
 			}
-			probeArgv := append([]string{res.entry}, probeEntryArgv(tool, res.entry)...)
-			if v, phase, cause := toolchainProbeSandbox(ctx, probeArgv, func(text string) string { return parseProbeVersion(tool, text) }, probeEnv, env, wt, tmp, extraWritable, sels); cause != "" {
-				attempts.record("%s: %s: %s", host, phase, cause)
-				continue
-			} else if v != "" {
-				hostVersion = v
-			}
-			res.actual = hostVersion
+			res.actual = version
 			return res, nil
 		}
 	}

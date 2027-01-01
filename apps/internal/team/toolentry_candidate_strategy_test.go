@@ -129,7 +129,7 @@ func TestDevToolConfiguredCandidatesBothOrders(t *testing.T) {
 
 	// Bad first, good second: the second candidate wins.
 	tk, wt, tmp := unitToolchainTeamWithDirs(t, "", []string{unusable, good})
-	res, err := tk.preparePlanToolchain(context.Background(), []string{"make", "all"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
+	res, err := tk.prepareToolchain(context.Background(), []string{"make", "all"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("the usable configured make must win after the boundary refusal: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestDevToolConfiguredCandidatesBothOrders(t *testing.T) {
 	unusable2 := filepath.Join(base, "unusable-tools-2")
 	writeRealScript(t, filepath.Join(unusable2, "make"), "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'GNU Make 4.3'; fi\n")
 	tk2, wt2, tmp2 := unitToolchainTeamWithDirs(t, "", []string{good2, unusable2})
-	res2, err := tk2.preparePlanToolchain(context.Background(), []string{"make", "all"}, wt2, tmp2, []string{"TMPDIR=" + tmp2}, nil, nil, nil)
+	res2, err := tk2.prepareToolchain(context.Background(), []string{"make", "all"}, wt2, tmp2, []string{"TMPDIR=" + tmp2}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("the usable first candidate must win without the second: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestDevToolConfiguredCandidatesBothOrders(t *testing.T) {
 	// Every candidate refused: pre-start failure naming both phases and
 	// causes.
 	tk3, wt3, tmp3 := unitToolchainTeamWithDirs(t, "", []string{unusable, unusable2})
-	_, err = tk3.preparePlanToolchain(context.Background(), []string{"make", "all"}, wt3, tmp3, []string{"TMPDIR=" + tmp3}, nil, nil, nil)
+	_, err = tk3.prepareToolchain(context.Background(), []string{"make", "all"}, wt3, tmp3, []string{"TMPDIR=" + tmp3}, nil, nil, nil)
 	if err == nil {
 		t.Fatal("every candidate refused must fail the command pre-start")
 	}
@@ -298,11 +298,8 @@ func TestStageDevToolBinOnlyOnMutualShadowing(t *testing.T) {
 	// cmake selected from A, make selected from B: no directory carries the
 	// other tool's name, so the plain directory PATH already expresses the
 	// selection and no staging directory is created.
-	reqs := []*devToolRequirement{
-		{name: "cmake", binDir: dirA, entry: filepath.Join(dirA, "cmake")},
-		{name: "make", binDir: dirB, entry: filepath.Join(dirB, "make")},
-	}
-	stage, err := stageDevToolBin(reqs, tmp)
+	entries := []string{filepath.Join(dirA, "cmake"), filepath.Join(dirB, "make")}
+	stage, err := stageToolEntries(entries, []string{dirA, dirB}, tmp, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,14 +310,14 @@ func TestStageDevToolBinOnlyOnMutualShadowing(t *testing.T) {
 	// A also carries make: A's make could shadow B's selected make on a
 	// plain directory PATH, so the selected entries are staged.
 	writeRealScript(t, filepath.Join(dirA, "make"), "#!/bin/sh\n")
-	stage, err = stageDevToolBin(reqs, tmp)
+	stage, err = stageToolEntries(entries, []string{dirA, dirB}, tmp, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stage == "" {
 		t.Fatal("a selected directory carrying the other tool's name must stage the entries")
 	}
-	for name, want := range map[string]string{"make": reqs[1].entry, "cmake": reqs[0].entry} {
+	for name, want := range map[string]string{"make": entries[1], "cmake": entries[0]} {
 		got, err := os.Readlink(filepath.Join(stage, name))
 		if err != nil {
 			t.Fatalf("staged %s: %v", name, err)
@@ -369,9 +366,8 @@ func TestMemberShellResolvesSelectedEntriesAcrossShadowedDirs(t *testing.T) {
 	// The staged entries are the isolation: each command name resolves
 	// through one symlink to exactly the entry the shared candidate strategy
 	// verified — B's make, never A's refused one beside A's selected cmake.
-	stage := filepath.Join(tm.dir, "tmp", "w1", "devtool-bin")
 	for name, want := range map[string]string{"make": makeBin, "cmake": cmakeBin} {
-		got, err := os.Readlink(filepath.Join(stage, name))
+		got, err := os.Readlink(fieldValue(report, name))
 		if err != nil {
 			t.Fatalf("staged %s: %v", name, err)
 		}

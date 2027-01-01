@@ -51,7 +51,7 @@ func TestExecEnvReusesLaunchAssembly(t *testing.T) {
 
 	// The launch's selections travel as explicit read grants on the exec
 	// context, composing with the command's own selections.
-	execCtx := withMemberToolReadGrants(s.withWorkspaceHistory(t.Context()), s.memberLaunchSels)
+	execCtx := withToolReadGrants(s.withWorkspaceHistory(t.Context()), s.memberLaunchSels)
 	grants := toolReadGrants(execCtx)
 	mounts := sandboxReadOnlyFromContext(execCtx)
 	for _, want := range []string{"/managed/jdk", "/managed/python"} {

@@ -105,7 +105,17 @@ type hostSelection struct {
 // flow outright: it is never silently traded for the next candidate or a
 // partial selection.
 func tryHostCandidate(ctx context.Context, req Request, tool toolenv.Tool, bin, exe, command, cand string, attempts *hostAttempts) (*hostSelection, error) {
-	version := ProbeVersion(ctx, cand, bin, tool)
+	var version string
+	if req.VerifyHost != nil {
+		v, phase, cause := req.VerifyHost(ctx, tool, cand, bin)
+		if cause != "" {
+			attempts.record("%s: %s: %s", cand, phase, cause)
+			return nil, nil
+		}
+		version = v
+	} else {
+		version = ProbeVersion(ctx, cand, bin, tool)
+	}
 	if version == "" {
 		attempts.record("%s: host probe did not report a usable version", cand)
 		return nil, nil
@@ -155,6 +165,24 @@ func tryHostCandidate(ctx context.Context, req Request, tool toolenv.Tool, bin, 
 			attempts.record("host Node %s at %s: bundled npm could not be verified: %v", version, cand, probeErr)
 			return nil, nil
 		}
+		if req.VerifyHost != nil {
+			npm, err := companionNPMEntry(filepath.Dir(cand))
+			if err != nil {
+				attempts.npmRejected = true
+				attempts.record("host Node %s at %s: %v", version, cand, err)
+				return nil, nil
+			}
+			actual, phase, cause := req.VerifyHost(ctx, tool, npm, bin)
+			if cause != "" || actual == "" {
+				attempts.npmRejected = true
+				if cause == "" {
+					phase, cause = "sandbox launch", "bundled npm did not report a usable version"
+				}
+				attempts.record("host Node %s at %s: bundled npm %s: %s", version, cand, phase, cause)
+				return nil, nil
+			}
+			v = actual
+		}
 		if cerr := npmConstraintError(npmConstraints, v); cerr != nil {
 			attempts.npmRejected = true
 			attempts.record("host Node %s at %s: %v", version, cand, cerr)
@@ -178,14 +206,11 @@ func tryHostCandidate(ctx context.Context, req Request, tool toolenv.Tool, bin, 
 	// selection stands. A binary that works with a plain host exec but
 	// cannot load or run under the actual boundary records its phase and
 	// cause and the next candidate decides.
-	if req.VerifyHost != nil {
-		v, phase, cause := req.VerifyHost(ctx, tool, entry, bin)
+	if req.VerifyHost != nil && entry != cand {
+		_, phase, cause := req.VerifyHost(ctx, tool, entry, bin)
 		if cause != "" {
 			attempts.record("%s: %s: %s", cand, phase, cause)
 			return nil, nil
-		}
-		if v != "" {
-			version = v
 		}
 	}
 	if tool == toolenv.Node && len(npmConstraints) == 0 {

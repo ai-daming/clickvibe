@@ -91,10 +91,9 @@ func TestSandboxProbeFallsBackToNextConfiguredCandidate(t *testing.T) {
 	if launch[0] != goodNode {
 		t.Fatalf("launch entry = %q, want the second configured candidate %q", launch[0], goodNode)
 	}
-	// The bare pinned entry launches the selected absolute binary and adds
-	// no PATH of its own, the same rule as a pinned host managed family.
-	if pathAdd := pathAddition(additions); pathAdd != "" {
-		t.Fatalf("pinned bare selection must not add PATH, got %q", pathAdd)
+	// Child processes also look up the selected Node on PATH.
+	if pathAdd := pathAddition(additions); !strings.HasPrefix(pathAdd, "PATH="+good+string(os.PathListSeparator)) {
+		t.Fatalf("pinned launch must pass the selected Node directory on PATH, got %q", pathAdd)
 	}
 }
 

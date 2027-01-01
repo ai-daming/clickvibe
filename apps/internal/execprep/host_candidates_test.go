@@ -137,3 +137,38 @@ func TestResolveFamilyNilSeamsKeepSingleLookup(t *testing.T) {
 		t.Fatalf("selection = %+v, want the single controlled-PATH host candidate %q", sel, goodBin)
 	}
 }
+
+func TestResolveFamilyRefusesBundledNPMUnavailableInSandbox(t *testing.T) {
+	first := filepath.Join(t.TempDir(), "first")
+	second := filepath.Join(t.TempDir(), "second")
+	fHostNodeDist(t, first, DefaultNodeVersion, "11.8.0")
+	fHostNodeDist(t, second, DefaultNodeVersion, "11.8.0")
+	req := Request{
+		Argv: []string{"node", "--version"},
+		Tmp:  t.TempDir(), Worktree: t.TempDir(),
+		HostCandidates: func(bin string) []string {
+			return []string{filepath.Join(first, bin), filepath.Join(second, bin)}
+		},
+		Requirement: func(tool toolenv.Tool, actual string) (Constraint, bool) {
+			return Constraint{Version: DefaultNodeVersion, NPMConstraints: []string{">=11"}}, true
+		},
+		VerifyHost: func(_ context.Context, _ toolenv.Tool, entry, bin string) (string, string, string) {
+			switch entry {
+			case filepath.Join(first, "npm"):
+				return "", "sandbox launch", "npm payload unreadable"
+			case filepath.Join(second, "npm"):
+				return "11.8.0", "", ""
+			default:
+				return DefaultNodeVersion, "", ""
+			}
+		},
+	}
+	result, err := Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer result.Close()
+	if got := result.Selections[0]; got.Entry != filepath.Join(second, "node") || got.NPMVersion != "11.8.0" {
+		t.Fatalf("selected %+v, want the Node distribution whose npm can run in the sandbox", got)
+	}
+}

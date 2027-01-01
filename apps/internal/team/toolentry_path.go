@@ -8,6 +8,7 @@ package team
 // selected for the command.
 
 import (
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
@@ -24,7 +25,7 @@ func containsString(list []string, want string) bool {
 // tools. env is the environment already composed for the run (used for
 // its PATH base); the caller appends these additions after overriding the
 // same keys.
-func toolchainAdditions(plan *toolPlan, resolved map[toolenv.Tool]*resolvedTool, tmp string, env []string) []string {
+func toolchainAdditions(plan *toolPlan, resolved map[toolenv.Tool]*resolvedTool, tmp string, env []string, configured map[toolenv.Tool]bool) []string {
 	var additions []string
 	var dirs []string
 	var tools []toolenv.Tool
@@ -38,13 +39,10 @@ func toolchainAdditions(plan *toolPlan, resolved map[toolenv.Tool]*resolvedTool,
 		if res.releaseDir != "" {
 			anyManaged = true
 		}
-		// A host-compatible primary command is pinned to its absolute
-		// binary (argv[0] replaced), so it needs no PATH entry. Managed
-		// releases always lead PATH (their bin holds sibling entries such
-		// as npm/gofmt/javac), and every secondary tool (a script's
-		// Python, pnpm's selected Node) joins PATH so the launched
-		// command resolves the selected version.
-		include := res.releaseDir != "" || req.tool != plan.pinTool
+		// Children of configured tools, managed releases and auxiliary
+		// launchers must find the selected runtime through PATH too.
+		include := configured[req.tool] || res.releaseDir != "" || req.tool != plan.pinTool ||
+			nodeLauncherBinDir(execprep.Selection{Tool: req.tool, Entry: res.entry}) != ""
 		if include && res.binDir != "" && !containsString(dirs, res.binDir) {
 			dirs = append(dirs, res.binDir)
 		}

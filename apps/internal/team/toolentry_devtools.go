@@ -64,7 +64,7 @@ func planDevTool(rawTarget string, dirs []string) *devToolRequirement {
 	// families' entries for the heartbeat's directory probe; the planner
 	// never prepares them a second time here.)
 	switch base {
-	case "go", "gofmt", "node", "nodejs", "npm", "npx", "corepack", "java", "javac", "python", "python3", "pnpm", "gradle", "gradlew":
+	case "go", "gofmt", "node", "nodejs", "npm", "npx", "corepack", "java", "javac", "python", "python3", "pnpm", "gradlew":
 		return nil
 	}
 	req := &devToolRequirement{name: spec.Name, args: spec.Args}
@@ -90,16 +90,24 @@ func planDevTool(rawTarget string, dirs []string) *devToolRequirement {
 // usable, the command fails pre-start with the recorded causes — running
 // an ambient-PATH binary past a configured directory's refused candidate
 // would betray the frozen precedence the selection rules promise.
-func resolveDevTools(ctx context.Context, reqs []*devToolRequirement, wt, tmp string, env, extraWritable []string) error {
+func resolveDevTools(ctx context.Context, reqs []*devToolRequirement, wt, tmp string, env, extraWritable []string, jdk *resolvedTool) error {
 	for _, req := range reqs {
 		attempts := &candidateAttempts{}
 		probeEnv := toolchainProbeEnv(env)
+		probeCtx := ctx
+		if req.name == "gradle" {
+			if jdk == nil {
+				return fmt.Errorf("gradle: no selected JDK runtime for the configured launcher")
+			}
+			probeEnv = jdkEffectiveProbeEnv(env, jdk.javaHome, jdk.binDir)
+			probeCtx = withToolReadGrants(ctx, []execprep.Selection{{Tool: toolenv.JDK, Entry: jdk.entry, Release: jdk.releaseDir}})
+		}
 		for _, cand := range req.candidates {
 			// The probe's read grants are exactly the selection's: the exact
 			// configured entry file. Nothing else is derived.
 			probeArgv := append([]string{cand.entry}, req.args...)
 			sels := []execprep.Selection{{Tool: toolenv.Tool(req.name), Entry: cand.entry, Source: execprep.SourceHost}}
-			version, phase, cause := toolchainProbeSandbox(ctx, probeArgv, parseDevToolVersion, probeEnv, env, wt, tmp, extraWritable, sels)
+			version, phase, cause := toolchainProbeSandbox(probeCtx, probeArgv, parseDevToolVersion, probeEnv, env, wt, tmp, extraWritable, sels)
 			if cause != "" {
 				attempts.record("%s: %s: %s", cand.entry, phase, cause)
 				continue
@@ -114,69 +122,41 @@ func resolveDevTools(ctx context.Context, reqs []*devToolRequirement, wt, tmp st
 	return nil
 }
 
-// stageDevToolBin builds the task-private bin directory that carries
-// exactly the selected entries under their command names (#1198). Whole
-// selected directories on PATH cannot express the selection when two
-// configured directories carry the same tool: A's refused X must never
-// shadow B's selected X just because A also holds a selected Y, and no
-// directory order fixes that mutual shadowing. The staging directory
-// resolves it with the selected-entry isolation the pinned argv[0]
-// already guarantees for the launched command itself: one symlink per
-// selected entry, ahead of every configured directory, so a shell string
-// or a child resolves each command name to exactly the entry the shared
-// candidate strategy verified. Each symlink target is the selection's own
-// read grant, so the boundary sees the same verified file. It returns
-// "" when no selected pair shadows — the common single-directory case
-// keeps the plain directory PATH — and the directory is created only when
-// the isolation is needed. Bounded: at most one entry per supported tool.
-func stageDevToolBin(reqs []*devToolRequirement, tmp string) (string, error) {
-	var selected []*devToolRequirement
-	for _, req := range reqs {
-		if req.entry != "" {
-			selected = append(selected, req)
-		}
-	}
-	shadowed := false
-	for _, a := range selected {
-		for _, b := range selected {
-			if a == b || b.binDir == a.binDir {
-				continue
+// stageToolEntries gives the selected executables stable precedence when
+// PATH directory order would shadow any of them. Each launch gets its own
+// directory so a later configuration cannot reuse stale staged links.
+func stageToolEntries(entries, dirs []string, tmp string, force bool) (string, error) {
+	shadowed := force
+	for _, entry := range entries {
+		name := strings.TrimSuffix(filepath.Base(entry), exeSuffix())
+		for _, dir := range dirs {
+			if dir == filepath.Dir(entry) {
+				break
 			}
-			if _, ok := toolchainDirExecutable(b.binDir, a.name); ok {
+			if _, ok := toolchainDirExecutable(dir, name); ok {
 				shadowed = true
+				break
 			}
 		}
 	}
 	if !shadowed {
 		return "", nil
 	}
-	stage := filepath.Join(tmp, "devtool-bin")
-	if err := os.MkdirAll(stage, 0o755); err != nil {
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		return "", fmt.Errorf("development tools: prepare the task directory: %w", err)
+	}
+	stage, err := os.MkdirTemp(tmp, "devtool-bin-")
+	if err != nil {
 		return "", fmt.Errorf("development tools: create the selected-entries bin directory: %w", err)
 	}
-	for _, req := range selected {
-		link := filepath.Join(stage, req.name)
-		_ = os.Remove(link)
-		if err := os.Symlink(req.entry, link); err != nil {
-			return "", fmt.Errorf("development tools: stage the selected %s entry: %w", req.name, err)
+	for _, entry := range entries {
+		name := filepath.Base(entry)
+		if err := os.Symlink(entry, filepath.Join(stage, name)); err != nil {
+			_ = os.RemoveAll(stage)
+			return "", fmt.Errorf("development tools: stage the selected %s entry: %w", name, err)
 		}
 	}
 	return stage, nil
-}
-
-// devToolDirs returns the selected directories of resolved development
-// tools, in requirement order, without duplicates.
-func devToolDirs(reqs []*devToolRequirement) []string {
-	var dirs []string
-	for _, req := range reqs {
-		if req.entry == "" {
-			continue
-		}
-		if !containsString(dirs, req.binDir) {
-			dirs = append(dirs, req.binDir)
-		}
-	}
-	return dirs
 }
 
 // prependDevToolDirs prepends the development tools' selected-entries bin
@@ -184,7 +164,7 @@ func devToolDirs(reqs []*devToolRequirement) []string {
 // composed additions' PATH, in requirement order, so children of the
 // command resolve each configured tool to exactly its selected entry,
 // ahead of the ambient PATH.
-func prependDevToolDirs(stage string, dirs []string, additions []string) []string {
+func prependDevToolDirs(stage string, dirs []string, additions, env []string) []string {
 	if stage != "" {
 		dirs = append([]string{stage}, dirs...)
 	}
@@ -199,34 +179,74 @@ func prependDevToolDirs(stage string, dirs []string, additions []string) []strin
 			return append(overrideEnv(additions, []string{"PATH=" + path}), "PATH="+path)
 		}
 	}
-	path := toolEnvPath(nil)
+	path := toolEnvPath(env)
 	for i := len(dirs) - 1; i >= 0; i-- {
 		path = toolchainPath(dirs[i], path)
 	}
 	return append(additions, "PATH="+path)
 }
 
-// devToolAdditions prepends the selected development tools' entries and
-// directories to the composed additions' PATH. A bare command is already
-// pinned to its absolute entry and needs no PATH entry of its own; shell
-// strings and children do. A staging failure fails the command pre-start:
-// composing the environment the command will actually run under is part
-// of the preparation, not a detail to degrade silently.
-func devToolAdditions(plan *toolPlan, additions []string, tmp string) ([]string, error) {
-	var dirs []string
-	for _, req := range plan.devTools {
-		if req.entry == "" || (plan.pinDev == req && !plan.shell) {
+// selectedToolPath applies one PATH order across selected managed families
+// and development tools. An unmanaged directory which also contains a
+// rejected managed executable contributes only its selected entries.
+func selectedToolPath(plan *toolPlan, resolved map[toolenv.Tool]*resolvedTool, additions []string, tmp string, env []string) ([]string, error) {
+	var entries, dirs []string
+	for _, req := range plan.required {
+		res := resolved[req.tool]
+		if res == nil {
 			continue
 		}
-		if !containsString(dirs, req.binDir) {
-			dirs = append(dirs, req.binDir)
+		entries = appendUnique(entries, res.entry)
+		if req.tool == toolenv.JDK {
+			for _, name := range []string{"java", "javac"} {
+				if entry, ok := toolchainDirExecutable(res.binDir, name); ok {
+					entries = appendUnique(entries, entry)
+				}
+			}
+		}
+		for _, entry := range res.companions {
+			entries = appendUnique(entries, entry)
 		}
 	}
-	stage, err := stageDevToolBin(plan.devTools, tmp)
+	forceStage := false
+	for _, req := range plan.devTools {
+		if req.entry == "" {
+			continue
+		}
+		if hasUnselectedManagedEntry(req.binDir, entries) {
+			forceStage = true
+		} else {
+			dirs = appendUnique(dirs, req.binDir)
+		}
+	}
+	for _, req := range plan.devTools {
+		if req.entry != "" {
+			entries = appendUnique(entries, req.entry)
+		}
+	}
+	search := append([]string(nil), dirs...)
+	for _, item := range additions {
+		if path, ok := strings.CutPrefix(item, "PATH="); ok {
+			search = append(search, filepath.SplitList(path)...)
+			break
+		}
+	}
+	stage, err := stageToolEntries(entries, search, tmp, forceStage)
 	if err != nil {
 		return nil, err
 	}
-	return prependDevToolDirs(stage, dirs, additions), nil
+	return prependDevToolDirs(stage, dirs, additions, env), nil
+}
+
+func hasUnselectedManagedEntry(dir string, entries []string) bool {
+	for _, family := range memberResolutionOrder {
+		for _, name := range managedFamilyEntries(family) {
+			if path, ok := toolchainDirExecutable(dir, name); ok && !containsString(entries, path) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // parseDevToolVersion picks one bounded version line from a development
@@ -275,9 +295,21 @@ func devToolSelections(reqs []*devToolRequirement) []execprep.Selection {
 // file), through the same probe composition every other candidate flow
 // uses. phase/cause follow the shared probe's recording.
 func verifyHostCandidate(ctx context.Context, tool toolenv.Tool, entry, bin string, env, baseEnv []string, wt, tmp string, extraWritable []string) (version, phase, cause string) {
-	sels := []execprep.Selection{{Tool: tool, Entry: entry, Source: execprep.SourceHost}}
-	probeArgv := append([]string{entry}, probeEntryArgv(tool, entry)...)
-	return toolchainProbeSandbox(ctx, probeArgv, func(text string) string { return parseProbeVersion(tool, text) }, toolchainProbeEnv(env), baseEnv, wt, tmp, extraWritable, sels)
+	sel := execprep.Selection{Tool: tool, Entry: entry, Source: execprep.SourceHost}
+	probeEnv := toolchainProbeEnv(env)
+	if dir := nodeLauncherBinDir(sel); dir != "" {
+		pathEntry := "PATH=" + toolchainPath(dir, toolEnvPath(env))
+		probeEnv = append(overrideEnv(probeEnv, []string{pathEntry}), pathEntry)
+	}
+	return probeToolEntry(ctx, tool, entry, probeEnv, baseEnv, wt, tmp, extraWritable, []execprep.Selection{sel})
+}
+
+func probeToolEntry(ctx context.Context, tool toolenv.Tool, entry string, probeEnv, baseEnv []string, wt, tmp string, extraWritable []string, sels []execprep.Selection) (string, string, string) {
+	if tool == toolenv.Go {
+		probeEnv = localGoProbeEnv(probeEnv)
+	}
+	argv := append([]string{entry}, probeEntryArgv(tool, entry)...)
+	return toolchainProbeSandbox(ctx, argv, func(text string) string { return parseProbeVersion(tool, text) }, probeEnv, baseEnv, wt, tmp, extraWritable, sels)
 }
 
 // toolchainHostCandidateSeams are the shared candidate strategy's two
@@ -285,9 +317,9 @@ func verifyHostCandidate(ctx context.Context, tool toolenv.Tool, entry, bin stri
 // enumeration and the one real-boundary verification every managed Go/Node
 // selection — a formal check, a member command, a model launch or a
 // wrapper's proven extra family — goes through.
-func (t *team) toolchainHostCandidateSeams(env []string, wt, tmp string, extraWritable []string) (func(string) []string, func(context.Context, toolenv.Tool, string, string) (string, string, string)) {
+func toolchainHostCandidateSeams(dirs, env []string, wt, tmp string, extraWritable []string) (func(string) []string, func(context.Context, toolenv.Tool, string, string) (string, string, string)) {
 	candidates := func(bin string) []string {
-		return toolchainHostCandidates(t.toolchainDirs(), bin, wt, env)
+		return toolchainHostCandidates(dirs, bin, wt, env)
 	}
 	verify := func(ctx context.Context, tool toolenv.Tool, entry, bin string) (string, string, string) {
 		return verifyHostCandidate(ctx, tool, entry, bin, env, env, wt, tmp, extraWritable)

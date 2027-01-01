@@ -253,8 +253,7 @@ func toolchainProbeVersionEnv(ctx context.Context, path, bin string, tool toolen
 	default:
 		// Go probe must never trigger an implicit toolchain download from
 		// the caller's cwd, go env file or workspace.
-		overrides := []string{"GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GO111MODULE=off"}
-		env = append(overrideEnv(env, overrides), overrides...)
+		env = localGoProbeEnv(env)
 	}
 	cmd := exec.CommandContext(pctx, path, arg)
 	cmd.Env = env
@@ -283,6 +282,11 @@ func toolchainProbeVersionEnv(ctx context.Context, path, bin string, tool toolen
 		return strings.TrimSpace(text)
 	}
 	return toolEnvNormalized(tool, text)
+}
+
+func localGoProbeEnv(env []string) []string {
+	overrides := []string{"GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GO111MODULE=off"}
+	return append(overrideEnv(env, overrides), overrides...)
 }
 
 // parseJDKVersion extracts the version from java -version output such as
@@ -323,9 +327,12 @@ func jdkHomeFromBinary(binary string) string {
 	if jdkSystemLauncherPath(real) {
 		return ""
 	}
-	dir := filepath.Dir(real)
-	if filepath.Base(dir) == "bin" {
-		return filepath.Dir(dir)
+	home := filepath.Dir(real)
+	if filepath.Base(home) == "bin" {
+		home = filepath.Dir(home)
 	}
-	return dir
+	if filepath.Dir(home) == home || home == "/usr" || home == "/usr/local" {
+		return ""
+	}
+	return home
 }
