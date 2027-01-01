@@ -187,7 +187,7 @@ func scopeItemCovers(cur, prior dialog.Proposal) bool {
 	if strings.TrimSpace(cur.Body) != strings.TrimSpace(prior.Body) {
 		return false
 	}
-	if !sameDependencySet(cur.DependsOn, prior.DependsOn) {
+	if cur.KeepIgnored != prior.KeepIgnored || !sameDependencySet(cur.DependsOn, prior.DependsOn) {
 		return false
 	}
 	if prior.Decision == dialog.ProposalDecisionReuse && cur.Reuse != prior.Reuse {
@@ -437,7 +437,7 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		result.ProposalScope = materializeScope(scope, q.NextVersion, snap.Digest)
 		return nil
 	}
-	if len(scope.Items) > 1 {
+	if len(scope.Items) > 1 || scope.Items[0].KeepIgnored {
 		mat := materializeScope(scope, q.NextVersion, snap.Digest)
 		if !actions.scopeCapable {
 			// Incapable caller: truthful refusal, no group write, no partial
@@ -531,7 +531,7 @@ func (m *modelRunner) confirmScope(ctx context.Context, desk *intakeapi.Client, 
 		result.Scope = recoveryKept(s)
 		return nil
 	}
-	if len(s.Items) == 1 {
+	if len(s.Items) == 1 && !s.Items[0].KeepIgnored {
 		item := s.Items[0]
 		if item.Decision == dialog.ProposalDecisionReuse {
 			if _, err := validateDuplicates(items, []string{item.Reuse}); err != nil {

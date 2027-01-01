@@ -7,6 +7,9 @@ on:
       - 'apps/**'
       - '!apps/**/*.md'
       - 'apps/internal/intake/issue-contract.md'
+      - 'skills/manage-issues/references/*.md'
+      - 'apps/internal/intake/drafting.md'
+      - 'apps/internal/intake/fallback-template.md'
       - 'apps/internal/team/reviewer_default.md'
       - 'docs/issue-contract.md'
       - '.github/workflows/ci.yml'
@@ -42,7 +45,11 @@ jobs:
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
       - name: Check embedded issue contract
-        run: cmp ../docs/issue-contract.md internal/intake/issue-contract.md
+        run: |
+          cmp ../docs/issue-contract.md internal/intake/issue-contract.md
+          for file in drafting.md fallback-template.md; do
+            cmp "../skills/manage-issues/references/$file" "internal/intake/$file"
+          done
       - name: Web console — install, unit-test, and build
         working-directory: apps/web
         run: |

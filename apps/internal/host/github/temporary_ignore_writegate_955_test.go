@@ -162,3 +162,26 @@ func TestDeskGate955NoGateKeepsHistoricalBehaviour(t *testing.T) {
 		t.Fatalf("no-gate create must behave exactly as before: %+v err=%v", issue, err)
 	}
 }
+
+func TestDeskProvisionIgnore(t *testing.T) {
+	const post = "api -X POST repos/acme/demo/labels -f name=clickvibe:ignore -f color=ededed"
+	const absent = `{"data":{"repository":{"id":"R","viewerPermission":"WRITE","req":{"id":"required"},"ign":null}}}`
+	for _, tc := range []struct {
+		name              string
+		refuse, confirmed bool
+	}{
+		{"confirmed after lost response", false, true}, {"unconfirmed", false, false}, {"stale", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := absent
+			if tc.confirmed {
+				next = tiPreflightGraphQL(otherLabelNodeID)
+			}
+			fakeBin(t, fakeRule{"issue list *", "0", "[]", ""}, fakeRule{"@1:*viewerPermission*", "0", absent, ""}, fakeRule{"*viewerPermission*", "0", next, ""}, fakeRule{post, "1", "", "connection reset"}, fakeRule{"*createIssue(input:*", "0", tiCreateMutationOK(), ""}, fakeRule{tiViewArgs9, "0", tiIssueJSON(`{"name":"clickvibe"},{"name":"clickvibe:ignore"}`, tiBodyMarker), ""})
+			_, _, err := tiHost(t).CreateWithTemporaryIgnoreProof(gateCtx(t, &stubGate{refuse: tc.refuse}), "t", "do it", "r1")
+			if (err == nil) != tc.confirmed || hasCall(t, post) == tc.refuse || strings.Contains(tiLog(t), "createIssue(input:") != tc.confirmed {
+				t.Fatalf("err=%v log=%s", err, tiLog(t))
+			}
+		})
+	}
+}

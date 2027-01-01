@@ -122,6 +122,7 @@ type DeskScope struct {
 // Key is the stable item key within the series and is what DependsOn
 // entries name; exact issue IDs appear only after a backend readback.
 type DeskItemIntent struct {
+	KeepIgnored bool `json:"keep_ignored,omitempty"`
 	// Key is the stable item key within the series. Empty is invalid.
 	Key string `json:"key"`
 	// Kind selects create (DeskItemNew) or same-project reuse
@@ -196,10 +197,11 @@ const (
 // its exact issue ID (only after a backend readback) and any bounded
 // warnings; missing facts stay explicit instead of inferred.
 type DeskItemResult struct {
-	Key      string        `json:"key"`
-	State    DeskItemState `json:"state"`
-	IssueID  string        `json:"issue_id,omitempty"`
-	Warnings []string      `json:"warnings,omitempty"`
+	KeptIgnored bool          `json:"kept_ignored,omitempty"`
+	Key         string        `json:"key"`
+	State       DeskItemState `json:"state"`
+	IssueID     string        `json:"issue_id,omitempty"`
+	Warnings    []string      `json:"warnings,omitempty"`
 	// Withdrawn marks an item the current authorization no longer
 	// contains. Even when such an entry carries an issue ID from an older
 	// revision, it is never stored as a current release association: the

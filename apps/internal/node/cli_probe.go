@@ -783,9 +783,16 @@ func probeEnv(scratch, exe string) []string {
 // paths), so the declared toolchain paths stay connected as probe input: a
 // version run that invokes a sibling tool from another declared directory
 // resolves it instead of failing on a stripped PATH.
+//
+// Issue #1131: the platform-specific PATH assembly lives in
+// cli_probe_path_darwin.go (macOS appends the existing standard Homebrew
+// bin directories between the declared toolchain paths and /usr/bin:/bin)
+// and cli_probe_path_other.go (non-darwin keeps the literal pre-#1131
+// expression). The rest of the probe environment stays isolated: only the
+// probe-local HOME/TMPDIR and the minimal non-credential variables below.
 func probeEnvWithDirs(scratch, exe string, pathDirs []string) []string {
 	return []string{
-		"PATH=" + filepath.Dir(exe) + string(os.PathListSeparator) + strings.Join(dedupePaths(pathDirs), string(os.PathListSeparator)) + string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin",
+		"PATH=" + probeEnvPath(exe, pathDirs),
 		"HOME=" + scratch,
 		"TMPDIR=" + scratch,
 		"LANG=C",

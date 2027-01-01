@@ -20,7 +20,9 @@ package server
 // trusted adapter is compared against the series' own durable records, the
 // request receipt bound to the item's RequestID names exactly the recorded
 // issue, the fresh backend readback carries the project's required label
-// and every Depends-on reference of the item's prerequisites, and the
+// and every Depends-on reference of the item's prerequisites. Native
+// links are established and verified across the group before any release.
+// Requested holds stay protected. For the other items the
 // removal itself re-verifies ownership through the existing #951
 // fail-closed path (RemoveTemporaryIgnore). The release receipt is
 // appended only after the readback confirms the label gone; a restart
@@ -50,6 +52,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -906,6 +909,18 @@ func (s *Server) deskVerifyReleaseGroup(ctx context.Context, st *deskSeriesState
 			fails[key] = "the durable create record does not match the recorded issue"
 			continue
 		}
+		if v, ok := h.(p.RequestMarkerVerifier); ok && !v.IssueHasRequestMarker(current, hash(st.Project, rec.Intent.RequestID)) {
+			fails[key] = "the issue no longer carries this request's marker"
+			continue
+		}
+		if rcpt.RemovePending && hasTemporaryIgnore(current) {
+			fails[key] = "an earlier removal is unconfirmed and the label is present"
+			continue
+		}
+		if rcpt.IgnoreRemoved && hasTemporaryIgnore(current) {
+			fails[key] = "the ignore label was applied again after release"
+			continue
+		}
 		// Every applicable repository fact is verified BEFORE any release
 		// state, in every path: the body's Depends-on references are
 		// checked even when this request's own removal already landed, so
@@ -922,7 +937,16 @@ func (s *Server) deskVerifyReleaseGroup(ctx context.Context, st *deskSeriesState
 			fails[key] = depFail
 			continue
 		}
+		if current.Closed || !slices.Equal(nativeRefs(pr, current.Body), nativeRefs(pr, deskRenderBody(rec.Intent, ids))) {
+			fails[key] = "issue closed or direct dependencies changed since authorization"
+			continue
+		}
 		if !hasTemporaryIgnore(current) {
+			if rcpt.RemovePending && !rec.Intent.KeepIgnored {
+				// The removal was dispatched. Reconcile the fresh absence
+				// under the request lock before recording a release.
+				continue
+			}
 			if rcpt.IgnoreRemoved {
 				// This request's own removal already landed and its
 				// readback confirmed the absence (the desk release receipt
@@ -943,6 +967,13 @@ func (s *Server) deskVerifyReleaseGroup(ctx context.Context, st *deskSeriesState
 // 0 recovers the current revision; a stale revision is refused with a
 // structured DeskError before any removal.
 func (s *Server) DeskRelease(ctx context.Context, req p.DeskReleaseRequest) (p.DeskReleaseResult, error) {
+	// Serialize release attempts for this series, without blocking newer
+	// authorization revisions during host I/O.
+	unlock, err := s.leaseItem(ctx, req.Scope.Project, req.Scope.SeriesKey, "release")
+	if err != nil {
+		return p.DeskReleaseResult{}, err
+	}
+	defer unlock()
 	st, err := s.deskRead(ctx, req.Scope.Project, req.Scope.SeriesKey)
 	if err != nil {
 		return p.DeskReleaseResult{}, err
@@ -1003,6 +1034,13 @@ func (s *Server) DeskRelease(ctx context.Context, req p.DeskReleaseRequest) (p.D
 	// prerequisite was withdrawn by the current authorization. Any group
 	// failure refuses the whole call before any label is touched.
 	groupFails := s.deskVerifyReleaseGroup(ctx, st)
+	if !refused && len(groupFails) == 0 {
+		if key, e := s.deskNativeDependencies(ctx, st); e != nil {
+			groupFails[key] = "工单依赖未确认，保留忽略标签：" + deskBounded(e)
+		} else if _, ok := s.hosts[st.Project].(p.IssueDependencyHost); ok {
+			groupFails = s.deskVerifyReleaseGroup(ctx, st)
+		}
+	}
 	if len(groupFails) > 0 {
 		refused = true
 	}
@@ -1052,31 +1090,25 @@ func (s *Server) DeskRelease(ctx context.Context, req p.DeskReleaseRequest) (p.D
 		}
 	}
 
-	var (
-		wg    sync.WaitGroup
-		mu    sync.Mutex
-		items = make([]p.DeskItemResult, 0, len(req.Keys))
-		rcs   []*p.DeskReceipt
-	)
-	for _, key := range req.Keys {
-		wg.Add(1)
-		go func(key string) {
-			defer wg.Done()
-			res, rc := s.deskReleaseItem(ctx, req.Scope, revision, key, released[key])
-			mu.Lock()
-			items = append(items, res)
-			if rc != nil {
-				rcs = append(rcs, rc)
-			}
-			mu.Unlock()
-		}(key)
-	}
-	wg.Wait()
-	sort.Slice(items, func(i, j int) bool { return items[i].Key < items[j].Key })
+	items := make([]p.DeskItemResult, 0, len(req.Keys))
 	var outReceipts []p.DeskReceipt
-	for _, rc := range rcs {
-		outReceipts = append(outReceipts, *rc)
+	stopped := false
+	for _, key := range req.Keys {
+		rec := st.Items[key]
+		if stopped {
+			items = append(items, p.DeskItemResult{Key: key, State: rec.State, IssueID: rec.IssueID, Withdrawn: rec.Withdrawn, Warnings: []string{"a previous removal was not confirmed; no further release attempted"}})
+			continue
+		}
+		res, rc := s.deskReleaseItem(ctx, req.Scope, revision, key, released[key])
+		items = append(items, res)
+		if rc != nil {
+			outReceipts = append(outReceipts, *rc)
+		}
+		if res.State != p.DeskItemReleased && res.State != p.DeskItemReused && !res.KeptIgnored {
+			stopped = true
+		}
 	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Key < items[j].Key })
 	return p.DeskReleaseResult{Revision: revision, Items: items, Receipts: outReceipts}, nil
 }
 
@@ -1164,7 +1196,7 @@ func (s *Server) deskReleaseItem(ctx context.Context, scope p.DeskScope, revisio
 			return res, nil
 		}
 	}
-	if !hasTemporaryIgnore(current) {
+	if !hasTemporaryIgnore(current) && !(rcpt.RemovePending && !rec.Intent.KeepIgnored) {
 		if rcpt.IgnoreRemoved {
 			// This request's own removal already landed and its readback
 			// confirmed the absence (the desk release receipt may never
@@ -1178,6 +1210,14 @@ func (s *Server) deskReleaseItem(ctx context.Context, scope p.DeskScope, revisio
 		return res, nil
 	}
 
+	if rec.Intent.KeepIgnored {
+		if st.Current != revision {
+			res.Warnings = append(res.Warnings, "the authorization changed before hold confirmation")
+			return res, nil
+		}
+		res.KeptIgnored = true
+		return res, nil
+	}
 	// The removal itself re-verifies ownership through the existing #951
 	// fail-closed path and reads back fresh. The shared write gate travels
 	// in the context: both backends re-check the durable authorization
@@ -1189,7 +1229,7 @@ func (s *Server) deskReleaseItem(ctx context.Context, scope p.DeskScope, revisio
 		if released.ID == rec.IssueID {
 			res.IssueID = released.ID
 		}
-		res.Warnings = append(res.Warnings, "the ignore label is still in place: "+deskBounded(e))
+		res.Warnings = append(res.Warnings, "ignore label removal not confirmed: "+deskBounded(e))
 		return res, nil
 	}
 	return s.deskRecordReleaseOutcome(ctx, scope, revision, key, rec.Intent.RequestID, released)

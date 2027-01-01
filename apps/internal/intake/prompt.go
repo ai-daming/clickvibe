@@ -1,7 +1,6 @@
 package intake
 
 import (
-	_ "embed"
 	"fmt"
 	"strings"
 
@@ -21,9 +20,6 @@ var validAttachmentName = dialog.ValidAttachmentName
 var previewImage = dialog.PreviewImage
 var validateIssueDraft = dialog.ValidateIssueDraft
 var statusText = dialog.StatusText
-
-//go:embed issue-contract.md
-var issueContract string
 
 var draftReplyText = dialog.DraftReplyText
 var clipRunes = dialog.ClipRunes
@@ -146,7 +142,7 @@ func writeEvidence(b *strings.Builder, it evidenceItem) {
 	b.WriteString("\n")
 }
 
-// buildPreparePrompt 渲染 cv_prepare_issue 的工具结果：完整契约、起草说明
+// buildPreparePrompt 渲染 cv_prepare_issue 的工具结果：目标项目资料、起草说明
 // 与本次开放工单查重快照。它只是起草依据，不含讨论指令、项目、历史或当前
 // 消息。参数由共享骨架固定，只有 items 与 contract 参与渲染。
 func buildPreparePrompt(_ string, items []protocol.Item, _ []message, _ string, _ []Attachment, contract string) string {
