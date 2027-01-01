@@ -85,6 +85,25 @@ func platformVerifyNeverLaunched(r *p.PlatformVerifyReceipt) bool {
 	return true
 }
 
+// verifyNormalizedReceipt rewrites an already structurally validated
+// receipt into the form the Server persists and compares (#1190): every
+// requested command carries exactly one fact per required Go case — the
+// facts the receipt actually reported are kept as-is, and the required
+// cases it never reported (an older Runner can only produce this shape)
+// become explicit untested facts with the bounded incomplete-evidence
+// cause — while the receipt's own declared outcome, execution windows and
+// known causes stay untouched. ok is false when the receipt's command list
+// does not account for the request, so it can neither be compared with an
+// accepted result nor persisted.
+func verifyNormalizedReceipt(req p.PlatformVerifyRequest, r p.PlatformVerifyReceipt) (p.PlatformVerifyReceipt, bool) {
+	results := p.PlatformVerifyNormalizeResults(req, r.Commands)
+	if results == nil {
+		return r, false
+	}
+	r.Commands = results
+	return r, true
+}
+
 func (s *Server) verifyPath(project, requestID string) string {
 	return filepath.Join(s.root, verifyDirName, project, requestID+".json")
 }
@@ -139,6 +158,21 @@ func (s *Server) restoreVerifyRecords() error {
 			if rec.Request.RequestID != id || rec.Request.Binding.Project != pd.Name() ||
 				rec.Request.Validate() != nil || rec.Deadline.IsZero() || rec.State == "" {
 				continue
+			}
+			// The persisted terminal state is the effective acceptance of the
+			// required cases (#1190), not the receipt's command execution
+			// outcome. A record written before this reconciliation (or by an
+			// older Server) reloads at its effective acceptance, so a required
+			// case without a passed fact can never reload as passed. The
+			// in-memory state is authoritative from here; the next save of the
+			// record persists the reconciled conclusion.
+			if rec.Receipt != nil {
+				switch rec.State {
+				case p.PlatformVerifyPassed, p.PlatformVerifyFailed, p.PlatformVerifyUntested:
+					if eff := p.PlatformVerifyEffectiveOutcome(rec.Request, rec.Receipt.Commands); eff != "" && eff != rec.State {
+						rec.State = eff
+					}
+				}
 			}
 			if s.verify.records[pd.Name()] == nil {
 				s.verify.records[pd.Name()] = map[string]*verifyRecord{}
@@ -606,8 +640,15 @@ func (s *Server) platformVerifyReceipt(ctx context.Context, lease string, r p.Pl
 	// any other receipt is a conflict that leaves the status untouched.
 	if rec.State == p.PlatformVerifyPassed || rec.State == p.PlatformVerifyFailed ||
 		(rec.State == p.PlatformVerifyUntested && rec.Receipt != nil) {
-		if rec.Receipt != nil && r.Equal(*rec.Receipt) {
-			return p.PlatformVerifyReceiptAck{Outcome: p.PlatformVerifyReceiptDuplicate, Status: current}, nil
+		if rec.Receipt != nil {
+			// An exact replay is a duplicate whether the stored receipt is the
+			// raw wire form or the normalized persisted form (#1190): the
+			// normalization is deterministic, so replaying the same raw receipt
+			// normalizes to the stored record and changes nothing.
+			norm, comparable := verifyNormalizedReceipt(rec.Request, r)
+			if r.Equal(*rec.Receipt) || (comparable && norm.Equal(*rec.Receipt)) {
+				return p.PlatformVerifyReceiptAck{Outcome: p.PlatformVerifyReceiptDuplicate, Status: current}, nil
+			}
 		}
 		verifyNote("platform verify receipt conflicts with the accepted result", r, "")
 		return p.PlatformVerifyReceiptAck{
@@ -635,10 +676,28 @@ func (s *Server) platformVerifyReceipt(ctx context.Context, lease string, r p.Pl
 			Status:  current,
 		}, nil
 	}
+	// Persist the normalized receipt under its effective acceptance (#1190):
+	// the declared command outcome stays a visible fact inside the receipt,
+	// while the record's terminal state is derived with failure dominance —
+	// a zero-exit command whose required cases lack passed facts lands as
+	// untested, a failed case as failed — so the conclusion survives restart
+	// and replay independently of the command execution outcome.
+	normed, comparable := verifyNormalizedReceipt(rec.Request, r)
+	effective := p.PlatformVerifyEffectiveOutcome(rec.Request, normed.Commands)
+	if !comparable || effective == "" {
+		// ValidateFor already accounted every command, so this is a defensive
+		// fail-closed branch: the receipt conflicts and nothing is applied.
+		verifyNote("platform verify receipt cannot be normalized to the request", r, "")
+		return p.PlatformVerifyReceiptAck{
+			Outcome: p.PlatformVerifyReceiptConflict,
+			Reason:  "platform verify: the receipt does not account for the requested commands",
+			Status:  current,
+		}, nil
+	}
 	before := verifySnapshot(rec)
-	receipt := r
+	receipt := normed
 	rec.Receipt = &receipt
-	rec.State = r.Outcome
+	rec.State = effective
 	rec.Lease, rec.LeaseUntil, rec.RunnerID = "", time.Time{}, ""
 	rec.UpdatedAt = now.UTC()
 	if err := s.verifySave(rec); err != nil {
@@ -649,8 +708,8 @@ func (s *Server) platformVerifyReceipt(ctx context.Context, lease string, r p.Pl
 		*rec = before
 		return p.PlatformVerifyReceiptAck{}, err
 	}
-	if r.Outcome != p.PlatformVerifyPassed {
-		verifyNote("platform verify non-passing result recorded", r, r.Cause)
+	if rec.State != p.PlatformVerifyPassed {
+		verifyNote("platform verify non-passing result recorded", *rec.Receipt, rec.Receipt.Cause)
 	}
 	return p.PlatformVerifyReceiptAck{Outcome: p.PlatformVerifyReceiptAccepted, Status: verifyStatus(rec, "")}, nil
 }
