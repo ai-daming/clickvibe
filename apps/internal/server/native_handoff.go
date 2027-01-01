@@ -64,3 +64,31 @@ func (s *Server) preferNative(ctx context.Context, w *extWait) bool {
 	current, _ := claimPlatformOf(ctx)
 	return current.String() != w.Platform && slices.Contains(s.onlinePlatforms(), w.Platform)
 }
+
+// capacityWaitPoll paces the re-checks of a platform handoff queued on the
+// target's full Runner load (#1199): the same cadence as the preference
+// window and the hosted-CI poll, so a freed slot is taken within one
+// re-check and the heartbeat registry stays the only capacity fact source.
+// The queue spends no execution slot, starts no Team and counts no failure:
+// the persisted wait's retry budget stays untouched while it runs.
+const capacityWaitPoll = 2 * time.Minute
+
+// queueCapacityWait keeps a platform handoff queued on the target
+// platform's temporary full load (#1199): the persisted wait keeps its
+// identity — Kind, Stage, Platform and the handoff Reason the taking-over
+// Team receives as NativeCheck — and gains only the capacity marker and a
+// fresh re-check schedule. The preference window restarts with the
+// schedule: while the re-check is ahead, an online target keeps its
+// preference, and only a target that lets the renewed window pass with
+// capacity free reaches the #1128 pause.
+func (s *Server) queueCapacityWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, w *extWait) error {
+	now := s.now().UTC()
+	w.CapacityWait = true
+	w.Next = now.Add(capacityWaitPoll)
+	d.Wait = w
+	d.Detail = s.waitDetailFor(w)
+	next := w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")
+	s.auditDelivery(pr, i, d, w.Kind, attemptWaiting,
+		"平台交接排队等待容量：目标平台 "+w.Platform+" 的在线 Runner 当前全部满载，将于 "+next+" 重新检查。")
+	return d.save(ctx, pr, i.ID)
+}

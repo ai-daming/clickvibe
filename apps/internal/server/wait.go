@@ -105,6 +105,12 @@ type extWait struct {
 	// to approve, so the user-facing line names the approval next instead
 	// of the automatic merge.
 	Approval bool `json:"approval,omitempty"`
+	// CapacityWait marks a platform handoff queued on the target platform's
+	// Runner load (#1199): the target is online but every online Runner
+	// reports its slots full, so the issue keeps its progress and stays
+	// queued — no failure counted, no budget spent — until a re-check finds
+	// capacity free. Additive: legacy records omit it and keep their line.
+	CapacityWait bool `json:"capacity_wait,omitempty"`
 }
 
 func (w *extWait) isCI() bool {
@@ -212,6 +218,9 @@ func renderWaitLine(w *extWait, showNext bool) string {
 		if w.Kind == "env" {
 			return renderEnvWaitLine(w, next)
 		}
+		if w.CapacityWait && w.Stage == p.WaitStagePlatform {
+			return capacityWaitLine(w, next)
+		}
 		head := fmt.Sprintf("外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 %d 次）：", w.Count)
 		if w.Stage == p.WaitStagePlatform {
 			head = "已进入自动重试，优先由 " + w.Platform + " 环境接手，未匹配时重新检查可用环境。"
@@ -238,6 +247,20 @@ func renderWaitLine(w *extWait, showNext bool) string {
 	}
 	head := "正在等待 CI 检查完成，" + after + "，无需人工介入（" + polls + "）："
 	return composeWaitLine(w, head, waitCause(w), "")
+}
+
+// capacityWaitLine renders the queued platform handoff (#1199): the wait
+// is the target platform's temporary full load, not a failure — the line
+// names the observed load, the kept handoff cause and the automatic
+// recovery condition, and never a human to-do.
+func capacityWaitLine(w *extWait, next string) string {
+	head := "平台交接排队等待容量：目标平台 " + w.Platform + " 的在线 Runner 当前全部满载，"
+	tail := "。工单进度已保留，任一目标 Runner 释放容量后将自动接手并继续，无需人工介入。"
+	line := composeWaitLine(w, head, waitCause(w), tail)
+	if next != "" {
+		line += "\n将于 " + next + " 自动重新检查目标平台容量。"
+	}
+	return line
 }
 
 func waitStageLabel(stage p.WaitStage) string {
@@ -437,6 +460,10 @@ func computedWait(d *decision, kind string, failure p.WaitFailure, proof writePr
 	case proof == proofWritten:
 		w.Rewrite = false
 	}
+	// A capacity queue (#1199) never survives a computed re-arm: every arm
+	// through here observes a failure, not the fleet's load, so the next
+	// line renders the failure the chain actually carries.
+	w.CapacityWait = false
 	// A proved environment gap (#1024) opens its own backoff chain: the
 	// env kind never inherits the ordinary failure count it interrupts,
 	// and a later ordinary failure never inherits the env chain's count —

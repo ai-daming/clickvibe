@@ -22,6 +22,12 @@ type onlineCapabilityEntry struct {
 	ID           string
 	Capabilities *p.RunnerCapabilities
 	Platform     string // effective platform: reported capability platform, else observed claim platform
+	// Active and Capacity are the runner's self-reported heartbeat load
+	// (#1199): the same snapshot the heartbeat stored, read only for the
+	// platform-handoff capacity queue. They are never a scheduling
+	// admission fact — a runner that cannot take work does not claim.
+	Active   int
+	Capacity int
 }
 
 func cloneRunnerCapabilities(c *p.RunnerCapabilities) *p.RunnerCapabilities {
@@ -191,6 +197,8 @@ func (s *Server) onlineCapabilityEntriesAt(now time.Time) []onlineCapabilityEntr
 			ID:           id,
 			Capabilities: caps,
 			Platform:     effectiveRunnerPlatform(rec, caps),
+			Active:       rec.snap.Active,
+			Capacity:     rec.snap.Capacity,
 		})
 	}
 	s.runnersMu.Unlock()
@@ -200,6 +208,31 @@ func (s *Server) onlineCapabilityEntriesAt(now time.Time) []onlineCapabilityEntr
 
 func (s *Server) onlineCapabilityEntries() []onlineCapabilityEntry {
 	return s.onlineCapabilityEntriesAt(s.now())
+}
+
+// platformRunnerLoad snapshots one platform's online Runner load from the
+// one heartbeat registry (#1199). runners counts the platform's online
+// Runners; full reports that every one of them fills its self-reported
+// execution slots. Zero runners is never full — an absent platform is
+// offline, a distinct cause with its own pause line — and a runner without
+// a heartbeat load fact (Active below Capacity is the only freeing
+// observation) keeps the platform not full, so a missing report can never
+// invent a full fleet.
+func (s *Server) platformRunnerLoad(platform string) (runners int, full bool) {
+	full = true
+	for _, e := range s.onlineCapabilityEntries() {
+		if e.Platform != platform {
+			continue
+		}
+		runners++
+		if e.Capacity <= 0 || e.Active < e.Capacity {
+			full = false
+		}
+	}
+	if runners == 0 {
+		full = false
+	}
+	return runners, full
 }
 
 func (s *Server) onlineCapabilityFacts() p.OnlineCapabilityFacts {
