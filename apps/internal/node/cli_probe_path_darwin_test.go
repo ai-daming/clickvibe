@@ -13,12 +13,14 @@ package node
 // isolation boundary when the host permits it: one managed Pi launcher
 // reached through a non-Brew symlink whose runtime comes only from the new
 // default Homebrew PATH entry succeeds, an unmanaged `#!/usr/bin/env node`
-// Pi entry is still blocked by the unchanged entry-file-only grant scope,
-// and a missing runtime stays a bounded runtime-missing verdict.
+// Pi entry launches the entry inside the boundary but its `node` lookup
+// fails under the entry-file-only grant scope (runtime-missing, never
+// available), and a missing runtime stays a bounded runtime-missing verdict.
 
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -239,6 +241,19 @@ func requireDarwinSandbox(t *testing.T) {
 	}
 }
 
+// boundedHostOutput is a test-only control helper: it runs one fixture
+// launcher directly on the host with the given PATH under the probe's
+// command bound, to prove a fixture launches outside the boundary. It is
+// never a product verdict — the probe itself never runs host-side.
+func boundedHostOutput(exe, path string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cliCommandBound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "--version")
+	cmd.Env = []string{"PATH=" + path}
+	out, err := cmd.Output()
+	return string(out), err
+}
+
 // Real Darwin probe success with empty toolchain_paths: the managed Pi
 // launcher lives behind a non-Brew ~/.local/bin/pi symlink and its only
 // `node` is the fixture Homebrew default path entry, so the default PATH
@@ -258,11 +273,15 @@ func TestProbeSandboxVersionDarwinManagedPiUsesDefaultHomebrewPath(t *testing.T)
 }
 
 // Real Darwin probe of an unmanaged `#!/usr/bin/env node` Pi entry (a
-// regular file in ~/.local/bin, no managed pointer/release layout): the new
-// default PATH does contain Homebrew node, but the unchanged sandbox grant
-// scope grants only the entry file for a Pi without the managed layout, so
-// the launch is still blocked and never reported available.
-func TestProbeSandboxVersionDarwinUnmanagedPiBlockedWithDefaultHomebrewPath(t *testing.T) {
+// regular file in ~/.local/bin, no managed pointer/release layout): the
+// unchanged grant scope for a Pi without the managed layout covers only
+// the entry file itself (piRuntimeReads grants nothing), so inside the
+// boundary `env` cannot see the Homebrew `node` even though the probe PATH
+// lists its directory — a host PATH entry is not a sandbox-visible file.
+// The launch then fails exactly like a missing runtime (exit 127, env
+// wording), which the #1132 contract classifies as runtime-missing with a
+// plain available sandbox; it is never reported available.
+func TestProbeSandboxVersionDarwinUnmanagedPiRuntimeMissingWithDefaultHomebrewPath(t *testing.T) {
 	requireDarwinSandbox(t)
 	root := darwinFixtureRoot(t)
 	brewBin := writeDarwinBrewNodeFixture(t, root, "#!/bin/sh\necho pi 9.9.9-brew\n")
@@ -276,16 +295,26 @@ func TestProbeSandboxVersionDarwinUnmanagedPiBlockedWithDefaultHomebrewPath(t *t
 	}
 	overrideHomebrewCandidates(t, brewBin)
 
+	// Bounded host-side control with the same entry file and the same
+	// probe-constructed PATH: outside the boundary the launch succeeds, so
+	// the sandboxed failure below is the boundary's file visibility, not a
+	// broken fixture. The probe itself never runs host-side; this control
+	// exists only to keep this test from passing on a dead fixture.
+	controlOut, err := boundedHostOutput(launcher, probeEnvPath(launcher, nil))
+	if err != nil || strings.TrimSpace(controlOut) != "pi 9.9.9-brew" {
+		t.Fatalf("host-side control with the same PATH = %q, %v; want the fixture version — the fixture must be proven working", controlOut, err)
+	}
+
 	start := time.Now()
 	vp := probeSandboxVersion(context.Background(), launcher, nil)
 	if elapsed := time.Since(start); elapsed > cliCommandBound+2*time.Second {
 		t.Fatalf("unmanaged Pi probe took %v, want a bounded failure", elapsed)
 	}
-	if vp.state != p.ObservationUnavailable || vp.reason != p.CLIReasonSandboxRefused || vp.version != "" {
-		t.Fatalf("unmanaged Pi = %+v, want unavailable/sandbox-refused with no version (PATH has node but sandbox grants only the entry file)", vp)
+	if vp.state != p.ObservationUnavailable || vp.reason != p.CLIReasonRuntimeMissing || vp.version != "" {
+		t.Fatalf("unmanaged Pi = %+v, want unavailable/runtime-missing with no version (the boundary cannot read node behind the entry-only grant)", vp)
 	}
-	if vp.sandbox == nil || vp.sandbox.State != p.ObservationUnavailable || vp.sandbox.Reason != p.CLIReasonSandboxRefused {
-		t.Fatalf("unmanaged Pi sandbox = %+v, want unavailable/sandbox-refused", vp.sandbox)
+	if vp.sandbox == nil || vp.sandbox.State != p.ObservationAvailable || vp.sandbox.Reason != "" {
+		t.Fatalf("unmanaged Pi sandbox = %+v, want plain available (the entry launched inside the boundary; the failure is the runtime lookup)", vp.sandbox)
 	}
 }
 
