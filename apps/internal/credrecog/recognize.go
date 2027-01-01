@@ -15,9 +15,12 @@ package credrecog
 //     empty (unknown), never guessed.
 //   - The credential evidence order is exactly the order the launches
 //     resolve (see procenv env login mapping): the runtime key override,
-//     the stored auth.json entry of the selected provider, the models.json
-//     apiKey, then the provider's documented API-key environment variable.
-//     A higher-precedence source that exists but cannot be read blocks the
+//     the stored auth.json entry of the selected provider, then — when
+//     auth.json is absent, because the managed launch provisions it from
+//     the provider's documented API-key environment variable before Pi
+//     resolves any stored source — that environment variable, then the
+//     models.json apiKey. A higher-precedence source that exists but
+//     cannot be read blocks the
 //     conclusion (read-failed) — it is never skipped in favour of a lower
 //     one, and an OAuth entry never falls back to another API key.
 //   - unconfigured is reserved for provable absence: every credential
@@ -379,8 +382,10 @@ func piAuthIsOAuth(entry piAuthEntry) bool {
 // the launch argv (--provider, or the provider/id model pattern), else the
 // documented settings.json default; the model the same way. Credential
 // evidence follows the launch precedence: the runtime --api-key override,
-// the selected provider's auth.json entry, its models.json apiKey, then the
-// provider's documented API-key environment variable. A models.json baseUrl
+// the selected provider's auth.json entry, then — when auth.json is absent,
+// because the managed launch provisions it from the provider's documented
+// API-key environment variable before Pi resolves any stored source — that
+// environment variable, then the models.json apiKey. A models.json baseUrl
 // turns the provider into a custom service with endpoint evidence; without
 // one only a documented builtin provider may be reported as builtin — any
 // other name keeps the facts and stays unknown (service-unresolved).
@@ -486,16 +491,18 @@ func recognizePiCredential(sel selector, src string) Evidence {
 		} else {
 			return ev // an entry of an unrecognized shape
 		}
+	} else if envKey, documented := procenv.PiProviderEnvKey(provider); documented && strings.TrimSpace(os.Getenv(envKey)) != "" {
+		// auth.json is absent, so the managed launch provisions one from the
+		// provider's documented API-key environment variable before Pi resolves
+		// any stored source: under managed provisioning that key is the
+		// credential in effect and outranks the models.json apiKey.
+		material = strings.TrimSpace(os.Getenv(envKey))
 	} else if key := strings.TrimSpace(prov.APIKey); key != "" {
 		resolved, ok := resolveCredentialTemplate(key)
 		if !ok {
 			return ev
 		}
 		material = resolved
-	} else if envKey, documented := procenv.PiProviderEnvKey(provider); documented {
-		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
-			material = v
-		}
 	}
 
 	if material == "" {
@@ -592,18 +599,35 @@ func resolveCredentialTemplate(v string) (string, bool) {
 // claudeEnvConfig is the bounded shape of Claude Code's settings.json env
 // block: only the documented credential and endpoint selectors are read.
 type claudeEnvConfig struct {
-	Env struct {
+	// apiKeyHelper is inspected only for its presence, exactly the own-login
+	// test the launch provisioning applies; its command value is never
+	// reported or executed.
+	APIKeyHelper json.RawMessage `json:"apiKeyHelper"`
+	Env          struct {
 		APIKey    string `json:"ANTHROPIC_API_KEY"`
 		AuthToken string `json:"ANTHROPIC_AUTH_TOKEN"`
 		BaseURL   string `json:"ANTHROPIC_BASE_URL"`
 	} `json:"env"`
 }
 
+// claudeSettingsHasOwnLogin applies the same own-login test the launch
+// provisioning applies to a settings.json apiKeyHelper value: any value
+// other than an empty one configures the file's own login.
+func claudeSettingsHasOwnLogin(raw json.RawMessage) bool {
+	v := string(raw)
+	return v != "" && v != "null" && v != `""`
+}
+
 // recognizeClaudeCredential recognizes Claude Code's binding: an explicit
 // API key in the settings.json env block or the process environment
 // (builtin anthropic, or a custom service when an endpoint is also named),
-// else an OAuth login. A bearer token (ANTHROPIC_AUTH_TOKEN) is credential
-// material but never an API-key or account subject, so it stays unknown.
+// else an OAuth login. A settings.json that configures its own apiKeyHelper
+// carries a live credential the launch provisioning itself treats as
+// governing, but recognition never executes the helper and never reads its
+// output, so the binding stays unknown — the env block and the process
+// environment are never attributed instead. A bearer token
+// (ANTHROPIC_AUTH_TOKEN) is credential material but never an API-key or
+// account subject, so it stays unknown.
 // Claude Code's documented local credential store holds tokens only and
 // exposes no stable account identifier, so an OAuth login stays unknown
 // with the fixed no-account-evidence reason; when every credential source
@@ -617,6 +641,15 @@ func recognizeClaudeCredential(sel selector, src string) Evidence {
 	var cfg claudeEnvConfig
 	if !missing && json.Unmarshal(raw, &cfg) != nil {
 		return readFailedEvidence(NativeClaude)
+	}
+	if claudeSettingsHasOwnLogin(cfg.APIKeyHelper) {
+		// The settings file configures its own apiKeyHelper login — exactly
+		// the shape the launch provisioning treats as governing. Its output
+		// is the live credential, but recognition cannot confirm it without
+		// executing the helper, so nothing is attributed: the known facts
+		// stay and the env block or process environment never substitute.
+		ev.Reason = protocol.CredentialReasonUnrecognized
+		return ev
 	}
 	apiKey := strings.TrimSpace(cfg.Env.APIKey)
 	if apiKey == "" {

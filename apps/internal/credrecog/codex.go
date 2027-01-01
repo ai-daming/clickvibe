@@ -18,7 +18,8 @@ package credrecog
 // Keys that could affect the actual service or authentication but are not
 // in the recognized set (`model`, `model_provider`, profile service fields,
 // and `name`/`base_url`/`env_key`/`wire_api` inside a provider table) also
-// keep recognition unknown.
+// keep recognition unknown. Unrelated root-level keys and sections stay
+// ignored.
 
 import (
 	"encoding/json"
@@ -59,8 +60,14 @@ type codexTomlProvider struct {
 type codexTomlDoc struct {
 	model         string
 	modelProvider string
-	profiles      map[string]codexTomlProfile
-	providers     map[string]codexTomlProvider
+	// serviceAffecting marks a root-level configuration key that could
+	// change the effective service or its authentication but is outside the
+	// recognized set (Codex's documented profile selector and auth/endpoint
+	// overrides). Recognition stays unknown instead of attributing a
+	// binding the launch may resolve differently.
+	serviceAffecting bool
+	profiles         map[string]codexTomlProfile
+	providers        map[string]codexTomlProvider
 }
 
 // readCodexConfig reads and scans the bounded config.toml subset. A missing
@@ -258,6 +265,19 @@ func applyCodexConfigPath(doc *codexTomlDoc, path []string, value string, isStri
 				return false
 			}
 			doc.modelProvider = strings.TrimSpace(value)
+		default:
+			// A root-level key that could change the effective service or its
+			// authentication but is not in the recognized set keeps recognition
+			// unknown — the launch may resolve a different binding than the
+			// recognized evidence describes. Bounded to Codex's documented
+			// auth/endpoint selectors; unrelated keys stay ignored.
+			if isString {
+				switch path[0] {
+				case "profile", "chatgpt_base_url", "preferred_auth_method":
+					doc.serviceAffecting = true
+				}
+			}
+			return true
 		}
 		return true
 	}
@@ -319,6 +339,14 @@ func recognizeCodexCredential(sel selector, src string) Evidence {
 	doc, ok := readCodexConfig(filepath.Join(src, "config.toml"))
 	if !ok {
 		return readFailedEvidence(NativeCodex)
+	}
+	if doc.serviceAffecting {
+		// A configuration key outside the recognized set could change the
+		// effective service or which credential governs: stay unknown
+		// instead of attributing a binding the launch may resolve
+		// differently.
+		ev, _ := credentialEvidenceWith(NativeCodex, sel.model, "")
+		return ev
 	}
 
 	// Apply the argv `-c` overrides over the scanned document, in order.

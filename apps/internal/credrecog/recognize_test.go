@@ -38,11 +38,15 @@ func fixtureCLIState(t *testing.T, cli string, files map[string]string) string {
 	return dir
 }
 
-// clearCredentialEnv empties every documented provider API-key variable so
-// ambient developer credentials cannot influence recognition assertions.
+// clearCredentialEnv empties every environment variable recognition reads
+// so ambient developer credentials cannot influence recognition assertions:
+// the documented provider API-key variables plus Claude's documented
+// credential and endpoint selectors.
 func clearCredentialEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range procenv.CredentialEnvNames() {
+	names := procenv.CredentialEnvNames()
+	names = append(names, "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
+	for _, name := range names {
 		t.Setenv(name, "")
 	}
 }
@@ -433,6 +437,34 @@ func TestRecognizePiCredentialTemplates(t *testing.T) {
 	}
 }
 
+// TestRecognizePiCredentialManagedEnvProvisioningPrecedence covers the
+// managed-launch precedence when auth.json is absent and both the
+// provider's documented environment key and the models.json apiKey carry a
+// value: provisioning writes the environment key into auth.json before Pi
+// resolves any stored source, so that key is the credential in effect.
+func TestRecognizePiCredentialManagedEnvProvisioningPrecedence(t *testing.T) {
+	clearCredentialEnv(t)
+	const envKeyValue = "sk-env-provisioned"
+	const modelsKeyValue = "sk-models-fallback"
+	t.Setenv("DEEPSEEK_API_KEY", envKeyValue)
+	fixtureCLIState(t, NativePi, map[string]string{
+		"models.json": `{"providers": {"deepseek": {"apiKey": "` + modelsKeyValue + `"}}}`,
+	})
+	ev := Recognize([]string{"pi", "--provider", "deepseek"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != envKeyValue {
+		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	}
+	if ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "deepseek"}) {
+		t.Fatalf("service = %+v", ev.Service)
+	}
+	// Without the environment key the models.json apiKey is the source.
+	t.Setenv("DEEPSEEK_API_KEY", "")
+	ev = Recognize([]string{"pi", "--provider", "deepseek"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != modelsKeyValue {
+		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	}
+}
+
 func TestRecognizeClaudeCredential(t *testing.T) {
 	const key = "sk-fixture-claude"
 	clearCredentialEnv(t)
@@ -492,6 +524,99 @@ func TestRecognizeClaudeCredential(t *testing.T) {
 	ev = Recognize([]string{"claude"})
 	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonReadFailed {
 		t.Fatalf("state=%q reason=%q", ev.State, ev.Reason)
+	}
+}
+
+// TestRecognizeClaudeCredentialAPIKeyHelper covers the settings.json login
+// the launch provisioning treats as governing: its own apiKeyHelper. The
+// helper output is a live credential recognition can never confirm without
+// executing the helper, so the binding stays unknown/unrecognized — the
+// env block and the process environment are never attributed instead, and
+// the helper command is never run or reported.
+func TestRecognizeClaudeCredentialAPIKeyHelper(t *testing.T) {
+	clearCredentialEnv(t)
+	marker := filepath.Join(t.TempDir(), "helper-ran")
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"apiKeyHelper":"touch ` + marker + `"}`,
+	})
+	ev := Recognize([]string{"claude", "-m", "opus"})
+	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized {
+		t.Fatalf("state=%q reason=%q", ev.State, ev.Reason)
+	}
+	if ev.Model != "opus" || ev.CLI != "claude" {
+		t.Fatalf("known facts lost: %+v", ev)
+	}
+	if ev.material != "" || ev.Subject != "" || ev.Service.Kind != "" {
+		t.Fatalf("helper shape invented a credential: %+v", ev)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("the helper command must never execute")
+	}
+
+	// An empty helper value is not a login; the env block governs as usual.
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"apiKeyHelper":"", "env": {"ANTHROPIC_API_KEY": "sk-fixture-claude"}}`,
+	})
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-fixture-claude" {
+		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	}
+
+	// Conflicting evidence: a helper login governs over the env block and
+	// the process environment — neither may be attributed instead.
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ambient-claude")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://ambient-gateway.example.com")
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"apiKeyHelper":"helper.sh", "env": {"ANTHROPIC_API_KEY": "sk-settings-claude", "ANTHROPIC_BASE_URL": "https://settings.example.com"}}`,
+	})
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized {
+		t.Fatalf("conflict: state=%q reason=%q", ev.State, ev.Reason)
+	}
+	if ev.material != "" || ev.Subject != "" || ev.Service.BaseURL != "" {
+		t.Fatalf("conflict misattributed: %+v", ev)
+	}
+
+	// A genuinely unconfigured binding stays provably unconfigured.
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	fixtureCLIState(t, NativeClaude, nil)
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateUnconfigured {
+		t.Fatalf("control state = %q", ev.State)
+	}
+}
+
+// TestRecognizeClaudeCredentialAmbientGatewayEnv proves the recognition is
+// hermetic against a gateway-login host: with synthetic ambient
+// ANTHROPIC_BASE_URL/API_KEY/AUTH_TOKEN set, the settings.json evidence
+// still governs and the ambient values never change a conclusion.
+func TestRecognizeClaudeCredentialAmbientGatewayEnv(t *testing.T) {
+	clearCredentialEnv(t)
+	t.Setenv("ANTHROPIC_BASE_URL", "https://ambient-gateway.example.com")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ambient-claude")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "tok-ambient-claude")
+
+	// The settings.json env block governs: its key and its endpoint are the
+	// evidence, the ambient gateway values never leak in.
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"env": {"ANTHROPIC_API_KEY": "sk-fixture-claude", "ANTHROPIC_BASE_URL": "https://fixture.example.com"}}`,
+	})
+	ev := Recognize([]string{"claude", "-m", "opus"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-fixture-claude" || ev.Subject != protocol.CredentialSubjectAPIKey {
+		t.Fatalf("ev=%+v", ev)
+	}
+	if ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: "https://fixture.example.com"}) {
+		t.Fatalf("service = %+v", ev.Service)
+	}
+
+	// Without a settings file the process environment is the credential
+	// source, exactly as the launch provisioning maps it.
+	fixtureCLIState(t, NativeClaude, nil)
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-ambient-claude" {
+		t.Fatalf("ev=%+v", ev)
 	}
 }
 
