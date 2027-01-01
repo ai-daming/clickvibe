@@ -39,6 +39,17 @@ type PlatformVerifyCommandResult struct {
 	// untested. A skipped or zero-matched case is untested with its reason;
 	// a genuinely failed case is failed with its bounded cause.
 	GoCases []PlatformVerifyGoCaseResult `json:"go_cases,omitempty"`
+	// GoCasesIncomplete marks that the case evidence stream for this
+	// command was known to be incomplete: corrupt or unparseable lines, a
+	// dangling fragment, an exceeded parse bound, or a package whose own
+	// terminal event never arrived. It is bounded, single-line and
+	// redacted by the producer. Optional evidence: an absent field keeps
+	// older receipts byte-compatible. Per-case facts proven before the
+	// defect stay as observed — a failed case still fails — but the
+	// acceptance verdict treats a command carrying this note as at best
+	// untested, so an apparent all-pass over an incomplete stream can
+	// never promote a request to passed.
+	GoCasesIncomplete string `json:"go_cases_incomplete,omitempty"`
 }
 
 // PlatformVerifyMaxTools bounds the per-command selected-tool evidence list
@@ -162,6 +173,9 @@ func (c PlatformVerifyCommandResult) Validate() error {
 		if err := c.Restore.Validate(); err != nil {
 			return err
 		}
+	}
+	if c.GoCasesIncomplete != "" && !validPlatformVerifyText(c.GoCasesIncomplete, PlatformVerifyMaxCauseRunes) {
+		return errors.New("platform verify: invalid incomplete case-evidence note")
 	}
 	caseNames := make([]PlatformVerifyGoCase, 0, len(c.GoCases))
 	for _, fact := range c.GoCases {
@@ -361,6 +375,7 @@ func (c PlatformVerifyCommandResult) Equal(o PlatformVerifyCommandResult) bool {
 		c.StartedAt.Equal(o.StartedAt) && c.EndedAt.Equal(o.EndedAt) &&
 		sameIntPointer(c.ExitCode, o.ExitCode) && c.Cause == o.Cause &&
 		slices.Equal(c.Tools, o.Tools) && restoreEvidenceEqual(c.Restore, o.Restore) &&
+		c.GoCasesIncomplete == o.GoCasesIncomplete &&
 		slices.Equal(c.GoCases, o.GoCases)
 }
 

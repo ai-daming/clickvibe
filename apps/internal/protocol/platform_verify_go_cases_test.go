@@ -6,6 +6,9 @@ package protocol
 // never promote a passing exit status to a pass.
 
 import (
+	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -390,5 +393,92 @@ func TestPlatformVerifyNormalizeThenStatusRoundTrip(t *testing.T) {
 		if fact.Outcome != PlatformVerifyUntested || fact.Cause == "" {
 			t.Fatalf("review sees incomplete case fact %+v, want untested with reason", fact)
 		}
+	}
+}
+
+// The GoCasesIncomplete note (#1190): a command whose case evidence stream
+// was known to be incomplete stays at best untested even when every named
+// case reports pass, proven failures still dominate, the note is bounded
+// text, and an exact replay of the receipt normalizes to an equal record.
+func TestPlatformVerifyGoCasesIncompleteNote(t *testing.T) {
+	req := casesRequestFixture(t)
+
+	// A passed command with accepted case facts plus the note: at best
+	// untested — the apparent all-pass is not accepted.
+	marked := casesReceiptFixture(t, req)
+	marked.Commands[1].GoCasesIncomplete = "case evidence stream incomplete: 2 unparseable lines"
+	if err := marked.Validate(); err != nil {
+		t.Fatalf("valid incomplete note rejected: %v", err)
+	}
+	if got := PlatformVerifyEffectiveOutcome(req, marked.Commands); got != PlatformVerifyUntested {
+		t.Fatalf("marked all-pass derived %q, want untested", got)
+	}
+	// The receipt outcome itself still derives from the command results
+	// alone; the note shapes acceptance, not the execution outcome.
+	if got := PlatformVerifyOutcome(marked.Commands); got != PlatformVerifyPassed {
+		t.Fatalf("marked command outcome derived %q, want passed", got)
+	}
+
+	// A proven failed case still dominates the note.
+	failed := casesReceiptFixture(t, req)
+	failed.Commands[1].GoCases[0] = caseFact(
+		req.Commands[1].Required[0].Package, req.Commands[1].Required[0].Test,
+		PlatformVerifyFailed, "sandbox assertion mismatch")
+	failed.Commands[1].GoCasesIncomplete = "case evidence stream incomplete: the stream ended mid-line"
+	if got := PlatformVerifyEffectiveOutcome(req, failed.Commands); got != PlatformVerifyFailed {
+		t.Fatalf("marked failed case derived %q, want failed", got)
+	}
+
+	// The note is bounded single-line text.
+	tooLong := casesReceiptFixture(t, req)
+	tooLong.Commands[1].GoCasesIncomplete = strings.Repeat("x", PlatformVerifyMaxCauseRunes+1)
+	if err := tooLong.Validate(); err == nil {
+		t.Fatal("overbound incomplete note must be rejected")
+	}
+	control := casesReceiptFixture(t, req)
+	control.Commands[1].GoCasesIncomplete = "incomplete\nevidence"
+	if err := control.Validate(); err == nil {
+		t.Fatal("multi-line incomplete note must be rejected")
+	}
+	absent := casesReceiptFixture(t, req)
+	absent.Commands[1].GoCasesIncomplete = ""
+	if err := absent.Validate(); err != nil {
+		t.Fatalf("receipt without the note rejected: %v", err)
+	}
+
+	// Replay equality: an exact replay carrying the note is Equal, and
+	// normalization preserves the note deterministically.
+	if !marked.Commands[1].Equal(marked.Commands[1]) {
+		t.Fatal("a result is not equal to itself")
+	}
+	normalized := PlatformVerifyNormalizeResults(req, marked.Commands)
+	if normalized == nil {
+		t.Fatal("normalization of a length-matching receipt returned nil")
+	}
+	if !slices.EqualFunc(normalized, marked.Commands, func(a, b PlatformVerifyCommandResult) bool { return a.Equal(b) }) {
+		t.Fatal("normalization dropped or changed the incomplete note")
+	}
+	again := PlatformVerifyNormalizeResults(req, normalized)
+	if !slices.EqualFunc(again, normalized, func(a, b PlatformVerifyCommandResult) bool { return a.Equal(b) }) {
+		t.Fatal("normalization is not deterministic for the incomplete note")
+	}
+	if got := PlatformVerifyEffectiveOutcome(req, normalized); got != PlatformVerifyUntested {
+		t.Fatalf("normalized marked receipt derived %q, want untested", got)
+	}
+
+	// The wire field keeps old receipts byte-compatible.
+	wire, err := json.Marshal(absent.Commands[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(wire), "go_cases_incomplete") {
+		t.Fatalf("absent note leaked to the wire: %s", wire)
+	}
+	var round PlatformVerifyCommandResult
+	if err := json.Unmarshal([]byte(`{"name":"n","outcome":"passed","go_cases_incomplete":"case evidence stream incomplete: x"}`), &round); err != nil {
+		t.Fatal(err)
+	}
+	if round.GoCasesIncomplete != "case evidence stream incomplete: x" {
+		t.Fatalf("wire field did not round-trip: %+v", round)
 	}
 }
