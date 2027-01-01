@@ -326,6 +326,7 @@ func (s *Server) runnerViews(now time.Time) []runnerView {
 		snap := rec.snap
 		if online {
 			snap.Capabilities = cloneRunnerCapabilities(snap.Capabilities)
+			retireLegacyPlatformVerifyEntries(snap.Capabilities)
 		} else {
 			// A lost Runner's last capability report is history, not a
 			// current online fact; never present it as one.

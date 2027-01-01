@@ -135,16 +135,26 @@ func resultWaitFailure(r p.Result) (p.WaitFailure, error) {
 		if err := failure.Capability.Validate(); err != nil {
 			return p.WaitFailure{}, errors.New("wait: invalid capability requirement")
 		}
-		if failure.Platform != "" {
-			plat, ok := p.ParseRunnerPlatform(failure.Platform)
-			if !ok {
-				return p.WaitFailure{}, errors.New("wait: invalid platform for capability handoff")
+		// The entry/platform-verify empty probe is retired (#1187): an old
+		// Runner's combined wait degrades to an ordinary transient wait —
+		// the retired requirement and the combination's platform preference
+		// never gate a claim again. Every live requirement keeps its strict
+		// validation and matching below.
+		if failure.Capability.IsLegacyPlatformVerify() {
+			failure.Capability = nil
+			failure.Platform = ""
+		} else {
+			if failure.Platform != "" {
+				plat, ok := p.ParseRunnerPlatform(failure.Platform)
+				if !ok {
+					return p.WaitFailure{}, errors.New("wait: invalid platform for capability handoff")
+				}
+				failure.Platform = plat.String()
 			}
-			failure.Platform = plat.String()
+			cp := *failure.Capability
+			failure.Capability = &cp
+			return failure, nil
 		}
-		cp := *failure.Capability
-		failure.Capability = &cp
-		return failure, nil
 	}
 	if failure.Stage == p.WaitStagePlatform {
 		if _, ok := p.ParseRunnerPlatform(failure.Platform); ok {
