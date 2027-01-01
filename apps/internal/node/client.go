@@ -131,9 +131,6 @@ type Client struct {
 	// route may be retried after a definitive 404; zero while the route is
 	// trusted. Written only next to capsRouteUnsupported.
 	capsRouteRetryAt atomic.Int64
-	// capProbe memoizes the platform-verify entry observation (#1064),
-	// re-probed at most once per TTL so the heartbeat loop never launches
-	// a probe process every beat.
 	// attemptTimeout, retryWindow: focused-test seams, private to this
 	// package. attemptTimeout overrides the ordinary per-attempt request
 	// bound in doOnce; retryWindow overrides the send loop's
@@ -142,10 +139,6 @@ type Client struct {
 	attemptTimeout time.Duration
 	retryWindow    time.Duration
 
-	capProbeMu     sync.Mutex
-	capProbeState  string
-	capProbeReason string
-	capProbeAt     time.Time
 	// models is this Runner's configured model command selection, the
 	// exact argv source the Team launch uses; the capability probe reads
 	// it to find the real native CLI it may observe (#1064).
