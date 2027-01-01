@@ -155,27 +155,27 @@ func TestToolchainHostBinaryLookupUnit(t *testing.T) {
 	fakeHostBin(t, dirA, "node", "v1")
 	fakeHostBin(t, dirB, "go", "v2")
 
-	if got := toolchainHostCandidates(nil, "node"); got != nil {
+	if got := toolchainHostCandidates(nil, "node", t.TempDir(), nil); got != nil {
 		t.Fatalf("no snapshot: candidates = %q, want none", got)
 	}
 	if got := toolchainDirJavaCandidates(nil); got != nil {
 		t.Fatalf("no snapshot: java candidates = %q, want none", got)
 	}
 	dirs := []string{dirA, dirB}
-	if got := toolchainHostCandidates(dirs, "node"); len(got) != 1 || got[0] != filepath.Join(dirA, "node") {
+	if got := toolchainHostCandidates(dirs, "node", t.TempDir(), nil); len(got) != 1 || got[0] != filepath.Join(dirA, "node") {
 		t.Fatalf("node candidates = %q, want only the configured dir's entry", got)
 	}
-	if got := toolchainHostCandidates(dirs, "go"); len(got) != 1 || got[0] != filepath.Join(dirB, "go") {
+	if got := toolchainHostCandidates(dirs, "go", t.TempDir(), nil); len(got) != 1 || got[0] != filepath.Join(dirB, "go") {
 		t.Fatalf("go candidates = %q", got)
 	}
-	if got := toolchainHostCandidates(dirs, "javac"); got != nil {
+	if got := toolchainHostCandidates(dirs, "javac", t.TempDir(), nil); got != nil {
 		t.Fatalf("javac candidates = %q, want none", got)
 	}
 	if got := toolchainDirJavaCandidates(dirs); got != nil {
 		t.Fatalf("java candidates = %q, want none without a java entry", got)
 	}
 	// A relative configured directory still resolves to an absolute entry.
-	if got := toolchainHostCandidates([]string{filepath.Base(dirA)}, "node"); len(got) > 0 && !filepath.IsAbs(got[0]) {
+	if got := toolchainHostCandidates([]string{filepath.Base(dirA)}, "node", t.TempDir(), nil); len(got) > 0 && !filepath.IsAbs(got[0]) {
 		t.Fatalf("relative configured directory produced a non-absolute entry %q", got[0])
 	}
 }

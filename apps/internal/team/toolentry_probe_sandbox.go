@@ -112,6 +112,18 @@ func probeVersionArg(tool toolenv.Tool) string {
 	return "version"
 }
 
+// probeEntryArgv returns the version argv one selected entry proves
+// itself with: the family's own probe argv, except an entry the family
+// argv does not fit (gofmt has no version flag and exits cleanly without
+// arguments), so the exact file that will launch is the file that is
+// verified.
+func probeEntryArgv(tool toolenv.Tool, entry string) []string {
+	if commandBase(entry) == "gofmt" {
+		return nil
+	}
+	return []string{probeVersionArg(tool)}
+}
+
 // parseJDKProbe parses a java/javac probe's output.
 func parseJDKProbe(text string) string { return parseProbeVersion(toolenv.JDK, text) }
 

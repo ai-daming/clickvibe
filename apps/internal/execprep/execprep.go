@@ -160,6 +160,23 @@ type Request struct {
 	// carry is selected even when the ambient PATH cannot supply it. nil
 	// keeps the unchanged controlled-PATH-only behavior.
 	HostDirs []string
+	// HostCandidates enumerates the ordered host candidate paths for one
+	// family probe binary — the shared candidate strategy (#1198): the run's
+	// frozen development-tool directories first, in precedence order, then
+	// the ambient PATH selection. Every candidate goes through the same
+	// probe, compatibility rule and required-entry check, and the first
+	// usable one wins; an incompatible, unprovable or boundary-refused
+	// candidate records its phase and cause and the next one decides. nil
+	// keeps the built-in single controlled-PATH lookup (one candidate).
+	HostCandidates func(bin string) []string
+	// VerifyHost verifies one accepted host candidate inside the run's real
+	// sandbox boundary before the selection stands: the exact launch the
+	// command itself will use, with exactly the read grants the selection
+	// travels with. It returns the verified version ("" keeps the probed
+	// one) or the failing phase and bounded cause; a refused candidate
+	// records its cause and the next candidate decides. nil keeps the
+	// unchanged probe-only acceptance.
+	VerifyHost func(ctx context.Context, tool toolenv.Tool, entry, bin string) (version, phase, cause string)
 }
 
 // Selection is one family's selected tool fact for the command.
@@ -310,10 +327,11 @@ func requestedFamilies(req Request) ([]toolenv.Tool, error) {
 }
 
 // resolveFamily resolves one family to its selected tool fact. Host wins
-// when it is present in authorized controlled PATH directories and
-// compatible; the managed release is provisioned when the host is absent or
-// clearly incompatible. The selection's Entry is always the exact file that
-// must launch: the probed host binary or the release binary.
+// when an ordered candidate from the shared candidate strategy is present,
+// compatible and usable under the real boundary; the managed release is
+// provisioned when no candidate is. The selection's Entry is always the
+// exact file that must launch: the probed host binary or the release
+// binary.
 func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdditions []string) (Selection, func() error, error) {
 	// bin is the family binary whose version is probed; the requested
 	// command must actually launch the requested entry (gofmt, npm, ...).
@@ -331,35 +349,42 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 		requested = commandName(command)
 	}
 	exe := entryName(tool, requested)
-	// Host selection searches only authorized controlled directories: the
-	// run's frozen development-tool directories first (#1198), then the
-	// caller's explicit PATH if supplied, otherwise the host PATH filtered
-	// like procenv.ControlledPath (absolute, non-working-directory entries),
-	// never raw exec.LookPath.
-	host, hostVersion := "", ""
-	lookupDirs := procenv.ControlledPath(req.Worktree, nil, req.HostDirs)
-	lookupDirs = append(lookupDirs, controlledPathDirs(req.Worktree, req.Env)...)
-	if found, err := procenv.ExecutableLookup(bin, lookupDirs); err == nil {
-		if abs, absErr := filepath.Abs(found); absErr == nil {
-			found = abs
+	// Shared host candidate strategy (#1198): the ordered candidates are
+	// enumerated once and every candidate goes through the same probe,
+	// compatibility rule, required entry and real-boundary verification;
+	// the first usable one wins and a rejected candidate records its phase
+	// and bounded cause and the next one decides. When no candidate is
+	// usable the recorded causes follow into the managed fallback's error.
+	attempts := &hostAttempts{}
+	selected, hardErr := (*hostSelection)(nil), error(nil)
+	for _, cand := range req.hostCandidates(bin) {
+		selected, hardErr = tryHostCandidate(ctx, req, tool, bin, exe, command, cand, attempts)
+		if selected != nil || hardErr != nil {
+			break
 		}
-		host = found
-		hostVersion = ProbeVersion(ctx, host, bin, tool)
 	}
-	target, exact := DefaultVersion(tool), false
+	if hardErr != nil {
+		return Selection{}, nil, hardErr
+	}
+	target := DefaultVersion(tool)
 	line := false
 	var versionConstraints, npmConstraints []string
-	applyConstraint := func(c Constraint) {
-		if c.Version != "" {
-			target, exact, line = c.Version, c.Exact, c.Line
+	if selected == nil {
+		// No usable host candidate: recompute the release target as if no
+		// host were available (the compatible default, the compatibility
+		// line or the minimal release in range) before provisioning.
+		if req.Requirement != nil {
+			if c, ok := req.Requirement(tool, ""); ok {
+				if c.Version != "" {
+					target, line = c.Version, c.Line
+				}
+				versionConstraints = append([]string(nil), c.Constraints...)
+				npmConstraints = append([]string(nil), c.NPMConstraints...)
+			}
 		}
-		versionConstraints = append([]string(nil), c.Constraints...)
-		npmConstraints = append([]string(nil), c.NPMConstraints...)
-	}
-	if req.Requirement != nil {
-		if c, ok := req.Requirement(tool, hostVersion); ok {
-			applyConstraint(c)
-		}
+	} else {
+		target, line = selected.target, selected.line
+		versionConstraints, npmConstraints = selected.versionConstraints, selected.npmConstraints
 	}
 	target = canonicalVersion(tool, target)
 	fail := func(stage string, err error) (Selection, func() error, error) {
@@ -369,126 +394,26 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 	if !spec.Valid() {
 		return fail(StageSpec, fmt.Errorf("%s: release version %q is not usable", tool, target))
 	}
-	hostCompatible := false
-	hostNPMVersion := ""
-	hostNPMMismatch := ""
-	hostNPMRejected := false
-	if host != "" {
-		// An exact constraint keeps the host only when its probed actual is
-		// the requested release itself; a compatibility line keeps a stable
-		// host on that same line that satisfies every declared constraint;
-		// otherwise the shared default compatibility rule applies (same
-		// major, not lower than the target).
-		switch {
-		case line:
-			hv := normalizeVersion(tool, hostVersion)
-			_, stable := checkenv.ParseStableVersion(hv)
-			hostCompatible = stable && hostVersion != "" && toolenv.Satisfies(target, hv) &&
-				constraintsAccept(tool, hv, versionConstraints)
-		case exact:
-			hostCompatible = hostVersion != "" && normalizeVersion(tool, hostVersion) == target
-		default:
-			hostCompatible = DefaultCompatible(hostVersion, target)
-		}
-		if hostCompatible && tool == toolenv.Node && len(npmConstraints) > 0 {
-			v, probeErr := probeNPMVersion(ctx, req, filepath.Dir(host))
-			switch {
-			case probeErr != nil:
-				hostCompatible = false
-				hostNPMRejected = true
-				hostNPMMismatch = fmt.Sprintf("host Node %s at %s: bundled npm could not be verified: %v", hostVersion, host, probeErr)
-			default:
-				if cerr := npmConstraintError(npmConstraints, v); cerr != nil {
-					hostCompatible = false
-					hostNPMRejected = true
-					hostNPMMismatch = fmt.Sprintf("host Node %s at %s: %v", hostVersion, host, cerr)
-				} else {
-					hostNPMVersion = v
-				}
-			}
-		}
-	}
-	if hostCompatible {
-		// The host binary matching the requested command is the entry,
-		// not the probed family binary: gofmt must not become go.
-		hostEntry := host
-		if exe != bin {
-			resolved, entryErr := hostFamilyEntry(host, exe)
-			if entryErr != nil {
-				return fail(StageHostEntry, entryErr)
-			}
-			hostEntry = resolved
-		}
-		// Go still may not download a different toolchain past the
-		// selected one.
-		var add []string
-		if tool == toolenv.Go {
-			add = []string{"GOTOOLCHAIN=local"}
-		}
-		npmVersion := ""
-		if tool == toolenv.Node {
-			if len(npmConstraints) > 0 {
-				npmVersion = hostNPMVersion
-			} else {
-				npmVersion = setNPMEvidence(ctx, req, tool, filepath.Dir(host))
-			}
-		}
-		// A compatible binary resolved from inside the caller's managed cache
-		// layout is the entry's own verified release, not an arbitrary host
-		// install (#1023): carry the release directory so the macOS default-deny
-		// boundary grants the exact validated payload recursively instead of
-		// only the entry file. Prepare normalizes the release the same way it
-		// normalizes a provisioned one.
-		release := ""
-		source := SourceHost
-		if req.Cache != nil && req.Normalize != nil {
-			if _, root, _ := req.Cache(); root != "" {
-				if dir, version := cacheReleaseDir(hostEntry, root, tool); dir != "" {
-					// The lexical layout match is a convention, never a
-					// proof: the release's existing manifest must record
-					// exactly this tool, version and host before the
-					// directory is promoted to a managed release. A directory
-					// that merely mimics the layout keeps the plain host
-					// selection (entry file only).
-					if err := toolenv.Validate(dir, toolenv.Spec{Tool: tool, Version: version}, runtime.GOOS, runtime.GOARCH); err == nil {
-						release = dir
-						source = SourceManaged
-					}
-				}
-			}
-		}
+	hostNPMRejected := attempts.npmRejected
+	if selected != nil {
 		return Selection{
-			Tool: tool, Version: target, ActualVersion: hostVersion, NPMVersion: npmVersion,
-			Source: source, Entry: hostEntry, Release: release, Env: add,
+			Tool: tool, Version: target, ActualVersion: selected.version, NPMVersion: selected.npmVersion,
+			Source: selected.source, Entry: selected.entry, Release: selected.release, Env: selected.env,
 		}, nil, nil
 	}
-	if hostNPMRejected {
-		// The host Node satisfied the Node constraint, so Requirement(actual)
-		// returned the host actual as the target; now that the host is
-		// rejected by its bundled npm, recompute the release target as if
-		// no host were available (the compatible default, the compatibility
-		// line or the minimal release in range) before provisioning.
-		if req.Requirement != nil {
-			if c, ok := req.Requirement(tool, ""); ok {
-				applyConstraint(c)
-			}
-		}
-		target = canonicalVersion(tool, target)
-		spec = toolenv.Spec{Tool: tool, Version: target}
-		if !spec.Valid() {
-			return fail(StageSpec, fmt.Errorf("%s: release version %q is not usable", tool, target))
-		}
-	}
-	// No usable host binary (or a clearly incompatible one, or a host whose
-	// bundled npm cannot satisfy hard npm constraints): provision through
-	// the caller's managed shared tool cache.
+	// No usable host binary (or no candidate that satisfies the requested
+	// release, or a host whose bundled npm cannot satisfy hard npm
+	// constraints): provision through the caller's managed shared tool
+	// cache.
 	cachePath, root, issue := "", "", ""
 	if req.Cache != nil {
 		cachePath, root, issue = req.Cache()
 	}
 	cacheGap := func(err error, unconfigured bool) (Selection, func() error, error) {
-		if hostNPMMismatch != "" {
-			err = fmt.Errorf("%w; %s", err, hostNPMMismatch)
+		if causes := attempts.join(); causes != "" {
+			err = fmt.Errorf("%w; %s", err, causes)
+		}
+		if hostNPMRejected {
 			// A host family binary that exists but failed its own npm
 			// verification is not a deterministic "tool absent" fact.
 			unconfigured = false
@@ -592,15 +517,15 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 		if len(npmConstraints) > 0 {
 			if probeErr != nil {
 				cause := fmt.Errorf("%s %s: hard npm constraints %s cannot be verified: bundled npm unavailable in the selected Node distribution: %v", tool, spec.Version, quoteConstraints(npmConstraints), probeErr)
-				if hostNPMMismatch != "" {
-					cause = fmt.Errorf("%w; %s", cause, hostNPMMismatch)
+				if causes := attempts.join(); causes != "" {
+					cause = fmt.Errorf("%w; host candidates: %s", cause, causes)
 				}
 				return acquired(StageNPM, cause)
 			}
 			if cerr := npmConstraintError(npmConstraints, npmVersion); cerr != nil {
 				cause := fmt.Errorf("%s %s: %v; the existing Node supplier bundles npm inside each Node release and cannot satisfy this npm constraint separately", tool, spec.Version, cerr)
-				if hostNPMMismatch != "" {
-					cause = fmt.Errorf("%w; %s", cause, hostNPMMismatch)
+				if causes := attempts.join(); causes != "" {
+					cause = fmt.Errorf("%w; host candidates: %s", cause, causes)
 				}
 				return acquired(StageNPM, cause)
 			}
