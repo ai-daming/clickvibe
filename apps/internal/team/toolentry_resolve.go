@@ -52,7 +52,17 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 	}
 
 	var hostPartial error
-	if host, hostErr := exec.LookPath(probeBin); hostErr == nil {
+	if tool == toolenv.JDK {
+		// #1198: the JDK host selection rejects the macOS system launchers
+		// before any execution, discovers real installations and probes java
+		// and javac under the run's effective environment; the recorded
+		// causes follow into the managed fallback's error when it also fails.
+		if res, err := resolveHostJDK(ctx, probeBin, req, env); err == nil {
+			return res, nil
+		} else {
+			hostPartial = err
+		}
+	} else if host, hostErr := exec.LookPath(probeBin); hostErr == nil {
 		if abs, absErr := filepath.Abs(host); absErr == nil {
 			host = abs
 		}
@@ -90,7 +100,7 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 	// No usable compatible host: provision through the shared managed cache.
 	if t.cachePath == "" {
 		if hostPartial != nil {
-			return nil, fmt.Errorf("%s: %v; install a complete host JDK or configure the Runner's go_build_cache", tool, hostPartial)
+			return nil, fmt.Errorf("%s: %v; no managed tool cache is configured, so install a complete host JDK or configure the Runner's go_build_cache", tool, hostPartial)
 		}
 		return nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, probeBin)
 	}

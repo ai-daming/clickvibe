@@ -21,6 +21,7 @@ import (
 	"context"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 type toolReadGrantsKey struct{}
@@ -50,6 +51,16 @@ func withToolReadGrants(ctx context.Context, sels []execprep.Selection, files ..
 	}
 	for _, sel := range sels {
 		p := sel.Release
+		if p == "" && sel.Tool == toolenv.JDK {
+			// The minimal scoped read root of a host JDK selection (#1198):
+			// the JVM loads lib/modules and libjvm from its own home, so the
+			// resolved JDK home — never a parent prefix such as /usr, a PATH
+			// directory or a broad installation root — is granted read-only
+			// as a directory.
+			if home := jdkHomeFromBinary(sel.Entry); home != "" {
+				p = home
+			}
+		}
 		if p == "" {
 			p = sel.Entry
 		}

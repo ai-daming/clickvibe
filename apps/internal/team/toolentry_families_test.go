@@ -171,7 +171,10 @@ func TestEntryHostJDKCompatibilityAndJREFallback(t *testing.T) {
 	hostRoot := filepath.Join(base, "jdk")
 	hostBin := filepath.Join(hostRoot, "bin")
 	writeHostTool(t, hostBin, "java", "#!/bin/sh\necho 'openjdk version \"21.0.5\" 2025-04-15' >&2\n")
-	writeHostTool(t, hostBin, "javac", "#!/bin/sh\necho host-javac\n")
+	// The fixture javac must report its version: the #1198 host selection
+	// probes javac functionally (a launcher that executes but never reports
+	// a compiler version is exactly the failure this fix refuses).
+	writeHostTool(t, hostBin, "javac", "#!/bin/sh\necho 'javac 21.0.5'\n")
 	t.Setenv("PATH", hostBin)
 	acquired := false
 	stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
@@ -190,8 +193,15 @@ func TestEntryHostJDKCompatibilityAndJREFallback(t *testing.T) {
 	if want := filepath.Join(hostBin, "javac"); launch[0] != want {
 		t.Fatalf("host javac launch = %q, want %q", launch[0], want)
 	}
-	if home, ok := toolEnvLookup(add, "JAVA_HOME"); !ok || home != hostRoot {
-		t.Fatalf("host JAVA_HOME = %q (%v), want %q", home, ok, hostRoot)
+	// JAVA_HOME is derived from the resolved real java path, so on a host
+	// whose temporary root sits behind a symlink the expected value is the
+	// resolved directory (#1198: /usr must never be derived instead).
+	realHostRoot, err := filepath.EvalSymlinks(hostRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if home, ok := toolEnvLookup(add, "JAVA_HOME"); !ok || home != realHostRoot {
+		t.Fatalf("host JAVA_HOME = %q (%v), want %q", home, ok, realHostRoot)
 	}
 
 	// Host JRE (java without javac): not a full JDK, so a managed JDK is
