@@ -134,6 +134,7 @@ func cloneVerifyRequest(r PlatformVerifyRequest) PlatformVerifyRequest {
 	for i, c := range r.Commands {
 		out.Commands[i] = c
 		out.Commands[i].Argv = slices.Clone(c.Argv)
+		out.Commands[i].Required = slices.Clone(c.Required)
 	}
 	return out
 }

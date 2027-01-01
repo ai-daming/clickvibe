@@ -90,8 +90,14 @@ func (s PlatformVerifyStatus) Validate() error {
 		if s.Receipt == nil || s.LeaseUntil != nil {
 			return errors.New("platform verify: terminal result requires a receipt and no active lease")
 		}
-		if s.Attempt != s.Receipt.Attempt || s.Receipt.Outcome != s.State {
-			return errors.New("platform verify: status attempt or state differs from its receipt")
+		if s.Attempt != s.Receipt.Attempt {
+			return errors.New("platform verify: status attempt differs from its receipt")
+		}
+		// The state is the effective acceptance, not the command execution
+		// outcome: required Go cases without a passed fact keep the status at
+		// failed or untested even when every command exited zero (#1190).
+		if effective := PlatformVerifyEffectiveOutcome(s.Request, s.Receipt.Commands); effective != s.State {
+			return fmt.Errorf("platform verify: status state %q differs from the effective acceptance %q", s.State, effective)
 		}
 		if err := s.Receipt.ValidateFor(s.Request, s.Attempt); err != nil {
 			return err
@@ -107,8 +113,11 @@ func (s PlatformVerifyStatus) Validate() error {
 			return errors.New("platform verify: untested status has no active lease")
 		}
 		if s.Receipt != nil {
-			if s.Attempt != s.Receipt.Attempt || s.Receipt.Outcome != PlatformVerifyUntested {
-				return errors.New("platform verify: untested status receipt must be untested")
+			if s.Attempt != s.Receipt.Attempt {
+				return errors.New("platform verify: untested status receipt attempt mismatch")
+			}
+			if effective := PlatformVerifyEffectiveOutcome(s.Request, s.Receipt.Commands); effective != PlatformVerifyUntested {
+				return fmt.Errorf("platform verify: untested status receipt is effectively %q", effective)
 			}
 			if err := s.Receipt.ValidateFor(s.Request, s.Attempt); err != nil {
 				return err
