@@ -10,7 +10,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"regexp"
 	"sort"
@@ -639,63 +638,6 @@ func (s *Server) prefetchAvailability(ctx context.Context, now time.Time) map[st
 	return out
 }
 
-// availableIssueCount counts the project's issues the existing item
-// semantics present as available (waiting to be claimed), projected
-// against the one shared lease snapshot instead of re-reading the live
-// lease table per issue. List repeats of the same issue ID dedupe — one
-// issue counts at most once. The same display projection as Items, so a
-// claimed, held, waiting or closed issue never counts and the counting
-// rules stay one concept instead of a second copy of the state machine.
-func (s *Server) availableIssueCount(ctx context.Context, name string, issues []p.Issue, records map[string]decision, snap []lease) (int, error) {
-	count := 0
-	seen := map[string]bool{}
-	// The same-project open set comes from the list facts Claim itself
-	// builds its open set from: a listed open same-project dependency
-	// rules the row out without any read; absence never proves closure,
-	// so a cross-project dependency still gets its real read below.
-	open := make(map[string]bool, len(issues))
-	for _, i := range issues {
-		if !i.Closed {
-			open[i.ID] = true
-		}
-	}
-	pr := s.projects[name]
-	for _, i := range issues {
-		if seen[i.ID] {
-			continue
-		}
-		seen[i.ID] = true
-		it := s.displayItemFor(name, i, records[decisionRef(i.ID)], snapLease(snap, name, i.ID))
-		if it.Status != "available" {
-			continue
-		}
-		// Issue #982 non-goal: an issue with a confirmed open dependency is
-		// already waiting on it, before any claim has ever evaluated it, so
-		// it never counts as 排队待领取. Claim's own read-only eligibility
-		// checks are reused — one concept, no second resolver, no change to
-		// Claim or Items semantics. A confirmed blocker (native or declared)
-		// excludes just that issue; a genuinely unreadable eligibility
-		// (failed blocker or dependency read) is not a zero or an exclusion:
-		// it makes the whole project's available count unknown, reported by
-		// the caller's bounded diagnostic. Every host read rides the same
-		// bounded snapshot context as the List itself.
-		if err := s.checkBlockers(ctx, pr, i); err != nil {
-			if errors.Is(err, errBlocked) {
-				continue
-			}
-			return 0, fmt.Errorf(" eligibility(%s): %w", issueRef(i.ID), err)
-		}
-		if err := s.checkDependencies(ctx, pr, dependencies(i), open); err != nil {
-			if errors.Is(err, errBlocked) {
-				continue
-			}
-			return 0, fmt.Errorf(" eligibility(%s): %w", issueRef(i.ID), err)
-		}
-		count++
-	}
-	return count, nil
-}
-
 // projectTaskSummaries builds one row per configured project of the Runner
 // 与 Team per-project task overview (#982). Running comes from the same
 // active Team snapshot the page already shows; available reuses the issue's
@@ -712,21 +654,23 @@ func (s *Server) projectTaskSummaries(ctx context.Context, prefetched map[string
 			wreason := p.Diagnostic("等待依赖统计读取失败：" + read.err.Error())
 			v.WaitingDependenciesError = &wreason
 		} else {
-			if n, err := s.availableIssueCount(ctx, name, read.issues, read.records, snap); err != nil {
-				reason := p.Diagnostic("待领取统计读取失败：" + err.Error())
+			// Issue #1188: one projection produces both columns against the
+			// same prefetched list facts and lease snapshot, reading every
+			// underlying fact once per refresh; each column keeps its own
+			// determinism rule, so one column's failed read never withholds
+			// the other's settled count.
+			c := s.projectTaskCounts(ctx, name, read.issues, read.records, snap)
+			if c.availErr != nil {
+				reason := p.Diagnostic("待领取统计读取失败：" + c.availErr.Error())
 				v.AvailableError = &reason
 			} else {
-				v.Available = &n
+				v.Available = &c.available
 			}
-			// Issue #1188: the waiting-dependencies count rides the same
-			// prefetched list facts and lease snapshot; its eligibility reads
-			// apply their own deterministic rule, so a failed source cannot
-			// un-decide a wait another source confirmed.
-			if w, err := s.waitingDependenciesCount(ctx, name, read.issues, read.records, snap); err != nil {
-				reason := p.Diagnostic("等待依赖统计读取失败：" + err.Error())
+			if c.waitErr != nil {
+				reason := p.Diagnostic("等待依赖统计读取失败：" + c.waitErr.Error())
 				v.WaitingDependenciesError = &reason
 			} else {
-				v.WaitingDependencies = &w
+				v.WaitingDependencies = &c.waiting
 			}
 		}
 		out = append(out, v)

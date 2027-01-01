@@ -133,12 +133,12 @@ func TestSecondHistoricalIssueStaysExcluded(t *testing.T) {
 		if j, err := s.Claim(t.Context()); err != nil || j.Claim != "" || j.Issue.ID != "" {
 			t.Fatalf("%s: a configured trial scopes the pool to the trial issue, got %+v, %v", stage, j.Issue, err)
 		}
-		n, err := s.availableIssueCount(t.Context(), pr.Name, []p.Issue{fresh}, records(), nil)
-		if err != nil {
-			t.Fatalf("%s: available count: %v", stage, err)
+		c := s.projectTaskCounts(t.Context(), pr.Name, []p.Issue{fresh}, records(), nil)
+		if c.availErr != nil {
+			t.Fatalf("%s: available count: %v", stage, c.availErr)
 		}
-		if n != 0 {
-			t.Fatalf("%s: the excluded fresh issue must not count as available, got %d", stage, n)
+		if c.available != 0 {
+			t.Fatalf("%s: the excluded fresh issue must not count as available, got %d", stage, c.available)
 		}
 	}
 	f.issues = append(f.issues, fresh)
