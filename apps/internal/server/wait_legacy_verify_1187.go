@@ -30,6 +30,12 @@ func neutralizeLegacyCapabilityWait(w *extWait) {
 	}
 	w.Capability = nil
 	w.Platform = ""
+	// The combination's platform stage existed only as part of the retired
+	// requirement: keep the restored wait on the same ordinary retry
+	// semantics the live result path already normalizes it to (unknown
+	// stage), so the rendered line never shows a blank or stale platform
+	// preference and no dispatch path treats it as a platform handoff.
+	w.Stage = "unknown"
 	w.Reason = stripLegacyCapabilitySummary(w.Reason)
 }
 

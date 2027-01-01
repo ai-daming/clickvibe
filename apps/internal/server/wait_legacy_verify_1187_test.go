@@ -128,6 +128,24 @@ func TestLegacyPlatformVerifyWaitRestoreNeutralized1187(t *testing.T) {
 	if strings.Contains(d2.Detail, p.PlatformVerifyEntry) || strings.Contains(d2.Detail, "所需能力：") {
 		t.Fatalf("restored detail keeps retired summary: %q", d2.Detail)
 	}
+	// The live console renders the restored wait as an ordinary retry: no
+	// blank or stale platform-preference head, no retired wording. The item
+	// projection and the same render call the console branch uses are both
+	// checked.
+	it, err := s2.Item(t.Context(), pr.Name, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitText := renderWaitLine(d2.Wait, true)
+	for _, text := range []string{it.Detail, it.WaitText, waitText} {
+		if strings.Contains(text, "优先由") || strings.Contains(text, "环境接手") ||
+			strings.Contains(text, p.PlatformVerifyEntry) || strings.Contains(text, "所需能力：") {
+			t.Fatalf("restored console render keeps platform preference or retired wording: %q / %q", it.Detail, text)
+		}
+	}
+	if !strings.Contains(waitText, "自动退避重试") {
+		t.Fatalf("restored wait not rendered as ordinary retry: %q", waitText)
+	}
 	// The restored chain dispatches to any eligible Runner once due.
 	s2.now = func() time.Time { return d2.Wait.Next.Add(5 * time.Minute) }
 	other := nodeID("restore-linux")
