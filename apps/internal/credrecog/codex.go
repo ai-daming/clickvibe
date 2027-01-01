@@ -5,9 +5,12 @@ package credrecog
 // (`model_provider` plus the `[model_providers.<id>]` table), overridden by
 // `--profile` sections and by repeatable `-c key=value` argv overrides; the
 // credential comes from auth.json (API key, or the documented stable OAuth
-// account identifier), or, for a builtin openai service, the documented
-// OPENAI_API_KEY environment variable, or, for a custom provider, the
-// environment variable its `env_key` names.
+// account identifier), or — through the managed launch's provisioning gate,
+// which maps the host OPENAI_API_KEY into a fresh private auth.json only
+// when no auth.json exists — from the documented OPENAI_API_KEY environment
+// variable for a builtin openai service, or from the environment variable a
+// custom provider's `env_key` names, resolved against the actual managed
+// environment (closed allowlist; credential variables never propagate).
 //
 // config.toml is read with a bounded scanner over a strict TOML subset:
 // comments, `[section]` headers, dotted `key = value` assignments with
@@ -446,7 +449,6 @@ func recognizeCodexCredential(sel selector, src string) Evidence {
 	if !missingA && json.Unmarshal(rawA, &cfg) != nil {
 		return readFailedEvidence(NativeCodex)
 	}
-
 	// The effective service: a provider table entry with endpoint evidence
 	// is custom; the builtin default needs no table.
 	var service protocol.ServiceIdentity
@@ -462,7 +464,16 @@ func recognizeCodexCredential(sel selector, src string) Evidence {
 	material, subject := "", ""
 	if hasProv && service.Kind == protocol.ServiceCustom {
 		if envKey := strings.TrimSpace(prov.envKey); envKey != "" {
-			if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			// The custom provider's credential is the env_key variable Codex
+			// reads from its own process environment. The managed launch
+			// composes that environment from the closed allowlist, which
+			// never carries a credential entry point, and no provisioner
+			// maps a custom env_key into the private state
+			// (provisionCodexEnvLogin writes only the builtin OPENAI_API_KEY
+			// into auth.json). Resolve against the managed environment:
+			// a host value for a name the allowlist does not carry is a
+			// dormant credential, never one in effect.
+			if v, ok := managedEnvValue(envKey); ok {
 				material, subject = v, protocol.CredentialSubjectAPIKey
 			}
 		}
@@ -484,19 +495,27 @@ func recognizeCodexCredential(sel selector, src string) Evidence {
 			// The CLI's own stable account identifier: a reliable OAuth
 			// identity, unlike any token.
 			material, subject = account, protocol.CredentialSubjectOAuthAccount
-		} else if v := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); v != "" {
-			material, subject = v, protocol.CredentialSubjectAPIKey
+		} else if missingA {
+			// auth.json is absent, so the provisioning gate is open: the launch
+			// maps the host OPENAI_API_KEY into the fresh private auth.json
+			// (provisionCodexEnvLogin) before Codex reads it — the provable
+			// file injection. With auth.json present the gate stays shut and
+			// the host value never reaches the CLI process.
+			if v := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); v != "" {
+				material, subject = v, protocol.CredentialSubjectAPIKey
+			}
 		}
 	} else {
 		// The service identity is unresolved (a provider table entry without
 		// endpoint evidence, or an unknown provider). The known facts stay;
-		// whether a credential exists is still reported truthfully.
+		// whether a credential exists is still reported truthfully — through
+		// the same managed-environment rule as the builtin branch.
 		if key := strings.TrimSpace(cfg.APIKey); key != "" {
 			material = key
 		} else if account := strings.TrimSpace(cfg.Tokens.AccountID); account != "" {
 			material = account
-		} else if v := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); v != "" {
-			material = v
+		} else if missingA {
+			material = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 		}
 	}
 

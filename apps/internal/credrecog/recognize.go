@@ -14,14 +14,21 @@ package credrecog
 //     read with bounded reads. A value the evidence does not prove stays
 //     empty (unknown), never guessed.
 //   - The credential evidence order is exactly the order the launches
-//     resolve (see procenv env login mapping): the runtime key override,
-//     the stored auth.json entry of the selected provider, then — when
-//     auth.json is absent, because the managed launch provisions it from
-//     the provider's documented API-key environment variable before Pi
-//     resolves any stored source — that environment variable; with
-//     auth.json present but without this provider's entry the models.json
-//     apiKey ranks next and that environment variable is Pi's own
-//     last-resort source; then the models.json apiKey. A higher-precedence source that exists but
+//     resolve (see procenv env login mapping), always read through the
+//     actual managed launch environment: the model process starts from the
+//     closed allowlisted base environment (team execution.go procBaseEnv →
+//     procenv.BaseEnv; intake model.go modelEnvWithPath → procenv.BaseEnv),
+//     so a host credential value reaches the CLI only through the launch's
+//     own provisioning — the file/helper login provisioned into the private
+//     state (procenv.ProvisionEnvLogin) or a configuration file the CLI
+//     itself reads. A documented provider API-key variable never passes the
+//     allowlist, so a host value that provisioning does not map is a dormant
+//     credential: it never proves a credential in effect, a template that
+//     references it never resolves, and Pi's own environment-variable
+//     fallback sources never fire. The runtime key override, the stored
+//     auth.json entry of the selected provider, the provisioned
+//     environment key (auth.json absent — the provisioning gate), then the
+//     models.json apiKey. A higher-precedence source that exists but
 //     cannot be read blocks the
 //     conclusion (read-failed) — it is never skipped in favour of a lower
 //     one, and an OAuth entry never falls back to another API key.
@@ -381,20 +388,49 @@ func piAuthIsOAuth(entry piAuthEntry) bool {
 }
 
 // envCredential reports whether the provider has a documented API-key
-// environment variable and that variable carries a non-empty value in this
-// process.
+// environment variable whose value the launch provisioning would map (the
+// host value the same process reads, exactly what provisionPiEnvLogin
+// consumes). It is only consulted behind the provisioning gate — auth.json
+// absent — never as a standalone source.
 func envCredential(provider string) bool {
 	return envKeyValue(provider) != ""
 }
 
-// envKeyValue returns the provider's documented API-key environment value,
-// trimmed; an undocumented provider or an empty value yields "".
+// envKeyValue returns the provider's documented API-key environment value
+// the launch provisioning maps, trimmed; an undocumented provider or an
+// empty value yields "". This is deliberately the host process value:
+// provisionPiEnvLogin reads exactly this value in this same process and
+// writes it into the fresh private auth.json when the provisioning gate is
+// open, so it is the provable file injection the managed launch applies —
+// never an inherited process environment (the closed allowlist keeps
+// provider credential variables out of the CLI process).
 func envKeyValue(provider string) string {
 	envKey, documented := procenv.PiProviderEnvKey(provider)
 	if !documented {
 		return ""
 	}
 	return strings.TrimSpace(os.Getenv(envKey))
+}
+
+// managedEnvValue resolves an environment variable the way the actual
+// managed launch resolves it: the model process starts from the closed
+// allowlisted base environment (team execution.go procBaseEnv →
+// procenv.BaseEnv; intake model.go modelEnvWithPath → procenv.BaseEnv), so
+// a host value reaches the CLI only when procenv.BaseEntry allows the name.
+// Documented credential variables never pass, and what the launch appends
+// on top (member directories, CLI state keys, the CLICKVIBE_* tool
+// endpoint) is task metadata, never credential material. A name the
+// allowlist does not carry resolves to nothing — the host value is a
+// dormant credential the launch never sees.
+func managedEnvValue(name string) (string, bool) {
+	if !procenv.BaseEntry(name) {
+		return "", false
+	}
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return "", false
+	}
+	return value, true
 }
 
 // recognizePiCredential recognizes the Pi binding. The provider comes from
@@ -477,10 +513,11 @@ func recognizePiCredential(sel selector, src string) Evidence {
 				return ev
 			}
 		}
-		if procenv.PiAnyEnvKeySet() {
-			ev.Reason = protocol.CredentialReasonUnrecognized
-			return ev
-		}
+		// No provider is selectable, so the launch provisioning maps nothing
+		// and the closed allowlist keeps every provider key variable out of
+		// the CLI process: the remaining sources are provably absent and the
+		// binding is unconfigured. Host environment keys are dormant
+		// credentials — they never prove otherwise.
 		ev.State = protocol.CredentialStateUnconfigured
 		ev.Reason = ""
 		return ev
@@ -491,11 +528,11 @@ func recognizePiCredential(sel selector, src string) Evidence {
 	// auth.json itself, not the presence of the selected provider's entry:
 	// only a genuinely absent auth.json gets the documented environment key
 	// provisioned into it, so only then does that key outrank the models.json
-	// apiKey. With auth.json present but carrying no entry for this provider
-	// the provisioning gate stays shut and Pi's own precedence applies: the
-	// stored auth.json has nothing for this provider, the models.json apiKey
-	// ranks next, and the provider's environment variable is the last resort
-	// Pi itself resolves when no stored source carries a key.
+	// apiKey. With auth.json present the gate stays shut and no environment
+	// source applies at all: Pi's own environment-variable fallbacks read the
+	// CLI process environment, and the closed allowlist keeps every provider
+	// key variable out of it — a host value that is not provisioned is a
+	// dormant credential, never a source.
 	material := ""
 	if sel.apiKey != "" {
 		resolved, ok := resolveCredentialTemplate(sel.apiKey)
@@ -531,11 +568,6 @@ func recognizePiCredential(sel selector, src string) Evidence {
 			return ev
 		}
 		material = resolved
-	} else if envCredential(provider) {
-		// auth.json exists without an entry for this provider and the
-		// models.json apiKey is absent or empty: Pi's own last-resort source
-		// is the provider's documented API-key environment variable.
-		material = envKeyValue(provider)
 	}
 
 	if material == "" {
@@ -601,10 +633,13 @@ const credentialTemplateCommand = "!command"
 
 // resolveCredentialTemplate resolves Pi's documented key templates exactly
 // the way the actual launch resolves them: a whole-value "$VAR" or
-// "${VAR}" reads the local environment; anything else is verbatim. It
-// returns ("", false) for the "!command" form and for a template whose
-// variable is unset or empty — the credential cannot be identified without
-// inventing material, so recognition reports unknown/unrecognized instead.
+// "${VAR}" is read by the CLI from its own process environment, which the
+// managed launch composes from the closed allowlisted base environment —
+// a variable it does not carry is unset there, whatever the host carries.
+// It returns ("", false) for the "!command" form and for a template whose
+// variable the managed environment does not carry or carries empty — the
+// credential cannot be identified without inventing material, so
+// recognition reports unknown/unrecognized instead.
 func resolveCredentialTemplate(v string) (string, bool) {
 	if strings.HasPrefix(v, credentialTemplateCommand) {
 		return "", false
@@ -622,11 +657,7 @@ func resolveCredentialTemplate(v string) (string, bool) {
 	if name == "" {
 		return "", false
 	}
-	value, ok := os.LookupEnv(name)
-	if !ok || strings.TrimSpace(value) == "" {
-		return "", false
-	}
-	return strings.TrimSpace(value), true
+	return managedEnvValue(name)
 }
 
 // claudeEnvConfig is the bounded shape of Claude Code's settings.json env
@@ -651,16 +682,26 @@ func claudeSettingsHasOwnLogin(raw json.RawMessage) bool {
 	return v != "" && v != "null" && v != `""`
 }
 
-// recognizeClaudeCredential recognizes Claude Code's binding: an explicit
-// API key in the settings.json env block or the process environment
-// (builtin anthropic, or a custom service when an endpoint is also named),
-// else an OAuth login. A settings.json that configures its own apiKeyHelper
-// carries a live credential the launch provisioning itself treats as
-// governing, but recognition never executes the helper and never reads its
-// output, so the binding stays unknown — the env block and the process
-// environment are never attributed instead. A bearer token
-// (ANTHROPIC_AUTH_TOKEN) is credential material but never an API-key or
-// account subject, so it stays unknown.
+// recognizeClaudeCredential recognizes Claude Code's binding through the
+// actual managed launch: the closed base environment keeps every
+// ANTHROPIC_* variable out of the CLI process, so the credential in effect
+// is either the settings.json evidence itself (the env block the CLI
+// applies), the launch provisioning's own mapping of the host environment
+// into the private state (provisionClaudeEnvLogin: the apiKeyHelper plus
+// the api-key file, with ANTHROPIC_BASE_URL carried in the env block), or
+// a file login that governs. The order mirrors provisioning exactly: a
+// settings.json that configures its own apiKeyHelper governs (recognition
+// never executes the helper, so the binding stays unknown and the env
+// block and the host environment are never attributed instead); an OAuth
+// .credentials.json governs over any environment mapping; then the host
+// environment counts only through the provisioning mapping — ANTHROPIC_API_KEY,
+// or the gateway ANTHROPIC_AUTH_TOKEN together with usable ANTHROPIC_BASE_URL
+// routing (ClaudeRoutingBaseURL), a token without routing staying unmapped
+// (fail closed). When the mapping installs its helper next to a settings
+// env block that carries its own key, which one governs is not documented:
+// the binding stays unknown unless both carry the same value. A bearer
+// token that governs on its own is credential material but never an
+// API-key or account subject, so it stays unknown.
 // Claude Code's documented local credential store holds tokens only and
 // exposes no stable account identifier, so an OAuth login stays unknown
 // with the fixed no-account-evidence reason; when every credential source
@@ -684,45 +725,95 @@ func recognizeClaudeCredential(sel selector, src string) Evidence {
 		ev.Reason = protocol.CredentialReasonUnrecognized
 		return ev
 	}
-	apiKey := strings.TrimSpace(cfg.Env.APIKey)
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+	_, missingC, failedC := boundedReadFile(filepath.Join(src, ".credentials.json"))
+	if failedC {
+		return readFailedEvidence(NativeClaude)
+	} else if !missingC {
+		// An OAuth login exists and governs over any environment mapping
+		// (provisionClaudeEnvLogin returns before mapping); tokens are never
+		// account identifiers and no stable account field is exposed.
+		ev.Reason = protocol.CredentialReasonNoAccountEvidence
+		return ev
 	}
-	baseURL := strings.TrimSpace(cfg.Env.BaseURL)
-	if baseURL == "" {
-		baseURL = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
-	}
-	authToken := strings.TrimSpace(cfg.Env.AuthToken)
-	if authToken == "" {
-		authToken = strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN"))
-	}
-	if apiKey != "" {
-		service := protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "anthropic"}
-		if baseURL != "" {
-			service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: baseURL}
+	settingsKey := strings.TrimSpace(cfg.Env.APIKey)
+	settingsToken := strings.TrimSpace(cfg.Env.AuthToken)
+	settingsBase := strings.TrimSpace(cfg.Env.BaseURL)
+
+	// Mirror the provisioning mapping of the host environment
+	// (provisionClaudeEnvLogin): the host values are the input the launch
+	// itself reads in this process and writes into the private state — they
+	// never reach the CLI process directly.
+	hostKey := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+	hostToken := strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN"))
+	base, baseConfigured, baseUsable := procenv.ClaudeRoutingBaseURL()
+	mapped, mappedBase := "", ""
+	if hostKey != "" || hostToken != "" {
+		switch {
+		case baseConfigured && !baseUsable:
+			// The routing is configured but unusable: the login stays
+			// unmapped and nothing is provisioned.
+		case hostToken != "" && !baseConfigured:
+			// Fail closed exactly as provisioning does: without routing the
+			// token would reach the vendor default endpoint.
+		default:
+			mapped = hostKey
+			if hostToken != "" && baseConfigured {
+				mapped = hostToken
+			}
+			if baseUsable {
+				mappedBase = base
+			}
 		}
-		if !credentialLabelsReportable(ev.Model, ev.Provider, apiKey, []string{authToken}) {
+	}
+	localKeys := []string{hostKey, hostToken, settingsKey, settingsToken}
+	switch {
+	case mapped != "" && settingsKey != "" && mapped != settingsKey:
+		// The provisioning-installed helper and the settings env block's own
+		// key are two live logins whose precedence the CLI does not
+		// document: nothing may be attributed instead.
+		ev.Reason = protocol.CredentialReasonUnrecognized
+		return ev
+	case mapped != "":
+		// The provisioned apiKeyHelper is the credential in effect — the
+		// provable file injection — with the routing carried in the env
+		// block; a settings bearer token alongside it keeps the binding
+		// unknown (undocumented precedence), otherwise it is the sole login.
+		if settingsToken != "" {
+			ev.Reason = protocol.CredentialReasonUnrecognized
+			return ev
+		}
+		service := protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "anthropic"}
+		if mappedBase != "" {
+			service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: mappedBase}
+		}
+		if !credentialLabelsReportable(ev.Model, ev.Provider, mapped, localKeys) {
 			return unrecognizedEvidence(ev)
 		}
 		ev.State = protocol.CredentialStateIdentified
 		ev.Service = service
 		ev.Subject = protocol.CredentialSubjectAPIKey
-		ev.material = apiKey
+		ev.material = mapped
 		return ev
-	}
-	if authToken != "" {
+	case settingsKey != "":
+		// The settings env block is the file evidence the CLI itself applies;
+		// with nothing mapped the host endpoint value is scrubbed and only
+		// the block's own endpoint counts.
+		service := protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "anthropic"}
+		if settingsBase != "" {
+			service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: settingsBase}
+		}
+		if !credentialLabelsReportable(ev.Model, ev.Provider, settingsKey, localKeys) {
+			return unrecognizedEvidence(ev)
+		}
+		ev.State = protocol.CredentialStateIdentified
+		ev.Service = service
+		ev.Subject = protocol.CredentialSubjectAPIKey
+		ev.material = settingsKey
+		return ev
+	case settingsToken != "":
 		// A bearer token is credential material but is never an API-key or
 		// account subject: recognition keeps the facts and stays unknown.
 		ev.Reason = protocol.CredentialReasonUnrecognized
-		return ev
-	}
-	_, missingC, failedC := boundedReadFile(filepath.Join(src, ".credentials.json"))
-	if failedC {
-		return readFailedEvidence(NativeClaude)
-	} else if !missingC {
-		// An OAuth login exists; tokens are never account identifiers and
-		// no stable account field is exposed.
-		ev.Reason = protocol.CredentialReasonNoAccountEvidence
 		return ev
 	}
 	ev.State = protocol.CredentialStateUnconfigured

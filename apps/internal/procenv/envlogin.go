@@ -149,7 +149,7 @@ func provisionClaudeEnvLogin(state string) (string, error) {
 	if key == "" && token == "" {
 		return "", nil
 	}
-	base, configured, usable := claudeRoutingBaseURL()
+	base, configured, usable := ClaudeRoutingBaseURL()
 	if configured && !usable {
 		return "Claude env login stays unmapped: ANTHROPIC_BASE_URL is configured but is not a usable http(s) endpoint, so the credential would not keep its routing", nil
 	}
@@ -202,13 +202,15 @@ func provisionClaudeEnvLogin(state string) (string, error) {
 	return "", writePrivateFile(settingsPath, string(body), 0o600)
 }
 
-// claudeRoutingBaseURL inspects the host routing environment. ANTHROPIC_BASE_URL
+// ClaudeRoutingBaseURL inspects the host routing environment. ANTHROPIC_BASE_URL
 // is non-secret endpoint configuration the closed base environment scrubs, so a
 // gateway-backed env login mapped without it would silently send the credential
 // to the vendor default endpoint. The value is carried in the settings.json env
 // block instead (the CLI applies it to its API client without exporting it to
 // child processes — verified against an isolated loopback endpoint).
-func claudeRoutingBaseURL() (base string, configured, usable bool) {
+// The credential recognition (credrecog) reuses this exact rule so it never
+// reports a routing effect the launch provisioning would not apply.
+func ClaudeRoutingBaseURL() (base string, configured, usable bool) {
 	base = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
 	if base == "" {
 		return "", false, false

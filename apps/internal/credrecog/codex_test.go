@@ -86,7 +86,10 @@ func TestRecognizeCodexCredential(t *testing.T) {
 	if ev.State != protocol.CredentialStateIdentified || ev.Subject != protocol.CredentialSubjectOAuthAccount || ev.material != "acct_1" {
 		t.Fatalf("ev=%+v", ev)
 	}
-	// The documented environment variable is the builtin fallback source.
+	// auth.json is absent, so the provisioning gate is open: the launch maps
+	// the host OPENAI_API_KEY into the fresh private auth.json
+	// (provisionCodexEnvLogin) before Codex reads it — the documented
+	// environment variable acts only through that file injection.
 	fixtureCLIState(t, NativeCodex, nil)
 	t.Setenv("OPENAI_API_KEY", key)
 	ev = Recognize([]string{"codex", "exec"})
@@ -117,22 +120,23 @@ func TestRecognizeCodexCredentialConfigToml(t *testing.T) {
 	validAuth := `{"OPENAI_API_KEY": "` + key + `"}`
 
 	// A custom provider with endpoint evidence and its own env_key: the
-	// auth.json openai key is not the credential in effect.
+	// auth.json openai key is not the credential in effect. The host
+	// RELAY_API_KEY value is a dormant credential: the closed managed
+	// environment never carries it into the Codex process, and no provisioner
+	// maps a custom env_key into the private state — so the binding is
+	// provably unconfigured whether the host variable is set or not.
 	fixtureCLIState(t, NativeCodex, map[string]string{
 		"auth.json":   validAuth,
 		"config.toml": "model_provider = \"relay\"\n\n[model_providers.relay]\nbase_url = \"https://relay.example.com/v1\"\nenv_key = \"RELAY_API_KEY\"\n",
 	})
 	t.Setenv("RELAY_API_KEY", "sk-relay")
 	ev := Recognize([]string{"codex", "exec"})
-	if ev.State != protocol.CredentialStateIdentified || ev.Subject != protocol.CredentialSubjectAPIKey ||
-		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "relay", BaseURL: "https://relay.example.com/v1"}) {
+	if ev.State != protocol.CredentialStateUnconfigured || ev.material != "" {
 		t.Fatalf("ev=%+v", ev)
 	}
-	if ev.material != "sk-relay" {
-		t.Fatalf("material = %q", ev.material)
-	}
 	// Without the provider's environment key the binding is provably
-	// unconfigured, not identified through the auth.json openai key.
+	// unconfigured the same way, not identified through the auth.json openai
+	// key.
 	t.Setenv("RELAY_API_KEY", "")
 	ev = Recognize([]string{"codex", "exec"})
 	if ev.State != protocol.CredentialStateUnconfigured {
@@ -223,17 +227,19 @@ func TestRecognizeCodexCredentialOverrides(t *testing.T) {
 		"config.toml": configToml,
 	})
 
-	// A `-c` override selects the custom service like config.toml would.
+	// A `-c` override selects the custom service like config.toml would, but
+	// its env_key credential never leaves the host: the closed managed
+	// environment does not carry it and nothing provisions it, so the
+	// binding stays provably unconfigured whatever the host value is.
 	t.Setenv("RELAY_API_KEY", "sk-relay")
 	ev := Recognize([]string{"codex", "exec", "-c", "model_provider=relay"})
-	if ev.State != protocol.CredentialStateIdentified ||
-		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "relay", BaseURL: "https://relay.example.com/v1"}) {
+	if ev.State != protocol.CredentialStateUnconfigured {
 		t.Fatalf("ev=%+v", ev)
 	}
-	// A `-c` override that replaces endpoint evidence inline is honored.
+	// A `-c` override that replaces endpoint evidence inline resolves the
+	// service the same way — still without a credential in effect.
 	ev = Recognize([]string{"codex", "exec", "-c", `model_providers.relay.base_url="https://other.example.com/v2"`, "-c", "model_provider=relay"})
-	if ev.State != protocol.CredentialStateIdentified ||
-		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "relay", BaseURL: "https://other.example.com/v2"}) {
+	if ev.State != protocol.CredentialStateUnconfigured {
 		t.Fatalf("ev=%+v", ev)
 	}
 	t.Setenv("RELAY_API_KEY", "")

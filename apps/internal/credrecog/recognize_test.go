@@ -216,12 +216,14 @@ func TestRecognizePiCredentialUnconfigured(t *testing.T) {
 	if ev.State != protocol.CredentialStateUnconfigured {
 		t.Fatalf("state = %q, want unconfigured", ev.State)
 	}
-	// A documented environment key with no selectable provider: a default
-	// provider may be running under it, so absence is not provable.
+	// A documented environment key with no selectable provider is a dormant
+	// credential under the managed launch: no provider named means the
+	// provisioning maps nothing, and the closed allowlist never carries the
+	// variable into the CLI process — the absence is provable.
 	t.Setenv("DEEPSEEK_API_KEY", "sk-ambient")
 	fixtureCLIState(t, NativePi, nil)
 	ev = Recognize([]string{"pi"})
-	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized {
+	if ev.State != protocol.CredentialStateUnconfigured {
 		t.Fatalf("state=%q reason=%q", ev.State, ev.Reason)
 	}
 	// A stored entry with no selectable provider cannot be attributed
@@ -321,10 +323,11 @@ func TestRecognizePiCredentialMisattributionBlocked(t *testing.T) {
 	}
 }
 
-// TestRecognizePiCredentialEnvKeyInEffect covers the last precedence link
-// the launches resolve: the provider's documented API-key environment
-// variable. Set, it is the credential in effect; unset, the binding is
-// provably unconfigured.
+// TestRecognizePiCredentialEnvKeyInEffect covers the provisioning link the
+// managed launch resolves: with auth.json absent, the provider's documented
+// API-key environment variable is mapped into the fresh private auth.json
+// before Pi resolves any stored source, so that key is the credential in
+// effect; without it the binding is provably unconfigured.
 func TestRecognizePiCredentialEnvKeyInEffect(t *testing.T) {
 	clearCredentialEnv(t)
 	fixtureCLIState(t, NativePi, nil)
@@ -386,23 +389,35 @@ func TestRecognizePiCredentialSecretLabelFiltered(t *testing.T) {
 
 func TestRecognizePiCredentialTemplates(t *testing.T) {
 	clearCredentialEnv(t)
-	// A "$VAR" template resolves from the local environment, exactly what
-	// the actual launch resolves.
-	t.Setenv("CV_FIXTURE_PI_KEY", "sk-from-env")
+	// A "$VAR" template resolves from the CLI process environment the actual
+	// launch composes: the closed allowlist carries proxy variables, so a
+	// template naming one resolves to the value the CLI would really use.
+	t.Setenv("HTTPS_PROXY", "https://fixture-proxy.example.com:3128")
 	fixtureCLIState(t, NativePi, map[string]string{
-		"auth.json": `{"deepseek": {"type": "api", "key": "$CV_FIXTURE_PI_KEY"}}`,
+		"auth.json": `{"deepseek": {"type": "api", "key": "$HTTPS_PROXY"}}`,
 	})
 	ev := Recognize([]string{"pi", "--provider", "deepseek"})
-	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-from-env" {
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "https://fixture-proxy.example.com:3128" {
 		t.Fatalf("state=%q material=%q", ev.State, ev.material)
 	}
 	// The "${VAR}" form too.
 	fixtureCLIState(t, NativePi, map[string]string{
-		"auth.json": `{"deepseek": {"type": "api", "key": "${CV_FIXTURE_PI_KEY}"}}`,
+		"auth.json": `{"deepseek": {"type": "api", "key": "${HTTPS_PROXY}"}}`,
 	})
 	ev = Recognize([]string{"pi", "--provider", "deepseek"})
-	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-from-env" {
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "https://fixture-proxy.example.com:3128" {
 		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	}
+	// A host value the allowlist does not carry is a dormant credential: the
+	// template references it, the CLI process never sees it, and the
+	// credential cannot be identified without inventing material.
+	t.Setenv("CV_FIXTURE_PI_KEY", "sk-host-only")
+	fixtureCLIState(t, NativePi, map[string]string{
+		"auth.json": `{"deepseek": {"type": "api", "key": "$CV_FIXTURE_PI_KEY"}}`,
+	})
+	ev = Recognize([]string{"pi", "--provider", "deepseek"})
+	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized || ev.material != "" {
+		t.Fatalf("state=%q reason=%q material=%q", ev.State, ev.Reason, ev.material)
 	}
 	// An unset template variable cannot be identified without inventing
 	// material: unknown/unrecognized.
@@ -430,6 +445,12 @@ func TestRecognizePiCredentialTemplates(t *testing.T) {
 	ev = Recognize([]string{"pi", "--provider", "deepseek", "--api-key", "sk-runtime"})
 	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-runtime" {
 		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	}
+	// The override resolves its own template against the managed environment
+	// too: a host-only variable stays unresolvable there.
+	ev = Recognize([]string{"pi", "--provider", "deepseek", "--api-key", "$CV_FIXTURE_PI_KEY"})
+	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized {
+		t.Fatalf("state=%q reason=%q", ev.State, ev.Reason)
 	}
 	ev = Recognize([]string{"pi", "--provider", "deepseek", "--api-key", "!command x"})
 	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized {
@@ -469,11 +490,12 @@ func TestRecognizePiCredentialManagedEnvProvisioningPrecedence(t *testing.T) {
 // the provisioning gate distinguishes: provisionPiEnvLogin keys on the
 // presence of auth.json itself, not on the selected provider's entry, so
 // with an auth.json that carries no entry for this provider nothing is
-// provisioned and Pi's own precedence applies — the models.json apiKey
-// ranks above the provider's environment variable, which is only the last
-// resort when no stored source carries a key. Contrast: the truly absent
-// auth.json of TestRecognizePiCredentialManagedEnvProvisioningPrecedence,
-// where the environment key outranks the models.json apiKey.
+// provisioned and no environment source applies at all — Pi's own
+// environment-variable fallback reads the CLI process environment, which
+// the closed allowlist keeps free of every provider key variable. The
+// models.json apiKey is the only remaining source. Contrast: the truly
+// absent auth.json of TestRecognizePiCredentialManagedEnvProvisioningPrecedence,
+// where the environment key is provisioned in and outranks it.
 func TestRecognizePiCredentialAuthPresentWithoutEntry(t *testing.T) {
 	clearCredentialEnv(t)
 	const envKeyValue = "sk-env-dormant"
@@ -481,7 +503,8 @@ func TestRecognizePiCredentialAuthPresentWithoutEntry(t *testing.T) {
 	t.Setenv("DEEPSEEK_API_KEY", envKeyValue)
 
 	// auth.json exists with another provider's entry: the selected
-	// provider's models.json apiKey outranks the dormant environment key.
+	// provider's models.json apiKey is the credential in effect; the
+	// environment key is dormant.
 	fixtureCLIState(t, NativePi, map[string]string{
 		"auth.json":   `{"backup": {"type": "api", "key": "sk-other"}}`,
 		"models.json": `{"providers": {"deepseek": {"apiKey": "` + modelsKeyValue + `"}}}`,
@@ -492,12 +515,13 @@ func TestRecognizePiCredentialAuthPresentWithoutEntry(t *testing.T) {
 	}
 
 	// An empty auth.json object is the same file-present shape: with no
-	// models.json apiKey the environment key is Pi's own last-resort source.
+	// models.json apiKey every remaining source is demonstrably absent —
+	// the dormant environment key never reaches the CLI process.
 	fixtureCLIState(t, NativePi, map[string]string{
 		"auth.json": `{}`,
 	})
 	ev = Recognize([]string{"pi", "--provider", "deepseek"})
-	if ev.State != protocol.CredentialStateIdentified || ev.material != envKeyValue {
+	if ev.State != protocol.CredentialStateUnconfigured || ev.material != "" {
 		t.Fatalf("state=%q material=%q", ev.State, ev.material)
 	}
 
@@ -542,14 +566,26 @@ func TestRecognizeClaudeCredential(t *testing.T) {
 		t.Fatalf("ev=%+v", ev)
 	}
 	t.Setenv("ANTHROPIC_API_KEY", "")
-	// A bearer token is credential material but never an API-key or
-	// account subject.
+	// A bearer token without routing is never mapped: the provisioning fails
+	// closed, the closed allowlist keeps the token out of the CLI process,
+	// and no file login exists — the absence is provable.
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "tok-1")
 	ev = Recognize([]string{"claude"})
-	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized || ev.material != "" {
+	if ev.State != protocol.CredentialStateUnconfigured || ev.material != "" {
 		t.Fatalf("state=%q reason=%q material=%q", ev.State, ev.Reason, ev.material)
 	}
+	// With usable routing the gateway token is the credential the
+	// provisioning maps: the helper carries it and the CLI sends it as both
+	// X-Api-Key and Bearer, with the routing in the settings env block.
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.example.com")
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "tok-1" ||
+		ev.Subject != protocol.CredentialSubjectAPIKey ||
+		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: "https://gateway.example.com"}) {
+		t.Fatalf("ev=%+v", ev)
+	}
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
 	// OAuth login without a stable account identifier: known state, fixed
 	// reason, nothing guessed from tokens.
 	fixtureCLIState(t, NativeClaude, map[string]string{
@@ -638,14 +674,13 @@ func TestRecognizeClaudeCredentialAPIKeyHelper(t *testing.T) {
 }
 
 // TestRecognizeClaudeCredentialAmbientGatewayEnv proves the recognition is
-// hermetic against a gateway-login host: with synthetic ambient
-// ANTHROPIC_BASE_URL/API_KEY/AUTH_TOKEN set, the settings.json evidence
-// still governs and the ambient values never change a conclusion.
+// hermetic against ambient endpoint configuration: a host ANTHROPIC_BASE_URL
+// never leaks into a conclusion — under the managed launch it reaches the
+// CLI only through the provisioning mapping, which the settings.json env
+// block's own evidence overrides.
 func TestRecognizeClaudeCredentialAmbientGatewayEnv(t *testing.T) {
 	clearCredentialEnv(t)
 	t.Setenv("ANTHROPIC_BASE_URL", "https://ambient-gateway.example.com")
-	t.Setenv("ANTHROPIC_API_KEY", "sk-ambient-claude")
-	t.Setenv("ANTHROPIC_AUTH_TOKEN", "tok-ambient-claude")
 
 	// The settings.json env block governs: its key and its endpoint are the
 	// evidence, the ambient gateway values never leak in.
@@ -660,11 +695,34 @@ func TestRecognizeClaudeCredentialAmbientGatewayEnv(t *testing.T) {
 		t.Fatalf("service = %+v", ev.Service)
 	}
 
-	// Without a settings file the process environment is the credential
-	// source, exactly as the launch provisioning maps it.
+	// Without a settings file the host environment counts only through the
+	// provisioning mapping, and the mapping ranks the gateway token first
+	// when routing is configured — exactly the credential the provisioned
+	// helper carries.
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ambient-claude")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "tok-ambient-claude")
 	fixtureCLIState(t, NativeClaude, nil)
 	ev = Recognize([]string{"claude"})
-	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-ambient-claude" {
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "tok-ambient-claude" ||
+		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: "https://ambient-gateway.example.com"}) {
+		t.Fatalf("ev=%+v", ev)
+	}
+
+	// A settings env block key next to a mapped host credential is two live
+	// logins with undocumented precedence: nothing is attributed.
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"env": {"ANTHROPIC_API_KEY": "sk-fixture-claude"}}`,
+	})
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized || ev.material != "" {
+		t.Fatalf("state=%q reason=%q", ev.State, ev.Reason)
+	}
+
+	// The same value from both sources is one credential, whichever governs.
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-fixture-claude")
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-fixture-claude" {
 		t.Fatalf("ev=%+v", ev)
 	}
 }
