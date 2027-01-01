@@ -25,15 +25,18 @@ package protocol
 //     source for it — an explicit "not provided", never a zero.
 //   - Failure reason: fixed enum values only, one per verifiable cause
 //     class. No error text, no HTTP bodies, no paths, no host facts — ever.
-//   - Tier: the provider's plan tier as a restricted lowercase token
-//     (the same shape as the provider label). A tier the evidence does
-//     not prove stays empty; a tier is NOT a reliable plan identity and
+//   - Tier: the provider's plan tier as an explicitly allowed lowercase
+//     label from a fixed, small allowlist. A tier the evidence does not
+//     prove stays empty; a tier is NOT a reliable plan identity and
 //     never identifies a plan by itself.
 //   - Windows: the quota windows the provider reports, each named by a
 //     fixed window kind. A window may be incomplete (usage ratio, reset
 //     time, or both may be absent) — a missing window or missing field is
 //     never filled with zero. Numbers and reset times are pointers on the
-//     wire so "absent" and "explicitly zero" stay distinguishable.
+//     wire so "absent" and "explicitly zero" stay distinguishable. A
+//     window kind never carries derived facts: legacy monthly windows
+//     keep their own kind, and new-style point/token figures are never
+//     converted into one another or into a window ratio.
 //
 // Invariants (binding on every producer and consumer):
 //
@@ -133,21 +136,45 @@ const (
 	// Its absence is a vendor fact: a missing weekly window is not zero
 	// usage and not unlimited usage.
 	CredentialQuotaWindowWeekly = "weekly"
+	// CredentialQuotaWindowMCPMonthly: a monthly usage window reported by
+	// a trusted legacy source whose vocabulary names it a TIME_LIMIT
+	// month window. It exists so such a window is reported under its own
+	// name instead of being dropped or reshaped; facts from new-style
+	// point/token sources are never mapped onto it and vice versa —
+	// no producer derives one kind's numbers from another's.
+	CredentialQuotaWindowMCPMonthly = "mcp-monthly"
 )
 
 // ValidCredentialQuotaWindowKind reports whether k is a wire-valid window
 // kind.
 func ValidCredentialQuotaWindowKind(k string) bool {
-	return k == CredentialQuotaWindowFiveHour || k == CredentialQuotaWindowWeekly
+	switch k {
+	case CredentialQuotaWindowFiveHour, CredentialQuotaWindowWeekly,
+		CredentialQuotaWindowMCPMonthly:
+		return true
+	}
+	return false
 }
 
+const (
+	// CredentialQuotaTierLite: the provider's entry plan tier.
+	CredentialQuotaTierLite = "lite"
+	// CredentialQuotaTierPro: the provider's pro plan tier.
+	CredentialQuotaTierPro = "pro"
+	// CredentialQuotaTierMax: the provider's max plan tier.
+	CredentialQuotaTierMax = "max"
+)
+
 // ValidCredentialQuotaTier reports whether s is a wire-valid plan tier
-// label, using the same restricted shape as the provider label: one
-// lowercase token ([a-z0-9][a-z0-9._-]*) within 64 bytes. It validates
-// shape only — a tier is an observed fact the vendor reports, never a
-// reliable plan identity and never an enumeration of known plans.
+// label. The set is explicitly allowed and closed: an arbitrary provider
+// token — however well-formed — stays off the wire, and a tier the
+// evidence does not name is omitted entirely (empty), never guessed.
 func ValidCredentialQuotaTier(s string) bool {
-	return ValidCredentialProvider(s)
+	switch s {
+	case CredentialQuotaTierLite, CredentialQuotaTierPro, CredentialQuotaTierMax:
+		return true
+	}
+	return false
 }
 
 // CredentialQuotaWindow is one named provider quota window. Kind is a
@@ -195,7 +222,7 @@ type CredentialQuotaSnapshot struct {
 	// ObservedAt is when the node successfully observed the snapshot. It
 	// must not be later than the observation's LastAttempt.
 	ObservedAt time.Time `json:"observed_at,omitzero"`
-	Tier       string    `json:"tier,omitempty"` // restricted tier token; empty = not reported
+	Tier       string    `json:"tier,omitempty"` // allowed tier label (CredentialQuotaTier*); empty = not reported
 	// Windows is the set of windows the provider reported, at most one per
 	// kind. nil/empty = the provider reported no window this time (a
 	// vendor fact, not zero usage).

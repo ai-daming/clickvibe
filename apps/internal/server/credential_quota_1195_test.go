@@ -82,11 +82,11 @@ func TestCredentialQuotaReportAdminView1195(t *testing.T) {
 		p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: ratio(0.4), ResetAt: &reset},
 		p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowWeekly, ResetAt: &reset},
 	)
-	body := quotaReportBody(t, "runner-q1",
+	body := quotaReportBody(t, "aabbccdd00000001",
 		[]p.CredentialCandidate{credentialCandidate(0, id, "")},
 		[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateFresh, "", observed, snap)},
 	)
-	w := credentialPost(t, h, credentialRunnerToken, "runner-q1", body)
+	w := credentialPost(t, h, credentialRunnerToken, "aabbccdd00000001", body)
 	if w.Code != http.StatusOK {
 		t.Fatalf("report: %d %s", w.Code, w.Body.String())
 	}
@@ -100,7 +100,7 @@ func TestCredentialQuotaReportAdminView1195(t *testing.T) {
 		t.Fatalf("group quota entries: %+v", g.Quota)
 	}
 	q := g.Quota[0]
-	if q.Node != "runner-q1" || q.State != p.CredentialQuotaStateFresh {
+	if q.Node != "aabbccdd00000001" || q.State != p.CredentialQuotaStateFresh {
 		t.Fatalf("quota entry: %+v", q)
 	}
 	if q.LastSuccess == nil || q.LastSuccess.Tier != "pro" || len(q.LastSuccess.Windows) != 2 {
@@ -168,13 +168,13 @@ func TestCredentialQuotaAuth1195(t *testing.T) {
 	t.Parallel()
 	_, h := credentialEnv(t, credentialIntakeTkn)
 	id := credentialID("cc3355cc3355cc3355cc3355cc3355cc3355cc3355cc3355cc3355cc3355cc33")
-	body := quotaReportBody(t, "runner-q2",
+	body := quotaReportBody(t, "aabbccdd00000002",
 		[]p.CredentialCandidate{credentialCandidate(0, id, "")},
 		[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateUnknown, "", time.Time{}, nil)},
 	)
 	// Anonymous and wrong-token writes are refused.
 	for _, bearer := range []string{"", "wrong"} {
-		w := credentialPost(t, h, bearer, "runner-q2", body)
+		w := credentialPost(t, h, bearer, "aabbccdd00000002", body)
 		if w.Code != http.StatusUnauthorized {
 			t.Fatalf("write bearer=%q: %d", bearer, w.Code)
 		}
@@ -207,8 +207,8 @@ func TestCredentialQuotaOldNode1195(t *testing.T) {
 	_, h := credentialEnv(t, credentialIntakeTkn)
 	id := credentialID("dd4455dd4455dd4455dd4455dd4455dd4455dd4455dd4455dd4455dd4455dd44")
 	// Raw old-node JSON: no quota_observations key at all.
-	w := credentialPost(t, h, credentialRunnerToken, "runner-old",
-		credentialReportBody(t, "runner-old", credentialCandidate(0, id, "")))
+	w := credentialPost(t, h, credentialRunnerToken, "aabbccdd00000009",
+		credentialReportBody(t, "aabbccdd00000009", credentialCandidate(0, id, "")))
 	if w.Code != http.StatusOK {
 		t.Fatalf("old node report: %d %s", w.Code, w.Body.String())
 	}
@@ -238,7 +238,7 @@ func TestCredentialQuotaDifferentKeys1195(t *testing.T) {
 			quotaSnapshot(attempt, "max", p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: ratio(0.2)})),
 	}
 	cands := []p.CredentialCandidate{credentialCandidate(0, idA, ""), credentialCandidate(1, idB, "")}
-	w := credentialPost(t, h, credentialRunnerToken, "runner-q3", quotaReportBody(t, "runner-q3", cands, obs))
+	w := credentialPost(t, h, credentialRunnerToken, "aabbccdd00000003", quotaReportBody(t, "aabbccdd00000003", cands, obs))
 	if w.Code != http.StatusOK {
 		t.Fatalf("report: %d %s", w.Code, w.Body.String())
 	}
@@ -261,7 +261,7 @@ func TestCredentialQuotaBackfillAndIsolation1195(t *testing.T) {
 	idB := credentialID("2288552288552288552288552288552288552288552288552288552288552288")
 
 	success := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
-	body := quotaReportBody(t, "runner-q4",
+	body := quotaReportBody(t, "aabbccdd00000004",
 		[]p.CredentialCandidate{credentialCandidate(0, idA, ""), credentialCandidate(1, idB, "")},
 		[]p.CredentialQuotaObservation{
 			quotaObs(idA, p.CredentialQuotaStateFresh, "", success,
@@ -270,17 +270,17 @@ func TestCredentialQuotaBackfillAndIsolation1195(t *testing.T) {
 				quotaSnapshot(success, "max", p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: ratio(0.6)})),
 		},
 	)
-	if w := credentialPost(t, h, credentialRunnerToken, "runner-q4", body); w.Code != http.StatusOK {
+	if w := credentialPost(t, h, credentialRunnerToken, "aabbccdd00000004", body); w.Code != http.StatusOK {
 		t.Fatalf("success report: %d %s", w.Code, w.Body.String())
 	}
 
 	// Same node, later failure with no history: last success retained.
 	fail := success.Add(time.Hour)
-	body = quotaReportBody(t, "runner-q4",
+	body = quotaReportBody(t, "aabbccdd00000004",
 		[]p.CredentialCandidate{credentialCandidate(0, idA, "")},
 		[]p.CredentialQuotaObservation{quotaObs(idA, p.CredentialQuotaStateUnavailable, p.CredentialQuotaReasonTimeout, fail, nil)},
 	)
-	if w := credentialPost(t, h, credentialRunnerToken, "runner-q4", body); w.Code != http.StatusOK {
+	if w := credentialPost(t, h, credentialRunnerToken, "aabbccdd00000004", body); w.Code != http.StatusOK {
 		t.Fatalf("failure report: %d %s", w.Code, w.Body.String())
 	}
 	view := adminView1195(t, h)
@@ -298,15 +298,15 @@ func TestCredentialQuotaBackfillAndIsolation1195(t *testing.T) {
 	// The other key of the same node is gone from the new report and does
 	// not come back (its group disappears with the report that identified it).
 	if _, still := groupQuota1195(view, idB); still {
-		t.Fatalf("credential B no longer identified by node runner-q4 must not be listed")
+		t.Fatalf("credential B no longer identified by node aabbccdd00000004 must not be listed")
 	}
 
 	// A different node with the same key fails: it inherits nothing.
-	body = quotaReportBody(t, "runner-q5",
+	body = quotaReportBody(t, "aabbccdd00000005",
 		[]p.CredentialCandidate{credentialCandidate(0, idA, "")},
 		[]p.CredentialQuotaObservation{quotaObs(idA, p.CredentialQuotaStateUnavailable, p.CredentialQuotaReasonDenied, fail, nil)},
 	)
-	if w := credentialPost(t, h, credentialRunnerToken, "runner-q5", body); w.Code != http.StatusOK {
+	if w := credentialPost(t, h, credentialRunnerToken, "aabbccdd00000005", body); w.Code != http.StatusOK {
 		t.Fatalf("other node failure report: %d %s", w.Code, w.Body.String())
 	}
 	view = adminView1195(t, h)
@@ -315,11 +315,11 @@ func TestCredentialQuotaBackfillAndIsolation1195(t *testing.T) {
 		t.Fatalf("group A with two nodes: %+v (%v)", gA, ok)
 	}
 	for _, q := range gA.Quota {
-		if q.Node == "runner-q5" && q.LastSuccess != nil {
+		if q.Node == "aabbccdd00000005" && q.LastSuccess != nil {
 			t.Fatalf("cross-node backfill leaked: %+v", q)
 		}
-		if q.Node == "runner-q4" && (q.LastSuccess == nil || q.LastSuccess.Tier != "pro") {
-			t.Fatalf("node runner-q4 lost its retained success: %+v", q)
+		if q.Node == "aabbccdd00000004" && (q.LastSuccess == nil || q.LastSuccess.Tier != "pro") {
+			t.Fatalf("node aabbccdd00000004 lost its retained success: %+v", q)
 		}
 	}
 }
@@ -333,12 +333,12 @@ func TestCredentialQuotaRejects1195(t *testing.T) {
 	other := credentialID("44aa5544aa5544aa5544aa5544aa5544aa5544aa5544aa5544aa5544aa5544aa")
 	attempt := time.Now().UTC().Truncate(time.Second)
 
-	good := quotaReportBody(t, "runner-q6",
+	good := quotaReportBody(t, "aabbccdd00000006",
 		[]p.CredentialCandidate{credentialCandidate(0, id, "")},
 		[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateFresh, "", attempt,
 			quotaSnapshot(attempt, "pro", p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: ratio(0.1)}))},
 	)
-	if w := credentialPost(t, h, credentialRunnerToken, "runner-q6", good); w.Code != http.StatusOK {
+	if w := credentialPost(t, h, credentialRunnerToken, "aabbccdd00000006", good); w.Code != http.StatusOK {
 		t.Fatalf("good report: %d %s", w.Code, w.Body.String())
 	}
 
@@ -346,28 +346,28 @@ func TestCredentialQuotaRejects1195(t *testing.T) {
 		name string
 		body string
 	}{
-		{"unknown state", quotaReportBody(t, "runner-q6",
+		{"unknown state", quotaReportBody(t, "aabbccdd00000006",
 			[]p.CredentialCandidate{credentialCandidate(0, id, "")},
 			[]p.CredentialQuotaObservation{quotaObs(id, "excellent", "", attempt, nil)})},
-		{"reason without unavailable", quotaReportBody(t, "runner-q6",
+		{"reason without unavailable", quotaReportBody(t, "aabbccdd00000006",
 			[]p.CredentialCandidate{credentialCandidate(0, id, "")},
 			[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateFresh, p.CredentialQuotaReasonTimeout, attempt,
 				quotaSnapshot(attempt, "pro"))})},
-		{"duplicate credential id", quotaReportBody(t, "runner-q6",
+		{"duplicate credential id", quotaReportBody(t, "aabbccdd00000006",
 			[]p.CredentialCandidate{credentialCandidate(0, id, "")},
 			[]p.CredentialQuotaObservation{
 				quotaObs(id, p.CredentialQuotaStateNotProvided, "", attempt, nil),
 				quotaObs(id, p.CredentialQuotaStateUnknown, "", time.Time{}, nil)})},
-		{"observation for a credential this report does not identify", quotaReportBody(t, "runner-q6",
+		{"observation for a credential this report does not identify", quotaReportBody(t, "aabbccdd00000006",
 			[]p.CredentialCandidate{credentialCandidate(0, id, "")},
 			[]p.CredentialQuotaObservation{quotaObs(other, p.CredentialQuotaStateNotProvided, "", attempt, nil)})},
-		{"free-form tier", quotaReportBody(t, "runner-q6",
+		{"free-form tier", quotaReportBody(t, "aabbccdd00000006",
 			[]p.CredentialCandidate{credentialCandidate(0, id, "")},
 			[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateFresh, "", attempt,
 				quotaSnapshot(attempt, "<script>alert(1)</script>"))})},
 	}
 	for _, tc := range bad {
-		w := credentialPost(t, h, credentialRunnerToken, "runner-q6", tc.body)
+		w := credentialPost(t, h, credentialRunnerToken, "aabbccdd00000006", tc.body)
 		if w.Code != http.StatusUnprocessableEntity {
 			t.Fatalf("%s: got %d want 422: %s", tc.name, w.Code, w.Body.String())
 		}
