@@ -26,11 +26,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -77,11 +79,14 @@ type pvOriginScript struct {
 	head2    chan string
 	release2 chan struct{}
 	Second   bool
+	Files    map[string]string
 }
 
 func (s *pvOriginScript) run() node.RunTeam {
 	return func(ctx context.Context, j p.Job, _ p.Models, dir string, sink p.Sink, _ ...team.RunOption) (p.Result, error) {
-		head, err := makePvCandidate(ctx, j, dir, "feature.txt", "platform verify candidate v1")
+		files := map[string]string{"feature.txt": "platform verify candidate v1"}
+		maps.Copy(files, s.Files)
+		head, err := makePvCandidate(ctx, j, dir, "platform verify candidate v1", files)
 		if err != nil {
 			return p.Result{}, err
 		}
@@ -112,7 +117,7 @@ func (s *pvOriginScript) run() node.RunTeam {
 			case <-ctx.Done():
 				return p.Result{}, ctx.Err()
 			}
-			head2, err := makePvCandidate(ctx, j, dir, "feature.txt", "platform verify candidate v2")
+			head2, err := makePvCandidate(ctx, j, dir, "platform verify candidate v2", map[string]string{"feature.txt": "platform verify candidate v2"})
 			if err != nil {
 				return p.Result{}, err
 			}
@@ -446,7 +451,7 @@ func (f *pvFixture) assertOwnership() {
 
 // makePvCandidate builds one candidate commit on the claim's Runner-local
 // repository at the job's baseline and returns its head.
-func makePvCandidate(ctx context.Context, j p.Job, dir, filename, content string) (string, error) {
+func makePvCandidate(ctx context.Context, j p.Job, dir, message string, files map[string]string) (string, error) {
 	wt := filepath.Join(dir, "pv-work")
 	if err := os.RemoveAll(wt); err != nil {
 		return "", err
@@ -457,13 +462,16 @@ func makePvCandidate(ctx context.Context, j p.Job, dir, filename, content string
 	if _, err := remoteGit(ctx, j.LocalRepo, "worktree", "add", "--detach", wt, j.Base); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(wt, filename), []byte(content), 0600); err != nil {
+	names := slices.Sorted(maps.Keys(files))
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(wt, name), []byte(files[name]), 0600); err != nil {
+			return "", err
+		}
+	}
+	if _, err := remoteGit(ctx, wt, append([]string{"add", "--"}, names...)...); err != nil {
 		return "", err
 	}
-	if _, err := remoteGit(ctx, wt, "add", "--", filename); err != nil {
-		return "", err
-	}
-	if _, err := remoteGit(ctx, wt, "-c", "user.name=Platform Verify Fixture", "-c", "user.email=fixture@example.org", "-c", "commit.gpgSign=false", "commit", "-m", content); err != nil {
+	if _, err := remoteGit(ctx, wt, "-c", "user.name=Platform Verify Fixture", "-c", "user.email=fixture@example.org", "-c", "commit.gpgSign=false", "commit", "-m", message); err != nil {
 		return "", err
 	}
 	return remoteGit(ctx, wt, "rev-parse", "HEAD")
