@@ -12,7 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
-	"regexp"
+
 	"strings"
 	"time"
 
@@ -433,17 +433,8 @@ func errBlockedRefs(refs ...string) error {
 	return &blockedErr{err: fmt.Errorf("%w: %s", errBlocked, strings.Join(refs, ", ")), refs: refs}
 }
 
-var dep = regexp.MustCompile(`(?im)^[ \t]*(?:depends-on|dependencies):[ \t]*(.*)$`)
-var depID = regexp.MustCompile(`(?:([\w./-]+))?#([\w.-]+)`)
-
 func dependencies(i p.Issue) []string {
-	result := append([]string{}, i.Dependencies...)
-	for _, m := range dep.FindAllStringSubmatch(i.Body, -1) {
-		for _, match := range depID.FindAllStringSubmatch(m[1], -1) {
-			result = append(result, match[1]+"#"+match[2])
-		}
-	}
-	return result
+	return append(append([]string{}, i.Dependencies...), p.DeclaredDependencies(i.Body)...)
 }
 func admits(pr p.Project, i p.Issue) bool {
 	if i.Closed {

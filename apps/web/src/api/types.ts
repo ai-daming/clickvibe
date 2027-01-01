@@ -436,6 +436,7 @@ export interface ProposalItemView {
   request_id?: string
   title: string
   body: string
+  keep_ignored?: boolean
   depends_on?: string[]
   duplicates?: Duplicate[]
   decision?: string
@@ -476,6 +477,7 @@ export interface ScopeItemOutcomeView {
   state: DeskItemStateView
   issue_id?: string
   reused?: boolean
+  kept_ignored?: boolean
   depends_on?: string[]
   withdrawn?: boolean
 }

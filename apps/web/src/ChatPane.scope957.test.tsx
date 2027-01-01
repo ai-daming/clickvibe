@@ -501,3 +501,12 @@ describe('ConversationList: multi-issue grouping with #957 receipts', () => {
     expect(within(groupEntries[2]).getByText('状态未知')).toBeInTheDocument()
   })
 })
+
+it('distinguishes a requested hold from a verified hold without counting a release', () => {
+  const active = { ...scope, scope: { ...scope.scope, items: [{ ...scope.scope.items[0], keep_ignored: true }] } }
+  const group: StartGroupView = { ...doneGroup, items: [{ ...doneGroup.items[0], state: 'created', kept_ignored: true }] }
+  renderChat(makeConv({ active_scope: active, start_groups: [group] }))
+  expect(screen.getByTestId('active-scope-items')).toHaveTextContent('建单后保留忽略')
+  expect(screen.getByTestId('start-group')).toHaveTextContent('已按要求保留忽略')
+  expect(screen.getByTestId('start-group')).toHaveTextContent('已放行 0')
+})

@@ -39,6 +39,7 @@ func TestScopeFollowUpQuestionKeptWithoutVerifier(t *testing.T) {
 		dialog.Message{ID: "m-keep", Role: "user", Text: "顺带问一下，这套方案成本大概多少？"})
 	q.ProposalScope = carried957Scope(t)
 	t.Setenv("PROMPT_DUMP", dump)
+	grantTestOutput(t, script, filepath.Dir(dump))
 	resp := issueTestPostOK(t, h, issueTestToken, q)
 	carried := carried957Scope(t)
 	if resp.Scope == nil || resp.Scope.Disposition != dialog.ScopeKept || resp.Scope.Authorized ||
