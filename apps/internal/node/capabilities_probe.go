@@ -45,16 +45,12 @@ import (
 // affected observation to unknown with probe-failed, never to a guess.
 const capabilityProbeTimeout = 2 * time.Second
 
-// probeCapabilities observes this Runner's capability state once. It never
-// returns nil: a wholly failed pass still yields a valid block whose
-// observations degrade to unknown with their fixed reasons.
-func (c *Client) probeCapabilities(ctx context.Context) *p.RunnerCapabilities {
-	caps := c.probeBaseCapabilities(ctx)
-	caps.Entries = []p.EntryCapability{c.verifyEntryCapability(ctx)}
-	return caps
-}
-
-// probeBaseCapabilities observes everything without the entry probe.
+// probeBaseCapabilities observes everything this Runner can safely report:
+// its own platform, model login states, the Intake entry (hosted elsewhere,
+// always unknown here) and the #1079/#1082 CLI and custom path blocks. It
+// reports no platform-verify entry observation (#1187): the empty launch
+// probe is gone, and real verification commands decide the verification
+// result through their own receipts.
 func (c *Client) probeBaseCapabilities(ctx context.Context) *p.RunnerCapabilities {
 	ctx, cancel := context.WithTimeout(ctx, capabilityProbeTimeout)
 	defer cancel()
@@ -83,11 +79,10 @@ func (c *Client) probeBaseCapabilities(ctx context.Context) *p.RunnerCapabilitie
 }
 
 // probeCapabilitiesCached is the heartbeat path: base observations fresh
-// every beat, the platform-verify entry memoized per TTL.
+// every beat. It no longer runs or reports the platform-verify entry probe
+// (#1187), so no heartbeat beat launches a probe process.
 func (c *Client) probeCapabilitiesCached(ctx context.Context) *p.RunnerCapabilities {
-	caps := c.probeBaseCapabilities(ctx)
-	caps.Entries = []p.EntryCapability{c.verifyEntryCapability(ctx)}
-	return caps
+	return c.probeBaseCapabilities(ctx)
 }
 
 // probeModelLogins observes every model this Runner is configured to run
