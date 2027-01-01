@@ -270,6 +270,11 @@ func CapabilityState(cap *RunnerCapabilities, req *CapabilityRequirement) string
 			}
 		}
 	case CapabilityKindEntry:
+		// The entry/platform-verify empty probe is retired (#1187): an old
+		// Runner's reported readiness for it never satisfies a wait.
+		if req.IsLegacyPlatformVerify() {
+			return CapabilityUnknown
+		}
 		if req.ID == "intake" {
 			if cap.Intake != nil {
 				return cap.Intake.State
@@ -333,6 +338,14 @@ type CapabilityRequirement struct {
 	// and the restricted entry identifier for CapabilityKindEntry; it is
 	// always required and never carries credentials or host facts.
 	ID string `json:"id"`
+}
+
+// IsLegacyPlatformVerify reports whether this requirement targets the
+// retired entry/platform-verify empty-probe capability (#1187). The empty
+// probe is retired: old Runners may still report it and old persisted waits
+// may still require it, but it must never satisfy a wait again. Nil-safe.
+func (r *CapabilityRequirement) IsLegacyPlatformVerify() bool {
+	return r != nil && r.Kind == CapabilityKindEntry && r.ID == PlatformVerifyEntry
 }
 
 // Validate checks one requirement's structure.
