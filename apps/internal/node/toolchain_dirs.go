@@ -83,9 +83,11 @@ func (c *Client) toolchainDirs(cfg Config) *p.ToolchainDirs {
 // The write is atomic: the body is spooled to a temporary file in the same
 // directory and renamed over the target, so a Team's read always sees one
 // whole publication — never a truncated mix. A publication failure keeps
-// the previous file in place; Teams gate their applied state by revision,
-// so a stale file can never overwrite a clear they already read, and the
-// next successful publish repairs the source. The runtime root is
+// the previous file in place and marks pathsPublishDirty: the same
+// revision's resend, or any later beat, republishes until it succeeds. The
+// Team applies every whole, successful read as its current state — there
+// is no revision gate on the read side — so a failed publication never
+// leaves a since-revoked list in effect indefinitely. The runtime root is
 // Runner-owned spool space outside the member workspace and outside the
 // sandbox's writable set: a workspace cannot forge this file to gain
 // extra sandbox access.
