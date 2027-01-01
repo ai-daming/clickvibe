@@ -350,7 +350,7 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		if extMsgID != "" {
 			// A channel-delivered event identity (Feishu MsgID) is stable
 			// across re-deliveries: adopt it instead of a fresh local id so
-			// the trigger — and a relay's send identity — stays one event.
+			// the trigger stays one event.
 			msg.ID = extMsgID
 		}
 		appended := e.appendMessageLocked(c, msg)
@@ -536,17 +536,8 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 		return protocol.Issue{}, unavailable
 	}
 	previous := c.Pending
-	prevCard := c.PendingStartCard
 	e.putDraftLocked(c, d)
 	c.Pending = &d
-	// The journalled request keeps its clicked「开始开发」card attribution
-	// (#954): the first journalled request for this conversation owns the
-	// card, so a resume of the SAME request re-claims the original card at
-	// bind time — even across a restart — while a card-less journal (Web or
-	// legacy) keeps the empty value. Cleared together with Pending.
-	if c.PendingStartCard == "" {
-		c.PendingStartCard = c.progressStartPend
-	}
 	if previous == nil || previous.RequestID != key {
 		e.enqueueDecisionFactLocked(c, "create:"+key+":request", protocol.IntakeDecision{
 			Action: "create", Actor: c.User, DraftVersion: d.Version,
@@ -555,7 +546,6 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 	}
 	if err := e.saveLocked(); err != nil {
 		c.Pending = previous
-		c.PendingStartCard = prevCard
 		return protocol.Issue{}, failStatus(503, "建单", "请求记录保存失败，尚未提交")
 	}
 	e.mu.Unlock()
@@ -583,24 +573,10 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 	// 否则后续讨论轮会把已提交草稿当作待确认操作携带给 Intake（#952）。
 	c.Confirmable = 0
 	c.Confirms[d.Version] = confirmRecord{IssueID: issue.ID, URL: issue.URL, Title: issue.Title, Body: issue.Body, At: c.UpdatedAt}
-	// #954: claim the clicked「开始开发」card's progress slot inside this same
-	// critical section that first publishes the confirmed local binding —
-	// before the association and the slot become visible together. A racing
-	// Server.started / snapshot onProgress can therefore never observe a
-	// bound issue with an empty slot and POST a second card into the topic,
-	// however long the rest of the round (statusItem read, remaining save)
-	// still runs after this lock is released. The claim persists with this
-	// same saveLocked: a failed persist keeps the in-process claim (progress
-	// still patches the clicked card) but leaves nothing durable, so a
-	// restart falls back to the existing first-send path and the round
-	// reports the known created issue with the persist failure.
-	pend := c.PendingStartCard
-	if pend == "" {
-		pend = c.progressStartPend
-	}
-	c.PendingStartCard = ""
-	c.progressStartPend = ""
-	e.claimStartProgressLocked(c, issue.ID, pend)
+	// #1142: the issue keeps only the weak conversation association; the
+	// clicked「开始开发」card keeps its own one-shot result display and is
+	// never claimed as a progress-card slot. Execution delivery goes to the
+	// issue's dedicated auto topic via ensureAutoRoot.
 	e.enqueueDecisionFactLocked(c, "create:"+key+":result", protocol.IntakeDecision{
 		Action: "create", Actor: c.User, DraftVersion: d.Version,
 		Issue: issue.ID, RequestID: key, Outcome: "created",
@@ -961,16 +937,6 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		}
 		turn.Draft = &DraftView{Version: d.Version, Title: d.Title, Body: d.Body, Duplicates: d.Duplicates}
 		turn.Reply = dialog.DraftReplyText(turn.Draft)
-	} else if result.Note != nil && issue.ID == "" {
-		// 受控自然语言转交（#999）：结果处理区里的唯一一次受控评论写入。
-		// 上方的新事件过期检查已把晚于新用户事件的派生结果整轮作废，
-		// 这里只处理仍然新鲜的转交请求；回执不明先对账，不盲目重发。
-		reply, noteErr := e.relayNote(ctx, c, relayTriggerID(q), result.Note)
-		if noteErr != nil {
-			return Turn{}, noteErr
-		}
-		turn.Reply = reply
-		turn.NoteRelay = true
 	} else if issue.ID == "" {
 		if q.Confirm || result.Question == "" && len(result.Files) == 0 {
 			return Turn{}, unavailable
@@ -978,10 +944,10 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		turn.Question, turn.Reply = result.Question, result.Question
 		// Only Intake's explicit provenance marker proves this text is the
 		// round's complete raw model output (#999). A nonempty Question
-		// alone is not proof: replacement/guard/scope/relay notices and an
-		// older Intake that omits the marker leave the shared-topic flag
-		// pending so the next round conservatively rebuilds from the
-		// confirmed-public ledger. Result-hint branches above never set it.
+		// alone is not proof: replacement/guard/scope notices and an older
+		// Intake that omits the marker leave the shared-topic flag pending
+		// so the next round conservatively rebuilds from the confirmed-public
+		// ledger. Result-hint branches above never set it.
 		turn.ModelReply = result.ModelReply && result.Question != ""
 	}
 	if len(result.Files) != len(result.Content) || len(result.Files) > maxAttachments {

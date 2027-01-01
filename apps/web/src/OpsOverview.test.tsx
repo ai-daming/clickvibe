@@ -296,7 +296,11 @@ describe('OpsOverview jumps into the requirement workspace', () => {
       if (url.startsWith('/api/items')) return jsonResponse(itemsResponse([item]))
       if (url === '/api/conversations') return jsonResponse({ conversations: [conv] })
       if (url.startsWith('/api/conversations/c42')) return jsonResponse(conv)
-      if (url.startsWith('/api/issues/discussion')) return jsonResponse({ messages: [] })
+      // #1145: the jump lands on the exact (project, issue) standalone
+      // ticket work page, which reads the discussion.
+      if (url.startsWith('/api/issues/discussion')) {
+        return jsonResponse({ ...conv, messages: conv.messages })
+      }
       throw new Error('unexpected fetch: ' + url)
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -308,7 +312,7 @@ describe('OpsOverview jumps into the requirement workspace', () => {
 
     expect(await screen.findByText('工单42的会话内容')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringContaining('/api/conversations/c42'),
+      expect.stringContaining('/api/issues/discussion?project=demo&issue=42'),
       expect.anything(),
     )
   })

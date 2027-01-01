@@ -187,6 +187,16 @@ func (h *deskAcceptHost) deskCount() int {
 // required label — and returns the archive root the durable series state
 // lands in.
 func deskSetup955(t *testing.T) (*server.Server, *deskAcceptHost, string) {
+	h := newDeskAcceptHost("ready", p.Issue{ID: "7", Title: "修复审批", Body: "让审批通知及时送达", Labels: []string{"ready"}})
+	return deskSetup955Host(t, h, h)
+}
+
+// deskSetup955Host is deskSetup955 with the caller's backend registered
+// for project demo. Joint acceptance passes a recording wrapper (e.g.
+// deskCommentHost) whose embedded deskAcceptHost is h, so the Server's
+// real Comment execution is observable at the host boundary instead of
+// disappearing into the plain fixture.
+func deskSetup955Host(t *testing.T, h *deskAcceptHost, backend p.Host) (*server.Server, *deskAcceptHost, string) {
 	t.Helper()
 	dir := t.TempDir()
 	// The real local repository the Server's merge queue reads.
@@ -194,10 +204,9 @@ func deskSetup955(t *testing.T) (*server.Server, *deskAcceptHost, string) {
 	jointGit(t, dir, "commit", "--allow-empty", "-m", "base")
 	base := jointGit(t, dir, "rev-parse", "HEAD")
 	pr := p.Project{Name: "demo", Kind: "local", Path: dir, Base: "main", Manual: true, RequiredLabel: "ready"}
-	h := newDeskAcceptHost("ready", p.Issue{ID: "7", Title: "修复审批", Body: "让审批通知及时送达", Labels: []string{"ready"}})
 	h.base = base
 	archive := t.TempDir()
-	s, err := server.New(archive, []p.Project{pr}, map[string]p.Host{"demo": h}, true)
+	s, err := server.New(archive, []p.Project{pr}, map[string]p.Host{"demo": backend}, true)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -45,9 +45,20 @@ func gitRunT(t *testing.T, dir string, args ...string) string {
 	cmd.Env = append(os.Environ(),
 		"GIT_AUTHOR_NAME=ClickVibe Server", "GIT_AUTHOR_EMAIL=server@clickvibe.test",
 		"GIT_COMMITTER_NAME=ClickVibe Server", "GIT_COMMITTER_EMAIL=server@clickvibe.test")
-	out, err := cmd.CombinedOutput()
+	return gitStdout(t, cmd, "git "+strings.Join(args, " ")+" in "+dir)
+}
+
+// gitStdout runs cmd and returns its trimmed stdout. stderr is never mixed
+// into the returned fact (advisory warnings on macOS would pollute SHAs);
+// it only surfaces in the failure message.
+func gitStdout(t *testing.T, cmd *exec.Cmd, what string) string {
+	t.Helper()
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("git %s in %s: %v\n%s", strings.Join(args, " "), dir, err, out)
+		if ee, ok := err.(*exec.ExitError); ok {
+			t.Fatalf("%s: %v\n%s", what, err, ee.Stderr)
+		}
+		t.Fatalf("%s: %v", what, err)
 	}
 	return strings.TrimSpace(string(out))
 }

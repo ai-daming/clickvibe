@@ -123,7 +123,8 @@ describe('V4 merge queue to issue round trip (#846)', () => {
 
     await user.click(within(rows[0]).getByRole('button', { name: '打开工单 alpha #101' }))
     expect(await screen.findByRole('heading', { name: '#101 alpha 合并候选' })).toBeVisible()
-    await waitFor(() => expect(calls).toContain(`/api/conversations/${alphaConversation.id}`))
+    // #1145: the queue entry lands on the exact (project, issue) standalone
+    // ticket work page, which reads the discussion.
     expect(discussionCalls(calls)).toContain('/api/issues/discussion?project=alpha&issue=101')
     expect(screen.getByLabelText('选择项目')).toHaveValue('alpha')
 

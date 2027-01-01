@@ -30,7 +30,7 @@ func TestAppConsoleOpenByDefault(t *testing.T) {
 	t.Parallel()
 	h := consoleHandler(t, false)
 
-	for _, path := range []string{"/", "/?project=demo", "/?project=demo&issue=42", "/assets/does-not-exist.js", "/app/"} {
+	for _, path := range []string{"/", "/?project=demo", "/?project=demo&issue=42", "/assets/does-not-exist.js", "/app/", "/system/overview"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if w.Code == http.StatusUnauthorized {
@@ -59,7 +59,8 @@ func TestAppConsoleOpenByDefault(t *testing.T) {
 		{"/?project=demo", http.StatusOK, ""},
 		{"/?project=demo&issue=42", http.StatusOK, ""},
 		{"/assets/does-not-exist.js", http.StatusNotFound, ""},
-		{"/app/", http.StatusMovedPermanently, "/"},
+		{"/app/", http.StatusNotFound, ""},
+		{"/system/overview", http.StatusOK, ""},
 	} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", tc.path, nil))
@@ -73,7 +74,7 @@ func TestAppConsoleOpenByDefault(t *testing.T) {
 			w.Header().Get("X-Content-Type-Options") != "nosniff" {
 			t.Fatalf("open console GET %s: missing console security headers: %v", tc.path, w.Header())
 		}
-		if (tc.path == "/" || strings.HasPrefix(tc.path, "/?")) && !strings.Contains(w.Body.String(), `id="root"`) {
+		if (tc.path == "/" || strings.HasPrefix(tc.path, "/?") || tc.path == "/system/overview") && !strings.Contains(w.Body.String(), `id="root"`) {
 			t.Fatalf("open console GET / did not serve the app shell: %s", w.Body.String())
 		}
 	}
@@ -82,8 +83,9 @@ func TestAppConsoleOpenByDefault(t *testing.T) {
 // With the login switch enabled, an unauthenticated or wrongly
 // authenticated request must be refused before the connector sees it —
 // without a Basic challenge — while the same rules keep protecting the
-// embedded static assets and the retired /app/ redirect. Valid Basic
-// credentials stay accepted alongside the in-site session.
+// embedded static assets and the retired /app/ path (which stays 404 for an
+// authenticated caller as well). Valid Basic credentials stay accepted
+// alongside the in-site session.
 func TestAppConsoleRequiresConsoleLogin(t *testing.T) {
 	t.Parallel()
 	h := consoleHandler(t, true)
@@ -106,7 +108,7 @@ func TestAppConsoleRequiresConsoleLogin(t *testing.T) {
 	}
 	// Unauthenticated console navigation is gated to the in-site login
 	// page, never a Basic popup.
-	for _, path := range []string{"/", "/?project=demo", "/?project=demo&issue=42", "/assets/does-not-exist.js", "/app/"} {
+	for _, path := range []string{"/", "/?project=demo", "/?project=demo&issue=42", "/assets/does-not-exist.js", "/app/", "/system/overview"} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if !strings.Contains(w.Body.String(), `action="/api/console/login"`) {
@@ -136,7 +138,8 @@ func TestAppConsoleRequiresConsoleLogin(t *testing.T) {
 		{"/?project=demo", http.StatusOK, ""},
 		{"/?project=demo&issue=42", http.StatusOK, ""},
 		{"/assets/does-not-exist.js", http.StatusNotFound, ""},
-		{"/app/", http.StatusMovedPermanently, "/"},
+		{"/app/", http.StatusNotFound, ""},
+		{"/system/overview", http.StatusOK, ""},
 	} {
 		req := httptest.NewRequest("GET", tc.path, nil)
 		req.SetBasicAuth("admin", "pw")
@@ -152,7 +155,7 @@ func TestAppConsoleRequiresConsoleLogin(t *testing.T) {
 			w.Header().Get("X-Content-Type-Options") != "nosniff" {
 			t.Fatalf("authenticated GET %s: missing console security headers: %v", tc.path, w.Header())
 		}
-		if (tc.path == "/" || strings.HasPrefix(tc.path, "/?")) && !strings.Contains(w.Body.String(), `id="root"`) {
+		if (tc.path == "/" || strings.HasPrefix(tc.path, "/?") || tc.path == "/system/overview") && !strings.Contains(w.Body.String(), `id="root"`) {
 			t.Fatalf("authenticated GET / did not serve the app shell: %s", w.Body.String())
 		}
 	}

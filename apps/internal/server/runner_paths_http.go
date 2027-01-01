@@ -124,7 +124,7 @@ func (s *Server) runnerPathsGet(w http.ResponseWriter, id, user, secret, passwor
 // only when it still matches a current credential; arbitrary historical
 // secret values are unidentifiable to the read side.
 func adminPathText(path, token, password string) string {
-	if path == "" || claimKeyPattern.MatchString(path) || p.CarriesCredentialPattern(path) ||
+	if path == "" || containsClaimKey(path) || p.CarriesCredentialPattern(path) ||
 		carriesCredentialExact(path, token, password) {
 		return "[redacted]"
 	}

@@ -59,7 +59,7 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 	real, _ := open(t, pr, archive)
 	desk := &deliverySummarySignal{Server: real, project: pr.Name, summarySent: make(chan struct{}, 1)}
 	replies := make(chan string, 16)
-	var downloads, progressPosts atomic.Int32
+	var downloads, progressPosts, anchorPosts atomic.Int32
 	progress := make(chan string, 16)
 	releasePatch := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(releasePatch) })
@@ -102,7 +102,37 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 			downloads.Add(1)
 			w.Header().Set("Content-Type", "application/octet-stream")
 			fmt.Fprint(w, "private attachment")
-		case "/open-apis/im/v1/messages/topic/reply":
+		case "/open-apis/im/v1/messages":
+			// #1142 the issue's dedicated auto topic is anchored by exactly one
+			// top-level POST into the bound group chat; the demand conversation
+			// (chat "group", root "topic") only ever receives the creation
+			// receipt. A strict count here keeps the RootPending dedup visible:
+			// a retry would mean a second topic anchor for the same issue.
+			if r.Method != http.MethodPost || r.URL.Query().Get("receive_id_type") != "chat_id" {
+				t.Errorf("unexpected method/query for topic anchor: %s %s", r.Method, r.URL.RawQuery)
+				return
+			}
+			var anchor struct {
+				ReceiveID string `json:"receive_id"`
+				MsgType   string `json:"msg_type"`
+				Content   string `json:"content"`
+				UUID      string `json:"uuid"`
+			}
+			if json.NewDecoder(r.Body).Decode(&anchor) != nil || anchor.ReceiveID != "group" ||
+				anchor.MsgType != "text" || anchor.UUID == "" || !json.Valid([]byte(anchor.Content)) {
+				t.Errorf("invalid auto-topic anchor: %+v", anchor)
+				return
+			}
+			if n := anchorPosts.Add(1); n != 1 {
+				t.Errorf("auto-topic anchor was POSTed %d times", n)
+			}
+			fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_auto"}}`)
+		case "/open-apis/im/v1/messages/topic/reply", "/open-apis/im/v1/messages/om_auto/reply":
+			// #1142 replies split by destination topic: the demand topic root
+			// "topic" only ever carries the text creation receipt, while every
+			// execution notice — progress cards, question cards, alerts and the
+			// completion notice — replies into the dedicated "om_auto" topic.
+			inAuto := r.URL.Path == "/open-apis/im/v1/messages/om_auto/reply"
 			var m struct {
 				Content string
 				Type    string `json:"msg_type"`
@@ -112,26 +142,36 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 				t.Error("invalid reply")
 				return
 			}
-			if m.Type == "interactive" {
-				if strings.Contains(m.Content, "当前无需你操作") || strings.Contains(m.Content, "需要你拍板") {
-					if progressPosts.Add(1) != 1 {
-						t.Error("progress was reposted")
-					}
-					progress <- m.Content
-					fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_progress"}}`)
-					return
-				}
-				replies <- "card:" + m.Content
-				fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_reply"}}`)
+			if !inAuto && m.Type == "interactive" {
+				t.Errorf("demand topic received an execution card: %s", m.Content)
+				http.Error(w, "execution card on demand topic", http.StatusBadRequest)
 				return
 			}
-			replies <- c.Text
-			fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_text"}}`)
+			if m.Type != "interactive" {
+				if !inAuto && !strings.Contains(c.Text, "已创建") {
+					t.Errorf("demand topic received a non-receipt text: %s", c.Text)
+					http.Error(w, "non-receipt text on demand topic", http.StatusBadRequest)
+					return
+				}
+				replies <- c.Text
+				fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_text"}}`)
+				return
+			}
+			if strings.Contains(m.Content, "当前无需你操作") || strings.Contains(m.Content, "需要你拍板") {
+				if progressPosts.Add(1) != 1 {
+					t.Error("progress was reposted")
+				}
+				progress <- m.Content
+				fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_progress"}}`)
+				return
+			}
+			replies <- "card:" + m.Content
+			fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_reply"}}`)
 		case "/open-apis/im/v1/chats/group/members":
 			// #999 display-name lookup: this strict integration fake serves
 			// an empty member list so labels degrade to tails.
 			fmt.Fprint(w, `{"code":0,"data":{"items":[],"has_more":false}}`)
-		case "/open-apis/im/v1/messages/topic/reactions":
+		case "/open-apis/im/v1/messages/om_auto/reactions":
 			// The completion notice now fires at the afterMerge transition, so
 			// the connector's ✅ topic reaction (#624) lands within the test's
 			// lifetime; the strict fake acknowledges the bounded attempt.
@@ -500,6 +540,20 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	case <-desk.summarySent:
 	case <-time.After(15 * time.Second):
 		t.Fatal("confirmed delivery summary was never archived")
+	}
+	// The summary send is not the last asynchronous writer: the terminal
+	// completion notice callback (topic reply + reaction), the finish-notice
+	// clear and queued progress patches may still be settling through the
+	// connector and Server. Drain both through their real completion
+	// signals while the provider and TempDirs are still alive, so no late
+	// background write can race the test's TempDir cleanup.
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelDrain()
+	if err := ui.WaitFeishuDrained(drainCtx); err != nil {
+		t.Fatalf("Feishu background work did not drain: %v", err)
+	}
+	if err := desk.WaitBackground(drainCtx); err != nil {
+		t.Fatalf("Server background work did not settle: %v", err)
 	}
 }
 

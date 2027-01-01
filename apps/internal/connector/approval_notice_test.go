@@ -48,6 +48,7 @@ func approvalSetup(t *testing.T, dir string) (*approvalDesk, *fakeFeishu, *Engin
 		t.Fatal(err)
 	}
 	c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", "original", "uid"), "group", "original")
+	c.Auto = true
 	c.IssueID = "7"
 	hub := newFeishuHub(e, cfg.Feishu)
 	if d.approval == nil {
@@ -341,9 +342,10 @@ func TestApprovalNoticeNoTopicReportsNotSentThenDelivers(t *testing.T) {
 		t.Fatalf("the ordinary no-topic path must not gain audit facts: %d → %d", before, after)
 	}
 
-	// The topic appears (an original Feishu topic is bound); the replayed
+	// The topic appears (the issue's dedicated auto topic, #1142); the replayed
 	// same identifier now delivers the full approval notice exactly once.
 	c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", "original", "uid"), "group", "original")
+	c.Auto = true
 	c.IssueID = it.Issue.ID
 	if rc := d.approval(it, cm); rc.Status != protocol.ReceiptConfirmed {
 		t.Fatalf("delivery after the topic exists: %+v", rc)

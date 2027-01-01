@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -47,54 +48,39 @@ const (
 	rootExpired                    // past the uuid window: reconcile only, never resend
 )
 
-// topicTargetLocked returns the original Feishu conversation bound to the
-// issue in this hub's scope: same project, non-reused original binding with
-// a topic root, the hub's socket chat when set, and an allowed sender. The
-// choice is deterministic (Go map iteration is not): an issue keeps exactly
-// one status card, so the conversation already hosting this issue's progress
-// card wins — the slot is per issue, so another issue's card never blocks or
-// claims this one's. Without a card, the original (non-reused, non-auto)
-// Feishu binding of the issue is authoritative, matching the persisted
-// notice routing; a continuation (reused) binding of the same issue is the
-// last fallback. The caller holds eng.mu.
-func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
-	var card, orig, plain *conversation
-	for _, conv := range h.eng.st.st.Convs {
-		if conv.Kind != "feishu" || conv.Root == "" || conv.Project != project || !h.eng.fsBotMatch(conv) ||
-			!conv.hasIssue(issue) {
-			continue
-		}
-		if h.cfg.socketChat != "" && h.cfg.socketChat != conv.Chat {
-			continue
-		}
-		// Auto-created roots have no proposer: membership in the bound group
-		// (already checked above) is the permission boundary.
-		if !conv.Auto {
-			uid := conv.User[strings.LastIndexByte(conv.User, ':')+1:]
-			if !h.allowedUser(uid) {
-				continue
-			}
-		}
-		switch {
-		case conv.progressCardIDFor(issue) != "" && card == nil:
-			card = conv
-		case !conv.Reused && !conv.Auto && orig == nil:
-			orig = conv
-		case plain == nil:
-			plain = conv
-		}
-	}
-	if card != nil {
-		return card
-	}
-	if orig != nil {
-		return orig
-	}
-	return plain
+// autoTopic acquires eng.mu itself and returns autoTopicLocked.
+func (h *feishuHub) autoTopic(project, issue string) *conversation {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	return h.autoTopicLocked(project, issue)
 }
 
-// Only the original Feishu topic gets push replies. Reading an existing
-// Issue from a different topic never subscribes the group to notifications.
+// autoTopicLocked returns the issue's dedicated auto-topic conversation
+// (#1142): same project, auto-created (or auto-adopted), non-reused, bound
+// to a topic root, owned by the configured bot, and — when this hub serves a
+// bound socket group — inside that group. Execution-time progress cards,
+// approval cards, Lead questions and completion notices are delivered on
+// this topic only; the original demand topic never receives them again.
+// Selection is by the conversation's own primary IssueID (#1142 每单独立
+// 话题): a weak secondary link (#954 keeps those) never routes one issue's
+// notices onto another issue's dedicated topic — the secondary issue gets
+// its own topic via ensureAutoRootConv when its release fact exists, or
+// stays silent while still queued. The caller holds eng.mu.
+func (h *feishuHub) autoTopicLocked(project, issue string) *conversation {
+	for _, conv := range h.eng.st.st.Convs {
+		if conv.Kind != "feishu" || !conv.Auto || conv.Reused || conv.Root == "" ||
+			conv.Project != project || conv.IssueID != issue || !h.eng.fsBotMatch(conv) ||
+			(h.cfg.socketChat != "" && conv.Chat != h.cfg.socketChat) {
+			continue
+		}
+		return conv
+	}
+	return nil
+}
+
+// Execution notices gather on the issue's dedicated auto topic (#1142).
+// Reading an existing Issue from a different topic never subscribes the
+// group to notifications.
 func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	h.notifyIssueTracked(it, c, nil)
 }
@@ -149,29 +135,26 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 			return
 		}
 	}
-	bound, orig := false, false
-	if conv := h.topicTargetLocked(project, issue); conv != nil {
+	// #1142: the original demand topic is never an execution-notice target.
+	// Only the issue's dedicated auto topic (already bound) hosts the notice;
+	// an issue without one — Feishu-origin, Web-origin or external alike —
+	// opens one through ensureAutoRoot. The demand conversation keeps its
+	// weak association (IssueID / Issues) for evidence, debugging and reads.
+	bound := false
+	if conv := h.autoTopicLocked(project, issue); conv != nil {
 		root, bound = conv.Root, true
 	}
-	if !bound {
-		// An original Feishu topic binding for this issue stays authoritative
-		// even when the filters above rejected it (foreign chat, proposer not
-		// allowed): the issue must never get a second, auto-opened topic.
-		for _, c := range h.eng.st.st.Convs {
-			boundTo := c.hasIssue(issue)
-			if c.Kind == "feishu" && !c.Auto && !c.Reused && c.Root != "" && c.Project == project && boundTo {
-				orig = true
-				break
-			}
-		}
-	}
-	auto := !bound && !orig && !update && h.cfg.socketChat != "" && (c.Role == "lead" || c.Role == "server")
+	auto := !bound && (c.Role == "lead" || c.Role == "server")
+	// ensureAutoRoot itself takes eng.mu (rootChatFor in webhook mode and
+	// autoRootRequest both lock it), so it must run outside the hold above:
+	// sync.Mutex is not reentrant, and the first notice for an issue without
+	// a dedicated topic would deadlock the whole hub otherwise.
 	h.eng.mu.Unlock()
 	if root == "" && auto {
-		// A non-Feishu issue in a bound group: anchor one auto topic root.
-		// The request is persisted and the anchor POST must not interleave
-		// with a Team event reply on the same chat, so opening stays inside
-		// the delivery lock.
+		// An issue without a dedicated topic yet (any origin, #1142): anchor
+		// one auto topic root. The request is persisted and the anchor POST
+		// must not interleave with a Team event reply on the same chat, so
+		// opening stays inside the delivery lock.
 		root = h.ensureAutoRoot(project, issue, it)
 	}
 	// The auto-root anchor must not interleave with a Team event reply on
@@ -634,8 +617,9 @@ func (h *feishuHub) releaseOutbound(key string) {
 	}
 }
 
-// ensureAutoRoot returns the auto-created topic root for a non-Feishu issue,
-// anchoring it with at most one top-level message per issue and bound group.
+// ensureAutoRoot returns the auto-created dedicated topic root for an
+// issue — any origin (#1142) — anchoring it with at most one top-level
+// message per issue and bound group.
 // The caller holds h.delivery.Lock. The request — stable dedup uuid and its
 // exact body — is persisted before the POST (sentinel discipline): the
 // binding is written only after the provider echoes a valid message id. The
@@ -647,15 +631,27 @@ func (h *feishuHub) releaseOutbound(key string) {
 // request drives a reconciliation: the original message is looked up in the
 // bound chat's history and re-bound, never resent blindly.
 func (h *feishuHub) ensureAutoRoot(project, issue string, it protocol.Item) string {
+	_, root := h.ensureAutoRootConv(project, issue, it)
+	return root
+}
+
+// ensureAutoRootConv is ensureAutoRoot returning the dedicated conversation
+// next to the root, so per-conversation delivery state (progress slots,
+// attention windows) can key on it. The caller holds h.delivery.Lock.
+func (h *feishuHub) ensureAutoRootConv(project, issue string, it protocol.Item) (*conversation, string) {
+	chat := h.rootChatFor(project, issue)
+	if chat == "" {
+		return nil, ""
+	}
 	text := "#" + issue + " " + clipRunes(strings.TrimSpace(it.Issue.Title), 200)
 	if it.Issue.URL != "" {
 		text += "\n" + it.Issue.URL
 	}
 	text += "\n🚀 已开工，本话题播报该工单的进展，群内成员可直接回复。"
 	content, _ := json.Marshal(map[string]string{"text": text})
-	conv, p, state := h.autoRootRequest(project, issue, string(content))
+	conv, p, state := h.autoRootRequest(project, issue, chat, string(content))
 	if conv == nil {
-		return ""
+		return nil, ""
 	}
 	h.eng.mu.Lock()
 	if c := h.eng.st.st.Convs[conv.ID]; c != nil && c.IssueURL == "" && it.Issue.URL != "" {
@@ -666,31 +662,74 @@ func (h *feishuHub) ensureAutoRoot(project, issue string, it protocol.Item) stri
 	case rootBound:
 		// The binding landed between the filter pass and here; the empty-key
 		// postRoot branch must never run.
-		return conv.Root
+		return conv, conv.Root
 	case rootStart, rootRetry:
-		return h.sendAutoRoot(p, conv, state == rootStart, project, issue)
+		return conv, h.sendAutoRoot(p, conv, state == rootStart, project, issue, chat)
 	case rootExpired:
 		if p.Content == "" {
 			h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryRootReconcile,
 				RequestID: p.Key, Outcome: auditFailed, Reason: "自动开话题请求缺少正文，无法核对原消息，保留待查"})
 			h.logf("intake: feishu 自动开话题请求缺少正文，无法核对原消息，保留待查")
-			return ""
+			return conv, ""
 		}
-		return h.reconcileAutoRoot(p, project, issue)
+		return conv, h.reconcileAutoRoot(p, conv.Chat, project, issue)
+	}
+	return conv, ""
+}
+
+// rootChatFor resolves the bound Feishu GROUP that hosts an issue's
+// dedicated auto topic (#1142): the hub's socket group when one is bound,
+// otherwise a group conversation the issue is bound to — the same group the
+// issue was created from, so the auto topic stays a sibling of the demand
+// topic and the (project, issue, group) uniqueness invariant holds. A P2P
+// conversation is never a hosting group: topics anchor only into bound
+// groups, so a p2p-origin issue in a webhook-only hub gets no topic. When
+// several bound groups know the issue, the group whose conversation's own
+// confirm record created the issue wins; otherwise the smallest chat id is
+// returned, so the map iteration order can never pick a group arbitrarily.
+func (h *feishuHub) rootChatFor(project, issue string) string {
+	if h.cfg.socketChat != "" {
+		return h.cfg.socketChat
+	}
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	var candidates, creators []string
+	seen := map[string]bool{}
+	for _, c := range h.eng.st.st.Convs {
+		if c.Kind != "feishu" || c.Auto || c.Reused || c.Root == "" ||
+			c.Project != project || !c.hasIssue(issue) || !h.eng.fsBotMatch(c) ||
+			!strings.HasPrefix(c.User, fsIDPre+fsChatGrp+":") {
+			continue
+		}
+		if !seen[c.Chat] {
+			seen[c.Chat] = true
+			candidates = append(candidates, c.Chat)
+			if c.createdIssue(issue) {
+				creators = append(creators, c.Chat)
+			}
+		}
+	}
+	sort.Strings(candidates)
+	sort.Strings(creators)
+	if len(creators) > 0 {
+		return creators[0]
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
 	}
 	return ""
 }
 
 // sendAutoRoot POSTs the saved auto-root request once. The caller holds
 // h.delivery.Lock.
-func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first bool, project, issue string) string {
+func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first bool, project, issue, chat string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	f := auditFact{Project: project, Issue: issue, Entry: auditEntryAutoRoot,
 		RequestID: p.Key, Outcome: auditSent, Effect: "auto topic root"}
-	att := h.beginAttempt(auditAttemptMeta{Kind: "auto_root", ConvID: conv.ID, Target: h.cfg.socketChat,
+	att := h.beginAttempt(auditAttemptMeta{Kind: "auto_root", ConvID: conv.ID, Target: chat,
 		RequestID: p.Key, LookupContent: p.Content, LookupSince: p.First}, f)
-	id, err := h.cli.postRoot(ctx, "feishu 自动开话题", h.cfg.socketChat, p.Key, p.MsgType, p.Content)
+	id, err := h.cli.postRoot(ctx, "feishu 自动开话题", chat, p.Key, p.MsgType, p.Content)
 	if err == nil && !validFsID(id) {
 		// The provider accepted the body but the receipt is unusable: whether
 		// the topic exists is unknown.
@@ -740,10 +779,10 @@ func (h *feishuHub) sendAutoRoot(p *fsRootPending, conv *conversation, first boo
 // window: it looks the exact saved body up in the bound chat's recent
 // history and binds the matched top-level text message. It never resends.
 // The caller holds h.delivery.Lock.
-func (h *feishuHub) reconcileAutoRoot(p *fsRootPending, project, issue string) string {
+func (h *feishuHub) reconcileAutoRoot(p *fsRootPending, chat, project, issue string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
-	id, err := h.cli.findChatMessage(ctx, "feishu 自动开话题核对", h.cfg.socketChat, p.Content, p.First.Add(-fsRootWindow))
+	id, err := h.cli.findChatMessage(ctx, "feishu 自动开话题核对", chat, p.Content, p.First.Add(-fsRootWindow))
 	f := auditFact{Project: project, Issue: issue, Entry: auditEntryRootReconcile,
 		RequestID: p.Key, MessageID: id, Outcome: auditReconciled, Effect: "auto root rebound from history"}
 	if err != nil {
@@ -781,23 +820,22 @@ func (h *feishuHub) reconcileAutoRoot(p *fsRootPending, project, issue string) s
 	return id
 }
 
-// autoRootRequest finds or creates the auto conversation for a non-Feishu
-// issue and returns it with the saved request for this notice and what may
-// be done with it. The caller holds h.delivery.Lock; the returned
-// conversation is only re-read by ID after the network step, outside every
-// lock.
-func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversation, *fsRootPending, rootAttempt) {
+// autoRootRequest finds or creates the auto conversation for an issue and
+// returns it with the saved request for this notice and what may be done
+// with it. The caller holds h.delivery.Lock; the returned conversation is
+// only re-read by ID after the network step, outside every lock.
+func (h *feishuHub) autoRootRequest(project, issue, chat, content string) (*conversation, *fsRootPending, rootAttempt) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	var conv *conversation
 	for _, c := range h.eng.st.st.Convs {
-		if c.Kind == "feishu" && c.Auto && !c.Reused && c.Project == project && c.IssueID == issue && c.Chat == h.cfg.socketChat && h.eng.fsBotMatch(c) {
+		if c.Kind == "feishu" && c.Auto && !c.Reused && c.Project == project && c.IssueID == issue && c.Chat == chat && h.eng.fsBotMatch(c) {
 			conv = c
 			break
 		}
 	}
 	if conv == nil {
-		conv = h.eng.st.newConversation("feishu", fsAutoUser, project, h.cfg.socketChat)
+		conv = h.eng.st.newConversation("feishu", fsAutoUser, project, chat)
 		conv.Bot = h.cfg.AppID
 		conv.Auto = true
 		conv.IssueID = issue
@@ -837,40 +875,5 @@ func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.I
 func (h *feishuHub) questionActions(ctx context.Context, root, key string, it protocol.Item, ch questionChoices, at ...time.Time) {
 	if _, err := h.sendCard(ctx, root, key, it, ch, at...); err != nil {
 		h.logf("飞书提问答复卡片未确认送达 %s", errMessage(err, h.secrets))
-	}
-}
-
-// Lifecycle notices stay in the original Web conversation. Lead replies
-// already come from the Issue itself. A notice carries the server's stable
-// request id: it is stored with the persisted message and a replay of the
-// same id — a restarted server re-announcing an owed completion — never
-// appends a duplicate line.
-func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
-	if c.Role != "server" || c.ID != "" {
-		return
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, conv := range e.st.st.Convs {
-		if conv.Kind != "web" || conv.Project != it.Project || !conv.hasIssue(it.Issue.ID) {
-			continue
-		}
-		if c.RequestID != "" {
-			dup := false
-			for _, m := range conv.Messages {
-				if m.Role == "server" && m.RequestID == c.RequestID {
-					dup = true
-					break
-				}
-			}
-			if dup {
-				continue
-			}
-		}
-		e.appendMessageLocked(conv, message{Role: "server", Text: c.Text, At: c.At, RequestID: c.RequestID})
-		trimMessages(conv)
-		if err := e.saveLocked(); err != nil {
-			e.logf("Web 工单通知保存失败 %s", errMessage(err, e.secrets))
-		}
 	}
 }

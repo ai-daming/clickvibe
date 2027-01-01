@@ -60,7 +60,7 @@ func newApprovalTransport(t *testing.T) *approvalTransport {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"code":0,"tenant_access_token":"tok-transport","expire":7200}`)
 	})
-	mux.HandleFunc("POST /open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
+	imPost := func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			MsgType string `json:"msg_type"`
 		}
@@ -98,6 +98,21 @@ func newApprovalTransport(t *testing.T) *approvalTransport {
 		if body != "" {
 			fmt.Fprint(w, body)
 		}
+	}
+	// The reply endpoint rides the message-id subtree; the anchor POST (the
+	// real anchor has no trailing slash, receive_id_type=chat_id) must hit
+	// the same scripted endpoint so anchoring and replies follow one
+	// transport. The anchor is a plain text send: it consumes no scripted
+	// reply/text scenario slot (textF stays reserved for the notice parts
+	// the receipt tracks).
+	mux.HandleFunc("POST /open-apis/im/v1/messages/", imPost)
+	mux.HandleFunc("POST /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("receive_id_type") != "chat_id" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_anchor"}}`)
 	})
 	s.srv = httptest.NewServer(mux)
 	t.Cleanup(s.srv.Close)
@@ -277,7 +292,10 @@ func TestApprovalTransportUnknownAndNotSentMixed(t *testing.T) {
 	// Release the reply claim: a definite reply refusal elsewhere in a
 	// replay window provably did not send, and only that part's claim is
 	// released, so the reply is now the missing part.
-	key := fmt.Sprintf("%s/%s/%s/%d", cm.Role, "original", cm.RequestID, 0)
+	// The reply rides the dedicated auto topic (#1142): its outbound claim
+	// keys on the anchored topic root, which the transport fake fixes at
+	// om_anchor.
+	key := fmt.Sprintf("%s/%s/%s/%d", cm.Role, "om_anchor", cm.RequestID, 0)
 	e.mu.Lock()
 	delete(e.st.st.Events, fsDedupOut+key)
 	err := e.st.save()

@@ -307,6 +307,27 @@ func TestCallTurnInitialGroupReceiptNoEvidence(t *testing.T) {
 	}
 }
 
+// A synthetic system note enters the prompt but is not a received peer
+// message: it must not emit a message evidence record whose background
+// original archive writes could land after the member's later events.
+func TestInitialSystemNoteEmitsNoReceivedEvidence(t *testing.T) {
+	tm, sink := groupJournalTeam(t)
+	w2 := tm.members["w2"]
+	s := newSession(t.Context(), tm, w2, false)
+	s.emitReceivedEvidence([]msg{{From: "system", Text: "capability context"}})
+	if n := len(evidenceSummaries(t, sink, EvidenceMessage)); n != 0 {
+		t.Fatalf("system note emitted received evidence: %d", n)
+	}
+	if n := countEventsMatching(sink, "received", "", ""); n != 0 {
+		t.Fatalf("system note emitted received event: %d", n)
+	}
+	// A real private message keeps its receipt record and evidence.
+	s.emitReceivedEvidence([]msg{{From: "lead", Text: "private note"}})
+	if outcomes := messageEvidenceOutcomes(t, sink); outcomes["received"] != 1 {
+		t.Fatalf("private message evidence lost: %+v", outcomes)
+	}
+}
+
 // @lead outside cv_wait uses the existing Lead gate: a running reviewer can
 // wake an idle Lead for a discussion-only reply, while a Worker's @lead does
 // not wake that Lead before the next formal turn.

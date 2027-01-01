@@ -126,6 +126,11 @@ type feishuHub struct {
 	// a caller can observe the real worker drain instead of the last
 	// reply the provider happened to receive.
 	inflight atomic.Int64
+	// idleMu guards idleCh, the wake channel for WaitFeishuDrained: every
+	// inflight transition closes the current channel so a waiter blocks
+	// on the real completion instead of polling with sleeps.
+	idleMu sync.Mutex
+	idleCh chan struct{}
 
 	// Pre-issue intake progress card. intakeMu orders every card write
 	// (scheduled flush, in-round patch, terminal fold) against the others;
@@ -371,10 +376,42 @@ func (h *feishuHub) enqueue(job fsJob, eventID string) (bool, error) {
 	if err == nil && first {
 		h.auditEvent(enqEv)
 		h.eng.clearAuditInbox(enqEv.ID)
-		h.inflight.Add(1)
+		h.inflightAdd(1)
 		h.queue <- job
 	}
 	return first, err
+}
+
+func (h *feishuHub) inflightAdd(delta int64) {
+	h.inflight.Add(delta)
+	h.idleMu.Lock()
+	if h.idleCh != nil {
+		close(h.idleCh)
+		h.idleCh = nil
+	}
+	h.idleMu.Unlock()
+}
+
+// waitIdle blocks until the hub has fully drained. Callers stop admitting
+// new events before waiting (normal test teardown).
+func (h *feishuHub) waitIdle(ctx context.Context) error {
+	for {
+		h.idleMu.Lock()
+		if h.inflight.Load() == 0 && len(h.queue) == 0 {
+			h.idleMu.Unlock()
+			return nil
+		}
+		if h.idleCh == nil {
+			h.idleCh = make(chan struct{})
+		}
+		ch := h.idleCh
+		h.idleMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // idle reports whether every accepted event has fully finished: nothing is
@@ -397,6 +434,18 @@ func (h *feishuHub) idle() bool {
 // and only acts once no new events can arrive anymore.
 func (h *Handler) FeishuDrained() bool {
 	return h.feishu == nil || h.feishu.idle()
+}
+
+// WaitFeishuDrained blocks until the Feishu hub's queue, workers and
+// dispatched card-action callbacks have all finished, including their
+// trailing store and audit writes. It is the blocking, wake-channel form of
+// FeishuDrained for callers that must hold the drained state before
+// cleanup; true when the Feishu channel is disabled.
+func (h *Handler) WaitFeishuDrained(ctx context.Context) error {
+	if h.feishu == nil {
+		return nil
+	}
+	return h.feishu.waitIdle(ctx)
 }
 
 func (h *feishuHub) allowedUser(openID string) bool {
@@ -434,7 +483,7 @@ func (h *feishuHub) restore() {
 	h.eng.mu.Lock()
 	for _, job := range h.eng.st.st.Queue {
 		if job.Project == h.cfg.Project && job.AppID == h.cfg.AppID && h.allowedUser(job.User) && (h.cfg.socketChat == "" || h.cfg.socketChat == job.Chat) {
-			h.inflight.Add(1)
+			h.inflightAdd(1)
 			h.queue <- job
 			jobs = append(jobs, job)
 		}
@@ -498,7 +547,7 @@ func (h *feishuHub) loop() {
 			// Only after the dispatch loop accepted the completion: an
 			// idle() observed before this could miss a follow-up job the
 			// dispatch is about to start for the same topic.
-			h.inflight.Add(-1)
+			h.inflightAdd(-1)
 		}
 	}
 	go worker(discussions)
@@ -536,9 +585,19 @@ func (h *feishuHub) loop() {
 }
 
 func (h *feishuHub) process(job fsJob) {
-	// The accepted message itself becomes quotable before the round runs,
-	// so a later turn in the same scope can reference this exact message.
-	h.recordUserRef(job)
+	// #1144: the dedicated auto topic skips every demand-session side
+	// write: its round never quotes or is quoted in a demand session and
+	// never reconciles the demand topic's start-entry card. Explicit
+	// commands and the reply/receipt machinery below keep their own
+	// semantics.
+	h.eng.mu.Lock()
+	auto := h.eng.autoTopicBinding(job.Chat, job.Root) != nil
+	h.eng.mu.Unlock()
+	if !auto {
+		// The accepted message itself becomes quotable before the round runs,
+		// so a later turn in the same scope can reference this exact message.
+		h.recordUserRef(job)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
 	defer cancel()
 	if isFeishuArchiveCommand(job.Text) {
@@ -546,14 +605,15 @@ func (h *feishuHub) process(job fsJob) {
 		return
 	}
 	turn, attFailed, err := h.handle(ctx, job)
-	// #957: after the round, reconcile the #957 cards against the durable
-	// facts: a natural-language authorized start appends its own group and
-	// gets its own per-start progress card (even with no previous card to
-	// patch), a resume or withdrawal of a previously sent group patches it
-	// in place, and a superseded「开始开发」card is invalidated. A
-	// button-click start patches its clicked card through runStartAction
-	// instead, whose stable group key dedups.
-	h.notifyScopeCardsAfterRound(job.Chat, job.Root, job.Who)
+	if !auto {
+		// #957/#1142: after the round, the demand topic's own discussion
+		// artifact is reconciled: a superseded「开始开发」entry card is
+		// invalidated. Execution-time cards no longer live in the demand
+		// topic — each released item's progress gathers on its dedicated auto
+		// topic, and a button-click start patches its clicked card through
+		// runStartAction instead.
+		h.notifyScopeCardsAfterRound(job.Chat, job.Root, job.Who)
+	}
 	h.delivery.Lock()
 	defer h.delivery.Unlock()
 	routeProject, routeIssue, routeCandidate := job.Project, "", ""
@@ -946,12 +1006,30 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 	// The quote annotation travels separately from the sender's own words:
 	// the original text alone keeps its validation and legacy comment
 	// semantics; only a discussion round carries the resolved quote context.
+	h.eng.mu.Lock()
+	auto := h.eng.autoTopicBinding(job.Chat, job.Root) != nil
+	h.eng.mu.Unlock()
 	// The trusted display-name cache is refreshed outside every engine lock
 	// before the round reads it; a failure degrades to tail-only labels.
-	if jobRoundSharedTopic(job) {
+	// The dedicated auto topic runs no quote annotation and no demand
+	// session, so its round never reads the cache.
+	if !auto && jobRoundSharedTopic(job) {
 		h.refreshDisplayNames(job.AppID, job.Chat)
 	}
-	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, Quote: h.quoteContext(job), MsgID: job.MsgID}, job.Who, job.Text, files...)
+	// #1144: the topic kind is decided from the persisted, bot-owned
+	// binding before any demand-session or quote machinery runs. A message
+	// inside the issue's dedicated auto topic goes straight to the Server
+	// desk as one issue comment; every other topic keeps its Intake
+	// discussion round, quote annotation included.
+	ref := FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, MsgID: job.MsgID}
+	var turn Turn
+	var err error
+	if auto {
+		turn, err = h.eng.TalkByFeishuIssue(ctx, ref, job.Who, job.Text, files...)
+	} else {
+		ref.Quote = h.quoteContext(job)
+		turn, err = h.eng.TalkByFeishu(ctx, ref, job.Who, job.Text, files...)
+	}
 	return turn, failed, err
 }
 

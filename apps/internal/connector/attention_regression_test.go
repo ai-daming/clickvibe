@@ -221,6 +221,22 @@ func attnState(t *testing.T, h *feishuHub, root, issue string) string {
 	return ""
 }
 
+// attnAutoBind marks the bound conversation auto (#1142): notices and
+// progress then target its bound root directly, without opening an anchor.
+func attnAutoBind(t *testing.T, h *feishuHub, root string) {
+	t.Helper()
+	h.eng.mu.Lock()
+	for _, c := range h.eng.st.st.Convs {
+		if c.Root == root {
+			c.Auto = true
+		}
+	}
+	if err := h.eng.st.save(); err != nil {
+		t.Fatalf("persist auto binding: %v", err)
+	}
+	h.eng.mu.Unlock()
+}
+
 func attnItem(issue, status, head string) protocol.Item {
 	return protocol.Item{Issue: protocol.Issue{ID: issue}, Status: status, PR: protocol.PR{Head: head}}
 }
@@ -292,6 +308,15 @@ func TestAttentionTargetsAndSilenceRegression(t *testing.T) {
 		it := attnItem("d2", status, "")
 		it.Project = "demo"
 		bindConv(t, h, "oc_g", "om_root2", attnTestProp, "d2", false)
+		// #1142: progress targets the dedicated auto topic; pre-bind it so
+		// the tick PATCHes/posts on om_root2 without opening an anchor.
+		h.eng.mu.Lock()
+		for _, c := range h.eng.st.st.Convs {
+			if c.Root == "om_root2" {
+				c.Auto = true
+			}
+		}
+		h.eng.mu.Unlock()
 		if _, err := h.sendActions(context.Background(), "om_root2", "k-"+status, it); err != nil {
 			t.Fatal(err)
 		}
@@ -316,6 +341,18 @@ func TestAttentionDurableIdentityNoEvictionRegression(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newAttnHub(t, f, dir, []string{attnTestApp})
 	bindConv(t, h, "oc_g", "om_root", attnTestProp, "d1", false)
+	// #1142: notices target the dedicated auto topic; on it, hold and ask
+	// mentions fall back to the approvers (no proposer on an auto topic).
+	autoBind := func(h *feishuHub) {
+		h.eng.mu.Lock()
+		for _, c := range h.eng.st.st.Convs {
+			if c.Root == "om_root" {
+				c.Auto = true
+			}
+		}
+		h.eng.mu.Unlock()
+	}
+	autoBind(h)
 	base := time.Now()
 	it := attnItem("d1", "needs_input", "")
 	it.Project = "demo"
@@ -328,7 +365,7 @@ func TestAttentionDurableIdentityNoEvictionRegression(t *testing.T) {
 	}
 	notice("needs_input", "evtF", base)
 	attnWaitReply(t, f)
-	if raw := attnWaitCard(t, f); !strings.Contains(raw, "<at id="+attnTestProp+"></at>") {
+	if raw := attnWaitCard(t, f); !strings.Contains(raw, "<at id="+attnTestApp+"></at>") {
 		t.Fatalf("first hold missing mention: %s", raw)
 	}
 	// An unseen stale callback cannot mention or retire.
@@ -370,16 +407,17 @@ func TestAttentionDurableIdentityNoEvictionRegression(t *testing.T) {
 	lastTS := base.Add(72 * time.Second)
 	noticeOld(h2, "needs_input", "evtF70", lastTS)
 	attnWaitReply(t, f)
-	if raw := attnWaitCard(t, f); !strings.Contains(raw, "<at id="+attnTestProp+"></at>") {
+	if raw := attnWaitCard(t, f); !strings.Contains(raw, "<at id="+attnTestApp+"></at>") {
 		t.Fatalf("same label with newer stamp must remind: %s", raw)
 	}
 	// Flash >64 more Lead questions and replay q0 after restart: unstamped
 	// identities must never be evicted.
 	q0 := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"}, Status: "running", QuestionID: "q0"}
 	h3, desk3 := newAttnHub(t, f, dir, []string{attnTestApp})
+	autoBind(h3)
 	attnSetDeskItem(t, desk3, q0)
 	h3.notifyIssue(q0, protocol.Comment{Role: "lead", Text: "question zero?", RequestID: "q0"})
-	if s := attnWaitReply(t, f); !strings.Contains(s, `<at user_id="`+attnTestProp+`"></at>`) {
+	if s := attnWaitReply(t, f); !strings.Contains(s, `<at user_id="`+attnTestApp+`"></at>`) {
 		t.Fatalf("q0 must mention: %q", s)
 	}
 	for i := 1; i <= 70; i++ {
@@ -406,10 +444,17 @@ func TestAttentionLeadQuestionOrderingAndFallbackRegression(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newAttnHub(t, f, dir, []string{attnTestApp})
 	bindConv(t, h, "oc_g", "om_root", attnTestProp, "d1", false)
+	h.eng.mu.Lock()
+	for _, c := range h.eng.st.st.Convs {
+		if c.Root == "om_root" {
+			c.Auto = true
+		}
+	}
+	h.eng.mu.Unlock()
 	q1 := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"}, Status: "running", QuestionID: "q1"}
 	attnSetDeskItem(t, desk, q1)
 	h.notifyIssue(q1, protocol.Comment{Role: "lead", Text: "需要确认？", RequestID: "q1"})
-	if s := attnWaitReply(t, f); !strings.Contains(s, `<at user_id="`+attnTestProp+`"></at>`) {
+	if s := attnWaitReply(t, f); !strings.Contains(s, `<at user_id="`+attnTestApp+`"></at>`) {
 		t.Fatalf("fresh question must mention: %q", s)
 	}
 	if s := attnState(t, h, "om_root", "d1"); s != "question:q1" {
@@ -429,7 +474,7 @@ func TestAttentionLeadQuestionOrderingAndFallbackRegression(t *testing.T) {
 	}
 	// Fresh question q2 mentions.
 	h.notifyIssue(q2, protocol.Comment{Role: "lead", Text: "新问题？", RequestID: "q2"})
-	if s := attnWaitReply(t, f); !strings.Contains(s, `<at user_id="`+attnTestProp+`"></at>`) {
+	if s := attnWaitReply(t, f); !strings.Contains(s, `<at user_id="`+attnTestApp+`"></at>`) {
 		t.Fatalf("q2 must mention: %q", s)
 	}
 	// Already answered question (desk read has empty QuestionID) stays plain.
@@ -493,6 +538,7 @@ func TestAttentionFailurePathsRegression(t *testing.T) {
 	f3 := newAttnFake(t)
 	h3, desk3 := newAttnHub(t, f3, t.TempDir(), []string{attnTestApp})
 	bindConv(t, h3, "oc_g", "om_root", attnTestProp, "d1", false)
+	attnAutoBind(t, h3, "om_root")
 	q := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"}, Status: "running", QuestionID: "q1"}
 	attnSetDeskItem(t, desk3, q)
 	f3.tokenFails = 1 // mention request definitely rejected; fallback token succeeds
@@ -513,6 +559,7 @@ func TestAttentionFailurePathsRegression(t *testing.T) {
 	f4 := newAttnFake(t)
 	h4, desk4 := newAttnHub(t, f4, t.TempDir(), []string{attnTestApp})
 	bindConv(t, h4, "oc_g", "om_root", attnTestProp, "d1", false)
+	attnAutoBind(t, h4, "om_root")
 	attnSetDeskItem(t, desk4, q)
 	f4.tokenFails = 2
 	h4.notifyIssue(q, protocol.Comment{Role: "lead", Text: "需要确认", RequestID: "q1"})
@@ -521,7 +568,7 @@ func TestAttentionFailurePathsRegression(t *testing.T) {
 		t.Fatalf("total definite rejection must roll back marker: %q", s)
 	}
 	h4.notifyIssue(q, protocol.Comment{Role: "lead", Text: "需要确认", RequestID: "q1"})
-	if s := attnWaitReply(t, f4); !strings.Contains(s, `<at user_id="`+attnTestProp+`"></at>`) {
+	if s := attnWaitReply(t, f4); !strings.Contains(s, `<at user_id="`+attnTestApp+`"></at>`) {
 		t.Fatalf("retry after total rejection must mention: %q", s)
 	}
 
@@ -530,13 +577,14 @@ func TestAttentionFailurePathsRegression(t *testing.T) {
 	f5 := newAttnFake(t)
 	h5, desk5 := newAttnHub(t, f5, t.TempDir(), []string{attnTestApp})
 	bindConv(t, h5, "oc_g", "om_root", attnTestProp, "d1", false)
+	attnAutoBind(t, h5, "om_root")
 	qp := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"}, Status: "running", QuestionID: "q-partial"}
 	attnSetDeskItem(t, desk5, qp)
 	// Token succeeds once, then postFailAfter fails the second reply POST on.
 	f5.postFailAfter = 2
 	long := strings.Repeat("补充信息：", 800)
 	h5.notifyIssue(qp, protocol.Comment{Role: "lead", Text: long, RequestID: "q-partial"})
-	if s := attnWaitReply(t, f5); !strings.Contains(s, `<at user_id="`+attnTestProp+`"></at>`) {
+	if s := attnWaitReply(t, f5); !strings.Contains(s, `<at user_id="`+attnTestApp+`"></at>`) {
 		t.Fatalf("first chunk must carry mention")
 	}
 	if s := attnState(t, h5, "om_root", "d1"); s != "question:q-partial" {
@@ -561,6 +609,7 @@ func TestAttentionDeferredReceiptAndPersistenceRegression(t *testing.T) {
 	dir := t.TempDir()
 	h, desk := newAttnHub(t, f, dir, []string{attnTestApp})
 	bindConv(t, h, "oc_g", "om_root", attnTestProp, "d1", false)
+	attnAutoBind(t, h, "om_root")
 	it := attnItem("d1", "approval", "headA")
 	it.Project = "demo"
 	desk.addItem("demo", it)
@@ -597,6 +646,7 @@ func TestAttentionDeferredReceiptAndPersistenceRegression(t *testing.T) {
 	f2 := newAttnFake(t)
 	h2, desk2 := newAttnHub(t, f2, t.TempDir(), []string{attnTestApp})
 	bindConv(t, h2, "oc_g", "om_root", attnTestProp, "d1", false)
+	attnAutoBind(t, h2, "om_root")
 	it2 := attnItem("d1", "needs_input", "")
 	it2.Project = "demo"
 	desk2.addItem("demo", it2)

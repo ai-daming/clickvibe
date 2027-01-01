@@ -72,6 +72,11 @@ interface Props extends ApprovalProps {
   // #953: the timeline's internal scroll container, for per-conversation
   // scroll position restore by the workspace.
   scrollContainerRef?: MutableRefObject<HTMLDivElement | null>
+  // #1145: the standalone (project+issue) ticket work page is the only
+  // surface that mounts ticket execution UI (discussion stream, Canvas,
+  // delivery approval, ticket actions). A requirements conversation —
+  // even a legacy one that carries issue_id/issues — stays pure Intake.
+  standalone?: boolean
 }
 
 // DetailText renders one server notice line with any http(s) URL turned
@@ -95,7 +100,7 @@ function DetailText({ text }: { text: string }) {
 export default function ChatPane(props: Props) {
   const [localBodyDecisions] = useState(createBodyDecisionStore)
   const { conv, item } = props
-  const issue = conv.issue_id ?? ''
+  const issue = props.standalone ? conv.issue_id ?? '' : ''
   // An external issue can acquire a conversation ID after its first
   // comment. A private conversation can acquire its first issue in place.
   const source = JSON.stringify([conv.project, conv.kind === 'development' ? '' : conv.id])
@@ -124,21 +129,29 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, onOpenProjectRules, onOpenIssue, itemFor, quote: quoteProp, onQuoteRemove, scrollContainerRef, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, onOpenProjectRules, onOpenIssue, itemFor, standalone, quote: quoteProp, onQuoteRemove, scrollContainerRef, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
-  const devMode = !!conv.issue_id
-  // #999: continued discussion is the only route. A bound conversation
-  // keeps its conversation-addressed talk route; a work-item comment
-  // always requires an explicit target (TicketNote / TodoReply).
-  const [text, setText] = useState(() => pendingTalk(conv)?.text ?? '')
+  // #1145: devMode (the ticket execution form) exists only on the
+  // standalone (project+issue) ticket work page. A requirements
+  // conversation never switches into it, whatever associations it carries.
+  const devMode = !!standalone && !!conv.issue_id
+  // #1145: the standalone ticket work page keeps its own pending write and
+  // draft, keyed by exact (project, issue), so it can never share or replay
+  // the requirements conversation's private input or route.
+  const operationScope = devMode ? `issue:${conv.project}#${conv.issue_id}` : undefined
+  // #1145/#999: a requirements conversation keeps its conversation-addressed
+  // talk route even after binding (conversation_id, never issue); the
+  // standalone ticket work page sends on the independent (project, issue)
+  // ticket channel below.
+  const [text, setText] = useState(() => pendingTalk(conv, operationScope)?.text ?? '')
   const [atts, setAtts] = useState<AttachmentSet>(() => {
-    const talk = pendingTalk(conv)
+    const talk = pendingTalk(conv, operationScope)
     return { files: talk?.files.map((file) => ({ file })) ?? [], refs: talk?.refs ?? [] }
   })
   // The removable quote: owned by the composer once mounted, initialized
   // from the workspace prop or an unsent pending talk that carried one.
   const [quote, setQuote] = useState<ComposerQuote | null>(() => {
-    const pending = pendingTalk(conv)
+    const pending = pendingTalk(conv, operationScope)
     if (pending?.record) return { ref: pending.record, label: pending.quoteLabel ?? quoteLabel(pending.record) }
     return quoteProp ?? null
   })
@@ -192,7 +205,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     setQuote(null)
     onQuoteRemove?.()
   }, [onQuoteRemove])
-  const intake = useIntakeOperation(conv, roundTimeoutMs, onRefresh, readIntakeSnapshot, clearComposer)
+  const intake = useIntakeOperation(conv, roundTimeoutMs, onRefresh, readIntakeSnapshot, clearComposer, operationScope)
   const composerDisabled = busy || intake.running ||
     (!!intake.pending && !['settled', 'received'].includes(intake.pending.state))
   // A pending explicit answer is a reconciliation, not a fresh send: the
@@ -206,7 +219,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const waitId = itemWaitId(item)
   const currentQuestionId = item?.question_id ?? ''
   const convIssueId = conv.issue_id ?? ''
-  const discussionMessages = Array.isArray(issueMessages) ? issueMessages : []
+  const discussionMessages = Array.isArray(issueMessages) ? issueMessages : devMode ? conv.messages : []
   const currentLiveQuestion = currentQuestionText(item, discussionMessages)
   const resultNotice = issueNotice(item, discussionMessages)
   const activeOptionIntent =
@@ -259,20 +272,33 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         return
       }
     }
-    if (!trimmed && !atts.files.length && !validRefs.length && !quote) {
+    const composerQuote = devMode ? null : quote
+    if (!trimmed && !atts.files.length && !validRefs.length && !composerQuote) {
       setError('请输入消息或添加附件')
       return
     }
     sending.current = true
     setBusy(true)
     try {
-      await intake.send(text, files, atts.refs, quote?.ref, quote?.label, async () => {
+      await intake.send(text, files, atts.refs, composerQuote?.ref, composerQuote?.label, async () => {
+        if (devMode) {
+          // #1145: the standalone ticket work page writes its message to
+          // the ticket's own channel by exact (project, issue) — never as
+          // a requirements conversation turn.
+          await apiTalk<TalkTurn>({
+            project: conv.project,
+            issue: convIssueId,
+            text: trimmed,
+            attachments: validRefs,
+          }, files)
+          return
+        }
         const turn = await apiTalk<TalkTurn>({
           project: conv.project,
           conversation_id: conv.id,
           text: trimmed,
           attachments: validRefs,
-          ...(quote ? { record: quote.ref } : {}),
+          ...(composerQuote ? { record: composerQuote.ref } : {}),
         }, files, roundTimeoutMs)
         // A 2xx without the expected conversation receipt is not a definite
         // failure: the write may already be journaled, so it follows the
@@ -289,7 +315,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const sendAnswer = async () => {
     // An unresolved original answer reconciles even after the question it
     // answered disappeared; a fresh gesture needs the live question (#950).
-    if (composerDisabled || sending.current || optionSending.current || (!currentLiveQuestion && !retryReply)) return
+    if (!devMode || composerDisabled || sending.current || optionSending.current || (!currentLiveQuestion && !retryReply)) return
     setError(null)
     if (!trimmed) {
       setError('答复需要文字内容，请先输入答复正文')
@@ -458,11 +484,11 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
 
   const bodyDecision = useBodyDecision({
     item: bodyItem,
-    scope: bodyItem
-      ? { project: bodyItem.project, issue: bodyItem.issue.id }
-      : conv.issue_id
-        ? { project: conv.project, issue: conv.issue_id }
-        : null,
+    scope: devMode
+      ? bodyItem
+        ? { project: bodyItem.project, issue: bodyItem.issue.id }
+        : { project: conv.project, issue: conv.issue_id as string }
+      : null,
     store: bodyDecisionStore!,
     actionBusy,
     onActionBusyChange,
@@ -489,14 +515,15 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
 
   return (
     <section aria-label="对话" className="flex h-full min-h-0 flex-col">
-      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionsDisabled} onAction={doAction} onOpenIssue={onOpenIssue} />
+      <ChatHeader conv={conv} item={item} standalone={devMode} modelEnabled={modelEnabled} actionBusy={actionsDisabled} onAction={doAction} onOpenIssue={onOpenIssue} />
       <ChatTimeline
         conv={conv}
         round={intake.liveRound ?? conv.round}
         item={item}
         bodyItem={bodyItem}
+        standalone={devMode}
         onLocate={onLocate}
-        issueMessages={issueMessages}
+        issueMessages={devMode ? issueMessages : null}
         hideLastDraftText={draft?.isLast ?? false}
         approvalProps={approval}
         targetBranch={targetBranch}
@@ -510,7 +537,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
       />
 
       <div className="max-h-[55dvh] shrink-0 space-y-2 overflow-y-auto border-t border-line px-4 py-3">
-        {draft && (
+        {!devMode && draft && (
           <DraftCard key={draftKey(draft.view)} draft={draft.view} locked={intake.running || !!intake.pending} modelEnabled={modelEnabled}
             onConfirm={(reuse) => void intake.decide({
               kind: 'confirm', version: draft.view.version, draftKey: draftKey(draft.view),
@@ -518,7 +545,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             })}
           />
         )}
-        {conv.delivery_summaries && conv.delivery_summaries.length > 0 && (
+        {!devMode && conv.delivery_summaries && conv.delivery_summaries.length > 0 && (
           <div className="space-y-2" data-testid="delivery-summaries">
             {conv.delivery_summaries.map((summary) => (
               <section key={summary.group_id}
@@ -535,7 +562,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             ))}
           </div>
         )}
-        {conv.start_groups && conv.start_groups.length > 0 && (
+        {!devMode && conv.start_groups && conv.start_groups.length > 0 && (
           <div className="space-y-2" data-testid="start-groups">
             {conv.start_groups.map((group) => (
               <StartGroupCard
@@ -551,7 +578,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             ))}
           </div>
         )}
-        {conv.active_scope && !draft && (
+        {!devMode && conv.active_scope && !draft && (
           <ActiveScopeCard
             active={conv.active_scope}
             authorized={!!authorizedRound}
@@ -562,7 +589,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             }}
           />
         )}
-        {!conv.active_scope && conv.dev_round && !draft && (
+        {!devMode && !conv.active_scope && conv.dev_round && !draft && (
           <div className="flex flex-wrap items-center gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm">
             <span>需求看起来已经清楚了。</span>
             <button type="button" data-testid="start-development" disabled={!modelEnabled || intake.running || !!intake.pending} onClick={() => void intake.decide({ kind: 'start', round: conv.dev_round! })} className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50">
@@ -570,7 +597,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             </button>
           </div>
         )}
-        {resultNotice && (
+        {devMode && resultNotice && (
           <div className="space-y-1 rounded-xl bg-surfaceRaised px-3 py-2 text-sm ring-1 ring-line" role="status" data-testid={resultNotice.question ? 'decision-waiting' : 'decision-result'}>
             <div className="flex items-center justify-between gap-2">
               <p className="font-medium">{resultNotice.title}</p>
@@ -591,7 +618,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             {resultNotice.next && <p className="text-inkMuted">{resultNotice.next}</p>}
           </div>
         )}
-        {actionError && (
+        {devMode && actionError && (
           <div role="alert" className="space-y-1 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
             {pendingAction && (
               <p>{ACTION_LABELS[pendingAction.action]}结果未确认。请结合原操作记录和工单状态核对。</p>
@@ -610,7 +637,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             )}
           </div>
         )}
-        {activeOptionIntent && (
+        {devMode && activeOptionIntent && (
           <div
             className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm"
             role="status"
@@ -636,7 +663,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             )}
           </div>
         )}
-        {intent && !busy && (
+        {devMode && intent && !busy && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
             <span className="min-w-0 break-words">答复「{intent.text}」结果未确认。重试将核对原答复操作（原请求 ID、原等待身份）；普通发送不受影响，仍进入原会话。</span>
             <span className="ml-auto flex shrink-0 items-center gap-2">
@@ -667,12 +694,12 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             {error}
           </div>
         )}
-        {optionErrorText && (
+        {devMode && optionErrorText && (
           <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
             {optionErrorText}
           </div>
         )}
-        {optionNotice && (
+        {devMode && optionNotice && (
           <div role="status" data-testid="option-stale-notice" className="rounded-xl bg-accentSoft px-3 py-2 text-sm break-words">
             {optionNotice.kind === 'answered'
               ? currentQuestionId
@@ -681,7 +708,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
               : '原问题已变更或已回答，已刷新原问题，未向新问题提交。请核对当前问题后再答复。'}
           </div>
         )}
-        {!modelEnabled && (
+        {!devMode && !modelEnabled && (
           <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">
             需求讨论暂时不可用（讨论服务或模型未启用）。已有工单仍可查看，工单操作与明确留言仍可用。
           </p>
@@ -716,10 +743,16 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         )}
         <div id="composer-recipient" className="text-xs text-inkMuted">
           <WishingTurtle />
-          <p className="font-medium text-ink">需求讨论 · 私有</p>
-          {devMode && <p>普通发送进入原会话需求讨论，不会写入工单评论；工单留言与答复请使用明确操作。</p>}
+          {devMode ? (
+            <>
+              <p className="font-medium text-ink">工单消息 · 公开</p>
+              <p>发送写入该工单评论，供 Lead/Team 查看；需求讨论请回到对应需求会话。</p>
+            </>
+          ) : (
+            <p className="font-medium text-ink">需求讨论 · 私有</p>
+          )}
         </div>
-        {quote && (
+        {!devMode && quote && (
           <div className="flex items-center justify-between gap-2 rounded-lg bg-surfaceRaised px-3 py-1.5 text-xs ring-1 ring-line" data-testid="composer-quote" role="group" aria-label="引用的工单记录">
             <span className="min-w-0 break-words">
               <span className="font-medium">引用：</span>
@@ -742,7 +775,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         <textarea
           aria-label="需求讨论输入框"
           aria-describedby="composer-recipient"
-          placeholder="继续描述或补充需求…"
+          placeholder={devMode ? '给工单团队留言…' : '继续描述或补充需求…'}
           value={text}
           disabled={composerDisabled}
           onChange={(e) => setText(e.target.value)}
@@ -758,7 +791,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         />
         <AttachmentEditor value={atts} onChange={(next) => { if (!composerDisabled) updateAttachments(next) }} onError={setError} disabled={composerDisabled} />
         <div className="flex justify-end gap-2">
-          {currentLiveQuestion && (
+          {devMode && currentLiveQuestion && (
             <button
               type="button"
               data-testid="send-answer"
@@ -772,8 +805,8 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           <button
             type="button"
             onClick={() => void send()}
-            disabled={composerDisabled || !modelEnabled}
-            title={!modelEnabled ? '讨论服务或模型未启用' : undefined}
+            disabled={composerDisabled || (!devMode && !modelEnabled)}
+            title={!devMode && !modelEnabled ? '讨论服务或模型未启用' : undefined}
             className="rounded-lg bg-accent px-4 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
           >
             {busy

@@ -52,6 +52,8 @@ func TestUncertain1117FeishuOrdinaryRouteDeliversIssueEntry(t *testing.T) {
 	e.mu.Lock()
 	c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "grp", "root1", "uid"), "grp", "root1")
 	c.IssueID = "7"
+	// #1142: the notice targets the issue's dedicated auto topic.
+	c.Auto = true
 	if err := e.st.save(); err != nil {
 		e.mu.Unlock()
 		t.Fatal(err)

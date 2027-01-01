@@ -113,30 +113,9 @@ type conversation struct {
 	// must not consume each other's throttle window, suppress each other's
 	// retries or clear each other's uncertainty.
 	progStates map[string]*fsProgressAttempt `json:"-"`
-	// progressStartPend is runtime-only bookkeeping for the clicked「开始开发」
-	// card of the one start request that currently owns this conversation's
-	// round: StartDevelopment records the card's message id only after the
-	// round token was verified, under the engine lock, and createGuarded
-	// consumes it inside the same critical section that binds the issue —
-	// claiming the progress slot before the binding ever becomes visible, so
-	// a racing onProgress can never observe an empty slot and POST a second
-	// card into the original topic. No unauthenticated callback selection
-	// writes it, and it is cleared on every round outcome.
-	progressStartPend string `json:"-"`
-	// PendingStartCard carries the clicked「开始开发」card's message id of the
-	// request journalled in Pending (#954). It is written in the same
-	// critical section and the same saveLocked that make Pending durable, so
-	// a create whose outcome stayed unknown — or whose binding persist later
-	// failed — keeps the original card attribution across a restart: when the
-	// resume reconciles the SAME request (createGuarded re-runs under the
-	// journalled key), the progress slot is re-claimed for the original
-	// clicked card and progress PATCHes it, never a second POST. It is
-	// cleared together with Pending (bind success, archive), so a Web-side or
-	// card-less journal keeps the empty value and degrades to the existing
-	// first-send path — older state files and non-card channels are
-	// unaffected. Recorded only from the round-token-verified staging above,
-	// so the authorization boundary is unchanged.
-	PendingStartCard string `json:"pending_start_card,omitempty"`
+	// #1142: the clicked「开始开发」card keeps only its own one-shot result
+	// display and is never journalled as a progress-card slot; execution
+	// delivery goes to the issue's dedicated auto topic via ensureAutoRoot.
 	// ActionCardID is the Feishu message id of the newest pending
 	// human-action card (needs_input / paused / approval) delivered to this
 	// topic's /actions send. It is recorded only after the provider echoed
@@ -271,12 +250,6 @@ type conversation struct {
 	// active scope, so a second start never overwrites the first group's
 	// partial results. Absent in older state files reads as none.
 	StartGroups []StartGroup `json:"start_groups,omitempty"`
-	// ScopeGroupCards (#957) keeps each start group's one provider card
-	// slot: the confirmed message id (or the reserved sentinel before any
-	// send) and the digest of the content the card provably renders. It is
-	// the delivery-recovery fact for the per-start progress card — see
-	// sendScopeGroupCard. Absent in older state files reads as none.
-	ScopeGroupCards map[string]scopeCardSlot `json:"scope_group_cards,omitempty"`
 	// DeliveryCards (#958) keeps each settled start group's one delivery
 	// summary message slot: the confirmed provider message id (or the
 	// reserved sentinel before any send) and the DeliverySummary.Version the
@@ -470,21 +443,6 @@ type fsProgressAttempt struct {
 	shown     protocol.ProgressSummary
 	at        time.Time
 	uncertain bool
-	// hold is runtime-only: closed by the clicked「开始开发」callback once its
-	// own display patch has returned, so onProgress orders its PATCH of the
-	// claimed card after the start display (settleProgressHold).
-	hold chan struct{}
-	// cardWriteHeld is runtime-only and decides — atomically under the
-	// engine lock — who owns the claimed card's next write in the start
-	// window: the start callback claims it right before dispatching its
-	// display PATCH (claimStartCardWrite), and an onProgress hold wait that
-	// ran out of budget claims it only when the callback has not claimed
-	// first, in which case the not-yet-dispatched display yields outright.
-	// Once held by the start display, progress never sends its next
-	// same-card write before the display PATCH has returned: the hold only
-	// closes after that write (settleProgressHold). No compensation write
-	// exists — at most one writer owns the card in this window.
-	cardWriteHeld bool
 }
 
 // progressCardIDFor returns the issue's own progress card slot: the legacy
@@ -562,25 +520,6 @@ func (c *conversation) setProgFact(issue string, s protocol.ProgressSummary) {
 	c.ProgFacts[issue] = scopeProgFact{Stage: s.Stage, NeedsAction: s.NeedsAction, Terminal: s.Terminal}
 }
 
-// scopeRuntimeLabel derives the group card's runtime display label for one
-// actual issue from the durable progress facts (#957) — never a second
-// status source: before the first confirmed tick the released item sits in
-// the queue (待领取); afterwards the last authoritative stage wins, with
-// the decision and terminal flags named explicitly. Caller holds eng.mu.
-func (c *conversation) scopeRuntimeLabel(issue string) string {
-	f, ok := c.ProgFacts[issue]
-	if !ok || f.Stage == "" {
-		return "待领取"
-	}
-	switch {
-	case f.Terminal:
-		return "已完成"
-	case f.NeedsAction:
-		return "待拍板"
-	}
-	return clipRunes(f.Stage, 40)
-}
-
 // progressAttemptFor returns the issue's runtime attempt state, creating
 // it on first use. Caller holds eng.mu.
 func (c *conversation) progressAttemptFor(issue string) *fsProgressAttempt {
@@ -602,6 +541,20 @@ func (c *conversation) hasIssue(id string) bool {
 	}
 	for _, l := range c.issueLinks() {
 		if l.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// createdIssue reports whether this conversation's own confirm record
+// created the issue: the durable 建单 fact, not a later weak association.
+func (c *conversation) createdIssue(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, r := range c.Confirms {
+		if r.IssueID == id {
 			return true
 		}
 	}

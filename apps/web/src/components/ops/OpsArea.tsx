@@ -4,6 +4,7 @@ import { apiGet } from '../../api/client'
 import type { ProjectsResponse } from '../../api/types'
 import type { LogLocate, UsageLocate } from './locate'
 import { OPS_SUBVIEWS, RUNTIME_SUBVIEWS, type BoardScope, type OpsEntry, type OpsLocateTarget, type OpsSubview, type OpsViewProps, type RuntimeSubview } from './contracts'
+import { parseConsoleRoute, sameSystemRoute } from '../../consoleRoute'
 import OpsLogs from './OpsLogs'
 import OpsOverview from './OpsOverview'
 import OpsPosts from './OpsPosts'
@@ -107,8 +108,41 @@ export default function OpsArea({
 
   // Keep manual system navigation independent from a one-shot deep link.
   useEffect(() => {
-    if (!locate && !collab) onScopeChange?.({ page: subview, project })
+    if (!locate && !collab) {
+      reportedScope.current = { page: subview, project }
+      onScopeChange?.({ page: subview, project })
+    }
   }, [subview, project, locate, collab, onScopeChange])
+
+  // Issue #1135: the URL is the location authority. When the shell delivers
+  // a scope that differs from what this mount last reported, the change came
+  // from the address bar (a landing or popstate): adopt it in place and drop
+  // the one-shot targets it supersedes. A scope equal to the last reported
+  // one is the echo of this mount's own report and must not revert it.
+  const reportedScope = useRef<{ page: OpsSubview; project: string } | null>(
+    scope ? { page: scope.page, project: scope.project ?? '' } : null,
+  )
+  useEffect(() => {
+    if (!scope) return
+    const next = { page: scope.page, project: scope.project ?? '' }
+    const last = reportedScope.current
+    if (last && last.page === next.page && last.project === next.project) return
+    // #1135: the URL is the location authority. A delivery naming an
+    // address other than the current history entry is the stale route
+    // snapshot of a navigation still in flight — adopting it would revert
+    // the mount and re-report, forever ping-ponging the scope. Only a
+    // delivery whose route identity matches the live address (a landing, a
+    // popstate, or the echo of this mount's own report) is adopted; the
+    // raw href string is not the identity — a differently encoded project
+    // query or an extra unrelated parameter names the same position.
+    const live = parseConsoleRoute(window.location.pathname, window.location.search)
+    if (!sameSystemRoute(live, next.page, next.project)) return
+    reportedScope.current = next
+    setSubview((cur) => (cur === next.page ? cur : next.page))
+    setProject((cur) => (cur === next.project ? cur : next.project))
+    setLocate(null)
+    setCollab(null)
+  }, [scope])
 
   // The delivered entry belongs to this mount: report it consumed so App
   // clears it and a later manual re-entry cannot replay an old target.

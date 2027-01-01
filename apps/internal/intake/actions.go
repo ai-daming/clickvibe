@@ -46,9 +46,6 @@ type chatActions struct {
 	// issues holds the round's on-demand issue access, bound to the same
 	// authenticated project; see issueAccess.
 	issues *issueAccess
-	// note holds the round's controlled natural-language handoff (#999);
-	// nil on rounds without issue associations. see relayAccess.
-	note *relayAccess
 }
 
 func (a *chatActions) context() string {
@@ -96,9 +93,6 @@ func (a *chatActions) tools(h modeltools.Handler) modeltools.Handler {
 	}
 	if a.issues != nil {
 		h = a.issues.tools(h)
-	}
-	if a.note != nil {
-		h = a.note.tools(h)
 	}
 	next := h.Call
 	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {

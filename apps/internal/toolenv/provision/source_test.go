@@ -122,6 +122,39 @@ func TestExtractAcceptsInnerSymlink(t *testing.T) {
 	}
 }
 
+func TestExtractSymlinkCreatesMissingParents(t *testing.T) {
+	// The python-build-standalone install_only tarball carries no directory
+	// entries at all and lists the bin/ symlinks (idle3, 2to3, pydoc3, ...)
+	// ahead of their regular-file targets, so the link's parent directory
+	// does not exist when the symlink entry arrives. Extraction must create
+	// it like it does for regular files, otherwise symlinkat fails with
+	// ENOENT and every Python provision fails (Issue: macOS Python empty-cache
+	// baseline failure, bin/idle3 unpack symlinkat ENOENT).
+	dst := t.TempDir()
+	archive := filepath.Join(t.TempDir(), "a.tar.gz")
+	body := archiveOf(t,
+		// No directory entries anywhere: exactly the real archive's shape.
+		&tar.Header{Name: "python/bin/idle3", Typeflag: tar.TypeSymlink, Linkname: "idle3.12"},
+		&tar.Header{Name: "python/bin/idle3.12", Typeflag: tar.TypeReg, Mode: 0o755, Size: 3},
+		"run",
+		"",
+	)
+	if err := os.WriteFile(archive, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractArchive(archive, dst, false); err != nil {
+		t.Fatalf("extract archive whose symlink entry arrives before its parent exists: %v", err)
+	}
+	link := filepath.Join(dst, "bin", "idle3")
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink in a not-yet-existing parent directory must be extracted: %v", err)
+	}
+	target, err := os.Readlink(link)
+	if err != nil || target != "idle3.12" {
+		t.Fatalf("symlink target must be preserved, got %q: %v", target, err)
+	}
+}
+
 func TestTightenModesReadOnly(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "release")

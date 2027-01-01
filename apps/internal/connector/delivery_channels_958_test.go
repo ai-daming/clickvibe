@@ -33,6 +33,10 @@ func deliveryItem958(project, issue string, status string, merged bool, prHead s
 // store so a restart reopens the same facts. Every item's issue is marked
 // as confirmed-disclosed to this exact topic (#999): the group delivery
 // card may then render the item's full identifying facts.
+// Since #1142 the summary no longer lands in the demand topic: the helper
+// also pre-anchors the single item's dedicated auto topic (autoRoot958),
+// so the tests exercise the summary delivery itself rather than the
+// anchoring step.
 func deliveryConv958(t *testing.T, h *feishuHub, chat, root string, g StartGroup) string {
 	t.Helper()
 	h.eng.mu.Lock()
@@ -41,10 +45,32 @@ func deliveryConv958(t *testing.T, h *feishuHub, chat, root string, g StartGroup
 	c.Root = root
 	c.StartGroups = []StartGroup{g}
 	markDisclosed958(h, c, g)
+	deliveryAutoTopic958(h, chat, g)
 	if err := h.eng.st.save(); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	return c.ID
+}
+
+// autoRoot958 is the dedicated auto-topic root the delivery tests bind for
+// a start group's single item (#1142).
+func autoRoot958(g StartGroup) string { return "om_auto_" + g.ID }
+
+// deliveryAutoTopic958 pre-anchors the group's single item's dedicated
+// auto-topic conversation. Caller holds eng.mu.
+func deliveryAutoTopic958(h *feishuHub, chat string, g StartGroup) {
+	issue := ""
+	for _, it := range g.Items {
+		if it.IssueID != "" {
+			issue = it.IssueID
+			break
+		}
+	}
+	if issue == "" {
+		return
+	}
+	auto := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, chat, autoRoot958(g), "ou_a"), h.cfg.Project, chat)
+	auto.Auto, auto.IssueID, auto.Root = true, issue, autoRoot958(g)
 }
 
 // markDisclosed958 records one confirmed card disclosure per issue of the
@@ -83,10 +109,10 @@ func TestDelivery958FeishuSingleStartSettlesOneSummary(t *testing.T) {
 		t.Fatalf("settlement = %v, want [sg-201]", newly)
 	}
 	post := waitChan(t, fake.cards)
-	if post.root != "om_root958a" {
-		t.Fatalf("summary must land in the original topic, got %q", post.root)
+	if post.root != autoRoot958(g) {
+		t.Fatalf("summary must land in the issue dedicated topic, got %q", post.root)
 	}
-	if post.uuid != replyUUID(fsDeliverySendKey("om_root958a", "sg-201")) {
+	if post.uuid != replyUUID(fsDeliverySendKey(autoRoot958(g), "sg-201")) {
 		t.Fatalf("summary must ride the stable delivery key: %q", post.uuid)
 	}
 	for _, want := range []string{"交付总结", "201", "PR 已合并"} {
@@ -134,6 +160,8 @@ func TestDelivery958FeishuInterleavedStartsSummarizeIndependently(t *testing.T) 
 	convID := c.ID
 	markDisclosed958(h, c, share)
 	markDisclosed958(h, c, login)
+	deliveryAutoTopic958(h, "chat958b", share)
+	deliveryAutoTopic958(h, "chat958b", login)
 	_ = h.eng.st.save()
 	h.eng.mu.Unlock()
 
@@ -165,7 +193,7 @@ func TestDelivery958FeishuInterleavedStartsSummarizeIndependently(t *testing.T) 
 	if !strings.Contains(post2.cardRaw, "302") || strings.Contains(post2.cardRaw, "301") {
 		t.Fatalf("the login summary must only cover the login start: %s", post2.cardRaw)
 	}
-	if post2.uuid != replyUUID(fsDeliverySendKey("om_root958b", "sg-login")) {
+	if post2.uuid != replyUUID(fsDeliverySendKey(autoRoot958(login), "sg-login")) {
 		t.Fatalf("login summary must ride its own stable key: %q", post2.uuid)
 	}
 	fake.assertNoCard(t)
@@ -210,7 +238,7 @@ func TestDelivery958FeishuLostReceiptRecoversOnceOverRestart(t *testing.T) {
 		t.Fatalf("already settled group must not re-settle on recovery: %v", got)
 	}
 	post := waitChan(t, fake.cards)
-	if post.uuid != replyUUID(fsDeliverySendKey("om_root958c", "sg-401")) {
+	if post.uuid != replyUUID(fsDeliverySendKey(autoRoot958(g), "sg-401")) {
 		t.Fatalf("recovery must reuse the same stable uuid key, got %q", post.uuid)
 	}
 	if !strings.Contains(post.cardRaw, "401") {
@@ -242,8 +270,13 @@ func TestDelivery958FeishuWithdrawnAndCancelledFactsNotCompleted(t *testing.T) {
 	if newly := h.eng.SettleDeliveries(context.Background(), convID); len(newly) != 1 {
 		t.Fatalf("cancelled is a confirmed end; settlement = %v", newly)
 	}
-	post := waitChan(t, fake.cards)
-	raw := post.cardRaw
+	// A multi-item group delivers no Feishu summary (#1142): its private
+	// facts stay out of every issue topic; the rendering lives on the Web
+	// side, which reads the same engine renderer.
+	fake.assertNoCard(t)
+	_, _ = h.eng.DeliverDeliverySummary(convID, "sg-501")
+	rendered, _ := h.eng.DeliverDeliverySummary(convID, "sg-501")
+	raw := rendered.Text
 	for _, want := range []string{"已取消，不计入本次交付", "已撤回，不计入本次交付", "501"} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("summary must state %q: %s", want, raw)
@@ -252,7 +285,6 @@ func TestDelivery958FeishuWithdrawnAndCancelledFactsNotCompleted(t *testing.T) {
 	if strings.Contains(raw, "502：已完成") {
 		t.Fatalf("a cancelled item must never read as completed: %s", raw)
 	}
-	fake.assertNoCard(t)
 }
 
 // TestDelivery958FeishuDeploymentNeverInferred: a merged PR is summarized as
@@ -348,11 +380,11 @@ func TestDelivery958OrdinaryCompletionNotASummary(t *testing.T) {
 
 	h.eng.SettleDeliveries(context.Background(), convID)
 	post := waitChan(t, fake.cards)
-	if !strings.HasPrefix(replyUUID(fsDeliverySendKey("om_root958g", "sg-801")), post.uuid[:8]) && post.uuid != replyUUID(fsDeliverySendKey("om_root958g", "sg-801")) {
+	if !strings.HasPrefix(replyUUID(fsDeliverySendKey(autoRoot958(g), "sg-801")), post.uuid[:8]) && post.uuid != replyUUID(fsDeliverySendKey(autoRoot958(g), "sg-801")) {
 		t.Fatalf("delivery summary card must use the delivery key: %q", post.uuid)
 	}
-	if post.uuid == replyUUID(fsProgressSendKey("om_root958g", "801")) || post.uuid == replyUUID(fsScopeGroupSendKey("om_root958g", "sg-801")) {
-		t.Fatalf("delivery summary must not reuse the issue-progress or group-card key: %q", post.uuid)
+	if post.uuid == replyUUID(fsProgressSendKey("om_root958g", "801")) || post.uuid == replyUUID(fsProgressSendKey(autoRoot958(g), "801")) {
+		t.Fatalf("delivery summary must not reuse the issue-progress key: %q", post.uuid)
 	}
 	// The ordinary completion reaction is a separate mechanism with its own
 	// marker (bound to the root's card conversation); it emits no card and

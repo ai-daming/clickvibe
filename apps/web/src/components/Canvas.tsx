@@ -5,6 +5,7 @@ import { dependencyRefs, itemStatusLabel, stallLine, waitingRefs } from './ops/o
 import { knownName, MEMBER_STATE_NAMES, ROLE_NAMES } from './ops/runtimeModel'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { chatIssueStatus, currentQuestion } from './chatIssueState'
+import { conversationIssueRecords } from './conversationGroups'
 import TeamRail from './team/TeamRail'
 import type { TeamDetailData, TeamMemberKey } from './team/contracts'
 
@@ -25,6 +26,12 @@ interface Props extends ApprovalProps {
   team?: CanvasTeamProps
   /** #953: open the standalone ticket detail for this bound issue. */
   onOpenDetail?: () => void
+  /** #1145: false on a requirements conversation — the rail keeps the
+   *  requirements summary plus read-only ticket records, never the
+   *  issue execution canvas. True on the standalone ticket work page. */
+  standalone?: boolean
+  /** #1145: jump to the exact (project, issue) standalone ticket work page. */
+  onOpenIssue?: (project: string, issue: string) => void
 }
 
 export default function Canvas(props: Props) {
@@ -35,9 +42,14 @@ export default function Canvas(props: Props) {
   )
 }
 
-function CanvasBody({ conv, item, onLocate, team, onOpenDetail }: Props) {
-  if (!conv.issue_id) {
+function CanvasBody({ conv, item, onLocate, team, onOpenDetail, standalone, onOpenIssue }: Props) {
+  // #1145: a requirements conversation never mounts the issue execution
+  // canvas — it keeps the requirements summary and, when the conversation
+  // has produced or reused tickets, their read-only records with direct
+  // jumps to the exact (project, issue) standalone ticket work page.
+  if (!standalone || !conv.issue_id) {
     const draft = conv.drafts[conv.drafts.length - 1]
+    const records = conversationIssueRecords(conv)
     return (
       <div className="space-y-3 text-sm" data-testid="canvas-discussing">
         <h2 className="text-base font-semibold">需求摘要</h2>
@@ -49,11 +61,31 @@ function CanvasBody({ conv, item, onLocate, team, onOpenDetail }: Props) {
             </p>
             <details>
               <summary className="cursor-pointer text-inkMuted">完整契约正文</summary>
-              <pre className="mt-1 whitespace-pre-wrap rounded bg-surfaceRaised p-2 text-xs ring-1 ring-line">{draft.body}</pre>
+              <pre className="mt-1 whitespace-pre-wrap break-words rounded bg-surfaceRaised p-2 text-xs ring-1 ring-line">{draft.body}</pre>
             </details>
           </>
         ) : (
           <p className="text-inkMuted">助手正在与你确认需求，草稿生成后会在这里展示目标与范围。</p>
+        )}
+        {records.length > 0 && (
+          <section aria-label="已产出工单记录" data-testid="canvas-issue-records">
+            <h2 className="font-semibold">已产出工单</h2>
+            <ul className="mt-2 space-y-1 text-accent">
+              {records.map((record) => (
+                <li key={record.id}>
+                  <button
+                    type="button"
+                    data-testid="canvas-issue-record"
+                    onClick={() => onOpenIssue?.(conv.project, record.id)}
+                    className="underline"
+                    aria-label={`打开工单 #${record.id} 的独立工单页`}
+                  >
+                    #{record.id}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
         )}
       </div>
     )

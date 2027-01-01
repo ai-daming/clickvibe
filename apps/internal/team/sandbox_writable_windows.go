@@ -68,42 +68,59 @@ func checkWritableRootComponents(ctx context.Context, root string) error {
 		}
 	}
 	clean := filepath.Clean(root)
-	vol := filepath.VolumeName(clean)
-	if vol == "" {
+	if filepath.VolumeName(clean) == "" {
 		return nil
+	}
+	return checkPathComponents(ctx, "writable path", clean)
+}
+
+// checkPathComponents is the single authoritative Windows component walk:
+// it inspects every existing component of path from its volume down without
+// following reparse points. GetFileAttributes reports a reparse point itself
+// instead of following it, so a symlink, junction or mount point in the path
+// or any ancestor is refused before anything follows it, and any lookup
+// failure fails closed. subject prefixes every diagnostic ("writable path"
+// for the grant preflight, "sandbox path" for the alias expansion) so each
+// caller keeps its own wording. Cancellation is honored between components.
+func checkPathComponents(ctx context.Context, subject, path string) error {
+	vol := filepath.VolumeName(path)
+	if vol == "" {
+		return fmt.Errorf("%s %q has no volume", subject, path)
 	}
 	sep := string(filepath.Separator)
 	cur := vol + sep
-	if err := checkWritableComponent(ctx, cur); err != nil {
+	if err := checkPathComponent(ctx, subject, cur); err != nil {
 		return err
 	}
-	rest := strings.TrimPrefix(clean[len(vol):], sep)
+	rest := strings.TrimPrefix(path[len(vol):], sep)
 	for _, part := range strings.Split(rest, sep) {
 		if part == "" {
 			continue
 		}
 		cur = filepath.Join(cur, part)
-		if err := checkWritableComponent(ctx, cur); err != nil {
+		if err := checkPathComponent(ctx, subject, cur); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkWritableComponent(ctx context.Context, path string) error {
+// checkPathComponent inspects one path component without following reparse
+// points; any lookup error fails closed.
+func checkPathComponent(ctx context.Context, subject, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	ptr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return fmt.Errorf("inspect writable path %s: %w", path, err)
+		return fmt.Errorf("%s %s: %w", subject, path, err)
 	}
 	attrs, err := windows.GetFileAttributes(ptr)
 	if err != nil {
-		return fmt.Errorf("inspect writable path %s: %w", path, err)
+		return fmt.Errorf("%s %s: %w", subject, path, err)
 	}
 	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return fmt.Errorf("writable path %s resolves through symlink or reparse point", path)
+		return fmt.Errorf("%s %s resolves through symlink or reparse point", subject, path)
 	}
 	return nil
 }

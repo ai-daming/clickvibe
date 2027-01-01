@@ -1,13 +1,13 @@
 package connector
 
 // Feishu delivery of the #958 per-start delivery summary: one interactive
-// card posted into the start's ORIGINAL topic (the conversation's durable
-// Root), rendered from the persisted DeliverySummary facts plus the evidence
-// anchors persisted by the #958 settlement. Delivery only — the settlement
-// engine decides when a group is settled and dispatches already-settled
-// groups at startup recovery; this adapter gates itself on the persisted
-// facts version so a restart, a replayed trigger or a lost receipt recovers
-// the one summary and never posts a second one.
+// card posted into the single item's own dedicated auto topic (#1142),
+// rendered from the persisted DeliverySummary facts plus the
+// evidence anchors persisted by the #958 settlement. Delivery only — the
+// settlement engine decides when a group is settled and dispatches
+// already-settled groups at startup recovery; this adapter gates itself on
+// the persisted facts version so a restart, a replayed trigger or a lost
+// receipt recovers the one summary and never posts a second one.
 //
 // Stable key: fsDeliverySendKey(root, groupID) rides the provider's uuid
 // dedup. The group's DeliveryCards slot is reserved with the sentinel BEFORE
@@ -78,9 +78,9 @@ func (h *feishuHub) fsDeliveryCard(text string) map[string]any {
 // verifySentinelDelivery fact-checks a reserved delivery-summary slot
 // before any resend: a lost or unknown receipt is never answered by
 // resending on the strength of an unverified uuid-dedup assumption. It
-// fact-checks the THREAD of the conversation's own topic root — the
+// fact-checks the THREAD of the issue's dedicated auto topic — the
 // chat-history listing only returns thread roots, never thread replies —
-// for a card sent by this very bot in the original topic whose body is
+// for a card sent by this very bot in that topic whose body is
 // semantically the card
 // JSON the resend would carry — only meaningful while the facts version is
 // unchanged since the reservation. Outcomes:
@@ -98,24 +98,41 @@ func (h *feishuHub) fsDeliveryCard(text string) map[string]any {
 func (h *feishuHub) verifySentinelDelivery(convID, groupID string) (string, string, string) {
 	h.eng.mu.Lock()
 	c := h.eng.st.st.Convs[convID]
-	if c == nil || c.Chat == "" || strings.TrimSpace(c.Root) == "" {
+	if c == nil {
 		h.eng.mu.Unlock()
-		return "unknown", "", "核对不可用：会话或原话题根缺失"
+		return "unknown", "", "核对不可用：会话缺失"
 	}
-	chat, root := c.Chat, c.Root
-	isGroup := strings.HasPrefix(c.User, fsIDPre+fsChatGrp+":")
+	project := c.Project
 	slot := c.deliveryCardFor(groupID)
 	reservedAt := slot.At
+	g, gok := h.scopeGroupForLocked(convID, groupID)
+	var issue string
+	if gok {
+		for _, it := range g.Items {
+			if !it.Withdrawn && it.IssueID != "" {
+				issue = it.IssueID
+				break
+			}
+		}
+	}
 	h.eng.mu.Unlock()
+	if issue == "" {
+		return "unknown", "", "核对不可用：工单不可解析"
+	}
+	// The destination is the issue's dedicated auto topic (#1142): the
+	// fact-check scans that topic's own thread, never the demand topic.
+	var chat, root string
+	if auto := h.autoTopic(project, issue); auto != nil {
+		chat, root = auto.Chat, auto.Root
+	}
+	if chat == "" || root == "" {
+		return "unknown", "", "核对不可用：专属话题未锚定"
+	}
 
 	var summary protocol.DeliverySummary
 	var text string
 	var ok bool
-	if isGroup {
-		summary, text, ok = h.eng.deliveryGroupText(convID, groupID)
-	} else {
-		summary, text, ok = h.eng.deliverySummaryText(convID, groupID)
-	}
+	summary, text, ok = h.eng.deliverySummaryText(convID, groupID)
 	if !ok {
 		return "unknown", "", "核对不可用：结算事实不可读"
 	}
@@ -181,11 +198,16 @@ func (h *feishuHub) verifySentinelDelivery(convID, groupID string) (string, stri
 }
 
 // NotifyDeliverySummary delivers (or recovers) the one delivery summary of
-// the named start group into its original conversation. It self-gates: an
-// unknown conversation or group, an unsettled group, or a group whose facts
-// version was already confirmed in this group's slot performs no send and
-// records nothing. A reserved sentinel or a failed earlier attempt re-sends
-// under the same stable uuid key and facts version.
+// the named start group. Since #1142 only a single-item group delivers: its
+// summary goes to that one issue's dedicated auto topic, never to the
+// conversation's demand topic root (the demand topic keeps only its
+// creation receipt; a multi-item group's private delivery facts never enter
+// any issue topic — each item's progress and completion is covered by the
+// existing per-issue mechanism). It self-gates: an unknown conversation or
+// group, an unsettled group, or a group whose facts version was already
+// confirmed in this group's slot performs no send and records nothing. A
+// reserved sentinel or a failed earlier attempt re-sends under the same
+// stable uuid key and facts version.
 // patchDeliverySummary updates the already-confirmed summary card in place
 // when the group's facts version changed after the first delivery (same
 // provider message, never a second summary). Called outside every lock.
@@ -230,27 +252,67 @@ func (h *feishuHub) NotifyDeliverySummary(convID, root, groupID string) {
 	}
 	// Destination validation BEFORE any render or network step: only a
 	// Feishu conversation this hub's own bot owns, in this hub's project,
-	// may receive the summary, and the exact destination is the
-	// conversation's own durable original topic root — never a caller's
-	// root argument. A foreign bot, a foreign project or a web conversation
-	// is simply not this hub's delivery destination.
+	// may receive the summary — and the destination itself is the single
+	// item's dedicated auto topic, never the conversation's demand topic
+	// root argument (#1142: the demand topic keeps only its creation
+	// receipt; completion notices deliver uniformly on the per-issue
+	// mechanism).
 	h.eng.mu.Lock()
 	c := h.eng.st.st.Convs[convID]
 	if c == nil || c.Kind != "feishu" || !h.eng.fsBotMatch(c) || c.Project != h.cfg.Project {
 		h.eng.mu.Unlock()
 		return
 	}
-	if strings.TrimSpace(c.Root) == "" {
-		h.eng.mu.Unlock()
-		// No reachable original topic: nothing is sent and nothing is
-		// reserved; a later dispatch after the topic anchor persisted
-		// rebuilds under the same stable key.
-		h.logf("intake: feishu 交付总结缺少可送达的原话题根，暂不发送：group=%s", clipRunes(groupID, 40))
+	g, gok := h.scopeGroupForLocked(convID, groupID)
+	var issue, title, url string
+	if gok {
+		for _, it := range g.Items {
+			if !it.Withdrawn && it.IssueID != "" {
+				if issue != "" {
+					issue = ""
+					break // more than one real item: a multi-item group
+				}
+				issue = it.IssueID
+			}
+		}
+	}
+	if issue != "" {
+		for _, r := range c.Confirms {
+			if r.IssueID == issue {
+				title, url = r.Title, r.URL
+				break
+			}
+		}
+	}
+	h.eng.mu.Unlock()
+	if issue == "" {
+		// A multi-item (or unknown) group has no single-issue destination:
+		// the whole group's private delivery facts never enter any issue
+		// topic, and the demand topic keeps only its creation receipt
+		// (#1142). Each item's progress and completion is already covered by
+		// the existing per-issue mechanism on its own dedicated topic; the
+		// settlement facts and the Web summary remain.
+		h.logf("intake: feishu 交付总结无单项专属话题可投递，不发送：group=%s", clipRunes(groupID, 40))
 		return
 	}
-	root = c.Root
-	isGroup := strings.HasPrefix(c.User, fsIDPre+fsChatGrp+":")
-	h.eng.mu.Unlock()
+
+	// Reuse (or anchor) the item's dedicated topic root. A failure never
+	// falls back to the demand topic: without a dedicated topic the summary
+	// stays undelivered and the facts stay reserved for the next dispatch.
+	h.delivery.Lock()
+	var dest string
+	if auto := h.autoTopic(h.cfg.Project, issue); auto != nil {
+		dest = auto.Root
+	} else {
+		_, dest = h.ensureAutoRootConv(h.cfg.Project, issue, protocol.Item{Project: h.cfg.Project,
+			Issue: protocol.Issue{ID: issue, Title: title, URL: url}})
+	}
+	h.delivery.Unlock()
+	if dest == "" {
+		h.logf("intake: feishu 交付总结专属话题未锚定，暂不发送：group=%s issue=%s", clipRunes(groupID, 40), clipRunes(issue, 40))
+		return
+	}
+	root = dest
 
 	// Local send serialization per stable key: a concurrent dispatch of
 	// the same settled group waits here; when it proceeds, the version
@@ -263,15 +325,9 @@ func (h *feishuHub) NotifyDeliverySummary(convID, root, groupID string) {
 	var summary protocol.DeliverySummary
 	var text string
 	var ok bool
-	if isGroup {
-		// Shared topic: the #999 disclosure boundary renders only the
-		// items whose issue identity the Connector confirmed disclosed to
-		// this exact topic; everything else stays a non-identifying line.
-		summary, text, ok = h.eng.deliveryGroupText(convID, groupID)
-	} else {
-		// P2P/Web-owned original topic: the single owner's private summary.
-		summary, text, ok = h.eng.deliverySummaryText(convID, groupID)
-	}
+	// Only single-item groups reach here: the delivered summary is that one
+	// issue's private delivery summary on its own dedicated topic.
+	summary, text, ok = h.eng.deliverySummaryText(convID, groupID)
 	if !ok {
 		return
 	}

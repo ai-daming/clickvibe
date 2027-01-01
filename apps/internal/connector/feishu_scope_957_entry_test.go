@@ -9,8 +9,8 @@ package connector
 // request-id dedupe and fail-closed release). The scope carries the #946
 // shape: two items where the second depends on the first, so a genuine
 // start must persist accurate per-item results (real issue IDs, preserved
-// DependsOn, released ignore labels) and deliver exactly one「开工进度」
-// card, and a replayed delivery must stay safe.
+// DependsOn, released ignore labels) and keep the demand topic free of
+// execution cards (#1142), and a replayed delivery must stay safe.
 
 import (
 	"context"
@@ -119,7 +119,7 @@ func waitIdle957(t *testing.T, h *feishuHub) {
 // message whose round answers with an authorized Kept scope: the natural
 // language start must execute against the live scope execution, persist one
 // accurate per-start group (real issue IDs, preserved dependency, released
-// ignore labels), deliver exactly one「开工进度」card plus the topic reply,
+// ignore labels), keep the demand topic free of execution cards (#1142),
 // and a replayed webhook delivery must be deduped without any write.
 func TestScope957GroupWebhookAuthorizedStartReplaySafe(t *testing.T) {
 	host := newScopeHost()
@@ -148,30 +148,24 @@ func TestScope957GroupWebhookAuthorizedStartReplaySafe(t *testing.T) {
 	}
 	waitIdle957(t, h)
 
-	// Exactly one delivered card: the per-start group card, keyed by the
-	// group's own stable send key.
-	card := waitChan(t, fake.cards)
-	groups := h.eng.startGroupsOf(cid)
-	if len(groups) != 1 {
-		t.Fatalf("groups: %d", len(groups))
-	}
-	g := groups[0]
-	if card.uuid != replyUUID(fsScopeGroupSendKey("om_root_e1", g.ID)) {
-		t.Fatalf("group card must ride the stable per-group key: %+v want %q", card, replyUUID(fsScopeGroupSendKey("om_root_e1", g.ID)))
-	}
-	if !strings.Contains(card.cardRaw, "已建 2") || !strings.Contains(card.cardRaw, "已放行 2") {
-		t.Fatalf("group card must show the accurate receipt: %s", card.cardRaw)
-	}
+	// No execution-time card enters the demand topic (#1142): the group
+	// receipts live in the clicked-card display and the persisted facts.
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
 	// The topic reply names the same facts.
 	reply := waitChan(t, fake.replies)
 	if !strings.Contains(reply, "新建 2") || !strings.Contains(reply, "已放行 2") {
 		t.Fatalf("topic reply: %q", reply)
 	}
 	fake.assertNoCard(t)
-	fake.assertNoPatch957(t)
 
 	// Persisted facts are accurate: real issue IDs, the dependency carried
 	// through, ignore labels released, one submit/prepare round only.
+	groups := h.eng.startGroupsOf(cid)
+	if len(groups) != 1 {
+		t.Fatalf("groups: %d", len(groups))
+	}
+	g := groups[0]
 	if g.Phase != RoundDone || g.CountCreated() != 2 || g.CountReleased() != 2 {
 		t.Fatalf("group: %+v", g)
 	}
@@ -266,8 +260,8 @@ func TestScope957GroupNaturalStartRetiresPriorStartCard(t *testing.T) {
 
 	// Round 2: natural-language authorization executes the scope through the
 	// live path. The token is consumed (no fresh Start card), the previously
-	// delivered Start card is retired in place, and one accurate per-start
-	// group card goes out under the stable per-group key.
+	// delivered Start card is retired in place, and the demand topic
+	// receives no execution-time group card (#1142).
 	authorized = true
 	postEvent957(t, h, fsEventBody957("evt-e3-start", "om_e3_start", "om_root_e3", "chat_e3", fsChatGrp, "就按这个直接开工"))
 	waitIdle957(t, h)
@@ -277,19 +271,13 @@ func TestScope957GroupNaturalStartRetiresPriorStartCard(t *testing.T) {
 	if retire.root != start.msgID || !strings.Contains(retire.cardRaw, "入口已失效") {
 		t.Fatalf("prior start card must be retired in place: %+v %s", retire, retire.cardRaw)
 	}
-	// Exactly one group card with the accurate completed receipt.
-	gcard := waitChan(t, fake.cards)
+	// Exactly one group with the accurate completed receipt; the demand
+	// topic itself receives no execution-time card.
 	groups := h.eng.startGroupsOf(cid)
 	if len(groups) != 1 {
 		t.Fatalf("groups: %d", len(groups))
 	}
 	g := groups[0]
-	if gcard.uuid != replyUUID(fsScopeGroupSendKey("om_root_e3", g.ID)) {
-		t.Fatalf("group card must ride the stable per-group key: %+v", gcard)
-	}
-	if !strings.Contains(gcard.cardRaw, "已建 2") || !strings.Contains(gcard.cardRaw, "已放行 2") {
-		t.Fatalf("group card must show the completed receipt: %s", gcard.cardRaw)
-	}
 	reply := waitChan(t, fake.replies)
 	if !strings.Contains(reply, "新建 2") {
 		t.Fatalf("topic reply: %q", reply)
@@ -348,7 +336,7 @@ func TestScope957GroupNaturalStartRetiresPriorStartCard(t *testing.T) {
 // TestScope957DMCallbackStartPartialReplayResume drives a genuine DM「开始开发」
 // card callback: the start card is delivered through the real process path,
 // the click runs through handleCardAction, the dependent second item fails
-// (unknown outcome) so the persisted group and both cards show the real
+// (unknown outcome) so the persisted group and the clicked card show the real
 // partial receipt, a replayed identical callback is refused by dedup, and a
 // genuine resume click recovers the same group in place without duplicates.
 func TestScope957DMCallbackStartPartialReplayResume(t *testing.T) {
@@ -392,27 +380,27 @@ func TestScope957DMCallbackStartPartialReplayResume(t *testing.T) {
 	host.mu.Unlock()
 
 	// Genuine callback through handleCardAction: acceptance toast, then the
-	// partial「开工进度」card, then the clicked card's real partial receipt.
+	// clicked card's real partial receipt (no demand-topic execution card,
+	// #1142).
 	ev := cardEvent(t, "evt-e2-click", h.cfg.AppID, "oc_dm_e2", card.msgID, "ou_a", bindMap(t, b), nil)
 	if resp := h.handleCardAction(ev); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("callback must be accepted: %+v", resp)
 	}
-	gcard := waitChan(t, fake.cards)
-	groups := h.eng.startGroupsOf(cid)
-	if len(groups) != 1 {
-		t.Fatalf("groups: %d", len(groups))
+	group := func() StartGroup {
+		gs := h.eng.startGroupsOf(cid)
+		if len(gs) != 1 {
+			t.Fatalf("groups: %d", len(gs))
+		}
+		return gs[0]
 	}
-	g := groups[0]
-	if gcard.uuid != replyUUID(fsScopeGroupSendKey("om_dm_root", g.ID)) {
-		t.Fatalf("group card key: %+v", gcard)
-	}
-	if !strings.Contains(gcard.cardRaw, "已建 1") || !strings.Contains(gcard.cardRaw, "待开工 1") {
-		t.Fatalf("partial group card must show actual receipts: %s", gcard.cardRaw)
-	}
+	// handleCardAction dispatches the start asynchronously; the clicked
+	// card's receipt patch is the real completion signal for the partial
+	// round, so the persisted group is only read after it lands.
 	clickPatch := waitChan(t, fake.patches)
 	if clickPatch.root != card.msgID || !strings.Contains(clickPatch.cardRaw, "部分结果已确认：已建 1") {
 		t.Fatalf("clicked card must show the real partial receipt: %+v %s", clickPatch, clickPatch.cardRaw)
 	}
+	g := group()
 	// Persisted partial group: alpha created (still ignored), beta absent.
 	if g.Phase != RoundRunning || g.CountCreated() != 1 || g.CountReleased() != 0 {
 		t.Fatalf("partial group: %+v", g)
@@ -447,14 +435,11 @@ func TestScope957DMCallbackStartPartialReplayResume(t *testing.T) {
 	if !ok || b2.Round != "rnd-e2" {
 		t.Fatalf("resume bind: %+v", binds2)
 	}
+	// The same group's facts completed in place — no duplicate issue for
+	// beta — and the clicked card shows the completed receipt.
 	ev2 := cardEvent(t, "evt-e2-click2", h.cfg.AppID, "oc_dm_e2", card2.msgID, "ou_a", bindMap(t, b2), nil)
 	if resp := h.handleCardAction(ev2); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("resume callback: %+v", resp)
-	}
-	// The same group's card is patched in place to the completed receipt.
-	gpatch := waitChan(t, fake.patches)
-	if gpatch.root != gcard.msgID || !strings.Contains(gpatch.cardRaw, "已放行 2") {
-		t.Fatalf("group card must be patched in place: %+v %s", gpatch, gpatch.cardRaw)
 	}
 	donePatch := waitChan(t, fake.patches)
 	if donePatch.root != card2.msgID || !strings.Contains(donePatch.cardRaw, "开工完成") {
@@ -469,7 +454,7 @@ func TestScope957DMCallbackStartPartialReplayResume(t *testing.T) {
 	if nReq != 2 {
 		t.Fatalf("beta must adopt the same request id, got %d requests", nReq)
 	}
-	groups = h.eng.startGroupsOf(cid)
+	groups := h.eng.startGroupsOf(cid)
 	if len(groups) != 1 || groups[0].Phase != RoundDone || groups[0].CountReleased() != 2 {
 		t.Fatalf("resumed group: %+v", groups)
 	}

@@ -186,31 +186,31 @@ func TestFrozenSnapshotAbsentLegacyFallback(t *testing.T) {
 // suffix). A wrapper CLI keeps the bounded generic entry; nil keeps the
 // role's configured command.
 func TestIdentityModelArgv(t *testing.T) {
-	if got := identityModelArgv(nil); got != nil {
+	if got := identityModelArgv(p.Models{}, "worker", nil); got != nil {
 		t.Fatalf("nil model must keep the role command, got %v", got)
 	}
-	want := []string{"codex", "exec", "--model", "gpt-5.4", "-c", "model_reasoning_effort=high", "-"}
-	if got := identityModelArgv(&p.IdentityModel{CLI: "codex", Model: "gpt-5.4", Effort: "high"}); strings.Join(got, " ") != strings.Join(want, " ") {
+	want := []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-c", `approval_policy="never"`, "--model", "gpt-5.4", "-c", "model_reasoning_effort=high", "-"}
+	if got := identityModelArgv(p.Models{}, "worker", &p.IdentityModel{CLI: "codex", Model: "gpt-5.4", Effort: "high"}); !slices.Equal(got, want) {
 		t.Fatalf("codex argv %v, want %v", got, want)
 	}
-	want = []string{"codex", "exec", "--model", "gpt-5.4", "-"}
-	if got := identityModelArgv(&p.IdentityModel{CLI: "codex", Model: "gpt-5.4"}); strings.Join(got, " ") != strings.Join(want, " ") {
+	want = []string{"codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-c", `approval_policy="never"`, "--model", "gpt-5.4", "-"}
+	if got := identityModelArgv(p.Models{}, "worker", &p.IdentityModel{CLI: "codex", Model: "gpt-5.4"}); !slices.Equal(got, want) {
 		t.Fatalf("codex argv without effort %v, want %v", got, want)
 	}
-	want = []string{"claude", "-p", "--model", "claude-sonnet-4-6", "--effort", "low"}
-	if got := identityModelArgv(&p.IdentityModel{CLI: "claude", Model: "claude-sonnet-4-6", Effort: "low"}); strings.Join(got, " ") != strings.Join(want, " ") {
+	want = []string{"claude", "-p", "--tools", "Read,Grep,Glob,Bash,Edit,Write,Skill", "--allowedTools", "Read,Grep,Glob,Bash,Edit,Write,Skill", "--model", "claude-sonnet-4-6", "--effort", "low"}
+	if got := identityModelArgv(p.Models{}, "worker", &p.IdentityModel{CLI: "claude", Model: "claude-sonnet-4-6", Effort: "low"}); !slices.Equal(got, want) {
 		t.Fatalf("claude argv %v, want %v", got, want)
 	}
-	want = []string{"claude", "-p", "--model", "sonnet"}
-	if got := identityModelArgv(&p.IdentityModel{CLI: "claude", Model: "sonnet"}); strings.Join(got, " ") != strings.Join(want, " ") {
+	want = []string{"claude", "-p", "--tools", "Read,Grep,Glob,Bash,Edit,Write,Skill", "--allowedTools", "Read,Grep,Glob,Bash,Edit,Write,Skill", "--model", "sonnet"}
+	if got := identityModelArgv(p.Models{}, "worker", &p.IdentityModel{CLI: "claude", Model: "sonnet"}); !slices.Equal(got, want) {
 		t.Fatalf("claude argv without effort %v, want %v", got, want)
 	}
-	want = []string{"pi", "--model", "zai-coding-cn/glm-5.3:high", "-p"}
-	if got := identityModelArgv(&p.IdentityModel{CLI: "pi", Model: "zai-coding-cn/glm-5.3", Effort: "high"}); strings.Join(got, " ") != strings.Join(want, " ") {
+	want = []string{"pi", "--no-extensions", "--tools", "read,bash,edit,write,grep,find,ls", "--model", "zai-coding-cn/glm-5.3:high", "-p"}
+	if got := identityModelArgv(p.Models{}, "worker", &p.IdentityModel{CLI: "pi", Model: "zai-coding-cn/glm-5.3", Effort: "high"}); !slices.Equal(got, want) {
 		t.Fatalf("pi argv %v, want %v", got, want)
 	}
 	want = []string{"teamctl", "--model", "glm-5.3:high"}
-	if got := identityModelArgv(&p.IdentityModel{CLI: "teamctl", Model: "glm-5.3", Effort: "high"}); strings.Join(got, " ") != strings.Join(want, " ") {
+	if got := identityModelArgv(p.Models{}, "worker", &p.IdentityModel{CLI: "teamctl", Model: "glm-5.3", Effort: "high"}); !slices.Equal(got, want) {
 		t.Fatalf("wrapper argv %v, want %v", got, want)
 	}
 }
@@ -262,10 +262,6 @@ func TestFrozenSnapshotModelReachesSessionArgv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The frozen CLI is a bare name by protocol grammar; the stub must
-	// therefore be what PATH resolves that name to, so the assertion reads
-	// back the exact argv the real session launch consumed.
-	t.Setenv("PATH", filepath.Join(bin, "codex-fixture")+string(filepath.ListSeparator)+os.Getenv("PATH"))
 	base := headSHA(t, repo)
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"build it","specialist":"worker"}]}}`,
@@ -286,7 +282,7 @@ func TestFrozenSnapshotModelReachesSessionArgv(t *testing.T) {
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
 	})
 	sink := &recSink{memSink: memSink{repo: repo}}
-	models := p.Models{Lead: lead, Reviewer: reviewer, MaxWorkers: 2, TimeoutSeconds: 60}
+	models := p.Models{Lead: lead, Worker: []string{codex[0], "exec", "--sandbox", "runner", "--model", "old", "-"}, Reviewer: reviewer, MaxWorkers: 2, TimeoutSeconds: 60}
 	ids := frozenBase()
 	ids[1].Model = &p.IdentityModel{CLI: "codex", Model: "gpt-5.4", Effort: "high"}
 	ids[1].Prompt = "FROZEN-WORKER-DISCIPLINE"
@@ -302,7 +298,7 @@ func TestFrozenSnapshotModelReachesSessionArgv(t *testing.T) {
 	if res.Status != "ready" {
 		t.Fatalf("bad result: %+v", res)
 	}
-	want := []string{"exec", "--model", "gpt-5.4", "-c", "model_reasoning_effort=high", "-"}
+	want := []string{"exec", "--sandbox", "danger-full-access", "--skip-git-repo-check", "-c", `approval_policy="never"`, "--model", "gpt-5.4", "-c", "model_reasoning_effort=high", "-"}
 	got := recordedArgv(t, bin, "codex", "1")
 	// The adapter injects its temporary `-c mcp_servers.clickvibe.*` options
 	// between the CLI and exec; the frozen model tail must survive verbatim.
@@ -443,5 +439,116 @@ func TestDeclaredRoleRejectedBothDirections(t *testing.T) {
 	}
 	if err := checkDeclaredRole("reviewer", &free); err != nil {
 		t.Fatalf("undeclared role must stay unrestricted: %v", err)
+	}
+}
+
+func TestIdentityModelTemplates(t *testing.T) {
+	for _, tc := range []struct {
+		name, cli, model, effort string
+		template, want, idle     []string
+	}{
+		{"codex", "codex", "new", "high",
+			[]string{"/opt/codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-m", "old", "--model=old", "-c", "model_reasoning_effort=low", "--config=approval_policy=on-request", "-c", "other=true", "-"},
+			[]string{"/opt/codex", "exec", "--skip-git-repo-check", "--sandbox", "runner", "-c", "other=true", "-c", `approval_policy="never"`, "--model", "new", "-c", "model_reasoning_effort=high", "-"},
+			[]string{"/opt/codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-c", "other=true", "-c", `approval_policy="never"`, "--model", "new", "-c", "model_reasoning_effort=high", "-"}},
+		{"missing sandbox", "codex", "new", "",
+			[]string{"codex", "-a", "on-request", "exec", "--json", "-"},
+			[]string{"codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "runner", "-c", `approval_policy="never"`, "--model", "new", "-"}, nil},
+		{"explicit sandbox", "codex", "new", "",
+			[]string{"codex", "exec", "-s", "workspace-write", "--config", "model = 'old'", "-c", "approval_policy = 'never'", "-c", "model_reasoning_effort=low", "-"},
+			[]string{"codex", "exec", "-s", "workspace-write", "--skip-git-repo-check", "-c", `approval_policy="never"`, "--model", "new", "-"}, nil},
+		{"claude", "claude", "new", "high",
+			[]string{"/bin/claude", "-p", "--model=old", "--effort", "low", "--setting-sources", "user", "--tools", "Read,Edit", "--allowedTools", "Read", "Edit"},
+			[]string{"/bin/claude", "-p", "--setting-sources", "user", "--tools", "Read,Edit", "--allowedTools", "Read", "Edit", "--model", "new", "--effort", "high"},
+			[]string{"/bin/claude", "-p", "--setting-sources", "user", "--tools", "Read", "--allowedTools", "Read", "--model", "new", "--effort", "high"}},
+		{"pi", "pi", "new", "high",
+			[]string{"/bin/pi", "--provider", "a", "--thinking", "off", "--model", "old:low", "--no-extensions", "--tools", "read,write", "-p"},
+			[]string{"/bin/pi", "--provider", "a", "--no-extensions", "--tools", "read,write", "--model", "new:high", "-p"},
+			[]string{"/bin/pi", "--provider", "a", "--no-extensions", "--tools", "read", "--model", "new:high", "-p"}},
+		{"qualified pi", "pi", "b/new", "",
+			[]string{"pi", "--provider=a", "--provider", "old", "--model=old", "--thinking=high", "-p"},
+			[]string{"pi", "--model", "b/new", "-p"}, nil},
+		{"wrapper", "custom", "new", "high",
+			[]string{"/bin/custom", "--keep", "ok", "--model=old", "--model", "other", "--", "--model"},
+			[]string{"/bin/custom", "--keep", "ok", "--model", "new:high", "--", "--model"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := slices.Clone(tc.template)
+			ids := frozenBase()
+			ids[1].Model = &p.IdentityModel{CLI: tc.cli, Model: tc.model, Effort: tc.effort}
+			local := p.Models{Worker: tc.template, WorkerFallbacks: [][]string{{tc.cli, "--ignored"}}}
+			got := snapshotModels(local, p.IdentitySnapshot{Identities: ids}).Command("worker")
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			if tc.idle != nil {
+				idle := readOnlyBoardArgv(got)
+				box := append([]string{"box"}, idle...)
+				managedCodex(box, idle)
+				if !slices.Equal(box[1:], tc.idle) {
+					t.Errorf("idle argv %q, want %q", box, tc.idle)
+				}
+			}
+			got[0] = "changed"
+			if !slices.Equal(original, tc.template) {
+				t.Fatal("local argv mutated")
+			}
+		})
+	}
+}
+
+func TestIdentityTemplatePriority(t *testing.T) {
+	local := p.Models{
+		Bindings:          map[string]string{"worker": "bound"},
+		Specialists:       []p.Specialist{{ID: "bound", Model: []string{"/bound/custom"}}},
+		Worker:            []string{"other"},
+		WorkerFallbacks:   [][]string{{"other"}, {"/worker/custom"}},
+		Lead:              []string{"/lead/custom"},
+		ReviewerFallbacks: [][]string{{"/review/custom"}},
+	}
+	id := p.FrozenIdentity{ID: "special", Role: p.IdentityRoleWorker, Model: &p.IdentityModel{CLI: "custom", Model: "new"}}
+	check := func(path string) {
+		t.Helper()
+		got := snapshotModels(local, p.IdentitySnapshot{Identities: []p.FrozenIdentity{id}}).Specialists[0].Model
+		if !slices.Equal(got, []string{path, "--model", "new"}) {
+			t.Errorf("got %q, want template %s", got, path)
+		}
+	}
+	check("/bound/custom")
+	local.Bindings = nil
+	check("/worker/custom")
+	local.WorkerFallbacks = nil
+	check("/lead/custom")
+	local.Lead = nil
+	check("/review/custom")
+}
+
+func TestIdentityCodexHostApproval(t *testing.T) {
+	// The worker must override the host policy even when its config is mounted.
+	host := t.TempDir()
+	t.Setenv("CODEX_HOME", host)
+	if err := os.WriteFile(filepath.Join(host, "config.toml"), []byte(`approval_policy = "on-request"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	local := p.Models{Worker: []string{"codex", "exec", "--sandbox=runner", "-capproval_policy=on-request", "-mold", "-"}}
+	argv := identityModelArgv(local, "worker", &p.IdentityModel{CLI: "codex", Model: "new"})
+	_, state, _, err := privateCLI(t.TempDir(), argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config, err := os.ReadFile(filepath.Join(state, "config.toml")); err != nil || string(config) != `approval_policy = "on-request"` {
+		t.Fatalf("private config %q, %v", config, err)
+	}
+	managedCodex(argv, argv)
+	want := []string{"codex", "exec", "--sandbox", "runner", "--skip-git-repo-check", "-c", `approval_policy="never"`, "--model", "new", "-"}
+	if !slices.Equal(argv, want) {
+		t.Fatalf("unwrapped argv %q, want %q", argv, want)
+	}
+	box := append([]string{"box"}, argv...)
+	managedCodex(box, argv)
+	want[3] = "danger-full-access"
+	if !slices.Equal(box[1:], want) {
+		t.Fatalf("boxed argv %q, want %q", box, want)
 	}
 }

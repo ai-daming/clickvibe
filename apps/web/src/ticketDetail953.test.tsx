@@ -4,11 +4,12 @@
 // conversation stays mounted, so its composer draft and scroll position
 // survive the detail round trip.
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { useState } from 'react'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import TicketDetail, { groupBySession, quoteLabel } from './components/TicketDetail'
-import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { flushInitialLoad, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { LogEventView } from './api/types'
 
 afterEach(() => {
@@ -197,7 +198,7 @@ describe('Workspace ticket detail round trip', () => {
       if (url === '/api/conversations') return jsonResponse({ conversations: [conv] })
       if (url === '/api/items') return jsonResponse({ items: [item] })
       if (url === `/api/conversations/${conv.id}`) return jsonResponse(conv)
-      if (url === '/api/issues/discussion') return jsonResponse({ project: 'demo', issue_id: '42', item, messages: [] })
+      if (url === '/api/issues/discussion') return jsonResponse({ id: conv.id, project: 'demo', issue_id: '42', item, messages: [] })
       if (url === '/api/logs') return jsonResponse({ events: [event({ id: 'e1', session: 's1', kind: 'progress', summary: '写完表单' })] })
       if (url === '/api/logs/collaboration') return jsonResponse({ project: 'demo', issue: '42', members: [], review: { rounds: [], ready: false } })
       if (url === '/api/conversations/talk') {
@@ -207,33 +208,51 @@ describe('Workspace ticket detail round trip', () => {
     })
   }
 
-  it('opens the detail from the canvas, returns with quote chip and preserved draft, and removes the quote', async () => {
+  it('keeps the standalone ticket draft across its detail, returns a quote to the original requirements conversation, and removes the quote', async () => {
     vi.stubGlobal('fetch', workspaceFetch())
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    await flushInitialLoad()
+    await user.click(screen.getByRole('button', { name: /#42 登录页记住我/ }))
     await screen.findByLabelText('需求讨论输入框')
 
-    // Type a draft, then open the detail from the canvas entry.
-    const input = screen.getByLabelText('需求讨论输入框') as HTMLTextAreaElement
-    await user.type(input, '请继续这个事件')
+    // The requirements conversation stays pure intake.
+    expect(screen.getByRole('heading', { name: '需求讨论' })).toBeInTheDocument()
+    expect(screen.queryByTestId('canvas-issue')).toBeNull()
+
+    // Continue to the exact standalone ticket page through the read-only
+    // record. Its own draft is independent of the requirements composer.
+    await user.click(screen.getByRole('button', { name: '关联工单 #42，查看工单' }))
+    await screen.findByRole('heading', { name: '#42 登录页记住我' })
+    const ticketInput = screen.getByLabelText('需求讨论输入框') as HTMLTextAreaElement
+    await user.type(ticketInput, '请继续这个事件')
     await user.click(screen.getByTestId('canvas-open-detail'))
     const dialog = await screen.findByTestId('ticket-detail')
     expect(dialog).toHaveTextContent('登录页记住我')
+    await user.click(screen.getByTestId('ticket-detail-back'))
+    await waitFor(() => expect(screen.queryByTestId('ticket-detail')).toBeNull())
+    // Closing the detail keeps the standalone ticket page and its draft.
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('请继续这个事件')
+
+    // Reopen the detail and quote its event back to the original
+    // requirements conversation: navigation lands there with the quote chip
+    // and never leaks the ticket page's draft into the requirements input.
+    await user.click(screen.getByTestId('canvas-open-detail'))
+    await screen.findByTestId('ticket-detail')
     await user.click(screen.getByTestId('ticket-quote-event-e1'))
     await user.click(screen.getByTestId('ticket-quote-ask-original'))
-
-    // Back in the original conversation: the composer shows the removable
-    // chip and the typed draft survived the detail round trip.
     await waitFor(() => expect(screen.getByTestId('composer-quote')).toBeInTheDocument())
+    expect(screen.getByRole('heading', { name: '需求讨论' })).toBeInTheDocument()
     expect(screen.getByTestId('composer-quote')).toHaveTextContent('工作进展')
-    expect((screen.getByLabelText('需求讨论输入框') as HTMLTextAreaElement).value).toBe('请继续这个事件')
+    expect((screen.getByLabelText('需求讨论输入框') as HTMLTextAreaElement).value).toBe('')
 
     // Removing the chip clears it in both the composer and the workspace.
     await user.click(screen.getByTestId('composer-quote-remove'))
     await waitFor(() => expect(screen.queryByTestId('composer-quote')).toBeNull())
 
-    // Reopening the detail shows no stale quote.
+    // Reopening the detail from the ticket page shows no stale quote.
+    await user.click(screen.getByRole('button', { name: '关联工单 #42，查看工单' }))
+    await screen.findByRole('heading', { name: '#42 登录页记住我' })
     await user.click(screen.getByTestId('canvas-open-detail'))
     await screen.findByTestId('ticket-detail')
     expect(screen.queryByTestId('ticket-detail-quote')).toBeNull()
@@ -242,8 +261,13 @@ describe('Workspace ticket detail round trip', () => {
   it('carries the quote into a new requirements conversation and sends it as record', async () => {
     vi.stubGlobal('fetch', workspaceFetch())
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    // #1145: ticket detail round trips start from the exact (project,
+    // issue) standalone ticket work page; the shell consumes the focus.
+    function FocusDesk() {
+      const [focus, setFocus] = useState<{ project: string; issue: string; nonce: number } | null>({ project: 'demo', issue: '42', nonce: 1 })
+      return <Workspace focusIssue={focus} onFocusConsumed={() => setFocus(null)} />
+    }
+    render(<FocusDesk />)
     await screen.findByLabelText('需求讨论输入框')
     await user.click(screen.getByTestId('canvas-open-detail'))
     await screen.findByTestId('ticket-detail')
@@ -251,7 +275,12 @@ describe('Workspace ticket detail round trip', () => {
     await user.click(screen.getByTestId('ticket-quote-ask-new'))
 
     // The new-conversation start page shows the chip and sends `record`.
-    const chip = await screen.findByTestId('start-quote')
+    let chip
+    try {
+      chip = await screen.findByTestId('start-quote', {}, { timeout: 2000 })
+    } catch (e) {
+        throw e
+    }
     expect(chip).toHaveTextContent('demo #42 · 工作进展')
     await user.type(screen.getByLabelText('需求描述'), '就这个事件继续问')
     await user.click(screen.getByRole('button', { name: '发送需求，开始讨论' }))

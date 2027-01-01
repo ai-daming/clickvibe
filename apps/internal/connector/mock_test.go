@@ -37,8 +37,14 @@ type mockDesk struct {
 	createErr   error
 	itemErr     error
 	actErr      error
-	commentErr  error
-	pinErr      error
+	commentErr   error
+	// commentAttempts records EVERY Comment call, including failed ones, so
+	// tests can distinguish write attempts from landed comments.
+	commentAttempts []protocol.Comment
+	// commentFailAfterWrite makes Comment perform the write and then return
+	// commentErr: a write whose receipt the caller never received.
+	commentFailAfterWrite bool
+	pinErr                error
 	pinned      []string
 	createHook  func()
 	itemGate    chan struct{}           // when set, every Item call blocks until it closes
@@ -152,14 +158,18 @@ func (m *mockDesk) Comments(_ context.Context, project, issue string) ([]protoco
 func (m *mockDesk) Comment(_ context.Context, project, issue string, c protocol.Comment) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.commentErr != nil {
-		return m.commentErr
-	}
-	c.ID = project + "/" + issue + "/" + fmt.Sprint(len(m.comments)+1)
 	if c.At.IsZero() {
 		c.At = time.Now()
 	}
+	m.commentAttempts = append(m.commentAttempts, c)
+	if m.commentErr != nil && !m.commentFailAfterWrite {
+		return m.commentErr
+	}
+	c.ID = project + "/" + issue + "/" + fmt.Sprint(len(m.comments)+1)
 	m.comments = append(m.comments, c)
+	if m.commentFailAfterWrite {
+		return m.commentErr
+	}
 	return nil
 }
 

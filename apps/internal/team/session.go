@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -82,6 +83,29 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	ep, err := s.handler().Start(s.team.dir, argv)
 	if err != nil {
 		return operation{}, "", err
+	}
+	// Declared-toolchain startup assembly (#1164): the member's worktree
+	// declarations are provisioned per family before anything starts, so
+	// git-only-checks projects still get their JDK/Python/pnpm/Go/Node
+	// through the managed cache. Each family is independent: a failure is a
+	// bounded note, never a launch failure or a silent fallback.
+	var memberSels []execprep.Selection
+	if s.handoff == nil && !s.idleBoard && !s.reviewReply {
+		asm := s.team.assembleMemberToolchains(s.ctx, dir, memberTmpDir(s.team.dir, s.me.id), env)
+		defer asm.close()
+		for _, note := range asm.notes {
+			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
+		}
+		if len(asm.additions) > 0 {
+			add := modelToolAdditions(asm.additions)
+			env = append(overrideEnv(env, add), add...)
+		}
+		memberSels = asm.selections
+		// cv_exec inside this member runs under the same assembled
+		// environment and selections; stored before the model process
+		// starts and read-only afterwards, dying with the session.
+		s.memberLaunchEnv = env
+		s.memberLaunchSels = memberSels
 	}
 	defer ep.Close()
 	launchCtx := withSandboxReadOnly(s.withWorkspaceHistory(s.ctx), endpointArgGrants(s.team.dir, ep.Args)...)
@@ -238,6 +262,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// writable is added, and a native argv[0] entry stays granted exactly
 	// as before by the launch's own executable grant.
 	launchCtx = withToolReadGrants(launchCtx, toolResult.Selections, ep.ReadFile)
+	launchCtx = withMemberToolReadGrants(launchCtx, memberSels)
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in
@@ -399,7 +424,7 @@ Relay execution evidence faithfully through cv_review and delivery: pass each or
 		if owned["cv_reset"] {
 			text += "\nWhen the same business rule repeatedly fails across entry points and patching individual cases cannot fix it, use cv_reset to record a systematic rework: state the trigger reason, affected scope, and current progress, then reorganize work. Ordinary discussion does not record a reset; only a formal review can clear a reset, never the Lead.\n"
 		}
-		return text + "\n\n" + togglePolicy + "\n\nRespond promptly when the user sends a new message, using cv_comment to share real progress and results, and relay direction changes to affected teammates. Resume work after ordinary progress replies. Decide technical implementation and task delegation autonomously within the confirmed goal and project constraints. When you encounter minor, reversible local ambiguities, proceed with the simplest reasonable default without blocking, and state those defaults and their rationale explicitly in your cv_review summary and delivery summary so reviewers and humans can inspect them. Present user-facing questions and updates in plain business language a non-engineer can act on: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms. ClickVibe has no real-device acceptance environment by default: do not ask the user for a real-device acceptance environment, test endpoints, or external credentials by default, and proceed with independent review and delivery when existing automated verification is sufficient (unless the user explicitly required pre-merge real-device testing and has provided a usable environment). Use cv_needs_input to pause and ask the user only when progress genuinely requires an unconfirmed business trade-off, scope boundary decision, irreversible change, missing essential information, or new authorization: converge questions into at most 1–3 concise options the user can decide on, with your recommendation, what you already tried, and the trade-offs and risks; when the question has explicit answer choices, pass only those real choices in cv_needs_input's options array, and omit it for an ordinary free-form question; only when deferral is permitted by the agreed acceptance criteria and an external environment limitation genuinely requires a human decision, include the option to ship on existing automated verification and verify after deployment. If an externally filed Issue is too vague to establish scope or acceptance, attach proposed_title/proposed_body for the proposer to confirm. Never hand off troubleshooting or verification that the team can perform. Interpret short answers in the context of their linked question. Carry decisions forward within their authorized scope. Before interrupting, check available capabilities, finish independent work and combine the remaining decisions. Ask again only for a material change and explain what changed. Use cv_comment for technical status. Never treat a comment as merge authorization. cv_review can itself integrate finished work." + "\n\n" + common
+		return text + "\n\n" + togglePolicy + "\n\n" + runnerSandboxBoundary + "\n\nRespond promptly when the user sends a new message, using cv_comment to share real progress and results, and relay direction changes to affected teammates. Resume work after ordinary progress replies. Decide technical implementation and task delegation autonomously within the confirmed goal and project constraints. When you encounter minor, reversible local ambiguities, proceed with the simplest reasonable default without blocking, and state those defaults and their rationale explicitly in your cv_review summary and delivery summary so reviewers and humans can inspect them. Present user-facing questions and updates in plain business language a non-engineer can act on: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms. ClickVibe has no real-device acceptance environment by default: do not ask the user for a real-device acceptance environment, test endpoints, or external credentials by default, and proceed with independent review and delivery when existing automated verification is sufficient (unless the user explicitly required pre-merge real-device testing and has provided a usable environment). Use cv_needs_input to pause and ask the user only when progress genuinely requires an unconfirmed business trade-off, scope boundary decision, irreversible change, missing essential information, or new authorization: converge questions into at most 1–3 concise options the user can decide on, with your recommendation, what you already tried, and the trade-offs and risks; when the question has explicit answer choices, pass only those real choices in cv_needs_input's options array, and omit it for an ordinary free-form question; only when deferral is permitted by the agreed acceptance criteria and an external environment limitation genuinely requires a human decision, include the option to ship on existing automated verification and verify after deployment. If an externally filed Issue is too vague to establish scope or acceptance, attach proposed_title/proposed_body for the proposer to confirm. Never hand off troubleshooting or verification that the team can perform. Interpret short answers in the context of their linked question. Carry decisions forward within their authorized scope. Before interrupting, check available capabilities, finish independent work and combine the remaining decisions. Ask again only for a material change and explain what changed. Use cv_comment for technical status. Never treat a comment as merge authorization. cv_review can itself integrate finished work." + "\n\n" + common
 	case "worker":
 		text := `You are accountable for the result you accept. Complete your current assignment, checking the Issue, user updates, and prior decisions whenever a question touches the broader requirement. You may edit any project files in your workspace needed for the task, write tests, and commit locally. Coordinate interfaces, reproduce issues, or debug directly with teammates as needed. If you spot a gap in task breakdown, a conflict, or a simpler approach, inform the Lead proactively and continue with the parts you can do.
 
@@ -413,7 +438,7 @@ Use cv_done to hand back your deliverable changes, describing what you implement
 
 Approve with cv_approve when requirements are met. When fixes are needed, use cv_changes with location, trigger condition, impact, and reproduction basis. When conditions to judge are genuinely missing, use cv_wait to state what is missing, established facts, and a workable next step for the Lead to coordinate.
 
-` + reviewerEnvironmentBoundary + `
+` + reviewerEnvironmentBoundary + "\n\n" + runnerSandboxBoundary + `
 
 Judge execution facts from evidence, not from claims: which candidate, on which platform, through which entry, with which version and result. A declared compile target, the dispatching machine, or a model's self-description never proves the executing host on its own—cross-compilation is not a host run, and remote execution does not inherit the caller's platform. When temporary wrappers replaced parts of the original, distinguish which segments ran the original implementation, which ran replacements, and which remain untested. Read the declared acceptance scope separately from original execution records; missing, conflicting, or unverifiable sources stay unknown or unverified—never credited as passed—while verifiable legacy records remain usable. Distinguish code defects, environment boundaries, and post-delivery observables. Your conclusion is strictly independent; follow your professional spec for finding severities, cross-round tracking, and holistic retrospectives.` + "\n\n" + reviewerToggleBoundary + "\n\n" + common
 	}
@@ -451,6 +476,13 @@ const reviewerToggleBoundary = `Trace every addition in the candidate diff that 
 // carry only their own duty plus a short pointer to these instructions
 // (#878), never the full rule again.
 const reviewerEnvironmentBoundary = `ClickVibe has no real-device acceptance environment by default: a gap or cv_wait is only for missing evidence the current Runner or an already-authorized environment could supply — in-environment verification gaps that can still be closed—missing unit tests, missed failure paths, unrun project checks—stay blocking. Verification that depends on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment is a post-deployment verification item and residual risk in that environment, not a blocking gap or wait; when equivalent in-environment automated, sample, double, or failure-path verification is sufficient, state honestly in the conclusion what was verified here, what remains unexecuted, the post-deployment verification checklist, and the residual risk, never report unexecuted checks as passed, and allow approval and delivery. Exception: when the user explicitly required pre-merge real-device testing and has provided a usable environment, missing evidence from that environment follows the normal gap and cv_wait rules.`
+
+// runnerSandboxBoundary is the shared statement of the two inherent hard
+// boundaries of the managed Runner sandbox (#1182), rendered into both the
+// Lead and the Reviewer system base and the native-handoff guidance so no
+// role can lose them; see the literal for the explicit-requirement
+// exception and the routing it prescribes.
+const runnerSandboxBoundary = `The managed Runner sandbox has two inherent hard boundaries. First, it has no GitHub write access: only clickvibe-server updates the current Issue's PR through delivery, so never create an independent PR or temporary branch from the sandbox and never ask the user for a "writable GitHub session" or an interactive-approval-capable session for extra remote writes — deliver within the current Issue, or when the work genuinely exceeds it, recommend opening a separate Issue. Second, it cannot nest privileged isolation: the Linux bwrap sandbox does not mount the host Docker daemon, and the macOS managed sandbox-exec sandbox cannot nest sandbox-exec (Operation not permitted). These are inherent managed-sandbox boundaries, not permission misconfiguration: when a required check depends solely on such an unavailable capability (container integration tests, nested sandbox runs) and the user has not explicitly required pre-merge local, manual, or real-device verification for it, record it honestly as unexecuted with its hosted-CI or local manual verification owner and the residual risk, do not raise it as a blocking gap or cv_wait, and do not ask the user for an unsandboxed external remote entry. That exception never covers an explicit acceptance gate: when the user explicitly required pre-merge local, manual, or real-device verification, that gate stays — its missing evidence follows the normal gap and cv_wait rules and is never excused as a sandbox limitation. Route the required checks explicitly: checks the sandbox can run stay mandatory, and unexecuted items are never reported as passed; in-scope checks go through the current Issue's PR and hosted CI when applicable; when pre-merge local, manual, or real-device evidence is explicitly required, keep that gate, arrange and report the required manual verification, and resume when the evidence is supplied; out-of-scope independent work goes to a separate Issue recommendation, pausing only when genuinely needed.`
 
 // boardGuide renders the shared-board invitation from the board tools the
 // member actually owns. A narrowed

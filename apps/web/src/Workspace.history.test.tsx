@@ -78,6 +78,9 @@ it('finds unbound, bound and archived conversations through the current project�
   await user.type(within(workspace).getByRole('searchbox', { name: '搜索会话' }), '#42')
   expect(within(workspace).queryByRole('button', { name: /Beta 绑定工单/ })).not.toBeInTheDocument()
   await user.click(within(workspace).getByRole('button', { name: /Demo 绑定工单/ }))
+  // #1145: the conversation stays pure intake; continue to the ticket page
+  // through its read-only record.
+  await user.click(await within(workspace).findByRole('button', { name: '关联工单 #42，查看工单' }))
   await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/issues/discussion?project=demo&issue=42', expect.anything()))
 
   await user.selectOptions(within(sidebar).getByLabelText('选择项目'), 'beta')
@@ -87,6 +90,7 @@ it('finds unbound, bound and archived conversations through the current project�
   expect(within(betaDesk).queryByRole('button', { name: /Demo 绑定工单/ })).not.toBeInTheDocument()
   await user.type(within(betaDesk).getByRole('searchbox', { name: '搜索会话' }), '#42')
   await user.click(await within(betaDesk).findByRole('button', { name: /Beta 绑定工单/ }))
+  await user.click(await within(betaDesk).findByRole('button', { name: '关联工单 #42，查看工单' }))
   await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/issues/discussion?project=beta&issue=42', expect.anything()))
   await user.selectOptions(within(betaSide).getByLabelText('选择项目'), 'demo')
   const demoSide = screen.getByRole('complementary', { name: '会话列表' })

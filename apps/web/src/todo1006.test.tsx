@@ -217,7 +217,9 @@ describe('#1006 F1: one shared classification across all entries', () => {
     const todo = await screen.findByTestId('conv-todo-47')
     expect(todo).toBeVisible()
     expect(within(todo).getByText('等待你答复')).toBeVisible()
-    expect(screen.getByTestId('todo-reply')).toBeVisible()
+    // #1145: the source-less legacy entry also auto-opens its ticket detail
+    // with its own reply box; the todos rail's entry is the one under test.
+    expect(within(todo).getByTestId('todo-reply')).toBeVisible()
   })
   it('routes a hold-identity handback under 待确认 to the detail with recovery, no reply box', async () => {
     const item = makeItem({
@@ -334,10 +336,12 @@ describe('#1006 待我处理 entry and recovery', () => {
     await waitFor(() => expect(actions).toHaveLength(1))
     expect(actions[0]).toMatchObject({ project: 'demo', issue: '42', action: 'resume', expected_status: 'needs_input' })
     // Failure keeps the todo and its count, and the shown cause is redacted.
-    const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('服务暂时不可用')
-    expect(alert).toHaveTextContent('结果未确认')
-    expect(alert).not.toHaveTextContent('secret runner diagnostics')
+    // (#1145: other surfaces on the page may hold their own alerts.)
+    const alert = (await screen.findAllByRole('alert')).find((a) => a.textContent?.includes('结果未确认'))
+    expect(alert).toBeTruthy()
+    expect(alert!).toHaveTextContent('服务暂时不可用')
+    expect(alert!).toHaveTextContent('结果未确认')
+    expect(alert!).not.toHaveTextContent('secret runner diagnostics')
     expect(screen.getByRole('button', { name: '恢复工单' })).toBeDisabled()
     await waitFor(() => expect(todoBadge()).toBe('1'))
     await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
@@ -633,9 +637,9 @@ describe('#1006 remaining acceptance gaps', () => {
 
     const todo = await screen.findByTestId('conv-todo-51')
     expect(todo).toHaveTextContent('采用哪个部署区域？')
-    expect(screen.getByTestId('todo-reply')).toBeVisible()
-    await user.type(screen.getByLabelText('答复内容'), '华东')
-    await user.click(screen.getByRole('button', { name: '发送答复' }))
+    expect(within(todo).getByTestId('todo-reply')).toBeVisible()
+    await user.type(within(todo).getByLabelText('答复内容'), '华东')
+    await user.click(within(todo).getByRole('button', { name: '发送答复' }))
     await waitFor(() => expect(actions).toHaveLength(1))
     expect(actions[0]).toMatchObject({
       project: 'demo',

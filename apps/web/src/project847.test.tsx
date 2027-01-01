@@ -85,7 +85,9 @@ function stubWorkspace(item: () => Item, preview?: (url: URL) => Response) {
 async function openDeskAndRules(user: ReturnType<typeof userEvent.setup>, item: () => Item, preview?: (url: URL) => Response) {
   const mock = stubWorkspace(item, preview)
   render(<Workspace />)
-  await user.click(await openFixtureButton(/#42 登录页记住我/))
+  // #1145: the desk item entry is an issue navigation; the exact
+  // (project, issue) standalone ticket work page hosts the approval card.
+  await user.click(await openFixtureButton('在独立工单页打开 42'))
   const entry = await screen.findByTestId('open-project-rules')
   await user.click(entry)
   return mock
@@ -242,7 +244,7 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
     expect(heads).toEqual([HEAD, OTHER])
   })
 
-  it('restores the rules page origin after a refresh and returns to the exact issue', async () => {
+  it('keeps the config address on refresh without resurrecting a ticket origin', async () => {
     const user = userEvent.setup()
     await openDeskAndRules(user, () => approvalItem(), (url) =>
       jsonResponse({
@@ -252,32 +254,20 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
       }),
     )
     await screen.findByTestId('project-config')
-    // Simulate a browser refresh: a fresh Workspace over the same session.
+    // The rules page carries its own address; the 返回工单 origin lives in
+    // Workspace memory only.
+    expect(window.location.pathname).toBe('/projects/demo/config')
+    // Simulate a browser refresh: a fresh App over the same address.
     cleanup()
-    render(<Workspace />)
-    const config = await screen.findByTestId('project-config')
-    // The rules page and its return origin are restored, never substituted.
-    expect(within(config).getByTestId('project-preview')).toBeVisible()
-    expect(within(config).getByTestId('config-return-issue')).toBeVisible()
-    // The bound share address survives the refresh with the rules page on top.
-    expect(window.location.search).toBe('?project=demo&issue=42')
-    await user.click(within(config).getByTestId('config-return-issue'))
-    expect(await screen.findByTestId('delivery-approval-card')).toHaveTextContent('#42')
-    expect(screen.queryByTestId('project-config')).toBeNull()
-  })
-
-  it('opens no substitute issue from a stale stored origin', async () => {
-    localStorage.setItem('cv-workbench-project', 'demo')
-    // The origin lives on the history entry it was saved from (#946 F1).
-    window.history.replaceState({ 'cv.config-return': { project: 'demo', issue: '42' } }, '', '/?project=demo&issue=42')
-    // The item list keeps #42, but the discussion is gone server-side: the
-    // refresh must not open a different issue in its place.
     stubWorkspace(() => approvalItem())
     render(<Workspace />)
     const config = await screen.findByTestId('project-config')
-    expect(within(config).getByTestId('config-return-issue')).toBeVisible()
+    // The rules page is restored on its own address — never substituted by
+    // a ticket entry, and the memory-only origin does not come back.
+    expect(within(config).getByTestId('project-preview')).toBeVisible()
+    expect(within(config).queryByTestId('config-return-issue')).toBeNull()
     expect(screen.queryByTestId('delivery-approval-card')).toBeNull()
-    window.history.replaceState(null, '', '/?project=demo&issue=42')
+    expect(window.location.pathname).toBe('/projects/demo/config')
   })
 
   it('returns from the rules page to the exact issue', async () => {
@@ -325,7 +315,7 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
     const user = userEvent.setup()
     stubWorkspace(() => approvalItem({ pr: { id: '', branch: '', head: '', base: '' } }))
     render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 登录页记住我/))
+    await user.click(await openFixtureButton('在独立工单页打开 42'))
     // No candidate head means no rules entry on the approval card; the nav
     // still reaches the config page.
     expect(screen.queryByTestId('open-project-rules')).toBeNull()

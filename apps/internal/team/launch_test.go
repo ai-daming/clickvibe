@@ -63,10 +63,15 @@ func launchFixture(t *testing.T) (repo, bin, dir string) {
 }
 
 // withoutNamespaceSandbox lets launch and journal tests run where bwrap's
-// unprivileged namespaces are unavailable.
+// unprivileged namespaces are unavailable. On a macOS host whose nested
+// sandbox is denied, the launches still prove every isolated git executable
+// through EvalSymlinks, so the provable git fixture must ride along with the
+// stand-in (the same pairing UseIfNestedDenied installs) or every private
+// git command fails the proof before git starts.
 func withoutNamespaceSandbox(t *testing.T) {
 	t.Helper()
 	sandboxtest.SetStandin(t, &fsboxToolPath)
+	sandboxtest.ProvideProvableGit(t)
 }
 
 // useSandboxStandinIfNestedDenied replaces a package global for a serial test.

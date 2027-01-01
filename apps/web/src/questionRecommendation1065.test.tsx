@@ -25,6 +25,7 @@ function renderChat(conv: ConvView, item: Item | undefined, issueMessages?: Mess
     <ChatPane
       conv={conv}
       item={item}
+      standalone={!!item}
       issueMessages={issueMessages}
       modelEnabled={true}
       actionBusy={false}

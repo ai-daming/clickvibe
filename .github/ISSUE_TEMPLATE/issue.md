@@ -17,10 +17,15 @@ ClickVibe Issue 契约(docs/issue-contract.md)。正文是验收依据:只写已
 <!-- 区分已确认事实与待验证推测，缺失的事实标记 unknown -->
 
 ## Goal
-- <本次要达成的清晰交付目标>
+- <谁需要获得什么结果>
 
 ## Non-goals
 - <明确排除的事项；未确认是否排除的标 unknown>
+
+## Domain Model & Business Rules
+<!-- 无需解释领域概念或规则时可省略本节。沿用项目已有业务术语，只写相关且已确认的内容。 -->
+- <涉及的业务对象、职责与边界>
+- <决定场景结果的业务规则、不变量或状态流转>
 
 ## Architecture & Technical Constraints
 <!-- 若不涉及跨模块/Schema/协议/状态机/外部调用/核心不变量，直接写：Architecture impact: none -->
@@ -31,11 +36,12 @@ ClickVibe Issue 契约(docs/issue-contract.md)。正文是验收依据:只写已
 - **Contract & Compatibility**: <Schema / API / CLI / 配置变更及迁移兼容要求；无则写 None>
 
 ## Acceptance Criteria
-- [ ] <在已确认的场景下，应能观察到提出人确认的结果，并附可观察证据>
+- [ ] Given <业务前提>，When <操作或事件>，Then <提出人确认的可观察结果>。
+<!-- 每个场景一个复选框，适用的失败场景沿用相同格式。 -->
 <!-- 结果沿用提出人已确认的说法，补全必要的场景与可观察证据即可，结果本身不补写；一个符合原意的方案不因其他可选行为不同而被拒收。涉及外部调用或人工介入流程时至少一条 Failure Path：失败时错误可诊断、提示明确 -->
 
 ## Verification
-- <写给独立 Reviewer 的验证指引：需覆盖的验收场景、预期结果与判断依据（含失败路径）；用户指定了验证方法或命令时如实保留，未指定时不代为指定>
+- <逐个场景说明独立 Reviewer 可用哪些证据验证 Then 中的结果（含失败路径）；用户指定了验证方法或命令时如实保留，未指定时不代为指定>
 
 ## Dependencies
 None

@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,7 +29,6 @@ import (
 	gsprotocol "github.com/gitsocial-org/gitsocial/library/core/protocol"
 	gspm "github.com/gitsocial-org/gitsocial/library/extensions/pm"
 
-	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -377,16 +375,11 @@ func withReplacedLabels(message string, labels []gspm.Label, edits string) (stri
 // commit sets its own author and committer dates) and records the external
 // call like the shared runner does.
 func gitEnvOut(dir string, env []string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = env
-	start := time.Now()
-	out, err := cmd.CombinedOutput()
-	obs.External(context.Background(), "git "+args[0], "", start, err)
+	out, err := gitRunEnv(dir, env, args...)
 	if err != nil {
-		return "", errCause("git "+args[0], string(out))
+		return "", errCause("git "+args[0], out)
 	}
-	return strings.TrimSpace(string(out)), nil
+	return out, nil
 }
 
 // unchangedVersionAttempts bounds how many fresh reads a removal waits for

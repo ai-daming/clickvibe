@@ -7,7 +7,7 @@ import OpsItemCard from './components/ops/OpsItemCard'
 import type { Item } from './api/types'
 import type { TeamDetailData, TeamDialogProps, TeamRailProps, TeamSurfaceScope } from './components/team/contracts'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { openFixtureButton, jsonResponse, makeConv, makeItem } from './test/helpers'
+import { jsonResponse, makeConv, makeItem } from './test/helpers'
 
 // Entry wiring for #841. The hook and the two display surfaces are owned by
 // other workers; these tests capture the exact props the existing entries
@@ -293,7 +293,7 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
 
   it('hands dialog locates and cross-project issue opens to the shell and closes the dialog', async () => {
     stubWide()
-    const onOpenIssue = vi.fn()
+    const navigations: unknown[] = []
     vi.stubGlobal('fetch', fetchFor([item42]))
     const user = userEvent.setup()
     function Desk() {
@@ -306,7 +306,7 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
         <Workspace
           focusIssue={focus}
           onFocusConsumed={() => setFocus(null)}
-          onOpenIssue={onOpenIssue}
+          onProjectNavigate={(route) => navigations.push(route)}
         />
       )
     }
@@ -315,7 +315,7 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
     await user.click(screen.getByRole('button', { name: '打开团队' }))
     let dialog = await screen.findByRole('dialog', { name: '团队详情' })
     await user.click(within(dialog).getByRole('button', { name: '打开跨项目工单' }))
-    expect(onOpenIssue).toHaveBeenCalledWith('beta', '42')
+    expect(navigations[navigations.length - 1]).toMatchObject({ kind: 'project', project: 'beta', page: 'issue', issueId: '42' })
     expect(screen.queryByRole('dialog', { name: '团队详情' })).toBeNull()
 
     await user.click(screen.getByRole('button', { name: '打开团队' }))
@@ -375,8 +375,13 @@ describe('#841 entry wiring: read runs only while the rail or dialog is actually
     const conv42 = makeConv({ id: 'c42', project: 'demo', issue_id: '42' })
     vi.stubGlobal('fetch', fetchFor([item42], [conv42]))
     const user = userEvent.setup()
-    render(<Workspace />)
-    await user.click(await openFixtureButton(/#42 共享读取工单/))
+    // #1145: the team rail reads only on the standalone ticket page; the
+    // shell consumes the focus request like the real App does.
+    function FocusDesk() {
+      const [focus, setFocus] = useState<{ project: string; issue: string; nonce: number } | null>({ project: 'demo', issue: '42', nonce: 1 })
+      return <Workspace focusIssue={focus} onFocusConsumed={() => setFocus(null)} />
+    }
+    render(<FocusDesk />)
     await waitFor(() => expect(lastScope()).toMatchObject({ project: 'demo', issue: '42' }))
 
     const toggle = screen.getByRole('button', { name: '进展与详情面板' })

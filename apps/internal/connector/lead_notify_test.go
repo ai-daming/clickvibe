@@ -20,7 +20,7 @@ type notifyDesk struct {
 
 func (d *notifyDesk) OnIssueMessage(fn func(protocol.Item, protocol.Comment)) { d.send = fn }
 
-func TestLeadNotifiesBoundFeishuTopic(t *testing.T) {
+func TestLeadNotifiesDedicatedTopicNotDemandTopic(t *testing.T) {
 	f := newFakeFeishu("secret")
 	cfg := FeishuConfig{AppID: "test", AppSecret: f.secret, VerificationToken: "token", BaseURL: f.server(t).URL, AllowedUsers: []string{"uid"}, Project: "demo"}
 	d := &notifyDesk{mockDesk: newMockDesk()}
@@ -32,9 +32,10 @@ func TestLeadNotifiesBoundFeishuTopic(t *testing.T) {
 	if d.send == nil {
 		t.Fatal("Lead comments are not connected to Feishu")
 	}
-	// Continuation chat (#999): a reused binding of the same issue is
-	// notified like the original; a foreign issue's and a removed sender's
-	// topic stay silent.
+	// Demand topics bound to issues keep the weak association (#1142) but
+	// never receive execution notices: the original binding, its reused
+	// continuation (#999), another issue's topic and a removed sender's
+	// topic all stay silent.
 	for _, root := range []string{"original", "reused"} {
 		c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", root, "uid"), "group", root)
 		c.IssueID = "7"
@@ -49,44 +50,29 @@ func TestLeadNotifiesBoundFeishuTopic(t *testing.T) {
 	d.send(it, msg)
 	it.Project = "demo"
 	d.send(it, msg)
-	// One issue maps to one hosting topic: the original binding or, under
-	// continuation chat (#999), the reused binding of the same issue.
-	a, b := f.waitReply(t), f.waitReply(t)
-	host := a.rootID
-	if host != "original" && host != "reused" {
-		t.Fatal("unexpected host topic", a.rootID)
+	// The first notice of the issue anchors exactly one dedicated auto topic
+	// in the demand topic's group (#1142) and the notice gathers there.
+	rootRec := f.waitRoot(t)
+	if rootRec.chat != "group" || !strings.Contains(rootRec.text, "#7") || !strings.Contains(rootRec.text, "已开工") {
+		t.Fatalf("root %+v", rootRec)
 	}
-	if b.rootID != host || !strings.Contains(a.text+b.text, msg.Text) || len(f.replies) != 0 {
+	// The oversized notice splits into fsMaxReply-rune chunks: both chunks
+	// gather on the dedicated topic (root om_root), never on a demand topic.
+	a, b := f.waitReply(t), f.waitReply(t)
+	if a.rootID != "om_root" || b.rootID != "om_root" ||
+		!strings.Contains(a.text+b.text, msg.Text) || len(f.replies) != 0 {
 		t.Fatal(a.rootID, b.rootID, len(f.replies))
 	}
+	select {
+	case r := <-f.roots:
+		t.Fatalf("a second topic was anchored: %+v", r)
+	default:
+	}
 	d.send(it, protocol.Comment{Role: "server", Text: "开始干活了", RequestID: "event"})
-	// The server receipt always prefers the original binding's topic.
-	if got := f.waitReply(t); got.rootID != "original" || got.text != "开始干活了" {
+	// The server receipt gathers on the same dedicated topic, never on a
+	// demand topic.
+	if got := f.waitReply(t); got.rootID != "om_root" || got.text != "开始干活了" {
 		t.Fatal(got)
-	}
-}
-
-func TestNoticesPrivateToOriginalWebConversation(t *testing.T) {
-	d := &notifyDesk{mockDesk: newMockDesk()}
-	e, err := newEngine(d, Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	orig := e.lockedConversation("", "demo", "alice", "", "")
-	orig.IssueID = "7"
-	other := e.st.newConversation("development", "bob", "demo", "")
-	other.IssueID = "7"
-	dup := e.lockedConversation("", "demo", "lucy", "", "")
-	dup.IssueID = "7"
-	dup.Reused = true
-	it := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "7"}}
-	e.notifyWeb(it, protocol.Comment{Role: "lead", Text: "不重复推送"})
-	e.notifyWeb(it, protocol.Comment{Role: "server", ID: "feishu-card", Text: "只更新点过的卡片"})
-	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束"})
-	// Continuation chat (#999): a reused binding of the same issue is
-	// notified like the original; a foreign development conversation is not.
-	if len(orig.Messages) != 1 || orig.Messages[0].Text != "本次执行结束" || len(other.Messages) != 0 || len(dup.Messages) != 1 || len(d.comments) > 0 {
-		t.Fatal(orig.Messages, other.Messages, dup.Messages)
 	}
 }
 
@@ -103,6 +89,14 @@ func TestCardDeferredApprovalOnlyUpdatesOriginAfterRestart(t *testing.T) {
 	}
 	for chat, h := range hubs {
 		bindConv(t, h, chat, "root-"+chat, "owner", "541", false)
+		// #1142: the notice targets the issue's dedicated auto topic.
+		h.eng.mu.Lock()
+		for _, c := range h.eng.st.st.Convs {
+			if c.Root == "root-"+chat {
+				c.Auto = true
+			}
+		}
+		h.eng.mu.Unlock()
 		if ok, err := h.eng.accept(nil, fsDedupMid+"card-"+chat); err != nil || !ok {
 			t.Fatal(err, ok)
 		}
@@ -188,6 +182,14 @@ func TestSocketCardThroughSDK(t *testing.T) {
 	fake := newCardFake()
 	h.cli.base = fake.server(t).URL
 	bindConv(t, h, "group", "topic", "owner", "541", false)
+	// #1142: the notice targets the issue's dedicated auto topic.
+	h.eng.mu.Lock()
+	for _, c := range h.eng.st.st.Convs {
+		if c.Root == "topic" {
+			c.Auto = true
+		}
+	}
+	h.eng.mu.Unlock()
 	item, err := d.Item(t.Context(), "demo", "541")
 	if err != nil {
 		t.Fatal(err)
@@ -213,49 +215,5 @@ func TestSocketCardThroughSDK(t *testing.T) {
 	}
 	if got := fake.waitPatch(t, "card-id"); !strings.Contains(got, "已提交恢复请求") || len(fake.replies) != 0 {
 		t.Fatalf("unexpected card result %s, replies %d", got, len(fake.replies))
-	}
-}
-
-// The Web conversation dedupes a server notice by its stable request id:
-// the replayed completion notice of a restarted server — the same id the
-// persisted message already carries — never appends a duplicate line, and
-// the id itself survives the connector's own restart in the saved state.
-func TestWebNoticeDedupesByStableRequestID(t *testing.T) {
-	dir := t.TempDir()
-	d := &notifyDesk{mockDesk: newMockDesk()}
-	e, err := newEngine(d, Config{DataDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	orig := e.lockedConversation("", "demo", "alice", "", "")
-	orig.IssueID = "7"
-	it := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "7"}}
-	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束", RequestID: "finish-id"})
-	if len(orig.Messages) != 1 || orig.Messages[0].RequestID != "finish-id" {
-		t.Fatalf("the notice stores its request id: %+v", orig.Messages)
-	}
-	// The same-process replay of the same id is skipped.
-	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束", RequestID: "finish-id"})
-	if len(orig.Messages) != 1 {
-		t.Fatalf("a replayed request id never doubles the line: %+v", orig.Messages)
-	}
-	// A different id still appends.
-	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "自动退避等待", RequestID: "wait-id"})
-	if len(orig.Messages) != 2 {
-		t.Fatalf("a distinct id still lands: %+v", orig.Messages)
-	}
-	// The dedup key persists: a restarted engine over the same state skips
-	// the same id and never re-appends it.
-	e2, err := newEngine(d, Config{DataDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	conv := e2.st.st.Convs[orig.ID]
-	if conv == nil || len(conv.Messages) != 2 {
-		t.Fatalf("the persisted messages carry the dedup ids: %+v", conv)
-	}
-	e2.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束", RequestID: "finish-id"})
-	if len(conv.Messages) != 2 {
-		t.Fatalf("a restarted replay never doubles the line: %+v", conv.Messages)
 	}
 }

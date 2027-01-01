@@ -235,62 +235,6 @@ func (h *feishuHub) recordCardFSRef(convID, project, issue, msgID, fact string, 
 	}
 }
 
-// bindStartCardFSRef re-binds the pre-issue「开始开发」card's ledger ref to
-// the confirmed created issue (#954). disclosed marks whether the issue
-// identity was confirmed displayed to the topic by the very evidence this
-// call carries (a confirmed display PATCH or the confirmed topic notice
-// naming the issue, or a confirmed same-card progress render with the
-// issue's own card title) — only then does the entry count as a shared
-// disclosure fact (#999); quoting semantics are unaffected. Evidence used — never a display PATCH
-// alone: the card itself was confirmed sent before the issue existed (its
-// send recorded a card ref with fact "start" and no issue), and the
-// engine's own claim (claimStartProgressLocked, persisted with the binding)
-// proves this exact message is the issue's progress slot. Only such an
-// exact, same-scope pre-issue ref is re-bound: the upsert keeps the precise
-// reference and the start fact in place, never touches another card's
-// attribution, and stays silent when no provable pre-issue ref exists (a
-// card whose ref was already re-bound, or one whose send was never
-// confirmed). The pre-issue check, the slot re-check and the write-back
-// happen in one critical section, so a concurrent re-attribution of this
-// message can never be overwritten between check and write; a failed save
-// rolls the ledger back, reusing the standing store mechanism. A failed or
-// unknown display PATCH never records anything here — binding speaks about
-// the confirmed pre-issue card, not about any unconfirmed write. Best
-// effort like every ledger write.
-func (h *feishuHub) bindStartCardFSRef(convID, project, issue, msgID string, disclosed bool) {
-	h.eng.mu.Lock()
-	defer h.eng.mu.Unlock()
-	c := h.eng.st.st.Convs[convID]
-	if c == nil || c.progressCardIDFor(issue) != msgID {
-		// No provable same-card slot claim: this message is not (or no
-		// longer) the issue's progress slot, so nothing may be re-bound.
-		return
-	}
-	idx := -1
-	for i, r := range h.eng.st.st.Refs {
-		if r.AppID == c.Bot && r.MsgID == msgID && r.Kind == fsRefCard &&
-			r.Issue == "" && r.Fact == "start" &&
-			r.Chat == c.Chat && r.Root == c.Root && r.Project == project {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return
-	}
-	ref := fsCardRef(fsJob{AppID: c.Bot, Project: project, Chat: c.Chat, Root: c.Root,
-		User: c.User, Who: c.User, Kind: fsChatGrp}, msgID, issue, "start")
-	ref.Disclosed = disclosed
-	prev := h.eng.st.st.Refs
-	refs := append([]fsRef(nil), prev...)
-	refs[idx] = ref
-	h.eng.st.st.Refs = refs
-	if err := h.eng.st.save(); err != nil {
-		h.eng.st.st.Refs = prev
-		h.logf("intake: feishu 开工卡片引用未重绑: %s", errMessage(err, h.secrets))
-	}
-}
-
 // saveActionCard records the just-echoed action-card message id on the
 // bound conversation under the sending issue's own slot, so a later Web
 // Console action folds exactly that issue's card (#954): a second issue's
@@ -934,9 +878,9 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 	// after the toast the caller already received. Register it in inflight
 	// before dispatch and release it only once runCardAction has returned,
 	// so idle() also covers the callback path's trailing writes.
-	h.inflight.Add(1)
+	h.inflightAdd(1)
 	go func() {
-		defer h.inflight.Add(-1)
+		defer h.inflightAdd(-1)
 		h.runCardAction(b, text, hd.EventID, msgID, openID, chat)
 	}()
 	return resp
@@ -1311,58 +1255,20 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		}
 	}
 	h.eng.mu.Unlock()
-	// #957: the stable per-start progress card for the durable group this
-	// exact round authorized goes out regardless of the round's outcome:
-	// a partial or interrupted group reports its actual created/released
-	// counts, reason and recovery entry before the clicked card is patched.
-	// The group is resolved by the clicked card's own round token — never
-	// the conversation-wide newest group — so a stale or legacy callback can
-	// only ever deliver its own start's receipts. The stable group key keeps
-	// exactly one card per group across restarts and replayed callbacks
-	// (patch-on-changed-receipt); a failed send never blocks the display
-	// path and rebuilds through the existing delivery recovery.
-	if g, ok := h.scopeGroupForRound(id, b.Round); ok {
-		h.sendScopeGroupCard(id, b.Root, g.ID, eventID)
-	}
+	// #1142: the original demand topic keeps only the one-shot result
+	// display of its own start click below — never an execution-time
+	// progress card. Each released item's progress gathers on its dedicated
+	// auto topic through the existing per-issue mechanism.
 	if err != nil {
 		report(auditFailed, errMessage(err, h.secrets), "start development failed")
 		if turn.Item != nil {
 			// The round failed after the issue bound (e.g. the binding persist):
-			// the known result is reported as such — the issue exists, the
-			// progress slot stays claimed for this clicked card, and the topic
-			// fallback notice of the patch below repeats the known result —
-			// never a claim that nothing was created (#954). The display claim
-			// runs first (an atomic yield-or-write decision under the lock):
-			// a display whose write right was taken by an expired progress
-			// render yields outright, the hold closes right after, and the
-			// hold only closes after the dispatched display PATCH has returned
-			// otherwise — so the start display can never land behind (and
-			// overwrite) a same-card progress write. No compensation write
-			// exists.
-			if !h.claimStartCardWrite(id, turn.Item.Issue.ID) {
-				// Yielded display: the persistent slot claim and the confirmed
-				// pre-issue card send are the evidence for the re-bind itself
-				// (#954 attribution) — the ledger ref is re-bound to the known
-				// issue regardless of the notice. The topic notice that names
-				// the issue is only the disclosure evidence (#999): the entry
-				// counts as disclosed only when that notice is confirmed
-				// delivered; a lost or unconfirmed notice keeps the ref
-				// attributed but undisclosed.
-				h.settleProgressHold(id, turn.Item.Issue.ID)
-				_, nerr := h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开工展示让位于进展卡片："+
-					clipRunes(errMessage(err, h.secrets), 200)+" 进度将继续更新在本卡片。")
-				h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, nerr == nil)
-				return
-			}
-			if outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开工展示未完成",
-				body:  errMessage(err, h.secrets) + " 工单已创建且进度将继续更新在本卡片；请到工单页面核对接下来的进展。",
-				color: "orange"}); outcome == auditConfirmed {
-				// The confirmed known-issue display re-binds the pre-issue
-				// card ref to the real issue (#954); a failed or unknown
-				// PATCH records nothing here.
-				h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, true)
-			}
-			h.settleProgressHold(id, turn.Item.Issue.ID)
+			// the known result is reported as such — the issue exists, and the
+			// clicked card's own display (or its fallback notice) repeats the
+			// known result — never a claim that nothing was created (#954).
+			h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开工展示未完成",
+				body:  errMessage(err, h.secrets) + " 工单已创建，进度将在工单专属话题更新；请到工单页面核对接下来的进展。",
+				color: "orange"})
 			return
 		}
 		// No issue was returned bound to this round — but that alone does not
@@ -1394,8 +1300,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// #957: a partial start group's confirmed receipts are facts — the
 		// clicked card reports the actual counts of the group this exact
 		// round authorized (never another start's receipts) instead of
-		// claiming that nothing was created; the full per-item receipt is
-		// the「开工进度」card sent above.
+		// claiming that nothing was created.
 		g, hasGroup := h.scopeGroupForRound(id, b.Round)
 		// #957: the exact round's durable terminal fact is read before any
 		// partial handling. A stale click on a completed round's retired card
@@ -1409,7 +1314,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 				"start entry refused; round already completed created="+strconv.Itoa(g.CountCreated())+" released="+strconv.Itoa(g.CountReleased()))
 			h.updateCard(b, msgID, eventID, cardResult{title: "开工完成",
 				body: "本次开工共 " + strconv.Itoa(len(g.Items)) + " 项：实际已建 " + strconv.Itoa(g.CountCreated()) +
-					" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；各工单的后续进展在各自的进展卡片中更新。本卡片按钮已失效。",
+					" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项；各工单的后续进展在各自工单专属话题更新。本卡片按钮已失效。",
 				color: "green"})
 			return
 		}
@@ -1419,7 +1324,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			h.updateCard(b, msgID, eventID, cardResult{title: "开工部分完成",
 				body: "本次开工实际已建 " + strconv.Itoa(g.CountCreated()) + " 项、已放行 " + strconv.Itoa(g.CountReleased()) +
 					" 项，已确认的结果保持不变；未完成事项的中断原因：" + clipRunes(g.Reason, 200) +
-					" 完整逐项回执见上方「开工进度」卡片；请在本话题继续发送消息，新的「开始开发」入口会按未完成事项继续，不会重复建单。",
+					" 已放行工单的进展在各自工单专属话题更新；请在本话题继续发送消息，新的「开始开发」入口会按未完成事项继续，不会重复建单。",
 				color: "orange"})
 			return
 		}
@@ -1438,33 +1343,13 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// display via the fallback notice and never produces a second card
 		// (#954). The confirmed patch alone re-binds the pre-issue ledger ref
 		// to the real issue — that attribution stays tied to the confirmed
-		// display, as before.
-		// If the hold budget expired while this display was still undelivered
-		// and progress claimed the card's write right, the display yields to
-		// that render: the start result is reported by the topic notice
-		// instead of a display write that could land on top of newer
-		// progress (#954). Otherwise the claim grants the write and the
-		// hold only closes after this PATCH returns.
-		if !h.claimStartCardWrite(id, turn.Item.Issue.ID) {
-			// Yielded display: the binding evidence is the confirmed issue
-			// (turn.Item), the pre-issue card ref recorded at the confirmed
-			// send, and this exact message's persistent slot claim — never a
-			// display PATCH (none went out) and never the progress write's
-			// own outcome, which may still fail or stay unknown (#954). The
-			// re-bind carries only the slot evidence (#954 attribution); the
-			// notice is the disclosure evidence (#999) — Disclosed waits for
-			// its confirmed delivery, a lost notice stays undisclosed.
-			h.settleProgressHold(id, turn.Item.Issue.ID)
-			_, nerr := h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。")
-			h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, nerr == nil)
-			return
-		}
+		// display, as before. #1142: the progress card never rewrites this
+		// clicked card; the issue's progress goes to its dedicated topic.
 		outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
 			body: clipRunes(turn.Reply, 600), color: "green"})
 		if outcome == auditConfirmed {
 			h.recordCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, "start", true)
 		}
-		h.settleProgressHold(id, turn.Item.Issue.ID)
 		return
 	}
 	// The create was refused by an existing guard (duplicates awaiting
@@ -1487,12 +1372,12 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		h.audit(f)
 		h.updateCard(b, msgID, eventID, cardResult{title: "开工完成",
 			body: "本次开工共 " + strconv.Itoa(len(g.Items)) + " 项：实际已建 " + strconv.Itoa(g.CountCreated()) +
-				" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；各工单的后续进展在各自的进展卡片中更新。",
+				" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项；各工单的后续进展在各自工单专属话题更新。",
 			color: "green"})
 		return
 	case hasGroup && g.HasConfirmedCreates():
 		rejected = "部分结果已确认：已建 " + strconv.Itoa(g.CountCreated()) + " 项、已放行 " +
-			strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；剩余事项未创建 Issue"
+			strconv.Itoa(g.CountReleased()) + " 项；剩余事项未创建 Issue"
 	}
 	report(auditRejected, clipRunes(turn.Reply, 400), "create refused")
 	h.updateCard(b, msgID, eventID, cardResult{title: rejected, body: clipRunes(turn.Reply, 900), color: "orange"})

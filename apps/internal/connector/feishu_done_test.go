@@ -30,6 +30,7 @@ func doneSetup(t *testing.T) (*notifyDesk, *fakeFeishu, *Engine, *feishuHub) {
 		t.Fatal("server comments are not connected to Feishu")
 	}
 	c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", "original", "uid"), "group", "original")
+	c.Auto = true
 	c.IssueID = "7"
 	return d, f, e, h
 }

@@ -43,8 +43,12 @@ function save(key: string, pending?: Pending) {
   for (const listener of listeners) listener()
 }
 
-function conversationKey(conv: ConvView) {
-  return JSON.stringify([conv.project, conv.id])
+// #1145: an optional scope separates the standalone (project, issue) ticket
+// work page's pending write from the requirements conversation that happens
+// to share the same server conversation id, so one view's unsent input can
+// never surface in the other.
+function conversationKey(conv: ConvView, scope?: string) {
+  return JSON.stringify([conv.project, scope ?? conv.id])
 }
 
 // Test hook: drop every unsent private write so a suite run starts from a
@@ -63,11 +67,11 @@ export function resetPendingWritesForTest() {
 // status alone cannot be attributed to the connector rather than a proxy)
 // keeps the draft for the user's explicit check and decision.
 
-export function pendingTalk(conv: ConvView) {
+export function pendingTalk(conv: ConvView, scope?: string) {
   // #999: continued discussion is the only route, so the private thread
   // keeps its conversation-addressed talk route after a binding and
   // unsent private input stays recoverable.
-  const pending = pendingWrites.get(conversationKey(conv))
+  const pending = pendingWrites.get(conversationKey(conv, scope))
   return pending?.operation.kind === 'talk' && pending.state !== 'received' ? pending.operation : undefined
 }
 
@@ -113,8 +117,9 @@ export function useIntakeOperation(
   onRefresh: () => void,
   readSnapshot: (id: string) => Promise<ConvView | undefined>,
   onTalkReceipt: () => void,
+  scope?: string,
 ) {
-  const key = conversationKey(conv)
+  const key = conversationKey(conv, scope)
   const pending = useSyncExternalStore(subscribe, () => pendingWrites.get(key))
   const [notice, setNotice] = useState('')
   const [live, setLive] = useState<{ view: ConvView; round: ConvView['round'] }>()

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { mergeTimeline } from './lib/derive'
 import Workspace from './components/Workspace'
@@ -24,56 +24,42 @@ afterEach(() => {
   localStorage.clear()
 })
 
-describe('G1: discussion data is bound to the conversation identity', () => {
-  it('never shows conversation A discussion while B snapshot is open and B discussion hangs', async () => {
-    const user = userEvent.setup()
+describe('G1/#1145: standalone discussion data is bound to the ticket identity', () => {
+  it('never shows ticket A discussion while B page is open and B discussion hangs', async () => {
     const itemA = makeItem({ issue: { id: '42', title: '工单A', body: '' }, status: 'running' })
     const itemB = makeItem({ issue: { id: '43', title: '工单B', body: '' }, status: 'running' })
-    const convA = makeConv({
-      id: 'a',
-      issue_id: '42',
-      messages: [{ at: '2025-01-01T00:00:00Z', role: 'user', text: 'A 快照消息' }],
-    })
-    const convB = makeConv({
-      id: 'b',
-      issue_id: '43',
-      messages: [{ at: '2025-01-01T00:00:00Z', role: 'user', text: 'B 快照消息' }],
-    })
+    const convA = makeConv({ id: 'a', issue_id: '42', messages: [{ at: '2025-01-01T00:00:00Z', role: 'user', text: 'A 快照消息' }] })
+    const convB = makeConv({ id: 'b', issue_id: '43', messages: [{ at: '2025-01-01T00:00:00Z', role: 'user', text: 'B 快照消息' }] })
     const discussionA: Message[] = [
       { at: '2025-01-01T01:00:00Z', role: 'lead', text: 'A 的 Lead 提问：部署到哪个环境？' },
     ]
     let releaseB!: (v: Response) => void
-    const hangingB = new Promise<Response>((resolve) => {
-      releaseB = resolve
-    })
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (path: string) => {
-        if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
-        if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [convA, convB] })
-        if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [itemA, itemB] })
-        if (path.includes('/api/conversations/a')) return jsonResponse(convA)
-        if (path.includes('/api/conversations/b')) return jsonResponse(convB)
-        if (path.startsWith('/api/issues/discussion?project=demo&issue=42')) return jsonResponse({ messages: discussionA })
-        if (path.startsWith('/api/issues/discussion?project=demo&issue=43')) return await hangingB
-        throw new Error('unexpected fetch: ' + path)
-      }),
-    )
-    render(<Workspace />)
+    const hangingB = new Promise<Response>((resolve) => { releaseB = resolve })
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
+      if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [convA, convB] })
+      if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [itemA, itemB] })
+      if (path.includes('/api/conversations/a')) return jsonResponse(convA)
+      if (path.includes('/api/conversations/b')) return jsonResponse(convB)
+      if (path.startsWith('/api/issues/discussion?project=demo&issue=42')) return jsonResponse({ ...convA, messages: discussionA, item: itemA })
+      if (path.startsWith('/api/issues/discussion?project=demo&issue=43')) return await hangingB
+      throw new Error('unexpected fetch: ' + path)
+    }))
+    const view = render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
     // A loads fully, including its successful discussion read.
-    await user.click(await openFixtureButton(/#42 工单A/))
     expect(await screen.findByText(/A 的 Lead 提问/)).toBeInTheDocument()
-    // Switch to B: the snapshot renders immediately, B's discussion hangs.
-    await user.click(await screen.findByRole('button', { name: /#43 工单B/ }))
-    expect(await screen.findByText('B 快照消息')).toBeInTheDocument()
-    // A's already-delivered discussion must not leak into B.
+    // Switch to B: B's discussion hangs, so only the desk shows; A's
+    // delivered discussion must never leak into B's page.
+    view.rerender(<Workspace focusIssue={{ project: 'demo', issue: '43', nonce: 2 }} />)
+    // While B's discussion hangs, nothing of A may show.
+    await new Promise((r) => setTimeout(r, 50))
     expect(screen.queryByText(/A 的 Lead 提问/)).not.toBeInTheDocument()
     // Even after B's discussion finally resolves late, only B's own
     // discussion content may appear.
-    releaseB(jsonResponse({ messages: [{ at: '2025-01-01T01:00:00Z', role: 'lead', text: 'B 的 Lead 提问' }] }))
+    releaseB(jsonResponse({ ...convB, messages: [{ at: '2025-01-01T01:00:00Z', role: 'lead', text: 'B 的 Lead 提问' }], item: itemB }))
     expect(await screen.findByText('B 的 Lead 提问')).toBeInTheDocument()
     expect(screen.queryByText(/A 的 Lead 提问/)).not.toBeInTheDocument()
-    expect(screen.getByText('B 快照消息')).toBeInTheDocument()
+    expect(screen.queryByText('A 快照消息')).not.toBeInTheDocument()
   })
 })
 
@@ -126,37 +112,46 @@ describe('G2: merged timeline keeps pre-issue history without duplicates', () =>
     })
   }
 
-  it('merges the real snapshot + discussion shapes without losing history or duplicating uploads', async () => {
+  // #1145: the requirements conversation keeps its own snapshot (pre-issue
+  // history, mirrored notices, upload carriers) exactly once; the ticket's
+  // discussion-only content (issue comments, Lead questions) lives on the
+  // standalone (project, issue) ticket page, reached through the record.
+  it('keeps pre-issue history in the intake conversation and the discussion on the ticket page', async () => {
     const user = userEvent.setup()
     vi.stubGlobal('fetch', stub())
     render(<Workspace />)
     await user.click(await openFixtureButton(/#42 登录页记住我/))
-    // Pre-issue history survives the discussion read.
+    // Pre-issue history and the mirrored notices render exactly once.
     expect(await screen.findByText('帮我做登录页记住我')).toBeInTheDocument()
     expect(screen.getByText('好的，我整理需求草稿')).toBeInTheDocument()
-    // Text-only bound comment (discussion-only) and Lead question come through.
-    expect(screen.getByText('补充说明')).toBeInTheDocument()
-    expect(screen.getByText(/Lead 提问：测试账号用哪个？/)).toBeInTheDocument()
-    // Mirrored server notices appear exactly once (local copy dropped).
     expect(screen.getAllByText('已创建 Issue #42。等待 Team 领取。')).toHaveLength(1)
     expect(screen.getAllByText('工单已进入开发，Team 即刻开工')).toHaveLength(1)
-    // Bound upload comment appears once with its attachment once; the local
-    // empty-text carrier must not render a duplicate empty bubble/material.
-    expect(screen.getAllByText('补充截图')).toHaveLength(1)
+    // Bound uploads stay attached to their carriers once.
     expect(screen.getAllByLabelText('下载 shot.png')).toHaveLength(1)
-    expect(screen.getAllByText('[附件]')).toHaveLength(1)
     expect(screen.getAllByLabelText('下载 note.txt')).toHaveLength(1)
+    // Discussion-only content is not pulled into the conversation view.
+    expect(screen.queryByText('补充说明')).toBeNull()
+    expect(screen.queryByText(/Lead 提问：测试账号用哪个？/)).toBeNull()
     // The creation divider still separates pre-binding history from the
-    // issue-side flow (confirm at 01:00).
+    // post-confirmation flow inside the conversation.
     const container = screen.getByTestId('issue-divider').parentElement!.parentElement as HTMLElement
     const children = Array.from(container.children)
     const dividerIndex = children.findIndex((el) => el.querySelector('[data-testid="issue-divider"]'))
     const historyIndex = children.findIndex((el) => el.textContent?.includes('帮我做登录页记住我'))
-    const boundIndex = children.findIndex((el) => el.textContent?.includes('补充说明'))
-    const leadIndex = children.findIndex((el) => el.textContent?.includes('Lead 提问：测试账号用哪个？'))
     expect(historyIndex).toBeLessThan(dividerIndex)
-    expect(dividerIndex).toBeLessThan(boundIndex)
-    expect(dividerIndex).toBeLessThan(leadIndex)
+
+    // The ticket's standalone page carries the discussion-only content.
+    // (The source-less legacy entry also opens its ticket detail, which
+    // repeats the comments in its own view; the flow itself renders each
+    // discussion item exactly once.)
+    await user.click(screen.getByRole('button', { name: '关联工单 #42，查看工单' }))
+    const flow = within(await screen.findByTestId('chat-flow'))
+    expect(flow.getAllByText('补充说明')).toHaveLength(1)
+    expect(flow.getAllByText(/Lead 提问：测试账号用哪个？/)).toHaveLength(1)
+    expect(flow.getAllByText('已创建 Issue #42。等待 Team 领取。')).toHaveLength(1)
+    // (The standalone flow keeps the upload comments; their attachments
+    // ride on the discussion's comment shape.)
+    expect(flow.queryByText('帮我做登录页记住我')).toBeNull()
   })
 
   it('keeps identical text at different times and drops only mirrored copies (pure function)', () => {

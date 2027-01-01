@@ -26,6 +26,7 @@ package node
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -415,40 +416,115 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 		return out
 	}
 	pending := false
-	journal := false
-	for _, de := range inside {
-		if pendingEntry(de.Name()) {
-			pending = true
-			break
-		}
+	if p, err := hasPendingEntry(dir); err != nil {
+		// The directory listing decides, so an I/O failure keeps the claim
+		// instead of silently reading as "no pending".
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "entries of %s unreadable, keeping the directory: %v", label, err)
+		note(out.lastFail)
+		lock.Close()
+		return out
+	} else {
+		pending = p
 	}
 	// An unarchived per-launch journal outlives the team the same way
 	// a pending event does: its native session evidence has not been
 	// confirmed into the issue's original store yet, so the claim —
-	// the only place the bytes exist — stays for a resumption. A
-	// listing failure reads as "unarchived" and keeps the claim.
-	if !pending {
-		j, jerr := journalUnarchived(dir)
-		if jerr != nil {
-			out.failed = true
-			out.lastFail = sweepNote(dir, label, "journal of %s unreadable, keeping the directory: %v", label, jerr)
-			note(out.lastFail)
-			lock.Close()
-			return out
-		}
-		pending = j
-		journal = j
+	// the only place the bytes exist — stays for a resumption. The
+	// check runs whether or not pending events exist: a stale open
+	// journal spool alongside pending events still needs its handoff
+	// driven — its salvage harvests the native session source before
+	// the scratch release below could take it — and a listing failure
+	// reads as "unarchived" and keeps the claim.
+	journalUnreadable := false
+	journal, jerr := journalUnarchived(dir)
+	if jerr != nil {
+		out.failed = true
+		out.lastFail = sweepNote(dir, label, "journal of %s unreadable, keeping the directory: %v", label, jerr)
+		note(out.lastFail)
+		// An unverifiable journal listing keeps the claim — its spools may
+		// still exist — but not having any pending event does not excuse
+		// the heavy execution-only scratch below: after all fences above
+		// have run, the same proven release of tmp/, wt/ and home/ applies,
+		// with the keep-all-CLI behavior covering the cli-* generations an
+		// unreadable listing can no longer be judged against.
+		journalUnreadable = true
 	}
-	if pending {
-		// The spool lock is ours, so no live run owns this claim. An
-		// unarchived per-launch journal whose claim died — a
-		// re-dispatch left it behind — is handed off here with the
-		// team's own recovery engine, before anything else: bytes
-		// already on disk only, no CLI ever re-run. The events the
-		// recovery spooled keep the claim for the drain to deliver;
-		// a failed handoff keeps the claim for a later sweep.
-		if journal {
-			sweepJournalHandoff(c, dir, label, note)
+	// The handoff is driven whether or not pending events already exist:
+	// a stale open journal alongside pending events still needs its
+	// salvage — it harvests the native session source before the scratch
+	// release below could take it. A failed handoff keeps the claim: the
+	// recovery spools its events into the pending store and the spool
+	// stays, so the recomputed facts below hold the directory for the
+	// drain; a successful handoff leaves the claim only as pending as the
+	// recovery events it spooled.
+	if journal {
+		sweepJournalHandoff(c, dir, label, note)
+		// The handoff may have spooled recovery events and may have ended
+		// or kept the spools: re-read the facts from disk instead of
+		// trusting the listing snapshot taken before it ran. Any doubt
+		// keeps the claim.
+		if p, err := hasPendingEntry(dir); err != nil || p {
+			pending = true
+		}
+		if still, err := journalUnarchived(dir); err != nil || still {
+			pending = true
+			journalUnreadable = journalUnreadable || err != nil
+		} else {
+			journal = false
+		}
+	}
+	if pending || journalUnreadable {
+		// The evidence itself — pending events and any journal spools —
+		// keeps the directory for the drain, but the heavy execution-only
+		// scratch around it never serves the archive: release tmp/, wt/,
+		// home/ and cli-*/ now, after the orphan reap and the scene
+		// preservation above have salvaged everything recoverable. Each
+		// entry is attempted independently, so one undeletable path never
+		// blocks the rest of the reclaimable space; the pending evidence
+		// and the spool lock always stay for the drain and the next sweep.
+		// A cli-* generation whose native session source an unarchived
+		// spool still records — the harvest a later handoff attempt
+		// performs — is evidence, not scratch: it stays until the spool's
+		// own meta no longer names it (harvested and rewritten, archived,
+		// or removed), while tmp/, wt/ and home/ release regardless. The
+		// on-disk meta is the single authority, and it is read per
+		// generation: a meta that positively identifies exactly one
+		// generation keeps only that cli-* entry and releases the
+		// unrelated ones. Only proven absence releases: when the journal
+		// listing was unreadable, or a spool's meta is corrupt or
+		// unreadable — unknown metadata may name any generation — every
+		// cli-* stays. That blanket keep covers cli-* entries only: it
+		// never pins tmp/, wt/ or home/, which serve the archive in no
+		// case and release regardless.
+		keepScratch, keepAll := journalNativeSourcesKept(dir)
+		if journalUnreadable {
+			keepAll = true
+		}
+		for _, de := range inside {
+			if !de.IsDir() || !executionScratchEntry(de.Name()) {
+				continue
+			}
+			if keepScratch[de.Name()] || (keepAll && strings.HasPrefix(de.Name(), "cli-")) {
+				note(sweepNote(dir, label, "kept cli scratch generation: an unarchived journal still records its native session source"))
+				continue
+			}
+			root := filepath.Join(dir, de.Name())
+			freed, known := treeSize(root)
+			if err := removeTree(root, remove); err != nil {
+				out.failed = true
+				out.lastFail = sweepNote(dir, label, "release %s of %s: %v", de.Name(), label, err)
+				note(out.lastFail)
+				continue
+			}
+			if !out.reclaimed {
+				out.reclaimed, out.bytes, out.measured = true, 0, true
+			}
+			if known {
+				out.bytes += freed
+			} else {
+				out.measured = false
+			}
 		}
 		// Unarchived events first; the claim stays for the drain. But
 		// interrupted writes of the shared atomic-save mechanism are
@@ -461,7 +537,7 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 			note(sweepNote(dir, label, "%s", msg))
 		})
 		lock.Close()
-		return out // unarchived events or native journal first; a later sweep reclaims the rest
+		return out // unarchived events, an unverifiable journal or native journal first; a later sweep reclaims the rest
 	}
 	// Local outputs are evidence until every one is proven to have the
 	// same content readable in the issue's existing persistent artifact
@@ -845,6 +921,35 @@ func countRecordLines(data []byte) int {
 	return n
 }
 
+// executionScratchEntry reports whether a top-level claim-directory entry
+// serves only the execution itself — the members' scratch space, private
+// checkouts, home directories and per-CLI state generations — so a dead
+// claim with unarchived pending evidence can release it without losing any
+// archiveable byte. Every other entry is evidence and stays.
+func executionScratchEntry(name string) bool {
+	switch name {
+	case "tmp", "wt", "home":
+		return true
+	}
+	return strings.HasPrefix(name, "cli-")
+}
+
+// hasPendingEntry reports whether the claim directory holds at least one
+// pending event file. A listing failure is reported, so the caller keeps
+// the claim instead of silently reading as "none".
+func hasPendingEntry(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range entries {
+		if pendingEntry(e.Name()) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // journalUnarchived reports whether a claim directory still holds at
 // least one per-launch journal spool whose handoff has not reached its
 // end state: a spool directory under journal/ without its archived
@@ -870,4 +975,98 @@ func journalUnarchived(dir string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// journalNativeSourcesKept reports which of the claim directory's cli-*
+// scratch entries at least one unarchived journal spool still records as a
+// native session source that may hold uncaptured bytes — the private CLI
+// state directory a later handoff attempt's salvage harvests from. The
+// first result maps the generation entries to keep: the top-level cli-*
+// entry a recorded source lives in (its first path component under the
+// claim directory, so a recorded generation that is no longer present pins
+// nothing) or the source's basename when it lives elsewhere; every other
+// cli-* entry releases. Only proven absence releases: a spool whose meta no
+// longer names a source (harvested and
+// rewritten into the archive form, archived, removed), or whose recorded
+// source provably no longer exists, is an ordinary genuine capture gap.
+// Any doubt keeps every cli-* as plausible scratch: the second result
+// reports that, and is set when a journal listing, archived-marker, meta
+// read or parse fails, or a recorded source cannot be proven present —
+// unknown, not absent. The on-disk meta is the single authority, exactly
+// what the recovery engine reads.
+func journalNativeSourcesKept(dir string) (kept map[string]bool, keepAll bool) {
+	entries, err := os.ReadDir(filepath.Join(dir, p.JournalRoot))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false
+	}
+	if err != nil {
+		return nil, true // unknown, not absent
+	}
+	kept = map[string]bool{}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		spool := filepath.Join(dir, p.JournalRoot, e.Name())
+		_, archivedErr := os.Lstat(filepath.Join(spool, p.JournalArchivedName))
+		if archivedErr == nil {
+			continue // already ended
+		}
+		if !errors.Is(archivedErr, os.ErrNotExist) {
+			return nil, true // unknown, not absent
+		}
+		b, err := os.ReadFile(filepath.Join(spool, p.JournalMetaName))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // no identity recorded: no source to keep
+		}
+		if err != nil {
+			return nil, true // unknown, not absent
+		}
+		var meta p.JournalSummary
+		if json.Unmarshal(b, &meta) != nil {
+			return nil, true // unknown metadata keeps the scratch it may name
+		}
+		if meta.NativeSource == "" {
+			continue
+		}
+		if _, err := os.Lstat(meta.NativeSource); err == nil {
+			// The meta positively identifies this one generation: keep it,
+			// release every unrelated cli-* entry.
+			if gen, ok := nativeGenerationIn(dir, meta.NativeSource); ok {
+				kept[gen] = true
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, true // a source whose existence cannot be proven stays
+		}
+	}
+	return kept, false
+}
+
+// nativeGenerationIn returns the top-level claim entry that names a
+// recorded native session source living inside the claim directory — its
+// first path component, resolver-backed so a symlinked runtime root still
+// matches — so only that cli-* generation is pinned. A source outside the
+// claim directory pins nothing: no claim entry, however similar its name,
+// can be the recorded source.
+func nativeGenerationIn(dir, source string) (string, bool) {
+	source = filepath.Clean(source)
+	bases := []string{dir}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		bases = append(bases, resolved)
+	}
+	for _, base := range bases {
+		if base == "" {
+			continue
+		}
+		rel, err := filepath.Rel(filepath.Clean(base), source)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		first := strings.SplitN(rel, string(filepath.Separator), 2)[0]
+		if strings.HasPrefix(first, "cli-") {
+			return first, true
+		}
+		return "", false // inside the claim, not a cli-* generation
+	}
+	return "", false // outside the claim: it names no claim entry
 }

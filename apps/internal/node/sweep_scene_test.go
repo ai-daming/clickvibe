@@ -234,23 +234,34 @@ func TestSweepCrashSceneAttributionFromRetainedRecords(t *testing.T) {
 	if !preserved || !skipped {
 		t.Fatalf("the member scene must be preserved and the tool workdir skipped: %v", notes)
 	}
-	var mb []byte
-	entries, rerr := os.ReadDir(filepath.Join(dir, p.JournalRoot))
+	// The handoff now runs even with pending events present: the scene
+	// spool is ended and its record — summary event and originals — sits
+	// in the claim's pending upload queue, so the identity is read there.
+	var summary *p.JournalSummary
+	entries, rerr := os.ReadDir(dir)
 	if rerr == nil {
 		for _, e := range entries {
-			if b, err := os.ReadFile(filepath.Join(dir, p.JournalRoot, e.Name(), p.JournalMetaName)); err == nil && strings.Contains(string(b), `"member":"api"`) {
-				mb = b
-				break
+			if !pendingEntry(e.Name()) || strings.HasSuffix(e.Name(), ".artifact") {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				continue
+			}
+			var ev p.Event
+			if json.Unmarshal(b, &ev) != nil || ev.Kind != p.JournalKind {
+				continue
+			}
+			var js p.JournalSummary
+			if json.Unmarshal([]byte(ev.Text), &js) == nil && js.Member == "api" {
+				summary = &js
 			}
 		}
 	}
-	if len(mb) == 0 {
-		t.Fatalf("no scene meta for api after the sweep: %v", notes)
+	if summary == nil {
+		t.Fatalf("no scene summary for api in the upload queue after the sweep: %v", notes)
 	}
-	var meta p.JournalSummary
-	if json.Unmarshal(mb, &meta) != nil {
-		t.Fatal("unreadable scene meta")
-	}
+	meta := *summary
 	if meta.Role != "worker" || meta.Delegation != 3 || meta.Member != "api" {
 		t.Fatalf("the scene must carry the retained identity: %+v", meta)
 	}

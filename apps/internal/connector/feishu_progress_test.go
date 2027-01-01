@@ -97,6 +97,50 @@ func newProgressFeishu(t *testing.T) *progressFeishu {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
 	})
+	// The real anchor POST targets the collection endpoint without a
+	// trailing slash (receive_id_type=chat_id); the reply subtree below
+	// never matches it, so the anchor rides this handler.
+	mux.HandleFunc("POST /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("receive_id_type") != "chat_id" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var env struct {
+			UUID      string `json:"uuid"`
+			ReceiveID string `json:"receive_id"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		pf.mu.Lock()
+		pf.posts.Add(1)
+		pf.seq++
+		seq, hook := pf.seq, pf.postHook
+		pf.mu.Unlock()
+		pf.reqs <- progressReq{kind: "post", id: env.ReceiveID, uuid: env.UUID, body: raw}
+		status, id := http.StatusOK, fmt.Sprintf("om_prog_%d", seq)
+		if hook != nil {
+			status, id = hook(seq)
+		}
+		pf.mu.Lock()
+		if pf.dedup {
+			if pf.seen == nil {
+				pf.seen = map[string]string{}
+			}
+			if prev, ok := pf.seen[env.UUID]; ok && status == http.StatusOK {
+				pf.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, prev)
+				return
+			}
+			pf.seen[env.UUID] = id
+		}
+		pf.mu.Unlock()
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
+	})
 	mux.HandleFunc("PATCH /open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		id := strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4]
@@ -209,14 +253,17 @@ func newProgressTest(t *testing.T, dataDir string, pf *progressFeishu) *progress
 	return &progressTest{t: t, desk: eng.desk.(*mockDesk), feishu: pf, eng: eng, hub: hub, clock: clock}
 }
 
-// bindConv binds one original (non-reused unless reused) Feishu topic
-// conversation to an issue, exactly like the intake flow does.
+// bindConv binds the issue's dedicated auto topic conversation (#1142) with
+// a known bound root: progress and every execution-time notice land there,
+// never in the original demand topic. The chat and reused parameters keep
+// the helper's shape; the auto identity carries no proposer, so group
+// membership is the permission boundary.
 func (pt *progressTest) bindConv(project, issue, chat, root, openID string, reused bool) *conversation {
 	pt.t.Helper()
 	pt.eng.mu.Lock()
 	defer pt.eng.mu.Unlock()
-	c := fsOwnedConv(pt.eng, fsIdentity(fsChatGrp, chat, root, openID), project, chat)
-	c.Root, c.IssueID, c.Reused = root, issue, reused
+	c := fsOwnedConv(pt.eng, fsAutoUser, project, chat)
+	c.Auto, c.Root, c.IssueID, c.Reused = true, root, issue, reused
 	if err := pt.eng.st.save(); err != nil {
 		pt.t.Fatalf("persist binding: %v", err)
 	}
@@ -896,55 +943,63 @@ func TestFeishuProgressDoesNotHoldLocksDuringSlowHTTP(t *testing.T) {
 	pt.assertNoReq()
 }
 
-// ---- isolation: one card, one original topic, one project, one audience ----
+// ---- isolation: one card, one dedicated topic, one project (#1142) ----
 
 func TestFeishuProgressIsolation(t *testing.T) {
 	pf := newProgressFeishu(t)
 	pt := newProgressTest(t, "", pf)
 
-	// Continuation chat (#999): a reused binding still hosts the progress
-	// card of an associated issue in its own topic.
+	// A reused conversation record is not an execution target (#1142): the
+	// dedicated topic is anchored per issue, and without a resolvable bound
+	// group the hub stays silent instead of writing into a reused topic.
 	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", true)
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
-	if r := pt.waitReq(); r.kind != "post" || r.id != "om_r1" {
-		t.Fatalf("reused binding must host its progress card, got %s %s", r.kind, r.id)
-	}
+	pt.assertNoReq()
 
 	// A foreign project never renders in this hub.
-	pt.emit("other", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
+	pt.bindConv("demo", "demo-0", "oc0", "om_r0", "ou_a", false)
+	pt.emit("other", "demo-0", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
 	pt.assertNoReq()
 
-	// Outside the bound socket chat the hub stays silent.
-	pt.hub.cfg.socketChat = "oc_elsewhere"
-	pt.bindConv("demo", "demo-2", "oc2", "om_r2", "ou_a", false)
-	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
-	pt.assertNoReq()
-	pt.hub.cfg.socketChat = ""
-
-	// An issue with no bound topic returns immediately.
+	// An issue with no Feishu presence has no group to host a dedicated
+	// topic: the hub stays silent.
 	pt.emit("demo", "demo-99", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
 	pt.assertNoReq()
 
-	// Two original bindings for one issue still yield exactly one card, and
-	// once it exists the card-hosting conversation wins every later pick.
-	pt.bindConv("demo", "demo-2", "oc3", "om_r3", "ou_a", false)
+	// The bound group hosts the dedicated topic (#1142): the anchor text
+	// opens there and the progress card gathers in its thread.
+	pt.hub.cfg.socketChat = "oc_elsewhere"
 	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
-	if r := pt.waitReq(); r.kind != "post" {
-		t.Fatalf("expected a single first card, got %s", r.kind)
+	anchor := pt.waitReq()
+	if anchor.kind != "post" || anchor.id != "oc_elsewhere" || anchor.uuid == "" ||
+		strings.Contains(string(anchor.body), "interactive") {
+		t.Fatalf("the dedicated topic must anchor in the bound group, got %s %s %s", anchor.kind, anchor.id, anchor.body)
 	}
+	card := pt.waitReq()
+	if card.kind != "post" || card.id == "oc_elsewhere" || !strings.Contains(string(card.body), "interactive") {
+		t.Fatalf("the progress card must gather under the anchor, got %s %s", card.kind, card.id)
+	}
+	autoRoot := card.id
+	pt.hub.cfg.socketChat = ""
+
+	// The dedicated conversation keeps exactly one card per issue; later
+	// ticks patch that card in place.
 	pt.clock.Add(time.Hour)
 	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "review", Pulse: "y"}, false)
-	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_2" {
-		t.Fatalf("the card-hosting conversation must win, got %s %s", r.kind, r.id)
+	slot := ""
+	pt.eng.mu.Lock()
+	for _, c := range pt.eng.st.st.Convs {
+		if c.Auto && c.IssueID == "demo-2" && c.Root == autoRoot {
+			slot = c.progressCardIDFor("demo-2")
+		}
 	}
-	pt.assertNoReq()
-	if n := pf.posts.Load(); n != 2 {
-		t.Fatalf("one issue maps to one card, posts=%d", n)
+	pt.eng.mu.Unlock()
+	if slot == "" || slot == fsProgressSentinel {
+		t.Fatalf("the card message id must be bound on the dedicated conversation, got %q", slot)
 	}
-
-	// Unknown senders (whitelist boundary) never receive progress cards.
-	pt.hub.cfg.AllowedUsers = []string{"ou_z"}
-	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "approval", Pulse: "z"}, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != slot {
+		t.Fatalf("later ticks must patch the dedicated card in place, got %s %s want patch %s", r.kind, r.id, slot)
+	}
 	pt.assertNoReq()
 }
 
@@ -1781,30 +1836,38 @@ func TestFeishuProgressTerminalCardIsGreenAndUnthrottled(t *testing.T) {
 // ---- #954: one started issue per progress card slot — multiple starts in
 // one multi-issue topic never patch over each other's card ----
 
+// Two issues inside one existing weak association (#954 keeps the link)
+// each carry their own dedicated auto topic (#1142 routes by the primary
+// IssueID only): the second issue's cards land on its own topic root —
+// never on the first issue's topic via the weak link — and every later
+// tick patches strictly its own message id.
 func TestFeishuProgressPerIssueCardsDoNotOverlap(t *testing.T) {
 	pf := newProgressFeishu(t)
 	pt := newProgressTest(t, "", pf)
 	c := pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	c2 := pt.bindConv("demo", "demo-2", "oc2", "om_r2", "ou_a", false)
+	// 存量弱关联：demo-1 的专属话题上留着 demo-2 的次单链接，但 #1142
+	// 只按主 IssueID 路由，demo-2 的通知绝不能借用 demo-1 的话题。
 	pt.eng.mu.Lock()
 	c.associateIssue("demo-2", "", time.Time{})
 	pt.eng.mu.Unlock()
 
-	// Issue one starts: its own card posts into the shared topic.
+	// Issue one starts: its own card posts into its own topic.
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "一期"}, true)
 	r1 := pt.waitReq()
 	if r1.kind != "post" || r1.id != "om_r1" {
-		t.Fatalf("issue 1 first card must post into the topic, got %s %s", r1.kind, r1.id)
+		t.Fatalf("issue 1 first card must post into its own topic, got %s %s", r1.kind, r1.id)
 	}
 	if !strings.Contains(cardText(t, progressCardOf(t, r1)), "#demo-1 开发进展") {
 		t.Fatalf("issue 1 card must carry its own issue number")
 	}
 
-	// Issue two starts in the same topic: a second card, never a patch of
-	// issue one's card and never a silent reuse of its slot.
+	// Issue two starts: its first card is directed over real HTTP at its
+	// own topic root om_r2 — the weak link must never steer it into om_r1.
 	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "development", Pulse: "二期"}, true)
 	r2 := pt.waitReq()
-	if r2.kind != "post" {
-		t.Fatalf("issue 2 must get its own card, got %s %s", r2.kind, r2.id)
+	if r2.kind != "post" || r2.id != "om_r2" {
+		t.Fatalf("issue 2 first card must post into its own topic, got %s %s", r2.kind, r2.id)
 	}
 	if !strings.Contains(cardText(t, progressCardOf(t, r2)), "#demo-2 开发进展") {
 		t.Fatalf("issue 2 card must carry its own issue number")
@@ -1813,8 +1876,8 @@ func TestFeishuProgressPerIssueCardsDoNotOverlap(t *testing.T) {
 		t.Fatalf("two started issues need two cards, posts=%d", n)
 	}
 
-	// Interleaved ticks patch strictly their own message, each carrying its
-	// own issue number — no cross-issue overwrite in either direction.
+	// Each tick patches strictly its own message on its own topic — no
+	// cross-issue overwrite in either direction.
 	pt.clock.Add(time.Hour)
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "review", Pulse: "一审"}, false)
 	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" ||
@@ -1830,13 +1893,13 @@ func TestFeishuProgressPerIssueCardsDoNotOverlap(t *testing.T) {
 		t.Fatalf("no third card may appear, posts=%d patches=%d", pf.posts.Load(), pf.patches.Load())
 	}
 
-	// The primary issue keeps the legacy field; the secondary issue keeps
-	// its own slot, so a restart reads both back correctly.
+	// Each issue keeps its card in its own conversation: the primary issue
+	// in the legacy field of its topic, so a restart reads both back.
 	if got := pt.conv(c.ID).ProgressCardID; got != "om_prog_1" {
 		t.Fatalf("primary issue card must stay in the legacy field, got %q", got)
 	}
-	if got := pt.conv(c.ID).progressCardIDFor("demo-2"); got != "om_prog_2" {
-		t.Fatalf("secondary issue card must live in its own slot, got %q", got)
+	if got := pt.conv(c2.ID).ProgressCardID; got != "om_prog_2" {
+		t.Fatalf("secondary issue card must live on its own conversation, got %q", got)
 	}
 	pt.assertNoReq()
 }
