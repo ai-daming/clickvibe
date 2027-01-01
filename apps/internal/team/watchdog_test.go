@@ -335,10 +335,10 @@ fi
 if [ "$mode" = "silent_cpu" ]; then
   [ "$got_stream" = "0" ] && [ "$got_explicit_text" = "1" ] || exit 44
   # Silent built-in work (no stdout, no MCP calls) for ~1.5s of continuous CPU
-  # (> 1s NoProgressSeconds). Continuous CPU keeps every watchdog tick's
-  # measured delta above the 50ms process-tree activity threshold even under
-  # CPU contention; splitting it with sleeps would leave silent windows where
-  # the accumulated credit can fall behind and trigger a false kill.
+  # (> 1s NoProgressSeconds). Continuous CPU keeps nonzero growth in every
+  # watchdog tick's process-tree sample even under CPU contention; splitting
+  # it with sleeps would leave silent windows where the idle boundary can
+  # pass and trigger a false kill.
   awk 'BEGIN { s=0; for (j=0; j<45000000; j++) s += j; }' </dev/null >/dev/null
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"silent cpu ok"}}}' "$url" >/dev/null || exit 45
   printf 'Plain text claude output\n'
@@ -424,10 +424,13 @@ func TestWatchdogSparesSilentActiveProcessTree(t *testing.T) {
 }
 
 // TestWatchdogSparesSubThresholdGrowingTree: a process tree accumulating
-// real but sub-threshold CPU per tick (e.g. starved by CPU contention) is
-// genuine work and must not be terminated at the idle boundary before its
-// credit can cross minCPUProgressDelta; once its growth stops it is killed
-// like any hung tree.
+// real but small CPU per tick (e.g. starved by CPU contention) is genuine
+// work and must not be terminated while it keeps advancing, however slow;
+// once its growth stops it is killed like any hung tree. Every probe sample
+// is handshaken, so the test pins the key ordering by construction — the
+// watchdog cannot evaluate the kill while a probe is in flight, and every
+// growth sample lands as progress — instead of relying on scheduler
+// punctuality inside fixed absolute sleeps.
 func TestWatchdogSparesSubThresholdGrowingTree(t *testing.T) {
 	t.Parallel()
 	tr := &team{guard: guard{noProgress: 400 * time.Millisecond}}
@@ -435,35 +438,55 @@ func TestWatchdogSparesSubThresholdGrowingTree(t *testing.T) {
 	defer cancel()
 	prog := newProgressTracker()
 	prog.setPGID(100)
-	var samples int
 	var growing atomic.Bool
 	growing.Store(true)
-	act := processTreeActivity{probe: func(int) (map[int]time.Duration, error) {
-		samples++
-		cpu := 100 * time.Millisecond
+	// Cumulative CPU time, monotone like a real process: when growth stops
+	// the total freezes instead of rewinding below the last sample.
+	var cpu atomic.Int64
+	cpu.Store(int64(100 * time.Millisecond))
+	sampleStarted := make(chan struct{})
+	sampleDone := make(chan struct{})
+	probe := func(int) (map[int]time.Duration, error) {
 		if growing.Load() {
-			// 20ms per tick: real CPU growth, below minCPUProgressDelta.
-			cpu += time.Duration(samples) * 20 * time.Millisecond
+			// 20ms of new CPU per observed tick: real work, small enough
+			// that any fixed per-tick gate would have to accumulate it.
+			cpu.Add(int64(20 * time.Millisecond))
 		}
-		return map[int]time.Duration{100: cpu}, nil
-	}}
+		sampleStarted <- struct{}{}
+		<-sampleDone
+		return map[int]time.Duration{100: time.Duration(cpu.Load())}, nil
+	}
 	var killed atomic.Bool
-	stopWatch := tr.watchRoundWithProbe(cctx, func() { killed.Store(true); cancel() }, prog, act.probe)
-	// Hold the tree in sub-threshold growth well past the 400ms no-progress
-	// bound: the watchdog must not fire while the tree keeps advancing.
-	time.Sleep(1200 * time.Millisecond)
+	stopWatch := tr.watchRoundWithProbe(cctx, func() { killed.Store(true); cancel() }, prog, probe)
+	// Handshake three samples: the first only establishes the baseline, the
+	// next two observe growth. Each growth sample resets the idle window,
+	// so the watchdog cannot fire during this phase.
+	for i := 0; i < 3; i++ {
+		<-sampleStarted
+		sampleDone <- struct{}{}
+	}
 	if killed.Load() {
-		t.Fatal("sub-threshold growing tree must not be watchdog-killed")
+		t.Fatal("growing tree must not be watchdog-killed")
 	}
-	if _, busy := prog.idle(time.Now()); busy {
-		t.Fatal("expected no tool call in flight")
-	}
+	// From here on samples report the frozen cumulative total (zero delta),
+	// so no further progress lands and the no-progress window closes.
 	growing.Store(false)
-	// Wait for the kill itself (bounded); stopWatch cancels first, so the
-	// kill must be observed through the wrapped cancel before stopping.
-	deadline := time.Now().Add(3 * time.Second)
+	quit := make(chan struct{})
+	defer close(quit)
+	go func() {
+		for {
+			select {
+			case <-sampleStarted:
+				sampleDone <- struct{}{}
+			case <-quit:
+				return
+			}
+		}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
 	for !killed.Load() {
 		if time.Now().After(deadline) {
+			stopWatch()
 			t.Fatal("watchdog did not terminate the tree after its growth stopped")
 		}
 		time.Sleep(20 * time.Millisecond)

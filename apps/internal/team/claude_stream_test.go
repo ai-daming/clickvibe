@@ -263,15 +263,21 @@ func TestProcessTreeActivity(t *testing.T) {
 	if act.check(100) {
 		t.Fatal("zero CPU delta must not report activity")
 	}
-	// Tiny jitter below threshold does not immediately report activity.
+	// Any nonzero advance counts as progress, however small: under CPU
+	// contention genuine work can advance slower per tick than any fixed
+	// threshold, and a threshold gate that must accumulate before sparing
+	// lets the idle boundary pass first and terminates real work. Jitter
+	// therefore cannot be filtered per tick; a tree that only jitters still
+	// dies once its last nonzero sample ages past the no-progress window,
+	// and a hung tree (zero deltas) is never spared.
 	current = map[int]time.Duration{100: 120 * time.Millisecond}
-	if act.check(100) {
-		t.Fatal("20ms jitter alone must not report activity")
+	if !act.check(100) {
+		t.Fatal("20ms CPU growth must report activity")
 	}
-	// Sustained CPU reaching threshold reports activity.
+	// Sustained CPU growth keeps reporting activity.
 	current = map[int]time.Duration{100: 160 * time.Millisecond}
 	if !act.check(100) {
-		t.Fatal("60ms accumulated CPU growth must report activity")
+		t.Fatal("40ms continued CPU growth must report activity")
 	}
 	// Spawning a new child PID reports activity even if total CPU dropped after an old child exited.
 	current = map[int]time.Duration{100: 160 * time.Millisecond, 200: 10 * time.Millisecond}

@@ -7,10 +7,6 @@ import (
 	"time"
 )
 
-// minCPUProgressDelta filters tiny idle runtime timer jitter while recognizing
-// genuine work (builds, tests, grep, file analysis) inside silent subprocesses.
-const minCPUProgressDelta = 50 * time.Millisecond
-
 type procSample struct {
 	pid  int
 	ppid int
@@ -22,19 +18,16 @@ type procSample struct {
 // ticks for one member session. A genuinely hung process (e.g. sleep, deadlock,
 // stalled socket) has zero CPU growth and spawns no new children, whereas an
 // active non-streaming CLI or long built-in command advances CPU time or spawns
-// child tools.
+// child tools. Any observed nonzero advance counts as progress, however small:
+// under CPU contention genuine work can advance slower per tick than any fixed
+// threshold, and a threshold-based credit that must accumulate before sparing
+// would let the idle boundary pass first and terminate real work. A tree that
+// only jitters still cannot outlive its last nonzero sample by more than the
+// no-progress window.
 type processTreeActivity struct {
 	probe func(int) (map[int]time.Duration, error)
 	pgid  int
 	prev  map[int]time.Duration
-	// lastGrowth is when the probe last observed nonzero CPU growth in the
-	// tree (zero when it never has). Sub-threshold growth still proves the
-	// tree is doing real work — under CPU contention an active process can
-	// advance slower than minCPUProgressDelta per tick — so the watchdog
-	// holds its kill while such an observation is inside the no-progress
-	// window instead of terminating genuine work at the idle boundary.
-	lastGrowth time.Time
-	cpuCredit  time.Duration
 }
 
 func (a *processTreeActivity) check(pgid int) bool {
@@ -44,8 +37,6 @@ func (a *processTreeActivity) check(pgid int) bool {
 	if a.pgid != pgid {
 		a.pgid = pgid
 		a.prev = nil
-		a.cpuCredit = 0
-		a.lastGrowth = time.Time{}
 	}
 	probe := a.probe
 	if probe == nil {
@@ -72,21 +63,7 @@ func (a *processTreeActivity) check(pgid int) bool {
 		}
 	}
 	a.prev = procs
-	if delta > 0 {
-		a.lastGrowth = time.Now()
-	}
-	a.cpuCredit += delta
-	if newChild || a.cpuCredit >= minCPUProgressDelta {
-		a.cpuCredit = 0
-		return true
-	}
-	return false
-}
-
-// lastTreeGrowth reports when the probe last observed nonzero CPU growth in
-// the process tree, or the zero time when it never has.
-func (a *processTreeActivity) lastTreeGrowth() time.Time {
-	return a.lastGrowth
+	return newChild || delta > 0
 }
 
 // selectProcessTree returns CPU times for rootPID, every process in rootPID's
