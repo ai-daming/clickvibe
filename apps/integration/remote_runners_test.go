@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -318,9 +319,15 @@ func waitRemoteResume(ctx context.Context, wake <-chan struct{}) error {
 }
 
 func remoteGit(ctx context.Context, dir string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
 	if err != nil {
-		return "", fmt.Errorf("fixture git %s: %w: %s", args[0], err, out)
+		return "", fmt.Errorf("fixture git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
 	}
-	return strings.TrimSpace(string(out)), nil
+	// On macOS the git shim may exit 0 while emitting xcrun cache warnings on
+	// stderr; the value must come from stdout alone.
+	return strings.TrimSpace(stdout.String()), nil
 }
