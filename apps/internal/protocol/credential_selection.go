@@ -16,10 +16,9 @@ package protocol
 //   - CredentialCandidate.Position (#1193) is the configured 0-based
 //     primary/backup order. This contract's CandidatePosition cites it
 //     verbatim; it never re-derives precedence.
-//   - The launch identity fields (session/member/delegation/launch/
-//     attempt/instance) mirror JournalUsageLaunch (#645) and the existing
-//     LaunchIdent, so a selection, its usage.json and its journal summary
-//     stay one provable unit. Attempt is the existing 1-based actual
+//   - The launch identity IS JournalUsageLaunch (#645), reused verbatim —
+//     no parallel struct — so a selection, its usage.json and its journal
+//     summary stay one provable unit. Attempt is the existing 1-based actual
 //     attempt number the Team assigns AFTER filtering cooled-down
 //     candidates — it is an actual-attempt ordinal, never a configured
 //     position. That is exactly the pre-cooldown position vs actual
@@ -55,14 +54,41 @@ package protocol
 //
 // Launch totals (Requests/Reported/TrueZero/Missing) live ONLY on the
 // selection record; per-request facts stay usage.Fact rows inside
-// UsageDetail. No aggregation mixes the two.
+// UsageDetail. No aggregation mixes the two. Requests is a pointer: nil
+// means the launch did not record how many requests it made (no
+// evidence), while a present 0 is a proven zero — the two stay
+// distinguishable. Classified counts require the launch total.
 //
-// Attribution vocabulary — whether the requests of a record can actually
-// be tied to this selection's credential. Known is stated only with
-// launch-anchored evidence; unknown carries exactly one fixed reason.
-// Session reuse across a credential rotation, archives that predate
-// attribution, and requests whose own evidence cannot be linked are
-// unknown, never guessed (无法验证的历史归属不猜测).
+// Attribution vocabulary — whether ONE request can actually be tied to
+// this selection's credential. It is per request, stated on the
+// UsageDetail sidecar, never inferred from the whole launch: one native
+// session reused across rounds can carry a launch whose requests are
+// partly proven and partly unknown, so a single launch-level verdict
+// would guess. Known is stated only with request-anchored evidence;
+// unknown carries exactly one fixed reason. Session reuse across a
+// credential rotation, archives that predate attribution, and requests
+// whose own evidence cannot be linked are unknown, never guessed (无法验
+// 证的历史归属不猜测).
+//
+// Producer surfaces (wave 1 decides, wiring follows):
+//
+//   - Runner archives one selection record per launch/attempt as a NAMED
+//     sidecar (CredentialSelectionName) next to usage.json, cited like
+//     any other journal original; nothing is inlined into the public
+//     JournalSummary. The Server reads it back through the same original
+//     store by digest and serves it only on the admin surface.
+//   - Intake archives the same record shape beside its existing call
+//     record, and keeps credential content out of every public read
+//     entry; its public readers must be checked and trimmed together
+//     with the writer.
+//   - The Server serves selections on the EXISTING UsageReport as an
+//     additive admin sidecar (Selections/Unattributed), keeping the
+//     original aggregate query and every existing field compatible — no
+//     parallel report type. Details carry the per-request attribution
+//     sidecar; a selection quoted without its details stays locatable
+//     through its own outer project/issue/device and record locator
+//     fields. The existing Agent dimension answers "which member"; no
+//     synonymous Member query parameter is added.
 //
 // Wave 1 scope: types, vocabulary and validation only. No Team/Intake/
 // Server wiring, no storage or route changes, and — by decision — no new
@@ -74,6 +100,14 @@ import (
 	"fmt"
 	"time"
 )
+
+// CredentialSelectionName is the Runner launch's credential-selection
+// sidecar's spool relative name: one actual launch/attempt's selection
+// record, archived as a named journal original beside usage.json
+// (JournalUsageName) and cited by the same JournalSummary Files entry.
+// Nothing selection-shaped is inlined into the public summary; the
+// Server reads it back by digest through the same original store.
+const CredentialSelectionName = "selection.json"
 
 // Selection kinds. Exactly one per selection record.
 const (
@@ -160,19 +194,11 @@ func ValidCredentialAttributionReason(r string) bool {
 	return false
 }
 
-// CredentialLaunch identifies the actual launch (Team) or call (Intake) a
-// selection belongs to. The fields mirror JournalUsageLaunch (#645) and
-// the existing LaunchIdent so the same identities anchor the journal
-// summary, the usage.json and the selection record. All fields reuse the
-// existing derivations; none is re-derived here.
-type CredentialLaunch struct {
-	Session    string `json:"session,omitempty"`
-	Member     string `json:"member,omitempty"`
-	Delegation int    `json:"delegation,omitempty"`
-	Launch     int    `json:"launch,omitempty"`
-	Attempt    int    `json:"attempt,omitempty"` // 1-based actual attempt; 0 = not recorded
-	Instance   string `json:"instance,omitempty"`
-}
+// CredentialLaunch is the actual launch (Team) or call (Intake) identity
+// a selection belongs to: exactly the existing JournalUsageLaunch (#645),
+// reused — the same identities anchor the journal summary, the usage.json
+// and the selection record, and none is re-derived here.
+type CredentialLaunch = JournalUsageLaunch
 
 // CredentialSkip records one higher-priority configured candidate that
 // was provably skipped before this attempt. Position is the configured
@@ -193,7 +219,8 @@ type CredentialSkip struct {
 // facts, independent of and never merged into per-request rows.
 type CredentialSelection struct {
 	Source            string           `json:"source"`                      // CredentialSource*
-	Launch            CredentialLaunch `json:"launch"`                      // actual launch/call identity
+	ID                string           `json:"id,omitempty"`                // producer's archive identity of THIS record; per-request details cite it
+	Launch            CredentialLaunch `json:"launch"`                      // actual launch/call identity (JournalUsageLaunch, #645)
 	Kind              string           `json:"kind"`                        // CredentialSelection*
 	CandidatePosition int              `json:"candidate_position"`          // configured 0-based position of the used credential
 	Credential        CredentialRef    `json:"credential"`                  // #1193 redacted conclusion; admin-only
@@ -201,30 +228,68 @@ type CredentialSelection struct {
 	Provider          string           `json:"provider,omitempty"`          // public service/Provider label; empty = unknown
 	Model             string           `json:"model,omitempty"`             // configured logical model ID; empty = unknown
 	Skipped           []CredentialSkip `json:"skipped,omitempty"`           // cooldown-skip (and skipped-then-switch) evidence
-	PreviousProvider  string           `json:"previous_provider,omitempty"` // failure-switch: candidate that failed immediately before
-	PreviousModel     string           `json:"previous_model,omitempty"`    // failure-switch: model that failed immediately before
+	PreviousProvider  string           `json:"previous_provider,omitempty"` // failure-switch: candidate that failed immediately before, when known
+	PreviousModel     string           `json:"previous_model,omitempty"`    // failure-switch: model that failed immediately before, when known
 	SwitchReason      string           `json:"switch_reason,omitempty"`     // failure-switch: bounded redacted cause
 	Outcome           string           `json:"outcome"`                     // CredentialOutcome*
-	// Launch totals (#645 semantics): requests the launch made and how
-	// their usage evidence classifies. They never enter per-request rows.
-	Requests int `json:"requests"`
-	Reported int `json:"reported,omitempty"`
-	TrueZero int `json:"true_zero,omitempty"`
-	Missing  int `json:"missing,omitempty"`
-	// Attribution of the record's requests to this selection's credential.
-	Attribution       string `json:"attribution"`                  // CredentialAttribution*
-	AttributionReason string `json:"attribution_reason,omitempty"` // fixed reason; only with unknown
+	// Outer locator (#645 dimensions): where this record was archived, so
+	// a selection quoted independently of its details stays joinable to
+	// the outer project/issue/device and record context. Every field is
+	// the archived record's own value; one the source cannot prove stays
+	// empty, never guessed.
+	Project            string `json:"project,omitempty"`
+	Issue              string `json:"issue,omitempty"`
+	Device             string `json:"device,omitempty"`
+	RecordChannel      string `json:"record_channel,omitempty"`      // intake channel or team source
+	RecordConversation string `json:"record_conversation,omitempty"` // intake conversation identity
+	RecordKey          string `json:"record_key,omitempty"`          // Intake record key / Team session key
+	// Launch totals (#645 semantics): how many requests the launch made
+	// and how their usage evidence classifies. They never enter
+	// per-request rows. Requests is nil when the launch did not record a
+	// request count — no evidence — and a present 0 is a proven zero;
+	// classified counts require the total.
+	Requests *int `json:"requests,omitempty"`
+	Reported int  `json:"reported,omitempty"`
+	TrueZero int  `json:"true_zero,omitempty"`
+	Missing  int  `json:"missing,omitempty"`
 	// OccurredAt is when the launch/call actually started, RFC 3339 with
 	// offset; empty means the source did not date it (unknown, never
 	// reassigned).
 	OccurredAt string `json:"occurred_at,omitempty"`
 }
 
+// ValidateCredentialAttribution checks one per-request attribution
+// sidecar (UsageDetail): a proven request states known without a reason;
+// an unprovable request states unknown with exactly one fixed reason; a
+// reason without a state is never accepted.
+func ValidateCredentialAttribution(state, reason string) error {
+	switch state {
+	case CredentialAttributionKnown:
+		if reason != "" {
+			return fmt.Errorf("known attribution carries a reason")
+		}
+		return nil
+	case CredentialAttributionUnknown:
+		if !ValidCredentialAttributionReason(reason) {
+			return fmt.Errorf("unknown attribution needs a fixed reason")
+		}
+		return nil
+	case "":
+		if reason != "" {
+			return fmt.Errorf("attribution reason without an attribution state")
+		}
+		return nil
+	default:
+		return fmt.Errorf("credential attribution is not valid")
+	}
+}
+
 // Validate enforces the selection contract. It keeps each kind meaning
 // exactly one verified cause: initial has nothing before it,
 // cooldown-skip cites at least one strictly-lower skipped position, and
-// failure-switch cites the candidate that failed immediately before and
-// follows at least one real earlier attempt. Credential values, paths and
+// failure-switch follows at least one real earlier attempt and cites the
+// failed previous candidate when its labels are known, or at least its
+// recorded bounded cause when they are not. Credential values, paths and
 // error text are structurally impossible here: CredentialRef redacts, and
 // reasons are producer-supplied bounded strings. Error messages name the
 // field, never the rejected value.
@@ -238,25 +303,22 @@ func (s CredentialSelection) Validate() error {
 	if !ValidCredentialOutcome(s.Outcome) {
 		return fmt.Errorf("credential selection outcome is not valid")
 	}
-	if !ValidCredentialAttribution(s.Attribution) {
-		return fmt.Errorf("credential attribution is not valid")
-	}
-	if s.Attribution == CredentialAttributionUnknown && !ValidCredentialAttributionReason(s.AttributionReason) {
-		return fmt.Errorf("unknown attribution needs a fixed reason")
-	}
-	if s.Attribution == CredentialAttributionKnown && s.AttributionReason != "" {
-		return fmt.Errorf("known attribution carries a reason")
-	}
 	if s.CandidatePosition < 0 {
 		return fmt.Errorf("candidate position must be non-negative")
 	}
 	if s.Launch.Attempt < 0 || s.Launch.Delegation < 0 || s.Launch.Launch < 0 {
 		return fmt.Errorf("launch identity must be non-negative")
 	}
-	if s.Requests < 0 || s.Reported < 0 || s.TrueZero < 0 || s.Missing < 0 {
+	if s.Requests != nil && *s.Requests < 0 {
 		return fmt.Errorf("launch totals must be non-negative")
 	}
-	if s.Reported+s.TrueZero+s.Missing > s.Requests {
+	if s.Reported < 0 || s.TrueZero < 0 || s.Missing < 0 {
+		return fmt.Errorf("launch totals must be non-negative")
+	}
+	if s.Requests == nil && (s.Reported != 0 || s.TrueZero != 0 || s.Missing != 0) {
+		return fmt.Errorf("classified request counts need the launch total")
+	}
+	if s.Requests != nil && s.Reported+s.TrueZero+s.Missing > *s.Requests {
 		return fmt.Errorf("classified request counts exceed the launch total")
 	}
 	if s.CLI != "" && !validCLIToolName(s.CLI) {
@@ -303,8 +365,13 @@ func (s CredentialSelection) Validate() error {
 			}
 		}
 	case CredentialSelectionFailureSwitch:
-		if s.PreviousProvider == "" && s.PreviousModel == "" {
-			return fmt.Errorf("failure switch must cite the candidate that failed before it")
+		// The previous attempt's labels may be unknown (no explicit model
+		// tag recorded); the switch itself is still proven by the actual
+		// attempt ordinal and the recorded cause. At least one citation —
+		// the failed candidate's identity or its bounded redacted cause —
+		// must exist, so an unexplained switch is never accepted.
+		if s.PreviousProvider == "" && s.PreviousModel == "" && s.SwitchReason == "" {
+			return fmt.Errorf("failure switch must cite the candidate that failed before it or its recorded cause")
 		}
 		if s.Launch.Attempt < 2 {
 			return fmt.Errorf("failure switch must follow at least one earlier attempt")
@@ -319,7 +386,7 @@ func (s CredentialSelection) Validate() error {
 }
 
 // ValidCredentialAttribution reports whether a is a wire-valid
-// attribution state.
+// per-request attribution state.
 func ValidCredentialAttribution(a string) bool {
 	return a == CredentialAttributionKnown || a == CredentialAttributionUnknown
 }
@@ -338,37 +405,4 @@ func validCredentialIDShape(s string) bool {
 		}
 	}
 	return true
-}
-
-// CredentialHistoryReport is one admin historical read (#1194): the
-// launch-level selection records behind the queried criteria, the
-// deduplicated per-request details that cite them (the existing
-// UsageDetail rows, optionally narrowed by credential), and the count of
-// matching requests whose credential attribution is not provable. A
-// report without launch evidence for a period states the gap through the
-// unattributed count and Gaps; it never fabricates selections or zeroes.
-type CredentialHistoryReport struct {
-	Generated  string                `json:"generated"`
-	TimeZone   string                `json:"time_zone"`
-	Selections []CredentialSelection `json:"selections,omitempty"`
-	Details    []UsageDetail         `json:"details,omitempty"`
-	// Unattributed counts matching requests with no provable credential
-	// attribution (old archives, unlinked requests, session rotation).
-	// They are counted, never guessed into a selection.
-	Unattributed int      `json:"unattributed"`
-	Gaps         []LogGap `json:"gaps,omitempty"`
-}
-
-// Validate enforces every selection record and a non-negative
-// unattributed count.
-func (r CredentialHistoryReport) Validate() error {
-	for i, s := range r.Selections {
-		if err := s.Validate(); err != nil {
-			return fmt.Errorf("selections[%d]: %v", i, err)
-		}
-	}
-	if r.Unattributed < 0 {
-		return fmt.Errorf("unattributed must be non-negative")
-	}
-	return nil
 }

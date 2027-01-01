@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -45,11 +46,8 @@ type UsageQuery struct {
 	// (UsageDetail.RecordKey for channel=team). It never carries a claim
 	// credential and never matches private intake conversations; empty
 	// filters nothing. Additive #832 field.
-	Session string `json:"session,omitempty"`
-	Role    string `json:"role,omitempty"` // team role, or "intake"
-	// Member narrows to one team member identity (the launch record's
-	// non-secret member name). Additive #1194 field; empty filters nothing.
-	Member   string `json:"member,omitempty"`
+	Session  string `json:"session,omitempty"`
+	Role     string `json:"role,omitempty"` // team role, or "intake"
 	Agent    string `json:"agent,omitempty"`
 	Device   string `json:"device,omitempty"`
 	CLI      string `json:"cli,omitempty"`
@@ -205,16 +203,64 @@ type UsageDetail struct {
 	RecordAttempt int    `json:"record_attempt,omitempty"`
 	// The deduplicated per-request fact.
 	Fact usage.Fact `json:"fact"`
+
+	// Admin credential-attribution sidecar (#1194, additive; empty on
+	// every non-admin surface). CredentialSelection cites the archived
+	// selection record's ID (CredentialSelection.ID) when this request's
+	// credential is provably that selection's; CredentialAttribution
+	// states known/unknown for THIS request alone, with exactly one fixed
+	// reason when unknown — one native session reused across rounds can
+	// carry a launch whose requests are partly proven and partly unknown,
+	// so attribution is per request and never inferred from the whole
+	// launch. Empty fields mean unproven, never a filled-in answer.
+	CredentialSelection         string `json:"credential_selection,omitempty"`
+	CredentialAttribution       string `json:"credential_attribution,omitempty"`
+	CredentialAttributionReason string `json:"credential_attribution_reason,omitempty"`
 }
 
 // UsageReport is one usage read: the full aggregation over the matching
 // requests, up to Limit drill-down details (newest first), and the bounded
 // gaps — scopes that could not be read. A report with gaps is not a
 // complete answer and says so; an unread period is never served as zero.
+//
+// Admin credential sidecar (#1194, additive): Selections carries the
+// launch-level credential-selection records behind the matching requests,
+// and Unattributed counts matching requests whose credential attribution
+// is not provable (old archives, unlinked requests, session rotation).
+// They are counted and labelled, never guessed into a selection. The
+// original aggregation and every existing field are unchanged — the same
+// report serves both surfaces; there is no parallel report type.
 type UsageReport struct {
 	Generated string        `json:"generated"`
 	TimeZone  string        `json:"time_zone"`
 	Rows      []UsageRow    `json:"rows"`
 	Details   []UsageDetail `json:"details,omitempty"`
 	Gaps      []LogGap      `json:"gaps,omitempty"`
+
+	Selections   []CredentialSelection `json:"selections,omitempty"`
+	Unattributed int                   `json:"unattributed,omitempty"`
+}
+
+// Validate enforces the additive admin sidecar: every selection record
+// and every per-request attribution citation must be well-formed, and the
+// unattributed count is non-negative. Existing fields carry no new
+// constraints, so previously valid reports stay valid.
+func (r UsageReport) Validate() error {
+	if r.Unattributed < 0 {
+		return fmt.Errorf("unattributed must be non-negative")
+	}
+	for i, s := range r.Selections {
+		if err := s.Validate(); err != nil {
+			return fmt.Errorf("selections[%d]: %v", i, err)
+		}
+	}
+	for i, d := range r.Details {
+		if err := ValidateCredentialAttribution(d.CredentialAttribution, d.CredentialAttributionReason); err != nil {
+			return fmt.Errorf("details[%d]: %v", i, err)
+		}
+		if d.CredentialSelection != "" && d.CredentialAttribution == "" {
+			return fmt.Errorf("details[%d]: cites a selection without an attribution state", i)
+		}
+	}
+	return nil
 }

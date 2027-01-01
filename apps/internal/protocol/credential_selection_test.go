@@ -19,6 +19,10 @@ func credentialSelectionFixture(t *testing.T) CredentialRef {
 	return CredentialRef{State: CredentialStateIdentified, Subject: CredentialSubjectAPIKey, ID: id}
 }
 
+// intp lifts a literal into the Requests pointer so a proven zero stays
+// distinguishable from absent evidence.
+func intp(n int) *int { return &n }
+
 func TestCredentialSelectionValidation(t *testing.T) {
 	ref := credentialSelectionFixture(t)
 
@@ -28,9 +32,8 @@ func TestCredentialSelectionValidation(t *testing.T) {
 			Launch: CredentialLaunch{Session: "s1", Member: "alpha", Delegation: 0, Launch: 3, Attempt: 1, Instance: "i1"},
 			Kind:   CredentialSelectionInitial, CandidatePosition: 0,
 			Credential: ref, CLI: "claude", Provider: "anthropic", Model: "claude-opus-4-6",
-			Outcome: CredentialOutcomeConfirmed, Requests: 2, Reported: 2,
-			Attribution: CredentialAttributionKnown,
-			OccurredAt:  "2026-02-11T10:00:00+08:00",
+			Outcome: CredentialOutcomeConfirmed, Requests: intp(2), Reported: 2,
+			OccurredAt: "2026-02-11T10:00:00+08:00",
 		},
 		{
 			Source: CredentialSourceTeam,
@@ -38,17 +41,26 @@ func TestCredentialSelectionValidation(t *testing.T) {
 			Kind:   CredentialSelectionCooldownSkip, CandidatePosition: 1,
 			Credential: ref, CLI: "claude",
 			Skipped: []CredentialSkip{{Position: 0, Reason: "rate-limited 429"}},
-			Outcome: CredentialOutcomeUnreported, Requests: 1, Missing: 1,
-			Attribution: CredentialAttributionKnown,
+			Outcome: CredentialOutcomeUnreported, Requests: intp(1), Missing: 1,
 		},
 		{
+			// The previous attempt failed but left no explicit model tag:
+			// the switch is still provable through the attempt ordinal and
+			// the recorded bounded cause.
 			Source: CredentialSourceIntake,
 			Launch: CredentialLaunch{Session: "s1", Member: "intake", Launch: 1, Attempt: 2, Instance: "i1"},
 			Kind:   CredentialSelectionFailureSwitch, CandidatePosition: 1,
 			Credential: ref, CLI: "claude",
+			SwitchReason: "launch failed",
+			Outcome:      CredentialOutcomeFailed, Requests: intp(0),
+		},
+		{
+			Source: CredentialSourceTeam,
+			Launch: CredentialLaunch{Session: "s1", Member: "alpha", Delegation: 2, Launch: 5, Attempt: 3, Instance: "i2"},
+			Kind:   CredentialSelectionFailureSwitch, CandidatePosition: 2,
+			Credential: ref, CLI: "claude",
 			PreviousProvider: "anthropic", PreviousModel: "claude-opus-4-6", SwitchReason: "launch failed",
-			Outcome: CredentialOutcomeFailed, Requests: 0,
-			Attribution: CredentialAttributionUnknown, AttributionReason: CredentialAttributionReasonSessionRotated,
+			Outcome: CredentialOutcomeUnknown,
 		},
 	}
 	for i, s := range valid {
@@ -64,22 +76,11 @@ func TestCredentialSelectionValidation(t *testing.T) {
 		{"bad source", func(s *CredentialSelection) { s.Source = "runner" }},
 		{"bad kind", func(s *CredentialSelection) { s.Kind = "retry" }},
 		{"bad outcome", func(s *CredentialSelection) { s.Outcome = "success" }},
-		{"bad attribution", func(s *CredentialSelection) { s.Attribution = "partial" }},
-		{"unknown attribution without reason", func(s *CredentialSelection) {
-			s.Attribution = CredentialAttributionUnknown
-			s.AttributionReason = ""
-		}},
-		{"unknown attribution with invented reason", func(s *CredentialSelection) {
-			s.Attribution = CredentialAttributionUnknown
-			s.AttributionReason = "key expired"
-		}},
-		{"known attribution with reason", func(s *CredentialSelection) {
-			s.AttributionReason = CredentialAttributionReasonPreArchive
-		}},
 		{"negative position", func(s *CredentialSelection) { s.CandidatePosition = -1 }},
 		{"negative launch attempt", func(s *CredentialSelection) { s.Launch.Attempt = -1 }},
-		{"negative requests", func(s *CredentialSelection) { s.Requests = -1 }},
-		{"counts exceed requests", func(s *CredentialSelection) { s.Requests = 1 }},
+		{"negative requests", func(s *CredentialSelection) { s.Requests = intp(-1) }},
+		{"counts exceed requests", func(s *CredentialSelection) { s.Requests = intp(1); s.Reported = 2 }},
+		{"counts without a launch total", func(s *CredentialSelection) { s.Requests = nil; s.Reported = 1 }},
 		{"untrusted cli", func(s *CredentialSelection) { s.CLI = "../claude" }},
 		{"bad provider", func(s *CredentialSelection) { s.Provider = "Anthropic!" }},
 		{"bad model", func(s *CredentialSelection) { s.Model = "not a model id!" }},
@@ -119,7 +120,7 @@ func TestCredentialSelectionValidation(t *testing.T) {
 			s.Kind = CredentialSelectionCooldownSkip
 			s.Skipped = []CredentialSkip{{Position: -1}}
 		}},
-		{"failure switch without previous", func(s *CredentialSelection) {
+		{"failure switch without any citation", func(s *CredentialSelection) {
 			s.Kind = CredentialSelectionFailureSwitch
 			s.PreviousProvider, s.PreviousModel, s.SwitchReason = "", "", ""
 		}},
@@ -142,6 +143,24 @@ func TestCredentialSelectionValidation(t *testing.T) {
 	}
 }
 
+// TestCredentialLaunchReusePinsAlias pins that the selection's launch
+// identity IS the existing JournalUsageLaunch — no parallel struct: the
+// alias holds, and the wire shape stays identical to the #645 record.
+func TestCredentialLaunchReusePinsAlias(t *testing.T) {
+	var l JournalUsageLaunch = CredentialLaunch{Session: "s", Member: "m", Delegation: 1, Launch: 2, Attempt: 1, Instance: "i"}
+	raw, err := json.Marshal(l)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back JournalUsageLaunch
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back != (JournalUsageLaunch{Session: "s", Member: "m", Delegation: 1, Launch: 2, Attempt: 1, Instance: "i"}) {
+		t.Fatalf("launch identity did not round-trip: %+v", back)
+	}
+}
+
 // TestCredentialSelectionOutcomeTotalsNotMerged pins the invariant that
 // launch totals stay on the selection record and per-request facts stay
 // usage.Fact rows: the selection JSON never gains a fact-shaped field,
@@ -154,8 +173,7 @@ func TestCredentialSelectionOutcomeTotalsNotMerged(t *testing.T) {
 		Kind:   CredentialSelectionInitial, CandidatePosition: 0,
 		Credential: ref,
 		Outcome:    CredentialOutcomeConfirmed,
-		Requests:   3, Reported: 2, TrueZero: 1,
-		Attribution: CredentialAttributionKnown,
+		Requests:   intp(3), Reported: 2, TrueZero: 1,
 	}
 	if err := s.Validate(); err != nil {
 		t.Fatalf("validate: %v", err)
@@ -168,7 +186,7 @@ func TestCredentialSelectionOutcomeTotalsNotMerged(t *testing.T) {
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	for _, key := range []string{"facts", "input_tokens", "output_tokens", "raw_usage", "cost"} {
+	for _, key := range []string{"facts", "input_tokens", "output_tokens", "raw_usage", "cost", "attribution"} {
 		if _, ok := probe[key]; ok {
 			t.Errorf("selection JSON carries per-request field %q", key)
 		}
@@ -177,6 +195,45 @@ func TestCredentialSelectionOutcomeTotalsNotMerged(t *testing.T) {
 		if _, ok := probe["fact_"+key]; ok {
 			t.Errorf("selection JSON leaks totals into fact-shaped field %q", key)
 		}
+	}
+}
+
+// TestCredentialSelectionRequestsNoEvidenceVsProvenZero pins that a nil
+// Requests (no recorded launch total) and a present zero (proven) stay
+// distinguishable on the wire.
+func TestCredentialSelectionRequestsNoEvidenceVsProvenZero(t *testing.T) {
+	ref := credentialSelectionFixture(t)
+	base := CredentialSelection{
+		Source: CredentialSourceTeam,
+		Launch: CredentialLaunch{Session: "s", Member: "m", Launch: 1, Attempt: 1, Instance: "i"},
+		Kind:   CredentialSelectionInitial, CandidatePosition: 0,
+		Credential: ref,
+		Outcome:    CredentialOutcomeUnknown,
+	}
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(raw), `"requests"`) {
+		t.Errorf("absent launch total was fabricated on the wire: %s", raw)
+	}
+	var back CredentialSelection
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back.Requests != nil {
+		t.Fatalf("nil total did not survive as nil: %+v", back.Requests)
+	}
+
+	proven := base
+	proven.Requests = intp(0)
+	proven.Outcome = CredentialOutcomeFailed
+	raw, err = json.Marshal(proven)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"requests":0`) {
+		t.Errorf("proven zero was omitted from the wire: %s", raw)
 	}
 }
 
@@ -192,8 +249,7 @@ func TestCredentialSelectionJSONShape(t *testing.T) {
 		Credential: ref,
 		Skipped:    []CredentialSkip{{Position: 0, Reason: "cooldown"}, {Position: 1}},
 		Outcome:    CredentialOutcomeConfirmed,
-		Requests:   1, TrueZero: 1,
-		Attribution: CredentialAttributionKnown,
+		Requests:   intp(1), TrueZero: 1,
 	}
 	if err := s.Validate(); err != nil {
 		t.Fatalf("validate: %v", err)
@@ -217,85 +273,75 @@ func TestCredentialSelectionJSONShape(t *testing.T) {
 	}
 }
 
-// TestCredentialAttributionReasonsClosed pins the closed reason set.
-func TestCredentialAttributionReasonsClosed(t *testing.T) {
-	for _, r := range []string{
+// TestCredentialAttributionSidecarPerRequest pins the per-request
+// attribution contract: one launch can carry requests that are proven and
+// requests that are unknown, each labelled on its own detail, with the
+// closed reason set; the launch-level record carries none of it.
+func TestCredentialAttributionSidecarPerRequest(t *testing.T) {
+	if err := ValidateCredentialAttribution(CredentialAttributionKnown, ""); err != nil {
+		t.Fatalf("known without reason rejected: %v", err)
+	}
+	for _, reason := range []string{
 		CredentialAttributionReasonPreArchive,
 		CredentialAttributionReasonUnlinked,
 		CredentialAttributionReasonSessionRotated,
 	} {
-		if !ValidCredentialAttributionReason(r) {
-			t.Errorf("reason %q should be valid", r)
+		if err := ValidateCredentialAttribution(CredentialAttributionUnknown, reason); err != nil {
+			t.Fatalf("unknown with reason %q rejected: %v", reason, err)
 		}
 	}
-	if ValidCredentialAttributionReason("rotated-key") {
-		t.Error("invented reason accepted")
+	if err := ValidateCredentialAttribution(CredentialAttributionUnknown, "key expired"); err == nil {
+		t.Fatal("invented reason accepted")
+	}
+	if err := ValidateCredentialAttribution(CredentialAttributionKnown, CredentialAttributionReasonPreArchive); err == nil {
+		t.Fatal("known attribution with reason accepted")
+	}
+	if err := ValidateCredentialAttribution("", CredentialAttributionReasonUnlinked); err == nil {
+		t.Fatal("reason without a state accepted")
+	}
+	if err := ValidateCredentialAttribution("partial", ""); err == nil {
+		t.Fatal("invented state accepted")
+	}
+	// No sidecar at all stays valid: surfaces without the admin fields
+	// are unchanged.
+	if err := ValidateCredentialAttribution("", ""); err != nil {
+		t.Fatalf("empty sidecar rejected: %v", err)
 	}
 }
 
-// TestValidCredentialIDShape pins the shape guard used by the query
-// filter: prefix + exactly 64 lowercase hex characters.
-func TestValidCredentialIDShape(t *testing.T) {
+// TestUsageReportAttributionSidecarValidation covers the additive admin
+// sidecar on the EXISTING UsageReport: selections validate, per-request
+// citations must carry an attribution state, the unattributed count is
+// non-negative, and a report with none of the new fields stays valid.
+func TestUsageReportAttributionSidecarValidation(t *testing.T) {
 	ref := credentialSelectionFixture(t)
-	if !validCredentialIDShape(ref.ID) {
-		t.Errorf("derived ID %q should pass the shape check", ref.ID)
+	selection := CredentialSelection{
+		Source: CredentialSourceTeam,
+		ID:     "team/s1/usage/launch-5/attempt-2/selection.json",
+		Launch: CredentialLaunch{Session: "s", Member: "m", Launch: 5, Attempt: 2, Instance: "i"},
+		Kind:   CredentialSelectionFailureSwitch, CandidatePosition: 1,
+		Credential:       ref,
+		PreviousProvider: "anthropic", PreviousModel: "m1", SwitchReason: "error",
+		Outcome: CredentialOutcomeUnknown,
+		// Outer locator so the selection stays joinable on its own.
+		Project: "p", Issue: "12", Device: "d1", RecordChannel: "team", RecordKey: "s",
 	}
-	for _, bad := range []string{
-		"", "cvv1-", "cvv1-" + strings.Repeat("0", 63),
-		"cvv1-" + strings.Repeat("G", 64),
-		"cvv2-" + strings.Repeat("a", 64),
-		ref.ID + "extra",
-	} {
-		if validCredentialIDShape(bad) {
-			t.Errorf("shape %q should be rejected", bad)
-		}
-	}
-}
-
-// TestUsageQueryCredentialAndMemberFilters covers the additive #1194
-// query fields: a well-formed credential ID passes, a malformed one is
-// rejected with the existing diagnostic style, and the pre-existing
-// behaviour without them is unchanged.
-func TestUsageQueryCredentialAndMemberFilters(t *testing.T) {
-	ref := credentialSelectionFixture(t)
-	q := UsageQuery{Credential: ref.ID, Member: "alpha", State: string(UsageStateReported)}
-	if err := q.Validate(); err != nil {
-		t.Fatalf("valid query rejected: %v", err)
-	}
-	q.Credential = "sk-ant-demo"
-	if err := q.Validate(); err == nil {
-		t.Fatal("raw credential value accepted as filter")
-	}
-	q.Credential = "cvv2-" + strings.Repeat("a", 64)
-	if err := q.Validate(); err == nil {
-		t.Fatal("wrong prefix accepted")
-	}
-	if err := (UsageQuery{}).Validate(); err != nil {
-		t.Fatalf("empty query no longer valid: %v", err)
-	}
-}
-
-// TestCredentialHistoryReportValidation covers the admin historical read
-// contract: selections validate, the unattributed count is non-negative,
-// and gaps ride along.
-func TestCredentialHistoryReportValidation(t *testing.T) {
-	ref := credentialSelectionFixture(t)
-	ok := CredentialHistoryReport{
-		Generated: time.Now().UTC().Format(time.RFC3339),
-		TimeZone:  "UTC",
-		Selections: []CredentialSelection{{
-			Source: CredentialSourceTeam,
-			Launch: CredentialLaunch{Session: "s", Member: "m", Launch: 1, Attempt: 2, Instance: "i"},
-			Kind:   CredentialSelectionFailureSwitch, CandidatePosition: 1,
-			Credential:       ref,
-			PreviousProvider: "anthropic", PreviousModel: "m1", SwitchReason: "error",
-			Outcome:     CredentialOutcomeUnknown,
-			Attribution: CredentialAttributionUnknown, AttributionReason: CredentialAttributionReasonPreArchive,
-		}},
+	ok := UsageReport{
+		Generated:  time.Now().UTC().Format(time.RFC3339),
+		TimeZone:   "UTC",
+		Selections: []CredentialSelection{selection},
+		Details: []UsageDetail{
+			{RecordKey: "s", CredentialSelection: selection.ID, CredentialAttribution: CredentialAttributionKnown},
+			{RecordKey: "s", CredentialSelection: selection.ID, CredentialAttribution: CredentialAttributionUnknown, CredentialAttributionReason: CredentialAttributionReasonSessionRotated},
+			{RecordKey: "s"},
+		},
 		Unattributed: 4,
 	}
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("valid report rejected: %v", err)
+	}
+	if !strings.Contains(selection.ID, CredentialSelectionName) {
+		t.Fatalf("selection ID should cite the named sidecar %q: %q", CredentialSelectionName, selection.ID)
 	}
 	bad := ok
 	bad.Unattributed = -1
@@ -306,5 +352,19 @@ func TestCredentialHistoryReportValidation(t *testing.T) {
 	bad.Selections[0].Kind = "guessed"
 	if err := bad.Validate(); err == nil {
 		t.Fatal("invalid selection accepted inside report")
+	}
+	bad = ok
+	bad.Details[0].CredentialAttribution = ""
+	if err := bad.Validate(); err == nil {
+		t.Fatal("selection citation without an attribution state accepted")
+	}
+	bad = ok
+	bad.Details[0].CredentialAttributionReason = CredentialAttributionReasonUnlinked
+	if err := bad.Validate(); err == nil {
+		t.Fatal("known attribution with reason accepted inside report")
+	}
+	bare := UsageReport{Generated: time.Now().UTC().Format(time.RFC3339), TimeZone: "UTC"}
+	if err := bare.Validate(); err != nil {
+		t.Fatalf("report without the sidecar no longer valid: %v", err)
 	}
 }
