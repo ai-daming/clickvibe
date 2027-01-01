@@ -111,15 +111,15 @@ func cliStateLinkGrants(cli, stateDir string) []string {
 		return nil
 	}
 	var out []string
-	for _, entry := range names.files {
-		trusted := filepath.Join(srcReal, entry.name)
+	for _, entry := range names.Files {
+		trusted := filepath.Join(srcReal, entry.Name)
 		tfi, err := os.Stat(trusted)
-		if err != nil || entry.dir != tfi.IsDir() {
+		if err != nil || entry.Dir != tfi.IsDir() {
 			continue
 		}
 		// A file-typed manifest entry must be a regular file: a device,
 		// FIFO or socket in the trusted source grants nothing.
-		if !entry.dir && !tfi.Mode().IsRegular() {
+		if !entry.Dir && !tfi.Mode().IsRegular() {
 			continue
 		}
 		grant, err := filepath.EvalSymlinks(trusted)
@@ -127,7 +127,7 @@ func cliStateLinkGrants(cli, stateDir string) []string {
 			continue
 		}
 		grant = filepath.Clean(grant)
-		p := filepath.Join(stateDir, entry.name)
+		p := filepath.Join(stateDir, entry.Name)
 		fi, err := os.Lstat(p)
 		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 			continue

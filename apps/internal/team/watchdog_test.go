@@ -578,3 +578,56 @@ func TestWatchdogProbeErrorDegradesSafelyAndKillsHung(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// TestWatchdogDoesNotCountLaunchOverhead: the no-progress bound describes a
+// silent member session, not the launch preparation before the model process
+// exists. A launch that is still preparing when the bound elapses must not be
+// cancelled — there is no process group to terminate — and the idle clock
+// restarts when the process actually starts, while a process that goes silent
+// after starting is still terminated at the bound, counted from its start.
+func TestWatchdogDoesNotCountLaunchOverhead(t *testing.T) {
+	t.Parallel()
+	tr := &team{guard: guard{noProgress: 400 * time.Millisecond}}
+
+	// Phase 1: launch preparation outlasts the bound while no process
+	// exists, then the member process starts and finishes quickly.
+	cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	prog := newProgressTracker()
+	stopWatch := tr.watchRoundWithProbe(cctx, cancel, prog, sampleProcessTree)
+	time.Sleep(700 * time.Millisecond)
+	if err := cctx.Err(); err != nil {
+		stopWatch()
+		t.Fatalf("the watchdog must not fire before the member process starts: %v", err)
+	}
+	_, err := runCommandNotify(cctx, []string{"sh", "-c", "sleep 0.3"}, t.TempDir(), "", nil, func(pid int) {
+		prog.setPGID(pid)
+	}, prog.touch)
+	if err != nil {
+		stopWatch()
+		t.Fatalf("a launch inside a still-live round must complete uncancelled: %v", err)
+	}
+	if cause := stopWatch(); cause != "" {
+		t.Fatalf("a member that starts and finishes inside the bound is not a watchdog event: %q", cause)
+	}
+
+	// Phase 2: a process that starts after the same launch overhead and then
+	// goes silent is terminated at the bound counted from its actual start.
+	cctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel2()
+	prog2 := newProgressTracker()
+	stopWatch2 := tr.watchRoundWithProbe(cctx2, cancel2, prog2, sampleProcessTree)
+	time.Sleep(700 * time.Millisecond)
+	start := time.Now()
+	_, err = runCommandNotify(cctx2, []string{"sh", "-c", "sleep 30"}, t.TempDir(), "", nil, func(pid int) {
+		prog2.setPGID(pid)
+	}, prog2.touch)
+	elapsed := time.Since(start)
+	cause := stopWatch2()
+	if err == nil || !strings.Contains(cause, "watchdog: no progress") {
+		t.Fatalf("a silent member process must still be terminated at the bound, err=%v cause=%q", err, cause)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("the silent bound must count from the process start, not the round start: killed after %v", elapsed)
+	}
+}
