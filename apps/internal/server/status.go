@@ -309,11 +309,23 @@ type statusView struct {
 // failed read or a genuinely unreadable eligibility check omits available
 // and adds a bounded, redacted diagnostic instead of presenting an unknown
 // count as 0.
+//
+// Issue #1188 extends the same row with waiting_dependencies: the
+// project's issues waiting only on open prerequisites (native blockers
+// or declared dependencies). The same wire discipline applies — an
+// explicit zero stays on the wire, an undecidable count is omitted with
+// its own bounded, redacted diagnostic — and the plain /api/status
+// envelope is untouched: the fields exist only on the opt-in rows.
 type projectTaskSummaryView struct {
 	Project        string  `json:"project"`
 	Running        int     `json:"running"`
 	Available      *int    `json:"available,omitempty"`
 	AvailableError *string `json:"available_error,omitempty"`
+	// Issue #1188: present (including an explicit 0) whenever the count is
+	// determinable; omitted with waiting_dependencies_error when a failed
+	// prerequisite read leaves it genuinely undecidable.
+	WaitingDependencies      *int    `json:"waiting_dependencies,omitempty"`
+	WaitingDependenciesError *string `json:"waiting_dependencies_error,omitempty"`
 }
 
 // runnerViews projects the registry: the copies happen inside the lock, the
@@ -697,11 +709,25 @@ func (s *Server) projectTaskSummaries(ctx context.Context, prefetched map[string
 		if read := prefetched[name]; read.err != nil {
 			reason := p.Diagnostic("待领取统计读取失败：" + read.err.Error())
 			v.AvailableError = &reason
-		} else if n, err := s.availableIssueCount(ctx, name, read.issues, read.records, snap); err != nil {
-			reason := p.Diagnostic("待领取统计读取失败：" + err.Error())
-			v.AvailableError = &reason
+			wreason := p.Diagnostic("等待依赖统计读取失败：" + read.err.Error())
+			v.WaitingDependenciesError = &wreason
 		} else {
-			v.Available = &n
+			if n, err := s.availableIssueCount(ctx, name, read.issues, read.records, snap); err != nil {
+				reason := p.Diagnostic("待领取统计读取失败：" + err.Error())
+				v.AvailableError = &reason
+			} else {
+				v.Available = &n
+			}
+			// Issue #1188: the waiting-dependencies count rides the same
+			// prefetched list facts and lease snapshot; its eligibility reads
+			// apply their own deterministic rule, so a failed source cannot
+			// un-decide a wait another source confirmed.
+			if w, err := s.waitingDependenciesCount(ctx, name, read.issues, read.records, snap); err != nil {
+				reason := p.Diagnostic("等待依赖统计读取失败：" + err.Error())
+				v.WaitingDependenciesError = &reason
+			} else {
+				v.WaitingDependencies = &w
+			}
 		}
 		out = append(out, v)
 	}
