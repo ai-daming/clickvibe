@@ -192,6 +192,27 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 	// through the team.toolchainDirs() consumption entry.
 	dirs := t.toolchainDirs()
 	asm = memberAssembly{close: func() {}}
+	// The configured development tools (#1198): a supported tool the frozen
+	// directories carry is selected through the one shared candidate
+	// strategy — the frozen precedence order and the verified probe — and
+	// its selected directory leads the member PATH, with the exact verified
+	// entry travelling as the read grant. A tool no configured directory
+	// carries resolves through the ambient PATH exactly as before; a
+	// candidate that cannot run under the real boundary records a note and
+	// the member keeps the ambient tool — assembly never blocks the launch.
+	var devResolved []*devToolRequirement
+	for _, spec := range toolenv.DevTools {
+		req := planDevTool(spec.Name, dirs)
+		if req == nil {
+			continue
+		}
+		if err := resolveDevTools(ctx, []*devToolRequirement{req}, wt, tmp, env, nil); err != nil {
+			asm.note(err.Error())
+			continue
+		}
+		devResolved = append(devResolved, req)
+	}
+
 	// Every return path, including a worktree with no declarations, states
 	// the sandbox environment facts once after the per-family diagnostics.
 	defer func() {
@@ -204,6 +225,7 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 	}()
 	snap := checkenv.DiscoverDeclarations(ctx, newWorktreeReader(wt))
 	if len(snap.Entries) == 0 && len(snap.Unknowns) == 0 {
+		applyMemberDevTools(&asm, devResolved)
 		return asm
 	}
 
@@ -355,31 +377,42 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 		resolved[tool] = res
 		kept = append(kept, req)
 	}
-	if len(kept) == 0 {
-		return asm
-	}
-	familyPlan := &toolPlan{byTool: map[toolenv.Tool]*toolRequirement{}, required: kept}
-	for _, req := range kept {
-		familyPlan.byTool[req.tool] = req
-	}
-	asm.close = finish
-	asm.additions = toolchainAdditions(familyPlan, resolved, tmp, env)
-	for _, req := range kept {
-		res := resolved[req.tool]
-		source := execprep.SourceHost
-		if res.releaseDir != "" {
-			source = execprep.SourceManaged
+	if len(kept) > 0 {
+		familyPlan := &toolPlan{byTool: map[toolenv.Tool]*toolRequirement{}, required: kept}
+		for _, req := range kept {
+			familyPlan.byTool[req.tool] = req
 		}
-		asm.selections = append(asm.selections, execprep.Selection{
-			Tool:          req.tool,
-			Version:       req.request,
-			ActualVersion: res.actual,
-			Source:        source,
-			Entry:         res.entry,
-			Release:       res.releaseDir,
-		})
+		asm.close = finish
+		asm.additions = toolchainAdditions(familyPlan, resolved, tmp, env)
+		for _, req := range kept {
+			res := resolved[req.tool]
+			source := execprep.SourceHost
+			if res.releaseDir != "" {
+				source = execprep.SourceManaged
+			}
+			asm.selections = append(asm.selections, execprep.Selection{
+				Tool:          req.tool,
+				Version:       req.request,
+				ActualVersion: res.actual,
+				Source:        source,
+				Entry:         res.entry,
+				Release:       res.releaseDir,
+			})
+		}
 	}
+	applyMemberDevTools(&asm, devResolved)
 	return asm
+}
+
+// applyMemberDevTools maps the resolved configured development tools into
+// the assembly: the exact verified entry as the read grant and the
+// selected directory leading the member PATH.
+func applyMemberDevTools(asm *memberAssembly, devResolved []*devToolRequirement) {
+	if len(devResolved) == 0 {
+		return
+	}
+	asm.selections = append(asm.selections, devToolSelections(devResolved)...)
+	asm.additions = prependDevToolDirs(devToolDirs(devResolved), asm.additions)
 }
 
 // memberTmpDir is the member's private temporary directory (the additions'

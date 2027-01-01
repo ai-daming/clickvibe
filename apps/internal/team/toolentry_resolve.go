@@ -75,8 +75,10 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 		// falls through to the next one and then to PATH. A compatible host
 		// lacking a required sibling stays a concrete prerequisite failure
 		// (the unchanged existing rule).
-		for _, host := range toolchainHostCandidates(dirs, probeBin) {
-			probeEnv := os.Environ()
+		for _, host := range toolchainHostCandidates(dirs, probeBin, wt, env) {
+			// One probe composition for every candidate flow: the environment
+			// the launch itself will effectively run under.
+			probeEnv := toolchainProbeEnv(env)
 			if tool == toolenv.Pnpm {
 				node := resolved[toolenv.Node]
 				if node == nil {
@@ -118,7 +120,7 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 					sels = append(sels, execprep.Selection{Tool: toolenv.Node, Entry: node.entry, Release: node.releaseDir, Source: execprep.SourceHost})
 				}
 			}
-			probeArgv := append([]string{res.entry}, probeVersionArg(tool))
+			probeArgv := append([]string{res.entry}, probeEntryArgv(tool, res.entry)...)
 			if v, phase, cause := toolchainProbeSandbox(ctx, probeArgv, func(text string) string { return parseProbeVersion(tool, text) }, probeEnv, env, wt, tmp, extraWritable, sels); cause != "" {
 				attempts.record("%s: %s: %s", host, phase, cause)
 				continue

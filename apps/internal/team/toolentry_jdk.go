@@ -26,7 +26,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
@@ -144,10 +143,7 @@ func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string
 		}
 		try(dirJava, dirJava)
 	}
-	if host, err := exec.LookPath(probeBin); err == nil {
-		if abs, absErr := filepath.Abs(host); absErr == nil {
-			host = abs
-		}
+	for _, host := range toolchainHostCandidates(nil, probeBin, wt, env) {
 		try(host, host)
 	}
 	for _, h := range jdkHostHomes() {

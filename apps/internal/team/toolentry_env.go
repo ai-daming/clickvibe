@@ -45,6 +45,15 @@ func toolchainEnvWritable(env, additions []string, tmp string, extraWritable []s
 	return append(out, extraWritable...)
 }
 
+// toolchainProbeEnv composes the complete environment a host candidate
+// probe runs under: the run's composed additions applied over the ambient
+// environment — the same environment the launch itself will effectively
+// run under. One composition for every candidate flow (managed families,
+// host JDK and the configured development tools alike).
+func toolchainProbeEnv(env []string) []string {
+	return append(overrideEnv(os.Environ(), env), env...)
+}
+
 // toolEnvPath reports the PATH the additions prepend to: an explicit PATH
 // already composed for this run, otherwise the host PATH. An empty host
 // PATH falls back to fixed system entries after the release bin, so a

@@ -251,11 +251,11 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 		resolved[req.tool] = res
 	}
 	// The command-named supported development tools (#1198) verify through
-	// the same sandboxed candidate flow; a configured candidate that cannot
-	// run under the real boundary fails the command pre-start with the
-	// recorded phase and cause.
+	// the one shared candidate strategy; a configured candidate that cannot
+	// run under the real boundary records its cause and the next candidate
+	// decides, so a broken first choice never blocks a usable second one.
 	if len(plan.devTools) > 0 {
-		if err := resolveDevTools(ctx, plan.devTools, argv, wt, tmp, env, extraWritable); err != nil {
+		if err := resolveDevTools(ctx, plan.devTools, wt, tmp, env, extraWritable); err != nil {
 			closeAll()
 			return nil, nil, func() {}, err
 		}
@@ -321,14 +321,21 @@ func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp stri
 // sharedPrepareRequest builds the shared execution-preparation request for
 // Team with its validated cache, supply, normalization and write-guard seams.
 func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement) execprep.Request {
+	// The shared candidate strategy's two seams: every managed Go/Node host
+	// selection — formal checks included — enumerates the same ordered
+	// candidates and verifies the accepted one under the same real boundary
+	// as the Team plan flow.
+	candidates, verify := t.toolchainHostCandidateSeams(env, wt, tmp, extraWritable)
 	return execprep.Request{
-		Argv:          argv,
-		Worktree:      wt,
-		Tmp:           tmp,
-		Env:           env,
-		ExtraWritable: extraWritable,
-		ExtraFamilies: extra,
-		HostDirs:      t.toolchainDirs(),
+		Argv:           argv,
+		Worktree:       wt,
+		Tmp:            tmp,
+		Env:            env,
+		ExtraWritable:  extraWritable,
+		ExtraFamilies:  extra,
+		HostDirs:       t.toolchainDirs(),
+		HostCandidates: candidates,
+		VerifyHost:     verify,
 		Cache: func() (path, root, issue string) {
 			if t.cachePath == "" {
 				return "", "", ""

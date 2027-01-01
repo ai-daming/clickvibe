@@ -22,8 +22,10 @@ package team
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 // toolchainDirExecutable returns the absolute path of one executable the
@@ -41,25 +43,41 @@ func toolchainDirExecutable(dir, name string) (string, bool) {
 	return p, true
 }
 
+// toolchainCandidatePath reports the launch-effective PATH the shared
+// candidate strategy's PATH fallback searches: an explicit PATH already
+// composed for this run — including an explicitly emptied one — otherwise
+// the host PATH. The same rule the shared execprep preparation applies.
+func toolchainCandidatePath(env []string) string {
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == "PATH" {
+			return v
+		}
+	}
+	return os.Getenv("PATH")
+}
+
 // toolchainHostCandidates returns the absolute host binaries to consider
-// for one tool, in selection order: the frozen development-tool directories
-// first, in the snapshot's precedence order, then the ambient PATH
-// selection. An absent snapshot yields exactly the PATH candidate, so the
-// behavior without a snapshot is unchanged. Every candidate still goes
-// through the same probe, compatibility rule and sibling check; the first
-// usable one wins and an incompatible or unprovable one falls through.
-func toolchainHostCandidates(dirs []string, probeBin string) []string {
+// for one tool, in the shared candidate strategy's selection order: the
+// frozen development-tool directories first, in the snapshot's precedence
+// order, then the launch-effective controlled PATH (an explicit PATH
+// already composed for this run, otherwise the host PATH, filtered through
+// procenv.ControlledPath — never the raw ambient process PATH, the same
+// authorized-directory rule the shared execprep preparation applies). An
+// absent snapshot yields exactly the PATH candidates, so the behavior
+// without a snapshot is unchanged. Every candidate still goes through the
+// same probe, compatibility rule and sibling check; the first usable one
+// wins and an incompatible or unprovable one falls through.
+func toolchainHostCandidates(dirs []string, probeBin, wt string, env []string) []string {
 	var out []string
 	for _, dir := range dirs {
 		if p, ok := toolchainDirExecutable(dir, probeBin); ok {
 			out = append(out, p)
 		}
 	}
-	if host, err := exec.LookPath(probeBin); err == nil {
-		if abs, absErr := filepath.Abs(host); absErr == nil {
-			host = abs
+	for _, dir := range procenv.ControlledPath(wt, nil, filepath.SplitList(toolchainCandidatePath(env))) {
+		if p, ok := toolchainDirExecutable(dir, probeBin); ok {
+			out = append(out, p)
 		}
-		out = append(out, host)
 	}
 	return out
 }

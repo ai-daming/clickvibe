@@ -237,9 +237,12 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 		}
 	} else {
 		// No managed family: a supported development tool (#1198) the run's
-		// frozen directories carry is prepared through the same frozen
-		// precedence and verified probe; anything else runs untouched.
-		plan.devTools = planDevTools(rawTarget, t.toolchainDirs())
+		// frozen directories carry is prepared through the one shared
+		// candidate strategy — the frozen precedence order and the verified
+		// probe — anything else runs untouched.
+		if req := planDevTool(rawTarget, t.toolchainDirs()); req != nil {
+			plan.devTools = []*devToolRequirement{req}
+		}
 	}
 
 	// Version facts come from the real entry argv and its effective working
@@ -298,7 +301,9 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 	if direct && !wrapper {
 		if primary != nil {
 			plan.pinTool = primary.tool
-		} else if len(plan.devTools) == 1 {
+		} else if len(plan.devTools) > 0 {
+			// One requirement per command-named tool: the selected configured
+			// entry is pinned whatever the number of its rejected candidates.
 			plan.pinDev = plan.devTools[0]
 		}
 	}

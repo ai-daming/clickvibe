@@ -153,6 +153,6 @@ func (t *team) preparePlanToolchain(ctx context.Context, argv []string, wt, tmp 
 	// The command-named supported development tools (#1198): one host
 	// selection each, with the probed actual version and the exact entry
 	// file as the read grant.
-	selections = append(selections, devToolSelections(plan)...)
+	selections = append(selections, devToolSelections(plan.devTools)...)
 	return execprep.Result{Launch: launch, Additions: additions, Selections: selections, Close: closeFn}, nil
 }
