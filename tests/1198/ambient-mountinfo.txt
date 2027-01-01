@@ -1,7 +1,0 @@
-1657 1639 0:153 / /usr/local ro,nosuid,nodev,relatime - tmpfs tmpfs rw,mode=755,uid=1000,gid=1000,inode64
-1670 1657 252:0 /usr/local/lib/node_modules/@musistudio/claude-code-router /usr/local/lib/node_modules/@musistudio/claude-code-router ro,nosuid,nodev,relatime master:1 - ext4 /dev/mapper/ubuntu--vg-ubuntu--lv rw
-1671 1657 252:0 /usr/local/lib/node_modules/reasonix /usr/local/lib/node_modules/reasonix ro,nosuid,nodev,relatime master:1 - ext4 /dev/mapper/ubuntu--vg-ubuntu--lv rw
-1790 1657 252:0 /usr/local/bin/mihomo /usr/local/bin/mihomo ro,nosuid,nodev,relatime master:1 - ext4 /dev/mapper/ubuntu--vg-ubuntu--lv rw
-1810 1670 252:0 /usr/local/lib/node_modules/@musistudio/claude-code-router /usr/local/lib/node_modules/@musistudio/claude-code-router ro,nosuid,nodev,relatime master:1 - ext4 /dev/mapper/ubuntu--vg-ubuntu--lv rw
-1811 1671 252:0 /usr/local/lib/node_modules/reasonix /usr/local/lib/node_modules/reasonix ro,nosuid,nodev,relatime master:1 - ext4 /dev/mapper/ubuntu--vg-ubuntu--lv rw
-1812 1790 252:0 /usr/local/bin/mihomo /usr/local/bin/mihomo ro,nosuid,nodev,relatime master:1 - ext4 /dev/mapper/ubuntu--vg-ubuntu--lv rw
