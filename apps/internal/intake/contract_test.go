@@ -1,12 +1,16 @@
 package intake
 
 import (
+	_ "embed"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 )
+
+//go:embed issue-contract.md
+var issueContract string
 
 // The embedded contract is a copy of the repo contract. Run
 // scripts/sync-embedded-protocols.sh from the repo root after editing

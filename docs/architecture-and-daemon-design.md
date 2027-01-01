@@ -84,10 +84,10 @@ clickvibe/
 │   ├── daemon/                      # [组件 2] Go 单二进制自治调度与执行引擎（内置 cv-worker）
 │   ├── feishu-bridge/               # [组件 3 - 可选] 飞书反馈通路薄服务（消费 Daemon API/SSE）
 │   └── dsh-plugin/                  # [组件 4] DSH 控制台插件（TypeScript / React）
-├── skills/                          # [组件 1 + 审查协议] 跨工具共享（grill / gh-issue / clickvibe-pr-analyze）
+├── skills/                          # [组件 1 + 审查协议] 跨工具共享（grill / manage-issues / clickvibe-pr-analyze）
 └── docs/
     ├── architecture-and-daemon-design.md  # 本文档：整体架构总纲与模块索引
-    ├── issue-contract.md                  # GitHub Issue 契约（供 $gh-issue、Lead 与 Reviewer 共用）
+    ├── issue-contract.md                  # Issue 契约（供 $manage-issues、Lead 与 Reviewer 共用）
     ├── design/
     │   ├── daemon.md                      # 组件 2 详细设计
     │   └── feishu-bridge.md               # 组件 3 详细设计（后续各模块按此目录递增）

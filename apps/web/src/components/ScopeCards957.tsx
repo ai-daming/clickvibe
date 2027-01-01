@@ -18,6 +18,7 @@ function depsLabel(item: { depends_on?: string[] }) {
 
 function itemLineLabel(item: ScopeItemOutcomeView, title?: string) {
   const parts = [itemIdentity(item, title), itemStateLabel(item.state)]
+  if (item.kept_ignored) parts.push('已按要求保留忽略')
   if (item.withdrawn) parts.push('已撤回（不放行）')
   const deps = depsLabel(item)
   if (deps) parts.push(deps)
@@ -54,6 +55,7 @@ export function ActiveScopeCard({ active, authorized, disabled, resuming, onStar
           return (
             <li key={item.local_id} className="break-words">
               <span className="font-medium">{item.title}</span>
+              {item.keep_ignored && <span className="text-inkMuted">（建单后保留忽略）</span>}
               {deps && <span className="text-inkMuted">（{deps}）</span>}
               {reuse && <span className="text-inkMuted">（{reuse}）</span>}
               {dup && <span className="text-inkMuted">（{dup}）</span>}

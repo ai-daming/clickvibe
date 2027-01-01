@@ -19,6 +19,10 @@ type dep struct {
 // Blockers returns the open native GitHub dependencies (blocked_by) of the
 // given issue, each rendered as owner/repo#number.
 func (h *Host) Blockers(ctx context.Context, issueID string) ([]string, error) {
+	return h.readBlockers(ctx, issueID, false)
+}
+
+func (h *Host) readBlockers(ctx context.Context, issueID string, includeClosed bool) ([]string, error) {
 	num, err := issueNumber(issueID)
 	if err != nil {
 		return nil, err
@@ -47,7 +51,10 @@ func (h *Host) Blockers(ctx context.Context, issueID string) ([]string, error) {
 		for _, d := range page {
 			switch {
 			case strings.EqualFold(d.State, "closed"):
-				continue
+				if !includeClosed {
+					continue
+				}
+				fallthrough
 			case strings.EqualFold(d.State, "open"):
 				if d.Number <= 0 {
 					return nil, &failure{phase: "read blockers", cause: fmt.Sprintf("open dependency: invalid number %d", d.Number)}
