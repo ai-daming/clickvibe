@@ -549,7 +549,13 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 		return protocol.Issue{}, failStatus(503, "建单", "请求记录保存失败，尚未提交")
 	}
 	e.mu.Unlock()
-	issue, err := e.desk.Create(ctx, c.Project, title, body, key)
+	create := e.desk.Create
+	if protected, ok := e.desk.(interface {
+		CreateIntakeIssue(context.Context, string, string, string, string) (protocol.Issue, error)
+	}); ok {
+		create = protected.CreateIntakeIssue
+	}
+	issue, err := create(ctx, c.Project, title, body, key)
 	e.mu.Lock()
 	if err != nil || issue.ID == "" {
 		// The external outcome is unknown: record the stage and keep the

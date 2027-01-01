@@ -18,6 +18,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/connector"
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/host"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -173,8 +174,12 @@ func (f *fakeArchiveIntake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func archiveE2ESetup(t *testing.T, root string, demo p.Project, beta p.Project, fd *fixture, fb *fixture, fake *fakeArchiveIntake, token string) (*Server, *httptest.Server) {
+func archiveE2ESetup(t *testing.T, root string, demo p.Project, beta p.Project, fb *fixture, fake *fakeArchiveIntake, token string) (*Server, *httptest.Server) {
 	t.Helper()
+	fd, err := host.Open(demo, root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s, err := New(root, []p.Project{demo, beta}, map[string]p.Host{"demo": fd, "beta": fb}, true)
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -211,11 +216,12 @@ func TestIntakeArchiveEndToEndWebCallsDecisionsIssueRestart(t *testing.T) {
 	defer fakeSrv.Close()
 	fake.tokenURL = fakeSrv.URL
 
-	demo, fd := boardRepo(t, "demo", "t1")
+	demo, _ := boardRepo(t, "demo")
+	gitTest(t, demo.Path, "config", "user.name", "Test")
+	gitTest(t, demo.Path, "config", "user.email", "test@example.org")
 	beta, fb := boardRepo(t, "beta", "t1")
 	root := t.TempDir()
-	s, srv := archiveE2ESetup(t, root, demo, beta, fd, fb, fake, token)
-	_ = s
+	s, srv := archiveE2ESetup(t, root, demo, beta, fb, fake, token)
 	client := srv.Client()
 
 	// 1. Web talk with a real uploaded attachment. The fake Intake archives
@@ -395,6 +401,10 @@ func TestIntakeArchiveEndToEndWebCallsDecisionsIssueRestart(t *testing.T) {
 		t.Fatalf("confirm issue: %v %s", err, raw)
 	}
 	issueID := confResp.Issue.ID
+	stored, err := s.hosts[demo.Name].Get(t.Context(), issueID)
+	if err != nil || stored.ID != issueID || hasTemporaryIgnore(stored) {
+		t.Fatalf("confirmed Issue was not released: %+v %v", stored, err)
+	}
 	// A refused confirm is archived separately and does not create an Issue.
 	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/api/conversations/confirm", strings.NewReader(fmt.Sprintf(`{"conversation_id":%q,"version":99}`, convID)))
 	req.SetBasicAuth("admin", "pw")
@@ -463,7 +473,7 @@ func TestIntakeArchiveEndToEndWebCallsDecisionsIssueRestart(t *testing.T) {
 		t.Fatalf("fake intake did not receive trusted archive binding: token=%q scope=%+v", savedToken, savedScope)
 	}
 	srv.Close()
-	s2, srv2 := archiveE2ESetup(t, root, demo, beta, fd, fb, fake, token)
+	s2, srv2 := archiveE2ESetup(t, root, demo, beta, fb, fake, token)
 	_ = s2
 	client2 := srv2.Client()
 	req, _ = http.NewRequest(http.MethodGet, srv2.URL+"/api/conversations/"+convID+"/archive", nil)

@@ -66,7 +66,7 @@ func deskConflictf(key, reason, format string, args ...any) p.DeskConflict {
 // idempotently. DependsOn order is insignificant.
 func deskIntentEqual(a, b p.DeskItemIntent) bool {
 	if a.Key != b.Key || a.Kind != b.Kind || a.ReuseIssueID != b.ReuseIssueID ||
-		a.Title != b.Title || a.Body != b.Body || a.RequestID != b.RequestID ||
+		a.KeepIgnored != b.KeepIgnored || a.Title != b.Title || a.Body != b.Body || a.RequestID != b.RequestID ||
 		len(a.DependsOn) != len(b.DependsOn) {
 		return false
 	}
@@ -434,6 +434,7 @@ func (s *Server) DeskSubmit(ctx context.Context, req p.DeskSubmitRequest) (p.Des
 			rec.State = prior.State
 			rec.IssueID = prior.IssueID
 			rec.Intent = prior.Intent
+			rec.Intent.KeepIgnored = it.KeepIgnored
 			rec.Attempt = prior.Attempt
 			rec.AttemptRevision = prior.AttemptRevision
 			rec.AttemptFacts = prior.AttemptFacts

@@ -36,14 +36,15 @@ const (
 // undecided items across later clarification rounds, while Duplicates alone
 // always remains the candidate list.
 type Proposal struct {
-	LocalID    string      `json:"local_id"`
-	RequestID  string      `json:"request_id,omitempty"`
-	Title      string      `json:"title"`
-	Body       string      `json:"body"`
-	DependsOn  []string    `json:"depends_on,omitempty"`
-	Duplicates []Duplicate `json:"duplicates,omitempty"`
-	Decision   string      `json:"decision,omitempty"`
-	Reuse      string      `json:"reuse,omitempty"`
+	KeepIgnored bool        `json:"keep_ignored,omitempty"`
+	LocalID     string      `json:"local_id"`
+	RequestID   string      `json:"request_id,omitempty"`
+	Title       string      `json:"title"`
+	Body        string      `json:"body"`
+	DependsOn   []string    `json:"depends_on,omitempty"`
+	Duplicates  []Duplicate `json:"duplicates,omitempty"`
+	Decision    string      `json:"decision,omitempty"`
+	Reuse       string      `json:"reuse,omitempty"`
 }
 
 // ProposalScope is one or more complete proposals agreed for the same scope.
@@ -92,6 +93,9 @@ func (s ProposalScope) Validate() error {
 				return fmt.Errorf("提案 %q 未选择沿用，却给出了沿用编号", p.LocalID)
 			}
 		case ProposalDecisionReuse:
+			if p.KeepIgnored {
+				return fmt.Errorf("沿用已有工单不能改变忽略标签")
+			}
 			if p.Reuse == "" {
 				return fmt.Errorf("提案 %q 选择了沿用，但缺少沿用的工单编号", p.LocalID)
 			}
