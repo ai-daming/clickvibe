@@ -197,15 +197,14 @@ export interface RuntimeStatus extends Omit<StatusResponse, 'runners' | 'teams' 
   incompleteLists?: Partial<Record<'runners' | 'teams' | 'projects' | 'project_tasks', true>>
 }
 
-// Issue #982: one configured project's row of the Runner 与 Team per-project
-// task overview. A missing running/available count stays undefined — an
-// unknown quantity is never displayed as 0; available_error carries the
-// server's bounded, redacted diagnostic for that cell.
+// Unknown counts stay undefined so they do not contribute to column totals.
 export interface RuntimeProjectTask {
   project: string
   running?: number
   available?: number
   availableError?: string
+  waitingDependencies?: number
+  waitingDependenciesError?: string
 }
 
 // Reads the opt-in project_tasks list. undefined (field absent — plain
@@ -246,11 +245,18 @@ function readProjectTasks(
     if (row.available !== undefined && !isCount(row.available)) {
       report(`项目 ${row.project} 的排队待领取工单数格式异常`)
     }
+    const waiting = row.waiting_dependencies
+    const waitingError = optionalText(row.waiting_dependencies_error)
+    const waitingCount = isCount(waiting) && !waitingError ? waiting : undefined
     return [{
       project: row.project,
       running: isCount(row.running) ? row.running : undefined,
       available: isCount(row.available) ? row.available : undefined,
       availableError: optionalText(row.available_error),
+      waitingDependencies: waitingCount,
+      waitingDependenciesError: waitingError ?? (waiting !== undefined && waitingCount === undefined
+        ? '等待依赖工单数格式异常。'
+        : undefined),
     }]
   })
 }
@@ -261,6 +267,7 @@ function readProjectTasks(
 export function projectTaskTotals(rows: RuntimeProjectTask[]): {
   running?: number
   available?: number
+  waitingDependencies?: number
 } {
   const total = (pick: (row: RuntimeProjectTask) => number | undefined) => {
     let sum = 0
@@ -271,7 +278,11 @@ export function projectTaskTotals(rows: RuntimeProjectTask[]): {
     }
     return sum
   }
-  return { running: total((r) => r.running), available: total((r) => r.available) }
+  return {
+    running: total((r) => r.running),
+    available: total((r) => r.available),
+    waitingDependencies: total((r) => r.waitingDependencies),
+  }
 }
 
 function nonempty(value: unknown): value is string {
