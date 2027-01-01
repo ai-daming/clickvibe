@@ -39,9 +39,9 @@ func fixtureCLIState(t *testing.T, cli string, files map[string]string) string {
 
 func TestParseIntakeSelector(t *testing.T) {
 	cases := []struct {
-		name     string
-		argv     []string
-		wantSel  intakeSelector
+		name    string
+		argv    []string
+		wantSel intakeSelector
 	}{
 		{"pi split flags", []string{"pi", "-m", "prov/model", "--provider", "prov"}, intakeSelector{model: "prov/model", provider: "prov"}},
 		{"pi equals forms", []string{"pi", "--model=prov/model", "--provider=prov"}, intakeSelector{model: "prov/model", provider: "prov"}},

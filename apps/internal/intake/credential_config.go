@@ -60,7 +60,7 @@ type credentialEvidence struct {
 
 // boundedReadFile reads a regular file with the credential configuration
 // bound. A missing file is not a failure: it is a fact (ok=false, missing
-//=true). Any other read error or an oversized file leaves recognition
+// =true). Any other read error or an oversized file leaves recognition
 // read-failed.
 func boundedReadFile(path string) (data []byte, missing, failed bool) {
 	st, err := os.Stat(path)
