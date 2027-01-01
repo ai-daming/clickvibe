@@ -51,13 +51,15 @@ func TestJdkHostHomesDiscoversRealAndSymlinkedInstalls(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "bin", "java"), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// A symlinked install (an IDE-managed JVM link) must be discovered and
-	// resolved to its real home.
 	realHome, err := filepath.EvalSymlinks(home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(realHome, filepath.Join(vms, "ide-jvm")); err != nil {
+	// A symlinked install (an IDE-managed JVM link) must be discovered and
+	// resolved to its real home. The link targets the bundle directory, so
+	// the discovered candidate is ide-jvm/Contents/Home.
+	bundle := filepath.Join(vms, "temurin-21.jdk")
+	if err := os.Symlink(bundle, filepath.Join(vms, "ide-jvm")); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", base)
@@ -65,9 +67,9 @@ func TestJdkHostHomesDiscoversRealAndSymlinkedInstalls(t *testing.T) {
 	homes := jdkHostHomes()
 	for i, h := range homes {
 		switch {
-		case h.Real == realHome && h.Path == filepath.Join(vms, "temurin-21.jdk", "Contents", "Home"):
+		case h.Path == filepath.Join(bundle, "Contents", "Home") && h.Real == realHome:
 			gotReal = &homes[i]
-		case h.Real == realHome && filepath.Dir(filepath.Dir(h.Path)) == vms:
+		case h.Path == filepath.Join(vms, "ide-jvm", "Contents", "Home") && h.Real == realHome:
 			gotLink = &homes[i]
 		}
 	}
@@ -76,10 +78,16 @@ func TestJdkHostHomesDiscoversRealAndSymlinkedInstalls(t *testing.T) {
 	if gotReal == nil || gotLink == nil {
 		t.Fatalf("jdkHostHomes = %+v, want the real install and the symlinked one (both resolving to %s)", homes, realHome)
 	}
-	if gotReal.Path == gotReal.Real {
-		t.Fatalf("real install = %+v, want Path distinct from Real", gotReal)
+	if gotReal.Path != filepath.Join(bundle, "Contents", "Home") {
+		t.Fatalf("real install = %+v, want the discovered candidate path under the bundle", gotReal)
 	}
-	if filepath.Base(filepath.Dir(filepath.Dir(gotLink.Path))) != vms || gotLink.Path == gotReal.Path {
+	if gotLink.Path != filepath.Join(vms, "ide-jvm", "Contents", "Home") {
 		t.Fatalf("symlinked install = %+v, want the discovered ide-jvm link path", gotLink)
+	}
+	if gotLink.Path == gotLink.Real {
+		t.Fatalf("symlinked install = %+v, want the canonical Home as Real", gotLink)
+	}
+	if gotReal.Real != gotLink.Real {
+		t.Fatalf("real = %+v, link = %+v, want both resolving to the same canonical Home", gotReal, gotLink)
 	}
 }
