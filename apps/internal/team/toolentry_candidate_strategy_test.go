@@ -278,3 +278,108 @@ func candidateMakeDir(t *testing.T, base, name string) (string, string) {
 	writeRealScript(t, make, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo \"GNU Make 4.3 ($0)\"; fi\n")
 	return dir, make
 }
+
+// TestStageDevToolBinOnlyOnMutualShadowing pins the staging rule: two
+// selected entries in different directories stage a bin directory of
+// symlinks only when one selected directory also carries the other tool's
+// name — the one shape a directory order cannot express — and the common
+// case creates nothing.
+func TestStageDevToolBinOnlyOnMutualShadowing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the staging is a Unix symlink directory")
+	}
+	base := t.TempDir()
+	tmp := filepath.Join(base, "tmp")
+	dirA := filepath.Join(base, "dir-a")
+	dirB := filepath.Join(base, "dir-b")
+	writeRealScript(t, filepath.Join(dirA, "cmake"), "#!/bin/sh\n")
+	writeRealScript(t, filepath.Join(dirB, "make"), "#!/bin/sh\n")
+
+	// cmake selected from A, make selected from B: no directory carries the
+	// other tool's name, so the plain directory PATH already expresses the
+	// selection and no staging directory is created.
+	reqs := []*devToolRequirement{
+		{name: "cmake", binDir: dirA, entry: filepath.Join(dirA, "cmake")},
+		{name: "make", binDir: dirB, entry: filepath.Join(dirB, "make")},
+	}
+	stage, err := stageDevToolBin(reqs, tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stage != "" {
+		t.Fatalf("no mutual shadowing must stage nothing, got %q", stage)
+	}
+
+	// A also carries make: A's make could shadow B's selected make on a
+	// plain directory PATH, so the selected entries are staged.
+	writeRealScript(t, filepath.Join(dirA, "make"), "#!/bin/sh\n")
+	stage, err = stageDevToolBin(reqs, tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stage == "" {
+		t.Fatal("a selected directory carrying the other tool's name must stage the entries")
+	}
+	for name, want := range map[string]string{"make": reqs[1].entry, "cmake": reqs[0].entry} {
+		got, err := os.Readlink(filepath.Join(stage, name))
+		if err != nil {
+			t.Fatalf("staged %s: %v", name, err)
+		}
+		if got != want {
+			t.Fatalf("staged %s links to %q, want the selected entry %q", name, got, want)
+		}
+	}
+}
+
+// TestMemberShellResolvesSelectedEntriesAcrossShadowedDirs drives the real
+// member entry (#1198): A's make is refused by the real boundary and B's
+// make is selected, while A's cmake is selected. A shell string inside the
+// member must resolve make to B's selected entry — never A's refused one
+// just because A also holds the selected cmake — and cmake to A's entry.
+func TestMemberShellResolvesSelectedEntriesAcrossShadowedDirs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("this fixture drives the Unix bubblewrap/sandbox-exec boundary")
+	}
+	useRealSandboxProbe(t)
+	refusingSandboxStandin(t, "broken-make")
+	t.Setenv("PATH", emptyHostPath(t))
+	base := t.TempDir()
+	dirA := filepath.Join(base, "dir-a")
+	brokenMake := filepath.Join(dirA, "make")
+	writeRealScript(t, brokenMake, "#!/bin/sh\nexit 3\n")
+	cmakeBin := filepath.Join(dirA, "cmake")
+	writeRealScript(t, cmakeBin, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo \"cmake version 3.29 ($0)\"; fi\n")
+	_, makeBin := candidateMakeDir(t, base, "dir-b")
+
+	tm, sink := cv1164Team(t, filepath.Join(t.TempDir(), "tools"))
+	tm.job.ToolchainDirs = &p.ToolchainDirs{Revision: 1, Dirs: []string{dirA, filepath.Dir(makeBin)}}
+	bin := cv1164ModelCLI(t, "echo \"make=$(command -v make)\"\nmake --version\necho \"cmake=$(command -v cmake)\"\ncmake --version\n")
+	wt := t.TempDir()
+	if err := cv1164Run(t, tm, "w1", bin, wt); err != nil {
+		t.Fatalf("real member launch: %v; notes: %v", err, cv1164Notes(sink))
+	}
+	report := cv1164Report(t, tm, "w1")
+	t.Logf("member launch report (shadowed dirs):\n%s", report)
+	if strings.Contains(report, brokenMake) {
+		t.Fatalf("the shell resolved the refused A make; report:\n%s", report)
+	}
+	if !strings.Contains(report, "GNU Make 4.3") {
+		t.Fatalf("the shell must actually run the selected make; report:\n%s", report)
+	}
+	// The staged entries are the isolation: each command name resolves
+	// through one symlink to exactly the entry the shared candidate strategy
+	// verified — B's make, never A's refused one beside A's selected cmake.
+	stage := filepath.Join(tm.dir, "tmp", "w1", "devtool-bin")
+	for name, want := range map[string]string{"make": makeBin, "cmake": cmakeBin} {
+		got, err := os.Readlink(filepath.Join(stage, name))
+		if err != nil {
+			t.Fatalf("staged %s: %v", name, err)
+		}
+		if got != want {
+			t.Fatalf("staged %s links to %q, want the selected entry %q", name, got, want)
+		}
+	}
+	if !strings.Contains(report, "cmake version 3.29") {
+		t.Fatalf("the shell must actually run the selected cmake; report:\n%s", report)
+	}
+}

@@ -18,6 +18,8 @@ package team
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
@@ -112,6 +114,56 @@ func resolveDevTools(ctx context.Context, reqs []*devToolRequirement, wt, tmp st
 	return nil
 }
 
+// stageDevToolBin builds the task-private bin directory that carries
+// exactly the selected entries under their command names (#1198). Whole
+// selected directories on PATH cannot express the selection when two
+// configured directories carry the same tool: A's refused X must never
+// shadow B's selected X just because A also holds a selected Y, and no
+// directory order fixes that mutual shadowing. The staging directory
+// resolves it with the selected-entry isolation the pinned argv[0]
+// already guarantees for the launched command itself: one symlink per
+// selected entry, ahead of every configured directory, so a shell string
+// or a child resolves each command name to exactly the entry the shared
+// candidate strategy verified. Each symlink target is the selection's own
+// read grant, so the boundary sees the same verified file. It returns
+// "" when no selected pair shadows — the common single-directory case
+// keeps the plain directory PATH — and the directory is created only when
+// the isolation is needed. Bounded: at most one entry per supported tool.
+func stageDevToolBin(reqs []*devToolRequirement, tmp string) (string, error) {
+	var selected []*devToolRequirement
+	for _, req := range reqs {
+		if req.entry != "" {
+			selected = append(selected, req)
+		}
+	}
+	shadowed := false
+	for _, a := range selected {
+		for _, b := range selected {
+			if a == b || b.binDir == a.binDir {
+				continue
+			}
+			if _, ok := toolchainDirExecutable(b.binDir, a.name); ok {
+				shadowed = true
+			}
+		}
+	}
+	if !shadowed {
+		return "", nil
+	}
+	stage := filepath.Join(tmp, "devtool-bin")
+	if err := os.MkdirAll(stage, 0o755); err != nil {
+		return "", fmt.Errorf("development tools: create the selected-entries bin directory: %w", err)
+	}
+	for _, req := range selected {
+		link := filepath.Join(stage, req.name)
+		_ = os.Remove(link)
+		if err := os.Symlink(req.entry, link); err != nil {
+			return "", fmt.Errorf("development tools: stage the selected %s entry: %w", req.name, err)
+		}
+	}
+	return stage, nil
+}
+
 // devToolDirs returns the selected directories of resolved development
 // tools, in requirement order, without duplicates.
 func devToolDirs(reqs []*devToolRequirement) []string {
@@ -127,10 +179,15 @@ func devToolDirs(reqs []*devToolRequirement) []string {
 	return dirs
 }
 
-// prependDevToolDirs prepends the development tools' directories to the
+// prependDevToolDirs prepends the development tools' selected-entries bin
+// directory (when one was staged) and then the tools' directories to the
 // composed additions' PATH, in requirement order, so children of the
-// command resolve the configured tools ahead of the ambient PATH.
-func prependDevToolDirs(dirs []string, additions []string) []string {
+// command resolve each configured tool to exactly its selected entry,
+// ahead of the ambient PATH.
+func prependDevToolDirs(stage string, dirs []string, additions []string) []string {
+	if stage != "" {
+		dirs = append([]string{stage}, dirs...)
+	}
 	if len(dirs) == 0 {
 		return additions
 	}
@@ -149,11 +206,13 @@ func prependDevToolDirs(dirs []string, additions []string) []string {
 	return append(additions, "PATH="+path)
 }
 
-// devToolAdditions prepends the selected development tools' directories to
-// the composed additions' PATH. A bare command is already pinned to its
-// absolute entry and needs no PATH entry of its own; shell strings and
-// children do.
-func devToolAdditions(plan *toolPlan, additions []string) []string {
+// devToolAdditions prepends the selected development tools' entries and
+// directories to the composed additions' PATH. A bare command is already
+// pinned to its absolute entry and needs no PATH entry of its own; shell
+// strings and children do. A staging failure fails the command pre-start:
+// composing the environment the command will actually run under is part
+// of the preparation, not a detail to degrade silently.
+func devToolAdditions(plan *toolPlan, additions []string, tmp string) ([]string, error) {
 	var dirs []string
 	for _, req := range plan.devTools {
 		if req.entry == "" || (plan.pinDev == req && !plan.shell) {
@@ -163,7 +222,11 @@ func devToolAdditions(plan *toolPlan, additions []string) []string {
 			dirs = append(dirs, req.binDir)
 		}
 	}
-	return prependDevToolDirs(dirs, additions)
+	stage, err := stageDevToolBin(plan.devTools, tmp)
+	if err != nil {
+		return nil, err
+	}
+	return prependDevToolDirs(stage, dirs, additions), nil
 }
 
 // parseDevToolVersion picks one bounded version line from a development

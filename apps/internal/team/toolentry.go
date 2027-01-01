@@ -261,7 +261,11 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 		}
 	}
 	additions := toolchainAdditions(plan, resolved, tmp, env)
-	additions = devToolAdditions(plan, additions)
+	additions, derr := devToolAdditions(plan, additions, tmp)
+	if derr != nil {
+		closeAll()
+		return nil, nil, func() {}, derr
+	}
 	// Final guard against the real Acquire Dir and the complete normalized
 	// writable set that sandboxPaths derives (including wt and the stage
 	// dir). Any refusal closes every installation acquired for this command.

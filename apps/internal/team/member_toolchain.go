@@ -225,7 +225,7 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 	}()
 	snap := checkenv.DiscoverDeclarations(ctx, newWorktreeReader(wt))
 	if len(snap.Entries) == 0 && len(snap.Unknowns) == 0 {
-		applyMemberDevTools(&asm, devResolved)
+		applyMemberDevTools(&asm, devResolved, tmp)
 		return asm
 	}
 
@@ -400,19 +400,26 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 			})
 		}
 	}
-	applyMemberDevTools(&asm, devResolved)
+	applyMemberDevTools(&asm, devResolved, tmp)
 	return asm
 }
 
 // applyMemberDevTools maps the resolved configured development tools into
 // the assembly: the exact verified entry as the read grant and the
-// selected directory leading the member PATH.
-func applyMemberDevTools(asm *memberAssembly, devResolved []*devToolRequirement) {
+// selected-entries staging (when two directories mutually shadow) and
+// selected directories leading the member PATH. A staging failure is a
+// note, not a launch failure: the member keeps the configured directories'
+// PATH and the ambient fallback exactly as before.
+func applyMemberDevTools(asm *memberAssembly, devResolved []*devToolRequirement, tmp string) {
 	if len(devResolved) == 0 {
 		return
 	}
 	asm.selections = append(asm.selections, devToolSelections(devResolved)...)
-	asm.additions = prependDevToolDirs(devToolDirs(devResolved), asm.additions)
+	stage, err := stageDevToolBin(devResolved, tmp)
+	if err != nil {
+		asm.note(err.Error())
+	}
+	asm.additions = prependDevToolDirs(stage, devToolDirs(devResolved), asm.additions)
 }
 
 // memberTmpDir is the member's private temporary directory (the additions'
