@@ -11,13 +11,16 @@ package team
 // build is the real Gradle distribution and the compiler is the real JDK.
 //
 // Stand-in boundary, stated explicitly:
-//   - REAL: runCheckEvidence (full sandbox + evidence entry), toolchainEnv
-//     (the shared selection entry), ./gradlew, the Gradle distribution, the
-//     JDK compilation and its artifacts.
-//   - STAND-IN: the member agent's model CLI is not launched — the member
-//     scenario exercises the same shared selection entry and environment a
-//     member command receives, with a real Gradle build in a second cwd.
-//     The fixture project itself is a fixture, not a business repository.
+//   - REAL: runCheckEvidence (full sandbox + evidence entry), the real
+//     session-member launch entry (newSession(...).run — the same entry
+//     the dispatch loop calls, including the real sandbox boundary and
+//     the member's development-tool assembly), toolchainEnv (the shared
+//     selection entry), ./gradlew, the Gradle distribution, the JDK
+//     compilation and its artifacts.
+//   - STAND-IN: only the member's model CLI itself is replaced — a locally
+//     controlled script that runs the exact configured Gradle argv inside
+//     the real launch and records the raw exit. The fixture project itself
+//     is a fixture, not a business repository.
 //
 // Preconditions, each reported precisely when unmet (unexecuted stays
 // visibly unexecuted):
@@ -278,6 +281,55 @@ func assertCompiledArtifacts(t *testing.T, wt string, what string) {
 	}
 }
 
+// memberGradleCLI writes the locally controlled model CLI stand-in for the
+// real session-member launch: its script runs the exact Gradle argv given
+// after the member id and worktree, records the combined output and the
+// raw exit code into the member's own CV_ARTIFACT_DIR, and exits with the
+// build's own exit code. The model network is never touched; the product
+// startup, environment composition, development-tool selection and sandbox
+// boundary around it are real.
+func memberGradleCLI(t *testing.T) string {
+	t.Helper()
+	script := "#!/bin/sh\n" +
+		`id="$1"` + "\n" +
+		`wt="$2"` + "\n" +
+		"shift 2\n" +
+		`report="$CV_ARTIFACT_DIR/gradle-member-$id.txt"` + "\n" +
+		`cd "$wt" || exit 97` + "\n" +
+		`"./gradlew" "$@" > "$report" 2>&1` + "\n" +
+		"code=$?\n" +
+		`echo "gradle_exit=$code" >> "$report"` + "\n" +
+		`echo '{"type":"result","is_error":false,"result":"gradle member build finished"}'` + "\n" +
+		"exit $code\n"
+	path := filepath.Join(t.TempDir(), "gradle-member-cli")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// memberGradleReport reads the report one member's stand-in CLI wrote
+// inside the real sandboxed launch.
+func memberGradleReport(t *testing.T, tk *team, id string) string {
+	t.Helper()
+	path := filepath.Join(tk.dir, "artifacts", id, "gradle-member-"+id+".txt")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("member %s Gradle report: %v", id, err)
+	}
+	return string(b)
+}
+
+// memberGradleExit extracts the raw exit code the stand-in recorded.
+func memberGradleExit(report string) string {
+	for _, line := range strings.Split(report, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "gradle_exit="); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 func TestRealGradleWrapperCompileCheckFromConfiguredJDKDir(t *testing.T) {
 	if os.Getenv("CV_TOOLENTRY_REAL_GRADLE") != "1" {
 		t.Skip("CV_TOOLENTRY_REAL_GRADLE=1 not set: the real Gradle formal check was not executed here " +
@@ -383,42 +435,63 @@ func TestRealGradleWrapperCompileCheckFromConfiguredJDKDir(t *testing.T) {
 		t.Fatalf("the formal check's recorded jdk entry %q is not under the verified real home %q (err %v)", jdkEntry, realHome, err)
 	}
 
-	// The member scenario: a second working directory, the same real build,
-	// through the shared selection entry (toolchainEnv) — the same entry
-	// every member command resolves through — followed by a real execution
-	// of the exact same ./gradlew argv with the composed environment. The
-	// member's model CLI is a stand-in here and is not launched; the executed
-	// commands are real.
-	memberTmp := filepath.Join(t.TempDir(), "member-tmp")
-	if err := os.MkdirAll(memberTmp, 0o700); err != nil {
-		t.Fatal(err)
+	// The member scenario (#1198 real launch boundary): the same Java build
+	// in a second working directory, driven through the real session-member
+	// launch entry (newSession(...).run — the same entry the dispatch loop
+	// calls for every member turn, including the real sandbox boundary and
+	// the member's frozen development-tool assembly) with only the model
+	// CLI replaced by a locally controlled stand-in whose script runs the
+	// exact configured argv ./gradlew compileJava compileTestJava
+	// --no-daemon inside the launch. The stand-in records the build output
+	// and the raw exit into its own CV_ARTIFACT_DIR (a directory the real
+	// launch boundary grants writable) and exits with the build's own exit
+	// code, so the raw exit propagates through the real boundary untouched.
+	const (
+		memberID   = "gradle-worker"
+		memberFail = "gradle-fail"
+	)
+	tk.sink = &memSink{}
+	tk.session = "real-gradle-member"
+	tk.members = map[string]*member{
+		memberID:   {id: memberID, role: "worker"},
+		memberFail: {id: memberFail, role: "worker"},
 	}
+	tk.inbox = map[string][]msg{}
+
+	cliBin := memberGradleCLI(t)
 	memberCtx, memberCancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer memberCancel()
-	_, memberAdditions, memberClose, err := tk.toolchainEnv(memberCtx, []string{"./gradlew", "compileJava", "compileTestJava", "--no-daemon"}, memberWt, memberTmp, []string{"TMPDIR=" + memberTmp}, nil)
-	if err != nil {
-		t.Fatalf("member JDK resolution failed: %v", err)
+
+	// The successful member build in the second cwd.
+	memberArgv := append([]string{cliBin, memberID, memberWt},
+		"compileJava", "compileTestJava", "--no-daemon")
+	if _, _, err := newSession(memberCtx, tk, tk.members[memberID], false).run(memberArgv, memberWt, "", launchSwitch{}); err != nil {
+		t.Fatalf("member real Gradle build (second cwd, real session-member launch) failed: %v", err)
 	}
-	defer memberClose()
-	isolated := filepath.Join(memberTmp, "gradle-user-home")
-	memberAdditions = append(memberAdditions, "GRADLE_USER_HOME="+isolated)
-	base := append([]string(nil), os.Environ()...)
-	cmd := exec.CommandContext(memberCtx, "./gradlew", "compileJava", "compileTestJava", "--no-daemon")
-	cmd.Dir = memberWt
-	cmd.Env = append(overrideEnv(base, memberAdditions), memberAdditions...)
-	setProbeProcessGroup(cmd)
-	cmd.Cancel = func() error {
-		killProbeGroup(cmd)
-		return nil
+	memberReport := memberGradleReport(t, tk, memberID)
+	if code := memberGradleExit(memberReport); code != "0" {
+		t.Fatalf("member build raw exit = %q, want 0; report:\n%s", code, memberReport)
 	}
-	cmd.WaitDelay = time.Second
-	memberOut, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("member real Gradle build (second cwd, shared selection) failed: %v\n%s", err, memberOut)
-	}
-	assertRealBuildOutput(t, string(memberOut), jdk, "member real Gradle build")
+	assertRealBuildOutput(t, memberReport, jdk, "member real Gradle build")
 	assertCompiledArtifacts(t, memberWt, "member real Gradle build")
 
+	// The raw-exit propagation proof: a failing Gradle invocation through
+	// the same real launch boundary exits with the build's own non-zero
+	// code — the boundary neither swallows nor rewrites it.
+	failArgv := append([]string{cliBin, memberFail, memberWt},
+		"nonexistent-fixture-task", "--no-daemon")
+	if _, _, err := newSession(memberCtx, tk, tk.members[memberFail], false).run(failArgv, memberWt, "", launchSwitch{}); err == nil {
+		t.Fatalf("the failing member build must propagate a non-zero raw exit, not succeed")
+	}
+	failReport := memberGradleReport(t, tk, memberFail)
+	if !strings.Contains(failReport, "BUILD FAILED") {
+		t.Fatalf("the failing member build report must show the real Gradle failure:\n%s", failReport)
+	}
+	if code := memberGradleExit(failReport); code == "" || code == "0" {
+		t.Fatalf("the failing member build raw exit = %q, want the build's own non-zero code; report:\n%s", code, failReport)
+	}
+
 	t.Logf("real Gradle formal check raw output:\n%s", res)
-	t.Logf("member real Gradle build raw output (second cwd):\n%s", memberOut)
+	t.Logf("member real Gradle build raw output (second cwd, real launch):\n%s", memberReport)
+	t.Logf("failing member build raw output:\n%s", failReport)
 }
