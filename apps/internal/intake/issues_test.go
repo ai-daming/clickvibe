@@ -81,7 +81,18 @@ func issueTestRecordedToolScript(t *testing.T, calls []issueTestTool, reply stri
 			issueTestShellQuote(payload), issueTestShellQuote(out))
 	}
 	fmt.Fprintf(&b, "printf '%%s' %s\n", issueTestShellQuote(reply))
-	return issueTestWriteScript(t, "model.sh", b.String()), dir
+	script := issueTestWriteScript(t, "model.sh", b.String())
+	// The recorder writes outside the per-call work directory so the test
+	// can inspect replies after cleanup. Grant only this script its output directory.
+	original := sandboxModelArgv
+	sandboxModelArgv = func(argv []string, callDir, workDir string, writable, readable []string) ([]string, error) {
+		if argv[0] == script {
+			writable = append(writable, dir)
+		}
+		return original(argv, callDir, workDir, writable, readable)
+	}
+	t.Cleanup(func() { sandboxModelArgv = original })
+	return script, dir
 }
 
 func issueTestToolScript(t *testing.T, calls []issueTestTool, reply string) string {
