@@ -540,12 +540,18 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 			// and the real transient, CI and external-service retry chains
 			// keep their own budgets.
 			w := d.Wait
-			w.Load = "目标领取请求被拒绝：" + p.Diagnostic(Safe(err))
-			d.Detail = s.waitDetailFor(w)
-			s.auditDelivery(pr, i, &d, w.Kind, attemptWaiting, d.Detail)
-			if e := d.save(ctx, pr, i.ID); e != nil {
-				unlock()
-				return p.Job{}, e
+			refusal := "目标领取请求被拒绝：" + p.Diagnostic(Safe(err))
+			// An identical refusal is already the persisted blocker (#1199):
+			// only the display note refreshes — the decision is not rewritten,
+			// audited or saved again for the same content.
+			if w.Load != refusal {
+				w.Load = refusal
+				d.Detail = s.waitDetailFor(w)
+				s.auditDelivery(pr, i, &d, w.Kind, attemptWaiting, d.Detail)
+				if e := d.save(ctx, pr, i.ID); e != nil {
+					unlock()
+					return p.Job{}, e
+				}
 			}
 			unlock()
 			return p.Job{}, nil

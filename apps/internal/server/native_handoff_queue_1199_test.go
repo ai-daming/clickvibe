@@ -32,6 +32,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -808,25 +809,47 @@ func TestHandoffQueue1199TargetRefusalKeepsBinding(t *testing.T) {
 	if !strings.Contains(w.Load, "目标领取请求被拒绝") {
 		t.Fatalf("refused claim lost the actual blocker display: %s", w.Load)
 	}
-	// The original platform stays isolated while the target blocks.
+	// The original platform stays isolated while the target blocks, and a
+	// repeated poll keeps the real dependency reason visible without
+	// rewriting the queued decision: the persisted wait, its load phrase
+	// and its revision stay exactly as the refusal left them.
 	h.claimEmpty(q1199macID, "darwin/arm64")
-	if d2 := readDecisionOr(t, t.Context(), h.pr, "opaque"); d2.Wait == nil || d2.Wait.Platform != "linux/amd64" {
-		t.Fatalf("original-platform poll dissolved the binding: %+v", d2.Wait)
+	before := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if before.Wait == nil || !strings.Contains(before.Wait.Load, "目标领取请求被拒绝") {
+		t.Fatalf("original-platform poll lost the actual blocker display: %+v", before.Wait)
 	}
-
-	for attempt := 0; attempt <= maxWaitCount; attempt++ {
-		d = readDecisionOr(t, t.Context(), h.pr, "opaque")
-		if d.Hold != "" || d.Wait == nil {
-			t.Fatalf("dependency still open at repeat %d: hold=%q wait=%+v", attempt, d.Hold, d.Wait)
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	after := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if after.revision != before.revision || after.Wait == nil || after.Wait.Load != before.Wait.Load {
+		t.Fatalf("repeated original-platform poll rewrote the queued decision: rev %q -> %q, load %q -> %+v", before.revision, after.revision, before.Wait.Load, after.Wait)
+	}
+	// The real /api/items view names the refusal reason and the actual
+	// waited-on dependency, field by field — no fake re-check clock.
+	var blocked *p.Item
+	for idx := range h.items() {
+		if h.items()[idx].Issue.ID == "opaque" {
+			blocked = &h.items()[idx]
 		}
-		h.advance(max(time.Second, d.Wait.Next.Sub(h.s.now())+time.Second))
-		h.beat(q1199linuxID, 5, 4, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
-		h.claimEmpty(q1199linuxID, "linux/amd64")
-		h.claimEmpty(q1199macID, "darwin/arm64")
+	}
+	if blocked == nil {
+		t.Fatal("opaque item missing from /api/items")
+	}
+	if blocked.Status != "blocked" || blocked.WaitKind != "model" {
+		t.Fatalf("items status/kind: %q/%q, want blocked/model", blocked.Status, blocked.WaitKind)
+	}
+	if !strings.Contains(blocked.Detail, "目标领取请求被拒绝") || !strings.Contains(blocked.Detail, "waiting for dependency") || !strings.Contains(blocked.Detail, "#depq") {
+		t.Fatalf("items detail lost the real dependency reason: %q", blocked.Detail)
+	}
+	if want := []string{h.pr.Name + "#depq"}; !slices.Equal(blocked.WaitingFor, want) {
+		t.Fatalf("items waiting_for %+v, want %v", blocked.WaitingFor, want)
+	}
+	if blocked.WaitNext != nil {
+		t.Fatalf("items WaitNext %+v, want no fake re-check clock", *blocked.WaitNext)
 	}
 
-	// The block clears: the same target completes the handoff — no human
-	// step, summary preserved.
+	// The block clears: the same target completes the handoff on the first
+	// normal request — no clock advance, no supplementary heartbeat, no
+	// human step, summary preserved.
 	h.fix.mu.Lock()
 	for i := range h.fix.issues {
 		if h.fix.issues[i].ID == "opaque" {
@@ -834,9 +857,10 @@ func TestHandoffQueue1199TargetRefusalKeepsBinding(t *testing.T) {
 		}
 	}
 	h.fix.mu.Unlock()
-	h.advance(waitBackoff(2, "model") + time.Second)
-	h.beat(q1199linuxID, 5, 4, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
 	h.claimEmpty(q1199macID, "darwin/arm64")
+	if d3 := readDecisionOr(t, t.Context(), h.pr, "opaque"); d3.Wait == nil || strings.Contains(d3.Wait.Load, "目标领取请求被拒绝") {
+		t.Fatalf("recovered poll still shows the stale refusal: %+v", d3.Wait)
+	}
 	j := h.claimMust(q1199linuxID, "linux/amd64")
 	if j.Issue.ID != "opaque" || j.NativeCheck != "native linux check" {
 		t.Fatalf("recovered claim lost the handoff: %+v", j)

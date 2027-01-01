@@ -869,6 +869,12 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 			x.Detail = waitLine(d.Wait)
 			x.WaitText = renderWaitLine(d.Wait, true)
 		}
+		// A live dependency note (#1199) rides its real waited-on references
+		// on the queued handoff's item view: the same note read below, gone
+		// the moment the note clears — no extra state.
+		if d.Wait.Capability == nil && len(note.waitingFor) > 0 {
+			x.WaitingFor = note.waitingFor
+		}
 	case reconcilingDelivery(&d, i):
 		// The receipt scan still owns the next action, even between a
 		// failed write and its first read-back after a restart.

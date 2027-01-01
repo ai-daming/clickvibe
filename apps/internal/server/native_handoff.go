@@ -86,21 +86,36 @@ type handoffFleet struct {
 // authority over the real handout — and only an explicit human pause or
 // cancel ends the handoff early.
 func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i p.Issue, d *decision, base string, w *extWait) (bool, error) {
+	// A request whose platform matches the persisted target always proceeds
+	// to the ordinary claim before any fleet read — never gated by the
+	// heartbeat's full/free split, any snapshot verdict, or a display read
+	// failure (#1199). A node updates its stats and claims its slots
+	// synchronously while the heartbeat travels separately, so a stale,
+	// lapsed or absent load report proves nothing about the slot the
+	// poller holds right now: the actual claim rules — the Server's
+	// capability gates and issue lease, plus the Runner's own slot gate —
+	// stay the only authority over the real handout. The snapshot below is
+	// display evidence only.
+	if current, ok := claimPlatformOf(ctx); ok && current.String() == w.Platform {
+		return true, nil
+	}
 	fleet, err := s.adjudicateHandoffFleet(ctx, pr, i.ID, base, w.Platform)
 	if err != nil {
 		return false, err
 	}
-	// A request whose platform matches the persisted target always proceeds
-	// to the ordinary claim — never gated by the heartbeat's full/free split
-	// or by any snapshot verdict. A node updates its stats and claims its
-	// slots synchronously while the heartbeat travels separately, so a
-	// stale, lapsed or absent load report proves nothing about the slot the
-	// poller holds right now: the actual claim rules — the Server's
-	// capability gates and issue lease, plus the Runner's own slot gate —
-	// stay the only authority over the real handout (#1199). The snapshot
-	// above is display evidence only.
-	if current, ok := claimPlatformOf(ctx); ok && current.String() == w.Platform {
-		return true, nil
+	// A proved dependency refusal the target's claim wrote (#1199) stays the
+	// displayed blocker while it actually holds: the note from the last
+	// claim failure still carries its live dependency references, so an
+	// original-platform poll keeps the reason instead of overwriting it
+	// with the fleet's load phrase. The same existing dependency check
+	// re-proves recovery, so the reason disappears on the first poll after
+	// the dependency clears — one note read, one dependency read, no new
+	// cache or state, and the ordinary phrase resumes.
+	if note := s.waitNote(pr.Name, i.ID); len(note.waitingFor) > 0 {
+		if err := s.checkDependencies(ctx, pr, dependencies(i), nil); err != nil {
+			return false, nil
+		}
+		s.clearWait(pr.Name, i.ID)
 	}
 	phrase := fleetPhrase(w.Platform, fleet)
 	if phrase == w.Load {
