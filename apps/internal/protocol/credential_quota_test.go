@@ -80,6 +80,12 @@ func TestCredentialQuotaWindowValidate(t *testing.T) {
 		}
 	}
 	over := 1.5
+	good = append(good,
+		// A trusted legacy source's monthly TIME_LIMIT window reports under
+		// its own kind; it may be as incomplete as any other window.
+		CredentialQuotaWindow{Kind: CredentialQuotaWindowMCPMonthly, UsedRatio: &ratio, ResetAt: &reset},
+		CredentialQuotaWindow{Kind: CredentialQuotaWindowMCPMonthly, ResetAt: &reset},
+	)
 	bad := []CredentialQuotaWindow{
 		{Kind: "monthly"}, // invented kind
 		{Kind: CredentialQuotaWindowFiveHour, UsedRatio: &over},      // out of range
@@ -106,6 +112,25 @@ func TestCredentialQuotaSnapshotValidate(t *testing.T) {
 	s.Tier = "GLM Coding <script>"
 	if err := s.Validate(); err == nil {
 		t.Fatal("raw vendor text accepted as tier")
+	}
+	// The tier vocabulary is an explicit allowlist, not a shape check: a
+	// token that is well-formed but not an allowed label stays off the wire.
+	for _, tier := range []string{"lite", "pro", "max"} {
+		s = *quotaSnapshot()
+		s.Tier = tier
+		if err := s.Validate(); err != nil {
+			t.Fatalf("allowed tier %q rejected: %v", tier, err)
+		}
+	}
+	for _, tier := range []string{"glm", "team", "enterprise", "GLM Coding <script>", "PRO"} {
+		s = *quotaSnapshot()
+		s.Tier = tier
+		if err := s.Validate(); err == nil {
+			t.Fatalf("non-allowed tier %q accepted", tier)
+		}
+		if ValidCredentialQuotaTier(tier) {
+			t.Fatalf("ValidCredentialQuotaTier accepted %q", tier)
+		}
 	}
 	s = *quotaSnapshot()
 	s.Windows = append(s.Windows, s.Windows[0])

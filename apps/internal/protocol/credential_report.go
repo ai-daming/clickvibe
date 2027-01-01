@@ -45,6 +45,14 @@ package protocol
 
 import "fmt"
 
+// CredentialQuotaReportVersion is the bootstrap protocol version that
+// marks a Server as quota-report compatible. An older Server decodes the
+// report with strict JSON decoding, so a node that carries quota
+// observations toward it would break the report; the node therefore only
+// includes QuotaObservations when its bootstrap response advertises this
+// version. This is the configuration-free protocol compatibility gate.
+const CredentialQuotaReportVersion = 1
+
 // Configuration scopes, from the most general to the most specific. Each
 // report entry names exactly one scope; more specific scopes override less
 // specific ones by the existing configuration rules, which this report
@@ -368,6 +376,12 @@ type CredentialProjectModels struct {
 type CredentialBootstrap struct {
 	Key      []byte                    `json:"key"`
 	Projects []CredentialProjectModels `json:"projects"`
+	// QuotaReportVersion, when present and at least
+	// CredentialQuotaReportVersion, tells the node this Server accepts
+	// quota observations in the credential report. An older Server omits
+	// the field; the node then leaves QuotaObservations empty, which keeps
+	// the old Server's strict JSON decoding intact.
+	QuotaReportVersion int `json:"quota_report_version,omitempty"`
 }
 
 // Validate enforces the bootstrap payload shape: each project entry a
