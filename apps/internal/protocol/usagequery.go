@@ -45,17 +45,25 @@ type UsageQuery struct {
 	// (UsageDetail.RecordKey for channel=team). It never carries a claim
 	// credential and never matches private intake conversations; empty
 	// filters nothing. Additive #832 field.
-	Session  string `json:"session,omitempty"`
-	Role     string `json:"role,omitempty"` // team role, or "intake"
+	Session string `json:"session,omitempty"`
+	Role    string `json:"role,omitempty"` // team role, or "intake"
+	// Member narrows to one team member identity (the launch record's
+	// non-secret member name). Additive #1194 field; empty filters nothing.
+	Member   string `json:"member,omitempty"`
 	Agent    string `json:"agent,omitempty"`
 	Device   string `json:"device,omitempty"`
 	CLI      string `json:"cli,omitempty"`
 	Provider string `json:"provider,omitempty"`
 	Model    string `json:"model,omitempty"`
-	State    string `json:"state,omitempty"` // reported, true-zero, missing
-	Date     string `json:"date,omitempty"`  // YYYY-MM-DD in TimeZone
-	TimeZone string `json:"time_zone,omitempty"`
-	Limit    int    `json:"limit,omitempty"`
+	// Credential narrows to one derived credential ID (the #1193
+	// CredentialIDPrefix form, admin-restricted). Shape-checked only; the
+	// Server matches exact archived IDs. Additive #1194 field; empty
+	// filters nothing and old behaviour is unchanged.
+	Credential string `json:"credential,omitempty"`
+	State      string `json:"state,omitempty"` // reported, true-zero, missing
+	Date       string `json:"date,omitempty"`  // YYYY-MM-DD in TimeZone
+	TimeZone   string `json:"time_zone,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
 }
 
 // Validate reports whether the query is well-formed. The diagnostic says
@@ -80,6 +88,9 @@ func (q UsageQuery) Validate() error {
 	}
 	if q.Limit < 0 {
 		return errors.New("limit 需要非负整数")
+	}
+	if q.Credential != "" && !validCredentialIDShape(q.Credential) {
+		return errors.New("credential 需要派生凭据 ID（cvv1- 前缀）")
 	}
 	return nil
 }
