@@ -95,6 +95,11 @@ func TestProbeEnvWithDirsDarwinFiltersAbsentAndNonDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	notDir := filepath.Join(root, "usr", "local", "bin")
+	// The parent directories must exist for the fixture to place a regular
+	// file at the candidate path; the file itself stays a non-directory.
+	if err := os.MkdirAll(filepath.Dir(notDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(notDir, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
