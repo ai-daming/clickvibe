@@ -4,16 +4,17 @@ package intake
 // credential reporting loop. It runs in its own goroutine, never touches
 // the discussion path and never launches a model: it fetches the derived
 // credential-ID key over the authenticated operations channel, recognizes
-// the actual startup configuration locally (credential_config.go), derives
-// the redacted IDs and posts the report. Failures retry at the fixed
-// interval with fixed, non-sensitive log phrases; the discussion and every
-// other Intake capability keep working regardless.
+// the actual startup configuration locally through the shared credrecog
+// rules, derives the redacted IDs and posts the report. Failures retry at
+// the fixed interval with fixed, non-sensitive log phrases; the discussion
+// and every other Intake capability keep working regardless.
 
 import (
 	"context"
 	"log/slog"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -25,42 +26,6 @@ const credentialReportInterval = 5 * time.Minute
 // intake-local instance identity: the Server attributes the report to the
 // intake installation it authenticated (Bearer CV_INTAKE_TOKEN) — the
 // authenticated channel is the single authority for who is reporting.
-
-// credentialUsageFor turns the local recognition into the redacted report
-// entry for the Intake role: device scope, the intake role, one candidate
-// (position 0, the actual startup selection), with the credential ID
-// derived locally from the operations-channel key. A key that has not been
-// delivered leaves recognition unknown with the fixed key-missing reason —
-// known facts stay, no ID is invented.
-func credentialUsageFor(ev credentialEvidence, key []byte) protocol.CredentialUsage {
-	ref := protocol.CredentialRef{State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonKeyMissing}
-	switch {
-	case ev.State == protocol.CredentialStateUnconfigured:
-		ref = protocol.CredentialRef{State: protocol.CredentialStateUnconfigured}
-	case ev.State == protocol.CredentialStateUnknown:
-		ref = protocol.CredentialRef{State: protocol.CredentialStateUnknown, Reason: ev.Reason}
-	case ev.State == protocol.CredentialStateIdentified && len(key) >= 32:
-		if id, err := protocol.DeriveCredentialID(key, ev.Service, ev.Subject, ev.material); err == nil {
-			ref = protocol.CredentialRef{State: protocol.CredentialStateIdentified, Subject: ev.Subject, ID: id}
-		} else {
-			// Unresolved service identity (no stable cross-device evidence):
-			// keep the known facts and mark the rest unknown. No ID is ever
-			// invented from a name or a token.
-			ref = protocol.CredentialRef{State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonServiceUnresolved}
-		}
-	}
-	return protocol.CredentialUsage{
-		Scope: protocol.CredentialScopeDevice,
-		Role:  protocol.CredentialRoleIntake,
-		Candidates: []protocol.CredentialCandidate{{
-			Position:   0,
-			Model:      ev.Model,
-			CLI:        ev.CLI,
-			Provider:   ev.Provider,
-			Credential: ref,
-		}},
-	}
-}
 
 // buildCredentialReport performs one bounded bootstrap-recognize-derive
 // cycle and returns the redacted report with its fixed logical source.
@@ -75,8 +40,8 @@ func buildCredentialReport(ctx context.Context, cfg Config, token string) (proto
 		slog.Warn("intake credential report bootstrap rejected")
 		return protocol.CredentialReport{}, false
 	}
-	ev := recognizeIntakeCredential(cfg.Model)
-	usage := credentialUsageFor(ev, bootstrap.Key)
+	ev := credrecog.Recognize(cfg.Model)
+	usage := ev.Usage(protocol.CredentialScopeDevice, protocol.CredentialRoleIntake, bootstrap.Key)
 	report := protocol.CredentialReport{Node: protocol.CredentialRoleIntake, Usages: []protocol.CredentialUsage{usage}}
 	if err := report.Validate(); err != nil {
 		// A locally produced report that fails validation is a defect, not

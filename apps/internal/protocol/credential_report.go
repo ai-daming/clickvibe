@@ -53,11 +53,18 @@ const (
 	CredentialScopeDevice   = "device"   // the Runner/Intake device default configuration
 	CredentialScopeProject  = "project"  // a project-level override
 	CredentialScopeIdentity = "identity" // an identity-level override
+	// CredentialScopeUnknown: the reporting node could not attribute the
+	// binding to one of the three scopes above (for example an older
+	// Server's bootstrap projection carries no tier evidence). The known
+	// project/identity pairing stays on the entry; the scope itself stays
+	// unknown and is never guessed.
+	CredentialScopeUnknown = "unknown"
 )
 
 // ValidCredentialScope reports whether s is a wire-valid configuration scope.
 func ValidCredentialScope(s string) bool {
-	return s == CredentialScopeDevice || s == CredentialScopeProject || s == CredentialScopeIdentity
+	return s == CredentialScopeDevice || s == CredentialScopeProject ||
+		s == CredentialScopeIdentity || s == CredentialScopeUnknown
 }
 
 // Roles a credential report entry can name. The first three are the Team
@@ -298,14 +305,19 @@ const (
 )
 
 // CredentialIdentityModel is one identity's model projection for the
-// bootstrap payload: the logical identity ID, its role, and the resolved
-// model preference (existing IdentityModel). Model is nil when the
-// projection could not be solved — the payload expresses a solve failure
-// as unknown, never as a guess.
+// bootstrap payload: the logical identity ID, its role, the resolved
+// model preference (existing IdentityModel), and — when the Server can
+// attribute it — the winning configuration tier as a CredentialScope*
+// value (identity model > project default > runner/global default, mapped
+// to identity > project > device). An unattributable projection leaves
+// Scope empty; the consumer then reports CredentialScopeUnknown instead
+// of guessing. Model is nil when the projection could not be solved — the
+// payload expresses a solve failure as unknown, never as a guess.
 type CredentialIdentityModel struct {
-	Identity string         `json:"identity"`        // logical identity ID
-	Role     string         `json:"role,omitempty"`  // CredentialRole*; empty = unknown
-	Model    *IdentityModel `json:"model,omitempty"` // resolved preference; nil = unknown
+	Identity string         `json:"identity"`
+	Role     string         `json:"role,omitempty"`
+	Scope    string         `json:"scope,omitempty"`
+	Model    *IdentityModel `json:"model,omitempty"` // nil = unknown
 }
 
 // CredentialProjectModels is one project's entry of the bootstrap payload:
@@ -341,6 +353,9 @@ func (b CredentialBootstrap) Validate() error {
 			}
 			if m.Role != "" && !ValidCredentialRole(m.Role) {
 				return fmt.Errorf("projects[%d].models[%d]: role is not valid", i, j)
+			}
+			if m.Scope != "" && !ValidCredentialScope(m.Scope) {
+				return fmt.Errorf("projects[%d].models[%d]: scope is not valid", i, j)
 			}
 			if m.Model != nil {
 				if m.Model.CLI != "" && !ValidIdentityCLI(m.Model.CLI) {

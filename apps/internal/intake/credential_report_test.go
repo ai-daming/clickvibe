@@ -6,12 +6,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -70,6 +73,33 @@ func newCredentialOpsServer(t *testing.T, token string) (*credentialOpsServer, *
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return s, srv
+}
+
+// fixtureCLIState writes a controlled CLI state source directory and points
+// its env override at it, exactly the source the launches install.
+func fixtureCLIState(t *testing.T, cli string, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	envKey := ""
+	switch cli {
+	case credrecog.NativePi:
+		envKey = "PI_CODING_AGENT_DIR"
+	case credrecog.NativeCodex:
+		envKey = "CODEX_HOME"
+	case credrecog.NativeClaude:
+		envKey = "CLAUDE_CONFIG_DIR"
+	}
+	t.Setenv(envKey, dir)
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
 
 func intakeReportConfig(server, dataDir string) Config {

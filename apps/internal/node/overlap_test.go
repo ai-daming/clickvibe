@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +25,17 @@ func TestOldTeamExitingDoesNotStopPolling(t *testing.T) {
 	called := make(chan bool, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/exec/heartbeat" || r.URL.Path == "/api/v1/exec/heartbeat-paths" || r.URL.Path == "/api/v1/exec/heartbeat-capabilities" || r.URL.Path == "/api/v1/exec/diagnostic" {
+			w.Write([]byte("{}"))
+			return
+		}
+		// #1193: the credential reporter polls the node operations channel
+		// beside the claim loop; both routes are legitimate Runner traffic.
+		if r.URL.Path == p.CredentialBootstrapPath {
+			w.Header().Set("Cache-Control", "no-store")
+			json.NewEncoder(w).Encode(p.CredentialBootstrap{Key: []byte(strings.Repeat("K", 32))})
+			return
+		}
+		if r.URL.Path == p.CredentialReportPath {
 			w.Write([]byte("{}"))
 			return
 		}
