@@ -970,14 +970,20 @@ func TestDeskGitHubTransportEndToEnd(t *testing.T) {
 		t.Fatalf("B = %+v, want created as 11", got)
 	}
 
-	// Release phase: the marker search and the label removal over gh.
+	// Finish native relationships and verify the whole group before release.
 	f.setRules(t,
+		ghRule{"@1:api --paginate repos/acme/demo/issues/11/dependencies/blocked_by", "0", "[]", ""},
+		ghRule{"api repos/acme/demo/issues/10", "0", `{"id":871,"number":10}`, ""},
+		ghRule{"api -X POST repos/acme/demo/issues/11/dependencies/blocked_by -F issue_id=871", "0", "{}", ""},
+		ghRule{"api --paginate repos/acme/demo/issues/11/dependencies/blocked_by", "0", `[{"state":"open","number":10,"repository_url":"https://api.github.com/repos/acme/demo"}]`, ""},
 		ghRule{"auth status", "0", "", ""},
 		ghRule{"api user --jq *", "0", "octocat", ""},
 		ghRule{"@1:issue view 10 --repo acme/demo*", "0", ghIssueJSON(10, "OPEN", ghBody("do A", "rA"), "ready", "clickvibe", "clickvibe:ignore"), ""},
 		ghRule{"@2:issue view 10 --repo acme/demo*", "0", ghIssueJSON(10, "OPEN", ghBody("do A", "rA"), "ready", "clickvibe", "clickvibe:ignore"), ""},
 		ghRule{"@3:issue view 10 --repo acme/demo*", "0", ghIssueJSON(10, "OPEN", ghBody("do A", "rA"), "ready", "clickvibe", "clickvibe:ignore"), ""},
 		ghRule{"@4:issue view 10 --repo acme/demo*", "0", ghIssueJSON(10, "OPEN", ghBody("do A", "rA"), "ready", "clickvibe", "clickvibe:ignore"), ""},
+		ghRule{"@5:issue view 10 --repo acme/demo*", "0", ghIssueJSON(10, "OPEN", ghBody("do A", "rA"), "ready", "clickvibe", "clickvibe:ignore"), ""},
+		ghRule{"@6:issue view 10 --repo acme/demo*", "0", ghIssueJSON(10, "OPEN", ghBody("do A", "rA"), "ready", "clickvibe", "clickvibe:ignore"), ""},
 		ghRule{"issue view 10 --repo acme/demo*", "0", ghIssueJSON(10, "OPEN", ghBody("do A", "rA"), "ready"), ""},
 		ghRule{"issue view 11 --repo acme/demo*", "0", ghIssueJSON(11, "OPEN", ghBody("do B", "rB")+"\\\\n\\\\nDepends-on: demo#10", "ready", "clickvibe", "clickvibe:ignore"), ""},
 		ghRule{"issue list --repo acme/demo --state all --search *", "0", "[" + ghIssueJSON(10, "OPEN", ghBody("do A", "rA"), "ready", "clickvibe", "clickvibe:ignore") + "]", ""},
@@ -993,6 +999,12 @@ func TestDeskGitHubTransportEndToEnd(t *testing.T) {
 	rel, err := s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"A"}})
 	if err != nil {
 		t.Fatalf("release over fake gh: %v", err)
+	}
+	calls := strings.Join(f.calls(t), " ")
+	add := strings.Index(calls, "issue_id=871")
+	remove := strings.Index(calls, "removeLabelsFromLabelable")
+	if add < 0 || remove < add {
+		t.Fatal("native dependency must precede label release")
 	}
 	if got := deskFindResult(rel.Items, "A"); got.State != p.DeskItemReleased {
 		t.Fatalf("A = %+v, want released over the gh transport", got)

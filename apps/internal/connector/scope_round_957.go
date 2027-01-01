@@ -135,7 +135,7 @@ func requireSameScope(stored, given dialog.ProposalScope) error {
 	for i, s := range stored.Items {
 		g := given.Items[i]
 		if g.LocalID != s.LocalID || g.Title != s.Title || g.Body != s.Body ||
-			g.Decision != s.Decision || g.Reuse != s.Reuse ||
+			g.KeepIgnored != s.KeepIgnored || g.Decision != s.Decision || g.Reuse != s.Reuse ||
 			!sameDepends(g.DependsOn, s.DependsOn) {
 			return failStatus(502, "Intake", "范围回执与当前范围不一致，已保留当前范围，请重试")
 		}

@@ -23,9 +23,7 @@ import (
 // deskGateCreate performs the gate-checked creation write and returns the
 // created issue from a fresh cache read. Order of operations:
 //
-//  1. format the message through the library's own gspm.IssueMessage (the
-//     options carry only labels, no reference fields, so the header
-//     resolution CreateIssue would run is a no-op here);
+//  1. format the message through the library's own gspm.IssueMessage with resolved blocker references;
 //  2. commit-tree the prepared message onto the pinned pm tip — the pm
 //     branch versions are empty-tree commits, exactly what the library's
 //     CreateCommitOnBranch builds — without moving any reference;
@@ -39,6 +37,14 @@ import (
 func (h *localHost) deskGateCreate(ctx context.Context, ws gitmsg.Workspace, title, body, requestID string, opts gspm.CreateIssueOptions) (protocol.Issue, error) {
 	if strings.TrimSpace(title) == "" {
 		return protocol.Issue{}, errCause("temporary ignore create", fmt.Sprintf("project %q: the issue subject cannot be empty; nothing was written", h.project.Name))
+	}
+	refs, err := h.localBlockers(protocol.DeclaredDependencies(body))
+	if err != nil {
+		return protocol.Issue{}, &protocol.PreflightError{Err: err}
+	}
+	opts.BlockedBy, err = gspm.ResolveHeaderRefs(ws, refs, "blocked-by", gspm.ItemTypeIssue, nil)
+	if err != nil {
+		return protocol.Issue{}, &protocol.PreflightError{Err: err}
 	}
 	content, err := gspm.IssueMessage(title, body, opts)
 	if err != nil {

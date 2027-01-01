@@ -37,14 +37,26 @@ const (
 // records stay in the archived evidence; the handoff names the limit.
 const platformVerifyKeep = 8
 
+// platformVerifyCaseRecord is one required Go test case's classified fact
+// on one command (#1190). A required case the receipt did not report is
+// kept with the outcome no result and the bounded incomplete-evidence
+// cause, so absence stays visible in the journal and handoff.
+type platformVerifyCaseRecord struct {
+	Package string `json:"package"`
+	Test    string `json:"test"`
+	Outcome string `json:"outcome"` // passed | failed | untested | no result
+	Cause   string `json:"cause,omitempty"`
+}
+
 // platformVerifyCommandRecord is one requested command's classified result,
 // copied from the receipt when one arrived.
 type platformVerifyCommandRecord struct {
-	Name     string `json:"name"`
-	Argv     string `json:"argv"`
-	Outcome  string `json:"outcome"`
-	ExitCode *int   `json:"exit_code,omitempty"`
-	Cause    string `json:"cause,omitempty"`
+	Name     string                     `json:"name"`
+	Argv     string                     `json:"argv"`
+	Outcome  string                     `json:"outcome"`
+	ExitCode *int                       `json:"exit_code,omitempty"`
+	Cause    string                     `json:"cause,omitempty"`
+	Cases    []platformVerifyCaseRecord `json:"cases,omitempty"`
 }
 
 // platformVerifyRecord is the bounded, structured body of one
@@ -173,9 +185,19 @@ func (s *toolSession) platformVerifyEvidence(outcome, cause string, startedAt ti
 				rec.EndedAt = r.EndedAt.UTC().Format(time.RFC3339Nano)
 			}
 		}
+	}
+	// Per-command records — and each command's required Go case facts (#1190)
+	// — are built from the posted request whenever one exists, so even an
+	// unknown echo or an old receipt without case facts shows every required
+	// case with its reason for having no result.
+	if req != nil {
+		var receipt *protocol.PlatformVerifyReceipt
+		if st != nil {
+			receipt = st.Receipt
+		}
 		results := map[string]protocol.PlatformVerifyCommandResult{}
-		if r := st.Receipt; r != nil {
-			for _, c := range r.Commands {
+		if receipt != nil {
+			for _, c := range receipt.Commands {
 				results[c.Name] = c
 			}
 		}
@@ -183,6 +205,19 @@ func (s *toolSession) platformVerifyEvidence(outcome, cause string, startedAt ti
 			cr := platformVerifyCommandRecord{Name: oneLine(c.Name), Argv: oneLine(strings.Join(c.Argv, " ")), Outcome: "no result"}
 			if r, ok := results[c.Name]; ok {
 				cr.Outcome, cr.ExitCode, cr.Cause = oneLine(r.Outcome), r.ExitCode, oneLine(r.Cause)
+			}
+			facts := map[protocol.PlatformVerifyGoCase]protocol.PlatformVerifyGoCaseResult{}
+			if r, ok := results[c.Name]; ok {
+				for _, f := range r.GoCases {
+					facts[protocol.PlatformVerifyGoCase{Package: f.Package, Test: f.Test}] = f
+				}
+			}
+			for _, want := range c.Required {
+				cc := platformVerifyCaseRecord{Package: oneLine(want.Package), Test: oneLine(want.Test), Outcome: "no result", Cause: protocol.PlatformVerifyCaseNoFactCause}
+				if f, ok := facts[want]; ok {
+					cc.Outcome, cc.Cause = oneLine(f.Outcome), oneLine(f.Cause)
+				}
+				cr.Cases = append(cr.Cases, cc)
 			}
 			rec.Commands = append(rec.Commands, cr)
 		}
@@ -233,6 +268,11 @@ func (t *team) recheckPlatformVerifyEvidence(recs []platformVerifyRecord) []plat
 // platformVerifyHandoffKeep bounds how many of the most recent
 // platform-verify records the reviewer's brief carries.
 const platformVerifyHandoffKeep = 8
+
+// platformVerifyHandoffCaseKeep bounds how many required-case entries one
+// handoff record renders before an explicit "N more" tail; the full list
+// stays in the journal record.
+const platformVerifyHandoffCaseKeep = 12
 
 // platformVerifyHandoffNotes renders the bounded platform re-verify section
 // for a reviewer brief, next to the #824 execution facts. An empty window
@@ -303,6 +343,29 @@ func platformVerifyHandoffNotes(recs []platformVerifyRecord) string {
 				cmds = append(cmds, s)
 			}
 			add("commands=[%s]", oneLine(strings.Join(cmds, "; ")))
+		}
+		// #1190: every required case stays visible with its own fact — pass,
+		// fail, skip or no result — never inferred from the command exit. The
+		// rendered list is bounded, and an omission is counted, not silent.
+		var caseParts []string
+		caseTotal := 0
+		for _, c := range r.Commands {
+			for _, cc := range c.Cases {
+				caseTotal++
+				if len(caseParts) < platformVerifyHandoffCaseKeep {
+					s := c.Name + ":" + cc.Package + "/" + cc.Test + "=" + cc.Outcome
+					if cc.Cause != "" && cc.Outcome != "passed" {
+						s += "(" + cc.Cause + ")"
+					}
+					caseParts = append(caseParts, s)
+				}
+			}
+		}
+		if len(caseParts) > 0 {
+			if n := caseTotal - len(caseParts); n > 0 {
+				caseParts = append(caseParts, fmt.Sprintf("+%d more required case(s) in the journal", n))
+			}
+			add("required_cases=[%s]", oneLine(strings.Join(caseParts, "; ")))
 		}
 		b.WriteString("\n- " + strings.Join(parts, " "))
 	}

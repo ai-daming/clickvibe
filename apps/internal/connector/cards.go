@@ -579,6 +579,9 @@ func (h *feishuHub) scopeStartCard(root, round string, as *ActiveScope) map[stri
 			if p.Decision == dialog.ProposalDecisionReuse {
 				line += "（沿用 #" + clipRunes(strings.TrimPrefix(p.Reuse, "#"), 40) + "）"
 			}
+			if p.KeepIgnored {
+				line += "｜建单后保留忽略"
+			}
 			if len(p.DependsOn) > 0 {
 				line += "｜依赖：" + clipRunes(strings.Join(p.DependsOn, "、"), 120)
 			}

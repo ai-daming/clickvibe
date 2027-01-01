@@ -184,7 +184,7 @@ func (e *Engine) prepareScopeGroup(ctx context.Context, ops deskOps, c *conversa
 	g = startGroupByID(c.StartGroups, groupID)
 	for _, it := range g.Items {
 		if !it.Withdrawn && it.State == p.DeskItemUnknown {
-			e.scopeGroupReasonLocked(c, groupID, "第"+it.Key+"项创建结果未确认：已建工单保持忽略；可再次点击开工核对后继续")
+			e.scopeGroupReasonLocked(c, groupID, "第"+it.Key+"项创建结果未确认，若缺少忽略标签可能被领取，请核对后再点击开工继续")
 			_ = e.saveLocked()
 			return e.scopeGroupTurn(c, groupID, nil)
 		}
@@ -204,7 +204,7 @@ func (e *Engine) prepareScopeGroup(ctx context.Context, ops deskOps, c *conversa
 }
 
 // releaseScopeGroup releases the created items whose dependencies are
-// ready. One item's failure never releases or blocks another; the guard
+// ready. The server stops on the first uncertain removal. The guard
 // refuses a release whose associations are not durably recorded.
 func (e *Engine) releaseScopeGroup(ctx context.Context, ops deskOps, c *conversation, user, groupID string) (Turn, error) {
 	g := startGroupByID(c.StartGroups, groupID)
@@ -235,7 +235,7 @@ func (e *Engine) releaseScopeGroup(ctx context.Context, ops deskOps, c *conversa
 	res, err := ops.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scopeArg, Revision: g.Revision, Keys: keys, Associations: assoc})
 	e.mu.Lock()
 	if err != nil {
-		e.scopeGroupReasonLocked(c, groupID, "放行未确认：已建工单保持忽略，可再次点击开工恢复")
+		e.scopeGroupReasonLocked(c, groupID, "放行结果未确认，部分工单可能已经放行，请再次点击开工核对")
 		_ = e.saveLocked()
 		// Recoverable unknown outcome: the start stays accepted (facts +
 		// bounded reason), never surfaced as a failed start that would
@@ -243,6 +243,16 @@ func (e *Engine) releaseScopeGroup(ctx context.Context, ops deskOps, c *conversa
 		return e.scopeGroupTurn(c, groupID, nil)
 	}
 	e.mergeScopeFactsLocked(c, groupID, res.Items)
+	for _, r := range res.Items {
+		if len(r.Warnings) > 0 && r.State != p.DeskItemReleased && r.State != p.DeskItemReused {
+			reason := "放行未完成，请再次点击开工核对标签和依赖状态"
+			if strings.HasPrefix(r.Warnings[0], "工单依赖未确认") {
+				reason = "工单依赖未确认，本次未摘除忽略标签，请核对依赖后再次点击开工"
+			}
+			e.scopeGroupReasonLocked(c, groupID, reason)
+			break
+		}
+	}
 	done := e.finalizeScopeGroupLocked(c, groupID)
 	if err := e.saveLocked(); err != nil {
 		return e.scopeGroupTurn(c, groupID, failStatus(503, "store", "放行已确认但回执落盘失败，可再次点击开工恢复"))
@@ -313,6 +323,7 @@ func (e *Engine) mergeScopeFactsLocked(c *conversation, groupID string, items []
 		for i := range g.Items {
 			if g.Items[i].Key == r.Key {
 				g.Items[i].State = r.State
+				g.Items[i].KeptIgnored = r.KeptIgnored
 				if r.IssueID != "" {
 					g.Items[i].IssueID = r.IssueID
 				}
@@ -345,7 +356,7 @@ func (e *Engine) finalizeScopeGroupLocked(c *conversation, groupID string) bool 
 			done = false
 			continue
 		}
-		if it.State != p.DeskItemReleased && it.Reused {
+		if it.State != p.DeskItemReleased && (it.Reused || it.KeptIgnored) {
 			continue
 		}
 		if it.State != p.DeskItemReleased {
@@ -407,6 +418,7 @@ func (e *Engine) scopeGroupTurn(c *conversation, groupID string, err error) (Tur
 // scopeGroupReply renders one bounded fact line set for a start group.
 func scopeGroupReply(g StartGroup) string {
 	created, reused, released, pending := 0, 0, 0, 0
+	var held []string
 	for _, it := range g.Items {
 		if it.Withdrawn {
 			continue
@@ -415,6 +427,9 @@ func scopeGroupReply(g StartGroup) string {
 		// is still a confirmed create (its actual issue number), so it
 		// counts in both 新建 and 已放行 (#957 receipts are the fact
 		// source).
+		if it.KeptIgnored {
+			held = append(held, "#"+it.IssueID)
+		}
 		if it.IssueID != "" {
 			if it.Reused || it.State == p.DeskItemReused {
 				reused++
@@ -438,7 +453,11 @@ func scopeGroupReply(g StartGroup) string {
 	b.WriteString("。")
 	switch g.Phase {
 	case RoundDone:
-		b.WriteString("全部就绪，已移除临时忽略，可正常领取。")
+		if len(held) > 0 {
+			fmt.Fprintf(&b, "已按要求保留忽略：%s。", strings.Join(held, "、"))
+		} else {
+			b.WriteString("全部就绪，已移除临时忽略，可正常领取。")
+		}
 	default:
 		if g.Reason != "" {
 			b.WriteString(g.Reason)
@@ -520,12 +539,13 @@ func scopeIntents(scope dialog.ProposalScope) []p.DeskItemIntent {
 	items := make([]p.DeskItemIntent, 0, len(scope.Items))
 	for _, it := range scope.Items {
 		intent := p.DeskItemIntent{
-			Key:       it.LocalID,
-			Kind:      p.DeskItemNew,
-			Title:     it.Title,
-			Body:      it.Body,
-			DependsOn: append([]string(nil), it.DependsOn...),
-			RequestID: it.RequestID,
+			Key:         it.LocalID,
+			KeepIgnored: it.KeepIgnored,
+			Kind:        p.DeskItemNew,
+			Title:       it.Title,
+			Body:        it.Body,
+			DependsOn:   append([]string(nil), it.DependsOn...),
+			RequestID:   it.RequestID,
 		}
 		if it.Decision == dialog.ProposalDecisionReuse {
 			intent.Kind = p.DeskItemReuse

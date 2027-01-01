@@ -19,7 +19,8 @@ type DeskWriteOp string
 const (
 	// DeskWriteCreate is the issue-creation write (one atomic write that
 	// carries the temporary-ignore label from birth).
-	DeskWriteCreate DeskWriteOp = "create"
+	DeskWriteCreate     DeskWriteOp = "create"
+	DeskWriteDependency DeskWriteOp = "dependency"
 	// DeskWriteRelease is the temporary-ignore label removal write.
 	DeskWriteRelease DeskWriteOp = "release"
 )

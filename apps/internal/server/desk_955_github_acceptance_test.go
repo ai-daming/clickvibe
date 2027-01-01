@@ -5,12 +5,12 @@ package server
 // The fake gh CLI below is STATEFUL: the simulated repository (issue
 // numbers, labels, state, bodies, label history) lives on disk and is
 // changed ONLY by real write commands — the createIssue mutation, the
-// removeLabelsFromLabelable mutation and `gh issue close`. Every read
+// native dependency POST, removeLabelsFromLabelable mutation and `gh issue close`. Every read
 // (issue view, the marker search, the open-issues page, the label and
 // history pages, the blocked_by page) answers from that state and never
 // substitutes for a change. A read-only query can never create a number,
-// drop a label or resolve a dependency; the Depends-on edges exist only
-// because a create write landed a body carrying them.
+// drop a label or resolve a dependency; native dependencies are stored independently
+// from the Depends-on text in the Issue body.
 //
 // Partial-evidence boundary: the fake gh answers every call the real
 // GitHub host makes, but no real GitHub repository is involved and no
@@ -91,15 +91,7 @@ issue_json() {
 }
 
 deps_of() {
-  local n=$1 line refs r
-  line=$(grep -i '^Depends-on:' "$ST/$n.body" 2>/dev/null | tail -1)
-  [ -z "$line" ] && return 0
-  refs=${line#*:}
-  for r in $refs; do
-    r=${r#\#}
-    [[ "$r" =~ ^[0-9]+$ ]] && echo "$r"
-  done
-  return 0
+  if [ -f "$ST/$1.blockers" ]; then cat "$ST/$1.blockers"; fi
 }
 
 blocked_json() {
@@ -107,7 +99,7 @@ blocked_json() {
   while read -r d; do
     [ -z "$d" ] && continue
     st=$(cat "$ST/$d.state" 2>/dev/null) || continue
-    out+="{\"number\":$d,\"state\":\"$st\",\"repository\":{\"nameWithOwner\":\"$REPO\"}},"
+    out+="{\"repository_url\":\"https://api.github.com/repos/$REPO\",\"number\":$d,\"state\":\"$st\",\"repository\":{\"nameWithOwner\":\"$REPO\"}},"
   done < <(deps_of "$n")
   out=${out%,}
   printf '%s' "$out"
@@ -309,6 +301,21 @@ case "$1" in
         fi
         echo "fake gh: unmatched graphql query: ${q:0:120}" >&2
         exit 64
+        ;;
+      repos/*/issues/[0-9]*)
+        n=${2##*/}
+        [ -f "$ST/$n.state" ] || exit 1
+        printf '{"id":%d,"number":%d}' "$((1000+n))" "$n"
+        exit 0
+        ;;
+      -X)
+        [[ "$3" == POST && "$4" == */dependencies/blocked_by && "$5" == -F && "$6" == issue_id=* ]] || exit 64
+        n=${4%/dependencies*}; n=${n##*issues/}
+        d=$((${6#issue_id=}-1000))
+        [ -f "$ST/$n.state" ] && [ -f "$ST/$d.state" ] || exit 1
+        echo "$d" >> "$ST/$n.blockers"
+        echo '{}'
+        exit 0
         ;;
       --paginate)
         ep="$3"
@@ -666,6 +673,9 @@ func TestDesk955GitHubSimEndToEnd(t *testing.T) {
 	}
 	if got := desk955SimResult(res.Items, "B"); got.State != p.DeskItemReleased {
 		t.Fatalf("B = %+v, want released", got)
+	}
+	if n := g.writeCount(t, "issue_id="); n != 1 {
+		t.Fatalf("native dependency writes = %d", n)
 	}
 	// Backend facts: both labels gone, the adopted issue untouched.
 	aNow, err := h.Get(ctx, a.IssueID)
@@ -1119,5 +1129,24 @@ func TestDesk955GitHubSimNarrowedAuthorizationReuse(t *testing.T) {
 	}
 	if g.writeCount(t, "createIssue(input:") != 3 {
 		t.Fatalf("a dependent of a withdrawn prerequisite wrote: writes = %d, want 3", g.writeCount(t, "createIssue(input:"))
+	}
+}
+
+func TestIntakeSingleGitHubProtectedReplay(t *testing.T) {
+	g := newDesk955SimGh(t)
+	g.seedIssue(t, 7, 7, "existing", "prior", "ready")
+	pr, _ := desk955SimProject(t)
+	root := t.TempDir()
+	for i := 0; i < 2; i++ {
+		s := desk955SimServer(t, pr, root)
+		issue, err := s.CreateIntakeIssue(t.Context(), "demo", "new", "Depends-on: #7", "single")
+		if err != nil || issue.ID != "8" || hasTemporaryIgnore(issue) {
+			t.Fatalf("attempt %d: %+v %v", i, issue, err)
+		}
+	}
+	for _, verb := range []string{"createIssue(input:", "issue_id=1007", "removeLabelsFromLabelable(input:"} {
+		if got := g.writeCount(t, verb); got != 1 {
+			t.Errorf("%s writes = %d", verb, got)
+		}
 	}
 }
