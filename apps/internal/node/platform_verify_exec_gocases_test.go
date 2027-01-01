@@ -264,7 +264,28 @@ func TestEarlyPass(t *testing.T) {}
 func TestLateStall(t *testing.T) { select {} }
 `)
 	required := []p.PlatformVerifyGoCase{goCase(pkg, "TestEarlyPass"), goCase(pkg, "TestLateStall")}
-	res := runGoTestRequired(t, work, required, 8*time.Second)
+	// Warm the real Go build inside the same attempt environment first.
+	// The kill deadline proves an interrupted execution, not a compile:
+	// under shared compile load a cold build can consume the whole bound
+	// before the early case ever streams its run event, which would turn
+	// the interruption into a pre-evidence kill. The warm-up compiles the
+	// exact test binary into this attempt's own scratch HOME (the build
+	// cache lives there), so the timed run below starts warm and the 8s
+	// bound covers only execution. A generous outer bound keeps the
+	// warm-up itself bounded.
+	scratch, env, toolPath := verifyTestEnv(t, work)
+	warm := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name: "go-warm-build",
+		Argv: []string{"go", "test", "-c", "-o", "caseprobe-warm.test", "./..."},
+	}, nil, 2*time.Minute)
+	if warm.Outcome != p.PlatformVerifyPassed || warm.ExitCode == nil || *warm.ExitCode != 0 {
+		t.Fatalf("build warm-up: %+v", warm)
+	}
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name:     "go-test",
+		Argv:     []string{"go", "test", "./..."},
+		Required: required,
+	}, nil, 8*time.Second)
 	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "killed after the") {
 		t.Fatalf("command result: %+v", res)
 	}
