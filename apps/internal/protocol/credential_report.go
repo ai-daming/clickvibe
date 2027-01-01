@@ -183,57 +183,78 @@ func (c CredentialRef) Validate() error {
 
 // CredentialCandidate is one entry of a configured primary/backup model
 // list. Position is the 0-based configured order — the primary/backup
-// order is exactly this order, never a separate flag. Model is the
-// configured logical model ID and stays empty when the local evidence
-// does not prove one (unknown), never guessed.
+// order is exactly this order, never a separate flag — and all candidates
+// of a usage form one real, contiguous 0-based sequence. A candidate can
+// span CLIs and services, so the CLI and the public service/Provider label
+// live here, on the candidate, not on the usage. Model is the configured
+// logical model ID and stays empty when the local evidence does not prove
+// one (unknown), never guessed.
 type CredentialCandidate struct {
-	Position   int           `json:"position"`        // 0-based configured primary/backup order
-	Model      string        `json:"model,omitempty"` // configured logical model ID; empty = unknown
+	Position   int           `json:"position"`           // 0-based configured primary/backup order
+	Model      string        `json:"model,omitempty"`    // configured logical model ID; empty = unknown
+	CLI        string        `json:"cli,omitempty"`      // trusted CLI identifier; empty = unattributed
+	Provider   string        `json:"provider,omitempty"` // public service/Provider label; empty = unknown
 	Credential CredentialRef `json:"credential"`
 }
 
+// ValidCredentialProvider reports whether s is a wire-valid public
+// service/Provider label, using the same restricted configuration-selector
+// shape as the other credential metadata: one lowercase token
+// ([a-z0-9][a-z0-9._-]*) within 64 bytes. It validates shape only — it is
+// not an enumeration of known providers.
+func ValidCredentialProvider(s string) bool {
+	return ValidIdentityCLI(s)
+}
+
 // CredentialUsage is one configured model source: which scope overrode
-// what, for which role, through which CLI, with the candidate list in its
-// configured order. Service is the stable identity of the service the
-// candidates' credentials belong to; its Canonical() form is what makes
-// the same key comparable across devices and different keys separate even
-// under identical names, models and plans. CLI is one of the trusted CLI
-// identifiers (or empty for a source the local evidence cannot attribute
-// to a supported CLI).
+// what, for which role, with the candidate list in its configured order.
+// Project and Identity are the logical IDs of the project and identity the
+// binding belongs to, when the scope names one; a record may carry both at
+// once. They are logical IDs only — never paths — and are optional: a
+// device-default binding names neither. Which CLI and service each
+// candidate uses is the candidate's own business (see CredentialCandidate);
+// ServiceIdentity stays a local derivation parameter and is never part of
+// the wire DTO.
 type CredentialUsage struct {
 	Scope      string                `json:"scope"`                // CredentialScope* values
 	Role       string                `json:"role"`                 // CredentialRole* values
-	CLI        string                `json:"cli,omitempty"`        // trusted CLI identifier; empty = unattributed
-	Service    ServiceIdentity       `json:"service"`              // stable service identity
+	Project    string                `json:"project,omitempty"`    // logical project ID; empty = device-level
+	Identity   string                `json:"identity,omitempty"`   // logical identity ID; empty = role-level
 	Candidates []CredentialCandidate `json:"candidates,omitempty"` // configured order; empty = nothing configured
 }
 
-// Validate enforces the entry contract: a known scope and role, a
-// CLI that is either empty or a trusted identifier, a service identity of
-// a known kind, and every candidate's credential valid with a distinct,
-// ordered position.
+// Validate enforces the entry contract: a known scope and role, logical
+// project/identity IDs when set, and every candidate valid — a trusted CLI
+// and provider label when set, a well-formed model ID when set, a valid
+// credential, and one real contiguous 0-based position sequence. Error
+// messages name the field, never the rejected value: a user-controlled
+// field must not be echoed back.
 func (u CredentialUsage) Validate() error {
 	if !ValidCredentialScope(u.Scope) {
-		return fmt.Errorf("credential scope %q is not valid", u.Scope)
+		return fmt.Errorf("credential scope is not valid")
 	}
 	if !ValidCredentialRole(u.Role) {
-		return fmt.Errorf("credential role %q is not valid", u.Role)
+		return fmt.Errorf("credential role is not valid")
 	}
-	if u.CLI != "" && !validCLIToolName(u.CLI) {
-		return fmt.Errorf("credential CLI %q is not valid", u.CLI)
+	if u.Project != "" && !ValidID(u.Project) {
+		return fmt.Errorf("credential project is not a valid logical ID")
 	}
-	if !ValidServiceKind(u.Service.Kind) {
-		return fmt.Errorf("credential service kind %q is not valid", u.Service.Kind)
+	if u.Identity != "" && !ValidIdentityID(u.Identity) {
+		return fmt.Errorf("credential identity is not a valid logical ID")
 	}
-	seen := make(map[int]bool, len(u.Candidates))
 	for i, c := range u.Candidates {
-		if c.Position < 0 {
-			return fmt.Errorf("candidates[%d]: negative position", i)
+		if c.Position != i {
+			return fmt.Errorf("candidates[%d]: position must be the contiguous 0-based order", i)
 		}
-		if seen[c.Position] {
-			return fmt.Errorf("candidates[%d]: duplicate position %d", i, c.Position)
+		if c.Model != "" && !ValidIdentityModel(c.Model) {
+			return fmt.Errorf("candidates[%d]: model is not a valid logical model ID", i)
 		}
-		seen[c.Position] = true
+		if c.CLI != "" && !validCLIToolName(c.CLI) {
+			return fmt.Errorf("candidates[%d]: cli is not a trusted identifier", i)
+		}
+		if c.Provider != "" && !ValidCredentialProvider(c.Provider) {
+			return fmt.Errorf("candidates[%d]: provider is not a valid label", i)
+		}
 		if err := c.Credential.Validate(); err != nil {
 			return fmt.Errorf("candidates[%d]: %v", i, err)
 		}
@@ -260,6 +281,78 @@ func (r CredentialReport) Validate() error {
 	for i, u := range r.Usages {
 		if err := u.Validate(); err != nil {
 			return fmt.Errorf("usages[%d]: %v", i, err)
+		}
+	}
+	return nil
+}
+
+// Bootstrap wire paths for the credential key distribution and the
+// configuration-credential report, kept as separate internal constants so
+// the parallel wiring wave can attach handlers without inventing strings.
+// Both live only on the node-authenticated operations channel: the
+// bootstrap payload in particular is node-authentication material and must
+// never reach admin results, heartbeats or logs.
+const (
+	CredentialBootstrapPath = "/v1/ops/model-credentials/bootstrap"
+	CredentialReportPath    = "/v1/ops/model-credentials/report"
+)
+
+// CredentialIdentityModel is one identity's model projection for the
+// bootstrap payload: the logical identity ID, its role, and the resolved
+// model preference (existing IdentityModel). Model is nil when the
+// projection could not be solved — the payload expresses a solve failure
+// as unknown, never as a guess.
+type CredentialIdentityModel struct {
+	Identity string         `json:"identity"`        // logical identity ID
+	Role     string         `json:"role,omitempty"`  // CredentialRole*; empty = unknown
+	Model    *IdentityModel `json:"model,omitempty"` // resolved preference; nil = unknown
+}
+
+// CredentialProjectModels is one project's entry of the bootstrap payload:
+// the logical project ID and the per-identity model projections the node
+// needs to recognize configuration credentials. An Intake node receives no
+// project entries.
+type CredentialProjectModels struct {
+	Project string                    `json:"project"`
+	Models  []CredentialIdentityModel `json:"models"`
+}
+
+// CredentialBootstrap is the GET response of the bootstrap endpoint: the
+// derived credential-ID key plus the node's project/identity model
+// projections. It rides only the node-authenticated operations channel and
+// must never appear in admin results, heartbeats or logs.
+type CredentialBootstrap struct {
+	Key      []byte                    `json:"key"`
+	Projects []CredentialProjectModels `json:"projects"`
+}
+
+// Validate enforces the bootstrap payload shape: each project entry a
+// valid logical project ID, each projection a valid logical identity ID,
+// a known role when set, and a well-formed model preference when present.
+// Error messages name the field, never the rejected value.
+func (b CredentialBootstrap) Validate() error {
+	for i, p := range b.Projects {
+		if !ValidID(p.Project) {
+			return fmt.Errorf("projects[%d]: project is not a valid logical ID", i)
+		}
+		for j, m := range p.Models {
+			if !ValidIdentityID(m.Identity) {
+				return fmt.Errorf("projects[%d].models[%d]: identity is not a valid logical ID", i, j)
+			}
+			if m.Role != "" && !ValidCredentialRole(m.Role) {
+				return fmt.Errorf("projects[%d].models[%d]: role is not valid", i, j)
+			}
+			if m.Model != nil {
+				if m.Model.CLI != "" && !ValidIdentityCLI(m.Model.CLI) {
+					return fmt.Errorf("projects[%d].models[%d]: model cli is not valid", i, j)
+				}
+				if m.Model.Model != "" && !ValidIdentityModel(m.Model.Model) {
+					return fmt.Errorf("projects[%d].models[%d]: model is not a valid logical model ID", i, j)
+				}
+				if m.Model.Effort != "" && !ValidIdentityEffort(m.Model.Effort) {
+					return fmt.Errorf("projects[%d].models[%d]: model effort is not valid", i, j)
+				}
+			}
 		}
 	}
 	return nil

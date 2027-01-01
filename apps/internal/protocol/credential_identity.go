@@ -23,6 +23,10 @@ package protocol
 //   - The service identity is part of the HMAC message, so credentials of
 //     different services can never collide, and the ID is useless outside
 //     its own service domain.
+//   - ServiceIdentity is a LOCAL derivation parameter only: it never
+//     crosses the wire. The endpoint evidence in particular is never
+//     serialized — a configured endpoint commonly carries path or query
+//     credentials that must not leak into any report, heartbeat or log.
 //   - The subject of the ID is either an API key or a stable OAuth account
 //     identifier. An access or refresh token is NEVER an account ID: it
 //     changes on every refresh, so it cannot identify an account and must
@@ -82,33 +86,44 @@ const (
 //
 //   - A built-in service is identified by Name alone (its canonical service
 //     name); BaseURL stays empty.
-//   - A custom service is identified by Name plus BaseURL, both from local
-//     configuration evidence. Without endpoint evidence the identity is
-//     unresolved: Canonical returns "", no credential ID may be derived,
-//     and the report keeps the known facts and marks the rest unknown.
+//   - A custom service is identified by its trusted, canonicalized actual
+//     endpoint alone. The configured name is a local alias and does NOT
+//     participate in the identity: the same endpoint configured under two
+//     aliases is one service, and two aliases on one endpoint must stay
+//     linked. Without endpoint evidence the identity is unresolved:
+//     Canonical returns "", no credential ID may be derived, and the report
+//     keeps the known facts and marks the rest unknown.
 type ServiceIdentity struct {
-	Kind    string `json:"kind"`     // ServiceBuiltin or ServiceCustom
-	Name    string `json:"name"`     // canonical service name (builtin) or configured name (custom)
-	BaseURL string `json:"base_url"` // canonical endpoint base URL; custom services only
+	Kind    string `json:"kind"` // ServiceBuiltin or ServiceCustom
+	Name    string `json:"name"` // canonical service name (builtin) or the local alias (custom, not part of the identity)
+	BaseURL string `json:"-"`    // local endpoint evidence; NEVER serialized — it may carry path/query credentials
 }
 
 // Canonical renders the identity as the stable string that separates the
 // HMAC domain and is compared across devices. It returns "" for an
-// unresolved identity: an unsupported kind, an empty name, or a custom
-// service without endpoint evidence.
+// unresolved identity: an unsupported kind, an empty name on a built-in
+// service, or a custom service whose endpoint does not canonicalize (no
+// endpoint evidence, or endpoint semantics we cannot safely recognize —
+// see CanonicalServiceURL).
 func (s ServiceIdentity) Canonical() string {
-	name := strings.TrimSpace(s.Name)
 	switch s.Kind {
 	case ServiceBuiltin:
+		name := strings.TrimSpace(s.Name)
 		if name == "" {
 			return ""
 		}
 		return ServiceBuiltin + "/" + name
 	case ServiceCustom:
-		if name == "" || strings.TrimSpace(s.BaseURL) == "" {
+		canonicalURL := CanonicalServiceURL(s.BaseURL)
+		if canonicalURL == "" {
+			// The endpoint could not be canonicalized: the identity is
+			// unresolved and must stay empty — never a partially rendered
+			// domain that could collide with another endpoint.
 			return ""
 		}
-		return ServiceCustom + "/" + name + "/" + CanonicalServiceURL(s.BaseURL)
+		// The alias (Name) deliberately does not participate: the same
+		// endpoint under different aliases is the same service.
+		return ServiceCustom + "/" + canonicalURL
 	}
 	return ""
 }
@@ -120,14 +135,21 @@ func ValidServiceKind(k string) bool {
 
 // CanonicalServiceURL normalizes an endpoint base URL into the comparable
 // form used inside a service identity: lowercase scheme and host, default
-// port dropped, path and query kept as configured, trailing slash on the
-// bare path dropped. It returns "" for anything that is not an absolute
-// http(s) URL, so malformed local evidence can never become a stable
-// identity.
+// port dropped, the actual path kept (trailing slash on the bare path
+// dropped). It returns "" — the identity stays unresolved — for anything
+// that is not an absolute http(s) URL, and conservatively also for any URL
+// that carries a query or userinfo: without a reliable, safe way to tell
+// routing parameters from credentials embedded in the endpoint, such
+// evidence stays unknown rather than becoming a stable identity.
 func CanonicalServiceURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	if u.User != nil || u.RawQuery != "" {
+		// Userinfo or a query string: endpoint semantics we cannot safely
+		// recognize, so the canonical form stays unknown.
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)
@@ -141,11 +163,7 @@ func CanonicalServiceURL(raw string) string {
 		}
 	}
 	path := strings.TrimSuffix(u.Path, "/")
-	out := scheme + "://" + host + path
-	if u.RawQuery != "" {
-		out += "?" + u.RawQuery
-	}
-	return out
+	return scheme + "://" + host + path
 }
 
 // Credential subject kinds. Only these two may be identified; anything
