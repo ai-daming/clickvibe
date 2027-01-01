@@ -188,6 +188,10 @@ func pModelsFixture() protocol.Models {
 		Worker:        []string{"pi", "-m", "prov/glm"},
 		Reviewer:      []string{"mywrapper", "-p"},
 		LeadFallbacks: [][]string{{"pi", "--provider", "backup", "-m", "backup/glm"}},
+		// The first entry repeats the primary command and the second entry
+		// is listed twice: every device-scope and projected usage must fold
+		// these into one deduplicated ordered sequence.
+		WorkerFallbacks: [][]string{{"pi", "-m", "prov/glm"}, {"pi", "-m", "backup/glm"}, {"pi", "-m", "backup/glm"}},
 	}
 }
 
@@ -229,7 +233,9 @@ func TestRunnerCredentialReportEndToEnd(t *testing.T) {
 		t.Fatalf("runner headers = %q/%q, want id %q and a name", id, name, want)
 	}
 
-	// Device scope: lead primary + fallback, in configured order.
+	// Device scope: lead primary + fallback, in configured order. The
+	// worker's fallback list repeats the primary and itself; the dedup that
+	// the launch path applies must collapse it to two real slots.
 	var lead *protocol.CredentialUsage
 	for i := range report.Usages {
 		u := report.Usages[i]
@@ -264,6 +270,14 @@ func TestRunnerCredentialReportEndToEnd(t *testing.T) {
 	if backup.Credential.ID == wantID {
 		t.Fatal("a different key derived the same credential ID")
 	}
+	worker := deviceUsage(t, report, protocol.CredentialRoleWorker)
+	if len(worker.Candidates) != 2 {
+		t.Fatalf("worker device candidates = %d, want the primary plus one fallback after dedup: %s",
+			len(worker.Candidates), mustJSON(t, worker.Candidates))
+	}
+	if worker.Candidates[1].Model != "backup/glm" || worker.Candidates[1].Position != 1 {
+		t.Fatalf("worker fallback candidate = %s, want the deduplicated backup at position 1", mustJSON(t, worker.Candidates[1]))
+	}
 
 	// Project/identity scope: the projection's winning tier and pairing.
 	var projected *protocol.CredentialUsage
@@ -279,11 +293,99 @@ func TestRunnerCredentialReportEndToEnd(t *testing.T) {
 	if projected.Scope != protocol.CredentialScopeIdentity {
 		t.Fatalf("projected scope = %q, want identity", projected.Scope)
 	}
-	if len(projected.Candidates) != 1 || projected.Candidates[0].Credential.State != protocol.CredentialStateIdentified {
-		t.Fatalf("projected candidate = %s, want one identified slot", mustJSON(t, projected))
+	if len(projected.Candidates) != 3 || projected.Candidates[0].Credential.State != protocol.CredentialStateIdentified {
+		t.Fatalf("projected candidate = %s, want the primary plus its role fallbacks after dedup", mustJSON(t, projected))
 	}
 	if projected.Candidates[0].Credential.ID != wantID {
 		t.Fatal("the same key under another role derived a different ID")
+	}
+	for i, wantModel := range []string{"prov/glm", "backup/glm"} {
+		c := projected.Candidates[i+1]
+		if c.Position != i+1 || c.Model != wantModel || c.CLI != "pi" {
+			t.Fatalf("projected fallback slot %d = %s, want the configured fallback in order", i+1, mustJSON(t, c))
+		}
+	}
+}
+
+// TestRunnerCredentialReportProjectedFallbackAndDuplicates pins the real
+// launch sequence for a projected identity: the identity override is the
+// primary, the role's fallbacks follow it in configured order, and both
+// a fallback repeating the primary and repeated fallback entries collapse
+// to their first slot — the same fold the Team's launch path applies.
+func TestRunnerCredentialReportProjectedFallbackAndDuplicates(t *testing.T) {
+	clearRunnerCredentialEnv(t)
+	runnerCredentialFixture(t, map[string]string{
+		"auth.json":   `{"prov": {"type": "api", "key": "sk-proj-fb"}}`,
+		"models.json": `{"providers": {"prov": {"baseUrl": "https://api.example.com/v1"}, "backup": {"baseUrl": "https://backup.example.com/v1"}}}`,
+	})
+	s, srv := newRunnerCredentialServer(t, runnerCredentialToken)
+	s.setBootstrap(protocol.CredentialBootstrap{
+		Key: []byte(strings.Repeat("K", 32)),
+		Projects: []protocol.CredentialProjectModels{{
+			Project: "demo",
+			Models: []protocol.CredentialIdentityModel{
+	// Identity-level override: primary prov/glm, and the role's fallbacks
+	// follow it in configured order. The short fallback repeating the
+	// override's model is a different real command (a different argv, a
+	// distinct launch), while the twice-listed backup entry collapses to
+	// one slot.
+				{Identity: "worker-1", Role: protocol.CredentialRoleWorker,
+					Scope: protocol.CredentialScopeIdentity,
+					Model: &protocol.IdentityModel{CLI: "pi", Model: "prov/glm"}},
+				// Project-level override naming the fallback's model: the
+				// override is the primary and the role fallbacks follow it;
+				// the twice-listed backup entry collapses to one slot.
+				{Identity: "worker-2", Role: protocol.CredentialRoleWorker,
+					Scope: protocol.CredentialScopeProject,
+					Model: &protocol.IdentityModel{CLI: "pi", Model: "backup/glm"}},
+			},
+		}},
+	})
+	cfg := runnerCredentialConfig(srv.URL)
+	client := NewClient(srv.URL, runnerCredentialToken, "", "")
+	report := runRunnerCredentialReportOnce(t, cfg, client, s)
+	if err := report.Validate(); err != nil {
+		t.Fatalf("report invalid: %v", err)
+	}
+	byIdentity := map[string]*protocol.CredentialUsage{}
+	for i := range report.Usages {
+		u := &report.Usages[i]
+		if u.Project == "demo" {
+			byIdentity[u.Identity] = u
+		}
+	}
+	w1 := byIdentity["worker-1"]
+	if w1 == nil || w1.Scope != protocol.CredentialScopeIdentity {
+		t.Fatalf("worker-1 usage = %s, want the identity-scoped projection", mustJSON(t, w1))
+	}
+	if len(w1.Candidates) != 3 {
+		t.Fatalf("worker-1 candidates = %d, want the override primary plus the ordered fallbacks after dedup: %s",
+			len(w1.Candidates), mustJSON(t, w1.Candidates))
+	}
+	if w1.Candidates[0].Position != 0 || w1.Candidates[0].Model != "prov/glm" ||
+		w1.Candidates[0].Credential.State != protocol.CredentialStateIdentified {
+		t.Fatalf("worker-1 primary = %s, want the identified identity override", mustJSON(t, w1.Candidates[0]))
+	}
+	for i, want := range []struct{ model, provider string }{{"prov/glm", "prov"}, {"backup/glm", "backup"}} {
+		c := w1.Candidates[i+1]
+		if c.Position != i+1 || c.Model != want.model || c.Provider != want.provider || c.CLI != "pi" {
+			t.Fatalf("worker-1 fallback %d = %s, want the configured fallback in order", i+1, mustJSON(t, c))
+		}
+	}
+	if w1.Candidates[2].Credential.State != protocol.CredentialStateUnconfigured {
+		t.Fatalf("worker-1 backup credential = %s, want the real unconfigured backup slot", mustJSON(t, w1.Candidates[2].Credential))
+	}
+	// The twice-listed backup fallback collapses to one slot, so the
+	// project override's primary stays the only candidate.
+	w2 := byIdentity["worker-2"]
+	if w2 == nil || w2.Scope != protocol.CredentialScopeProject {
+		t.Fatalf("worker-2 usage = %s, want the project-scoped projection", mustJSON(t, w2))
+	}
+	if len(w2.Candidates) != 3 || w2.Candidates[0].Position != 0 || w2.Candidates[0].Model != "backup/glm" {
+		t.Fatalf("worker-2 candidates = %s, want the override primary and the ordered fallbacks", mustJSON(t, w2.Candidates))
+	}
+	if w2.Candidates[1].Model != "prov/glm" || w2.Candidates[2].Model != "backup/glm" {
+		t.Fatalf("worker-2 fallback order = %s, want prov then the single deduplicated backup", mustJSON(t, w2.Candidates[1:]))
 	}
 }
 

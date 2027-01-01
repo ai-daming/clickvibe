@@ -14,16 +14,18 @@ package node
 // What is reported, per the shared contract:
 //
 //   - Device scope, one usage per role (lead/worker/reviewer): the local
-//     configuration's role command plus its fallbacks, in configured order —
-//     that order is the real primary/backup candidate sequence. Every
-//     candidate is recognized and reported, including the ones whose own
-//     recognition failed: an unknown candidate keeps its ordered slot.
+//     configuration's role command plus its fallbacks, deduplicated into
+//     the same ordered candidate sequence the Team launches (the Team's
+//     OrderedModelCandidates). Every candidate is recognized and reported,
+//     including the ones whose own recognition failed: an unknown candidate
+//     keeps its ordered slot; a repeated command keeps only its first slot.
 //   - Project and identity scope, one usage per bootstrap projection: the
 //     Server's authoritative effective-model fold per project identity,
-//     launched through the same argv builder the Team runs. A projection
-//     the Server could not solve keeps its ordered slot with an unknown
-//     credential; a projection with no tier evidence (an older Server)
-//     reports the explicit unknown scope, never a guess.
+//     launched through the same argv builder the Team runs, with the role's
+//     fallbacks after it in the same ordered, deduplicated sequence the Team
+//     launches. A projection the Server could not solve keeps its ordered
+//     slot with an unknown credential; a projection with no tier evidence
+//     (an older Server) reports the explicit unknown scope, never a guess.
 //   - A projection with no known role cannot form a valid report entry and
 //     is skipped: the report must stay valid as a whole.
 
@@ -70,8 +72,9 @@ func buildCredentialReport(ctx context.Context, c Config, client *Client) (p.Cre
 }
 
 // deviceCredentialUsages recognizes the Runner's own configured model
-// bindings: one usage per role, the command plus the fallbacks in
-// configured order as the candidates' positions.
+// bindings: one usage per role, the command plus the fallbacks folded by
+// the same ordered candidate function the Team launches with, so a
+// repeated command keeps only its first slot.
 func deviceCredentialUsages(models p.Models, key []byte) []p.CredentialUsage {
 	roles := []struct {
 		name string
@@ -82,11 +85,7 @@ func deviceCredentialUsages(models p.Models, key []byte) []p.CredentialUsage {
 	}
 	out := make([]p.CredentialUsage, 0, len(roles))
 	for _, role := range roles {
-		var argvs [][]string
-		if cmd := models.Command(role.name); len(cmd) > 0 {
-			argvs = append(argvs, cmd)
-		}
-		argvs = append(argvs, models.Fallbacks(role.name)...)
+		argvs := team.OrderedModelCandidates(models, role.name, models.Command(role.name))
 		if len(argvs) == 0 {
 			// A role with no configured command at all is provably not
 			// configured on this device.
@@ -96,21 +95,19 @@ func deviceCredentialUsages(models p.Models, key []byte) []p.CredentialUsage {
 			})
 			continue
 		}
-		candidates := make([]p.CredentialCandidate, 0, len(argvs))
-		for i, argv := range argvs {
-			candidates = append(candidates, candidateFrom(argv, p.IdentityModel{}, i, key))
-		}
 		out = append(out, p.CredentialUsage{
 			Scope:      p.CredentialScopeDevice,
 			Role:       role.name,
-			Candidates: candidates,
+			Candidates: candidatesFrom(argvs, p.IdentityModel{}, 0, key),
 		})
 	}
 	return out
 }
 
 // projectedCredentialUsages recognizes the Server's authoritative per-
-// project identity projections through the same launch argv the Team builds.
+// project identity projections through the same launch argv the Team
+// builds, followed by the role's fallbacks in the same ordered,
+// deduplicated sequence the Team launches with.
 func projectedCredentialUsages(models p.Models, bootstrap p.CredentialBootstrap, key []byte) []p.CredentialUsage {
 	out := []p.CredentialUsage{}
 	for _, proj := range bootstrap.Projects {
@@ -120,6 +117,8 @@ func projectedCredentialUsages(models p.Models, bootstrap p.CredentialBootstrap,
 				// report entry; it is skipped rather than guessed.
 				continue
 			}
+			// Scope is the source tier of the effective model; Project and
+			// Identity attribute the usage to the launching pairing.
 			usage := p.CredentialUsage{
 				Scope:    p.CredentialScopeUnknown,
 				Role:     m.Role,
@@ -140,20 +139,40 @@ func projectedCredentialUsages(models p.Models, bootstrap p.CredentialBootstrap,
 				continue
 			}
 			argv := team.IdentityModelArgv(models, m.Role, m.Model)
-			if len(argv) == 0 {
-				usage.Candidates = []p.CredentialCandidate{{
+			argvs := team.OrderedModelCandidates(models, m.Role, argv)
+			if len(argvs) == 0 {
+				// The projection names a model the local configuration
+				// cannot launch: its ordered slot stays, unknown, and the
+				// role's fallbacks follow it exactly as a launch would try
+				// them.
+				usage.Candidates = append([]p.CredentialCandidate{{
 					Position:   0,
 					CLI:        m.Model.CLI,
 					Credential: p.CredentialRef{State: p.CredentialStateUnknown, Reason: p.CredentialReasonUnrecognized},
-				}}
+				}}, candidatesFrom(team.OrderedModelCandidates(models, m.Role, nil), p.IdentityModel{}, 1, key)...)
 				out = append(out, usage)
 				continue
 			}
-			usage.Candidates = []p.CredentialCandidate{candidateFrom(argv, *m.Model, 0, key)}
+			// The primary is the projection's launch argv, recognized against
+			// the projection's own configured values; the fallbacks carry no
+			// projection to lean on and report only what recognition proves.
+			usage.Candidates = append(
+				[]p.CredentialCandidate{candidateFrom(argvs[0], *m.Model, 0, key)},
+				candidatesFrom(argvs[1:], p.IdentityModel{}, 1, key)...)
 			out = append(out, usage)
 		}
 	}
 	return out
+}
+
+// candidatesFrom recognizes an ordered candidate list into its redacted
+// candidates with contiguous 0-based positions starting at start.
+func candidatesFrom(argvs [][]string, configured p.IdentityModel, start int, key []byte) []p.CredentialCandidate {
+	cands := make([]p.CredentialCandidate, 0, len(argvs))
+	for i, argv := range argvs {
+		cands = append(cands, candidateFrom(argv, configured, start+i, key))
+	}
+	return cands
 }
 
 // candidateFrom recognizes one launch argv into its redacted candidate.

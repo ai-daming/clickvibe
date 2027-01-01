@@ -213,12 +213,15 @@ func ValidCredentialProvider(s string) bool {
 	return ValidIdentityCLI(s)
 }
 
-// CredentialUsage is one configured model source: which scope overrode
-// what, for which role, with the candidate list in its configured order.
-// Project and Identity are the logical IDs of the project and identity the
-// binding belongs to, when the scope names one; a record may carry both at
-// once. They are logical IDs only — never paths — and are optional: a
-// device-default binding names neither. Which CLI and service each
+// CredentialUsage is one configured model source: the scope that sourced
+// the effective model (device default, or a project/identity override),
+// for one role, with the candidate list in its configured order. Scope is
+// where the model came from; Project and Identity attribute the usage to
+// the logical project and identity that runs it — the two are independent
+// facts, not the same key, so a device-sourced model used through a
+// project's identity still reports the device scope together with the
+// attribution IDs. The IDs are logical IDs only — never paths — and are
+// optional: a device-level role usage names neither. Which CLI and service each
 // candidate uses is the candidate's own business (see CredentialCandidate);
 // ServiceIdentity stays a local derivation parameter and is never part of
 // the wire DTO.
