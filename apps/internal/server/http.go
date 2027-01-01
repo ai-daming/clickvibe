@@ -23,6 +23,19 @@ func matches(got, want string) bool {
 }
 func (s *Server) Handler(secret, user, password string, desk http.Handler, extraSecrets ...string) http.Handler {
 	mux := http.NewServeMux()
+	// Issue #1193: the node-authenticated credential operations channel.
+	// The intake class rides the wiring contract that extraSecrets[0] is the
+	// configured CV_INTAKE_TOKEN (empty = no Intake); the master material for
+	// the derived credential-ID key is the Server's own secret, which itself
+	// never leaves this derivation. Both routes answer no-store and never
+	// touch the console gate, ordinary heartbeats, agent context or logs.
+	intakeToken := opsIntakeToken(extraSecrets)
+	mux.HandleFunc(p.CredentialBootstrapPath, func(w http.ResponseWriter, r *http.Request) {
+		s.serveCredentialBootstrap(w, r, secret, intakeToken)
+	})
+	mux.HandleFunc(p.CredentialReportPath, func(w http.ResponseWriter, r *http.Request) {
+		s.serveCredentialReport(w, r, secret, intakeToken)
+	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		// The liveness probe stays reachable and method-bound on its own
 		// route: with the console open by default a non-GET probe can never
@@ -408,6 +421,14 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/diagnostics" {
 			s.serveRunnerDiagnostics(w, r)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/model-credentials" {
+			// Issue #1193: the admin-restricted configuration-credential view,
+			// behind the same console gate and admin stamp as the other
+			// runner-facing console reads. intakeToken != "" is the Server's
+			// own single fact about its configured Intake endpoint.
+			s.serveModelCredentials(w, r, intakeToken != "")
 			return
 		}
 		if r.URL.Path == "/api/runners/paths" || strings.HasPrefix(r.URL.Path, "/api/runners/paths/") {
