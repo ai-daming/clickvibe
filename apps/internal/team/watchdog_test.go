@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -293,6 +294,32 @@ func TestRunCheckRecordsProcessGroup(t *testing.T) {
 	}
 }
 
+// findAWK resolves a working POSIX awk interpreter for the silent-CPU load
+// fixture. /usr/bin/awk can be a broken alternatives symlink on some hosts,
+// so every candidate is actually executed once; only the verified absolute
+// path is authorized into the generated claude script, and the script uses it
+// for nothing beyond the load program.
+func findAWK(t *testing.T) string {
+	t.Helper()
+	candidates := []string{"awk", "gawk", "mawk", "busybox"}
+	for _, name := range candidates {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		args := []string{"BEGIN{exit 0}"}
+		if name == "busybox" {
+			args = []string{"awk", "BEGIN{exit 0}"}
+		}
+		if err := exec.Command(path, args...).Run(); err != nil {
+			continue
+		}
+		return path
+	}
+	t.Fatalf("no working awk interpreter for the silent-CPU load fixture (tried %v); /usr/bin/awk may be a broken alternatives symlink", candidates)
+	return ""
+}
+
 // fakeClaudeReviewer creates an executable named "claude" that simulates
 // production `claude -p` reviewer behavior: verifies whether stream-json was
 // injected, runs built-in work longer than NoProgressSeconds, calls cv_approve
@@ -300,6 +327,10 @@ func TestRunCheckRecordsProcessGroup(t *testing.T) {
 func fakeClaudeReviewer(t *testing.T, bin string, mode string) string {
 	t.Helper()
 	script := filepath.Join(bin, "claude")
+	awkPath := ""
+	if mode == "silent_cpu" {
+		awkPath = findAWK(t)
+	}
 	sh := fmt.Sprintf(`#!/bin/sh
 mode=%q
 mcp_cfg=""
@@ -339,13 +370,16 @@ if [ "$mode" = "silent_cpu" ]; then
   # watchdog tick's process-tree sample even under CPU contention; splitting
   # it with sleeps would leave silent windows where the idle boundary can
   # pass and trigger a false kill.
-  awk 'BEGIN { s=0; for (j=0; j<45000000; j++) s += j; }' </dev/null >/dev/null
+  # awk_path is the verified awk interpreter resolved by the test; the checksum
+  # proves the load really executed — a missing, broken or miscomputing
+  # interpreter exits nonzero and fails the claude run (exit 45).
+  %s -v n=45000000 'BEGIN { s=0; for (j=0; j<n; j++) s += j; if (s != n*(n-1)/2) exit 46; }' </dev/null >/dev/null || exit 45
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"silent cpu ok"}}}' "$url" >/dev/null || exit 45
   printf 'Plain text claude output\n'
   exit 0
 fi
 exit 49
-`, mode)
+`, mode, awkPath)
 	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -410,10 +444,10 @@ func TestWatchdogSparesSilentActiveProcessTree(t *testing.T) {
 	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30, NoProgressSeconds: 1}
 	res, err := Run(context.Background(), j, models, dir, sink)
 	if err != nil {
-		t.Fatalf("Run: %v", err)
+		t.Fatalf("Run: %v (sink events=%v)", err, sink.kinds())
 	}
 	if res.Status != "ready" {
-		t.Fatalf("expected ready, got %q (%s)", res.Status, res.Summary)
+		t.Fatalf("expected ready, got %q (%s); sink events=%v", res.Status, res.Summary, sink.kinds())
 	}
 	if got := countEvents(sink, "watchdog", "watchdog"); got != 0 {
 		t.Fatalf("active silent process tree must not be watchdog-killed, got %d", got)
