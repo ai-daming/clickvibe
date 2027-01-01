@@ -6,8 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,38 +14,6 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
-
-// TestIntakeInstanceIDStable covers the stable instance identity: created
-// once, reused across calls, distinct per data root, well-formed, and
-// persisted with private file permissions.
-func TestIntakeInstanceIDStable(t *testing.T) {
-	root := t.TempDir()
-	id1 := intakeInstanceID(root)
-	id2 := intakeInstanceID(root)
-	if id1 == "" || id1 != id2 {
-		t.Fatalf("identity not stable: %q vs %q", id1, id2)
-	}
-	if !strings.HasPrefix(id1, "intake-") || len(id1) != len("intake-")+64 {
-		t.Fatalf("identity shape: %q", id1)
-	}
-	if other := intakeInstanceID(t.TempDir()); other == id1 {
-		t.Fatal("different roots must not share an identity")
-	}
-	st, err := os.Stat(filepath.Join(root, instanceIDFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mode().Perm() != 0o600 {
-		t.Fatalf("instance-id file mode = %v, want 0600", st.Mode().Perm())
-	}
-	// A corrupt stored identity is regenerated, never reported.
-	if err := os.WriteFile(filepath.Join(root, instanceIDFile), []byte("garbage"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if id := intakeInstanceID(root); id == "" || id == "garbage" || id == id1 {
-		t.Fatalf("corrupt identity handling: %q", id)
-	}
-}
 
 // credentialOpsServer is a real local HTTP server speaking the operations
 // channel contract: GET bootstrap and POST report behind Bearer
@@ -178,8 +144,8 @@ func TestRunCredentialReportEndToEnd(t *testing.T) {
 	if err := report.Validate(); err != nil {
 		t.Fatalf("report invalid: %v", err)
 	}
-	if !strings.HasPrefix(report.Node, "intake-") {
-		t.Fatalf("node = %q", report.Node)
+	if report.Node != protocol.CredentialRoleIntake {
+		t.Fatalf("node = %q, want the fixed intake source", report.Node)
 	}
 	usage := report.Usages[0]
 	if usage.Scope != protocol.CredentialScopeDevice || usage.Role != protocol.CredentialRoleIntake {
@@ -192,12 +158,14 @@ func TestRunCredentialReportEndToEnd(t *testing.T) {
 	if c.Credential.State != protocol.CredentialStateIdentified || c.Credential.Subject != protocol.CredentialSubjectAPIKey {
 		t.Fatalf("credential = %+v", c.Credential)
 	}
-	for _, forbidden := range []string{key, "api.example.com", "KKKK"} {
-		if strings.Contains(report.Node, forbidden) {
-			t.Fatalf("node leaks %q", forbidden)
+	raw, _ := json.Marshal(report)
+	// No per-installation identity beyond the fixed logical source, and no
+	// credential material anywhere in the marshaled report.
+	for _, forbidden := range []string{"intake-", key, "api.example.com"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("report leaks %q", forbidden)
 		}
 	}
-	raw, _ := json.Marshal(report)
 	if strings.Contains(string(raw), key) || strings.Contains(string(raw), "example.com") {
 		t.Fatalf("report leaks material: %s", raw)
 	}
@@ -271,19 +239,19 @@ func TestBuildCredentialReportKeyRotation(t *testing.T) {
 	const token = "intake-token-rot"
 	s, srv := newCredentialOpsServer(t, token)
 	fixtureCLIState(t, intakeNativePi, map[string]string{
-		"auth.json": `{"prov": {"type": "api", "key": "sk-rot"}}`,
+		"auth.json":   `{"prov": {"type": "api", "key": "sk-rot"}}`,
+		"models.json": `{"providers": {"prov": {"baseUrl": "https://rot.example.com/v1"}}}`,
 	})
 	cfg := intakeReportConfig(srv.URL, t.TempDir())
-	node := "intake-test"
 	ctx := context.Background()
 
-	r1, ok := buildCredentialReport(ctx, cfg, token, node)
+	r1, ok := buildCredentialReport(ctx, cfg, token)
 	if !ok {
 		t.Fatal("first report failed")
 	}
 	id1 := r1.Usages[0].Candidates[0].Credential.ID
 	s.setKey([]byte(strings.Repeat("N", 32)))
-	r2, ok := buildCredentialReport(ctx, cfg, token, node)
+	r2, ok := buildCredentialReport(ctx, cfg, token)
 	if !ok {
 		t.Fatal("second report failed")
 	}
@@ -295,7 +263,7 @@ func TestBuildCredentialReportKeyRotation(t *testing.T) {
 	// An empty key is not an invention opportunity: fixed key-missing
 	// reason, known facts kept.
 	s.setKey(nil)
-	r3, ok := buildCredentialReport(ctx, cfg, token, node)
+	r3, ok := buildCredentialReport(ctx, cfg, token)
 	if !ok {
 		t.Fatal("report with empty key must still be produced")
 	}

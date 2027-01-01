@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -431,6 +432,61 @@ func piBoundProvider(value string) string {
 func piAnyEnvKeySet() bool {
 	for _, envKey := range piEnvKeyLogins {
 		if os.Getenv(envKey) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// PiDocumentedProvider reports whether provider is one of the documented
+// Pi providers in the installed Pi's own environment table — the table the
+// launch mapping trusts. Only a documented provider may be reported as a
+// builtin service identity; any other name is a local label that stays
+// unresolved without explicit endpoint evidence.
+func PiDocumentedProvider(provider string) bool {
+	_, ok := piEnvKeyLogins[provider]
+	return ok
+}
+
+// PiProviderEnvKey returns the documented API-key environment variable of
+// one documented Pi provider — the last link of the launch credential
+// precedence (runtime --api-key, stored auth.json, models.json apiKey,
+// then this variable).
+func PiProviderEnvKey(provider string) (string, bool) {
+	envKey, ok := piEnvKeyLogins[provider]
+	return envKey, ok
+}
+
+// PiAnyEnvKeySet reports whether any documented provider API-key variable
+// carries a value in this process. A caller that cannot name the provider
+// a binding runs under uses this to tell a provably absent credential
+// apart from one it cannot attribute.
+func PiAnyEnvKeySet() bool {
+	return piAnyEnvKeySet()
+}
+
+// CredentialEnvNames returns the documented provider API-key environment
+// variable names, sorted. Consumers use the list for hermetic tests and
+// for secret-safety filters, never to map a login.
+func CredentialEnvNames() []string {
+	names := make([]string, 0, len(piEnvKeyLogins))
+	for _, envKey := range piEnvKeyLogins {
+		names = append(names, envKey)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// CredentialEnvMaterial reports whether value equals the current value of
+// any documented provider API-key variable. A configuration label that
+// carries credential material must never be reported as a model or
+// provider name; callers filter such labels out before reporting.
+func CredentialEnvMaterial(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, envKey := range piEnvKeyLogins {
+		if os.Getenv(envKey) == value {
 			return true
 		}
 	}

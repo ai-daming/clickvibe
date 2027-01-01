@@ -13,18 +13,25 @@ package intake
 //     source the launches use (privateCLIStateNamesFor / privateCLISourceDir),
 //     read with bounded reads. A value the evidence does not prove stays
 //     empty (unknown), never guessed.
-//   - A credential is identified only with explicit evidence: an API-key
-//     field under the selected provider, or the CLI's own stable OAuth
-//     account identifier. Access and refresh tokens are never account
-//     identifiers. Files that are absent prove the binding has no
-//     credential of its own (unconfigured); files that exist but cannot be
-//     read or parsed leave recognition unknown (read-failed).
-//   - The service identity follows the shared contract: a custom provider
-//     endpoint canonicalizes into the identity; without endpoint evidence a
-//     Pi provider is identified by its exact configured name as the
-//     canonical builtin name — a local alias is never invented, so an
-//     unresolvable service keeps the known facts and reports unknown
-//     (service-unresolved).
+//   - The credential evidence order is exactly the order the launches
+//     resolve (see procenv env login mapping): the runtime key override,
+//     the stored auth.json entry of the selected provider, the models.json
+//     apiKey, then the provider's documented API-key environment variable.
+//     A higher-precedence source that exists but cannot be read blocks the
+//     conclusion (read-failed) — it is never skipped in favour of a lower
+//     one, and an OAuth entry never falls back to another API key.
+//   - unconfigured is reserved for provable absence: every credential
+//     source the binding could use is demonstrably absent or empty. A read
+//     that is missing or a credential that cannot be confirmed stays
+//     unknown with a fixed reason.
+//   - Only a documented builtin provider may be reported as a builtin
+//     service; any other name without endpoint evidence keeps the known
+//     facts and stays unknown (service-unresolved). A custom endpoint
+//     canonicalizes into the identity — a local alias is never invented.
+//   - A model or provider label that carries credential material — it
+//     equals the resolved credential, a local key/account value or a
+//     documented API-key environment value — is filtered out: such a label
+//     is never reported.
 //   - The subject material (the key itself) is local derivation input only.
 //     It never enters any report, log or error, and this module holds no
 //     serialization of it.
@@ -32,8 +39,10 @@ package intake
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -81,87 +90,143 @@ func boundedReadFile(path string) (data []byte, missing, failed bool) {
 }
 
 // intakeSelector is the launch selector parsed from the actual startup argv:
-// which model and which Pi provider the launch explicitly selects. Both are
-// unknown when the argv names neither.
+// which model, which provider and which runtime credential override the
+// launch explicitly selects. Anything the argv does not name stays empty.
 type intakeSelector struct {
-	model    string
-	provider string
+	model     string
+	provider  string
+	apiKey    string // runtime credential override (Pi --api-key), raw value
+	profile   string // Codex -p/--profile value
+	overrides []codexConfigOverride
+}
+
+// codexConfigOverride is one Codex `-c key=value` configuration override.
+// complete is false when the argv carried a `-c` without a `key=value`
+// pair; recognition must then stay unknown rather than guess the intent.
+type codexConfigOverride struct {
+	key      string
+	value    string
+	complete bool
+}
+
+// readValue reads one split or `=`-form flag value at argv[i]. A value that
+// is another flag selects nothing.
+func readSelectorValue(flag, arg string, argv []string, i *int) string {
+	if v, ok := strings.CutPrefix(arg, flag+"="); ok {
+		return strings.TrimSpace(v)
+	}
+	if arg == flag && *i+1 < len(argv) {
+		v := strings.TrimSpace(argv[*i+1])
+		if v != "" && !strings.HasPrefix(v, "-") {
+			*i++
+			return v
+		}
+	}
+	return ""
 }
 
 // parseIntakeSelector parses the trusted startup argv before any `--`
-// positional separator. `-m`/`--model` select the model and Pi's
-// `--provider` selects the provider, in both split and `=` forms. Codex
-// options start after its `exec` subcommand. Nothing is invented: a flag
-// without a value selects nothing.
+// positional separator. Pi: `-m`/`--model`/`--models` select the model —
+// in the documented `provider/id[:effort]` form they also name the
+// provider, exactly as the launch mapping resolves — and `--provider`
+// selects the provider directly; `--api-key` is the runtime credential
+// override. Codex options start after its `exec` subcommand: `--model`,
+// `-p`/`--profile` and repeatable `-c key=value` overrides. Nothing is
+// invented: a flag without a value selects nothing.
 func parseIntakeSelector(cli string, argv []string) intakeSelector {
 	start := 1
 	if cli == intakeNativeCodex {
 		start = 2 // "codex exec ..."
 	}
 	var sel intakeSelector
-	readValue := func(flag, arg string, i *int) string {
-		if v, ok := strings.CutPrefix(arg, flag+"="); ok {
-			return strings.TrimSpace(v)
-		}
-		if arg == flag && *i+1 < len(argv) {
-			v := strings.TrimSpace(argv[*i+1])
-			if v != "" && !strings.HasPrefix(v, "-") {
-				*i++
-				return v
-			}
-		}
-		return ""
-	}
 	for i := start; i < len(argv); i++ {
 		if argv[i] == "--" {
 			break
 		}
-		if v := readValue("--model", argv[i], &i); v != "" {
+		if v := readSelectorValue("--model", argv[i], argv, &i); v != "" {
 			sel.model = v
 			continue
 		}
-		if v := readValue("-m", argv[i], &i); v != "" {
+		if v := readSelectorValue("-m", argv[i], argv, &i); v != "" {
 			sel.model = v
 			continue
 		}
 		if cli == intakeNativePi {
-			if v := readValue("--provider", argv[i], &i); v != "" {
+			if v := readSelectorValue("--provider", argv[i], argv, &i); v != "" {
 				sel.provider = v
+				continue
 			}
+			if v := readSelectorValue("--models", argv[i], argv, &i); v != "" {
+				sel.model = v
+				continue
+			}
+			if v := readSelectorValue("--api-key", argv[i], argv, &i); v != "" {
+				sel.apiKey = v
+				continue
+			}
+		}
+		if cli == intakeNativeCodex {
+			if v := readSelectorValue("--profile", argv[i], argv, &i); v != "" {
+				sel.profile = v
+				continue
+			}
+			if v := readSelectorValue("-p", argv[i], argv, &i); v != "" {
+				sel.profile = v
+				continue
+			}
+			for _, flag := range []string{"-c", "--config"} {
+				if v := readSelectorValue(flag, argv[i], argv, &i); v != "" {
+					sel.overrides = append(sel.overrides, parseCodexOverride(v))
+				}
+			}
+		}
+	}
+	// Pi's documented model pattern: the first `provider/id` form names the
+	// provider the launch restricts itself to (same resolution as the
+	// launch mapping). The argv `--provider` flag keeps precedence.
+	if cli == intakeNativePi && sel.provider == "" {
+		pattern := strings.SplitN(sel.model, ",", 2)[0]
+		if provider, _, ok := strings.Cut(pattern, "/"); ok {
+			sel.provider = strings.TrimSpace(provider)
 		}
 	}
 	return sel
 }
 
-// piProviderConfig is one provider entry of Pi's documented models.json:
-// only the fields recognition needs. apiKey is the credential material and
-// stays local; baseUrl is the endpoint evidence of a custom service.
-type piProviderConfig struct {
-	APIKey  string `json:"apiKey"`
-	BaseURL string `json:"baseUrl"`
+// parseCodexOverride splits one `-c key=value` argument. A surrounding
+// quote layer on the value is stripped; a `-c` without an `=` stays
+// incomplete and recognition treats it as unrecognizable.
+func parseCodexOverride(v string) codexConfigOverride {
+	key, value, ok := strings.Cut(v, "=")
+	ov := codexConfigOverride{key: strings.TrimSpace(key), complete: ok}
+	if ok {
+		value = strings.TrimSpace(value)
+		if unquoted, had := stripOneQuoteLayer(value); had {
+			value = unquoted
+		}
+		ov.value = value
+	}
+	return ov
 }
 
-// piModelsConfig is the bounded shape of Pi's models.json.
-type piModelsConfig struct {
-	Providers map[string]piProviderConfig `json:"providers"`
+// stripOneQuoteLayer removes one matching layer of surrounding double or
+// single quotes. The bool reports whether a complete layer was present.
+func stripOneQuoteLayer(v string) (string, bool) {
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+		return v[1 : len(v)-1], true
+	}
+	return v, false
 }
 
-// piSettings is the bounded shape of Pi's settings.json defaults.
-type piSettings struct {
-	DefaultProvider string `json:"defaultProvider"`
-	DefaultModel    string `json:"defaultModel"`
-}
-
-// piAuthEntry is one provider entry of Pi's auth.json, in the documented
-// schema: an API credential carries a key field; an OAuth credential
-// carries tokens, which are never account identifiers. Only an explicitly
-// account-named field could serve as a stable OAuth account identifier, and
-// none is documented, so OAuth entries stay without account evidence.
-type piAuthEntry struct {
-	Type   string `json:"type"`
-	Key    string `json:"key"`
-	APIKey string `json:"api_key"`
-	AccKey string `json:"apiKey"`
+// piModelLabel reduces Pi's documented `provider/id[:effort]` model form to
+// the logical model ID the report can carry: a trailing `:<effort>` suffix
+// is thinking effort, not part of the model ID.
+func piModelLabel(pattern string) string {
+	model := strings.TrimSpace(strings.SplitN(pattern, ",", 2)[0])
+	if _, effort, ok := strings.Cut(model, ":"); ok && effort != "" && !strings.Contains(effort, "/") {
+		model = strings.TrimSuffix(model, ":"+effort)
+	}
+	return strings.TrimSpace(model)
 }
 
 // recognizeIntakeCredential recognizes the Intake's actual startup model
@@ -195,137 +260,298 @@ func recognizeIntakeCredential(argv []string) credentialEvidence {
 }
 
 // credentialEvidenceWith fills the CLI/model facts shared by every CLI and
-// applies the fixed provider-label shape: a configured provider whose label
-// does not pass the wire shape stays unknown rather than being transformed.
+// applies the fixed label shapes: a configured provider whose label does
+// not pass the wire shape stays unknown rather than being transformed, and
+// a model label outside the logical model ID shape is dropped (empty =
+// unknown) while recognition continues. A label that carries credential
+// material — it equals a documented API-key environment value — is never
+// reported: the whole evidence becomes unknown/unrecognized with the
+// labels cleared.
 func credentialEvidenceWith(cli, model, provider string) (credentialEvidence, bool) {
-	ev := credentialEvidence{CLI: cli, Model: model, State: protocol.CredentialStateUnknown}
-	if provider != "" {
-		if !protocol.ValidCredentialProvider(provider) {
-			return ev, false
-		}
-		ev.Provider = provider
+	ev := credentialEvidence{CLI: cli, Model: model, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnrecognized}
+	if model != "" && !protocol.ValidIdentityModel(model) {
+		ev.Model = ""
 	}
+	if provider != "" && !protocol.ValidCredentialProvider(provider) {
+		ev.Provider = ""
+		return ev, false
+	}
+	if procenv.CredentialEnvMaterial(ev.Model) || procenv.CredentialEnvMaterial(provider) {
+		ev.Model, ev.Provider = "", ""
+		return ev, false
+	}
+	ev.Provider = provider
 	return ev, true
 }
 
-// recognizePiCredential recognizes the Pi binding: the selector provider
-// (launch argv, else the documented settings.json default) and the model
-// (launch argv, else defaultModel). Credential evidence is the selected
-// provider's auth.json entry, else its models.json apiKey. A models.json
-// baseUrl turns the provider into a custom service with endpoint evidence;
-// without one the exact configured provider name is the canonical builtin
-// name — never a transformed alias.
-func recognizePiCredential(sel intakeSelector, src string) credentialEvidence {
-	ev, ok := credentialEvidenceWith(intakeNativePi, sel.model, sel.provider)
-	if !ok {
-		ev.State = protocol.CredentialStateUnknown
-		ev.Reason = protocol.CredentialReasonUnrecognized
-		return ev
-	}
-	provider := sel.provider
-	model := sel.model
-	// Bounded reads of the controlled source. Read failures leave the
-	// facts known and recognition read-failed; an absent file is a fact.
-	var settings piSettings
-	if raw, missing, failed := boundedReadFile(src + "/settings.json"); failed {
-		ev.Reason = protocol.CredentialReasonReadFailed
-		return ev
-	} else if !missing && json.Unmarshal(raw, &settings) != nil {
-		ev.Reason = protocol.CredentialReasonReadFailed
-		return ev
-	}
-	if provider == "" {
-		provider = strings.TrimSpace(settings.DefaultProvider)
-	}
-	if model == "" {
-		model = strings.TrimSpace(settings.DefaultModel)
-	}
-	ev.Model = model
-	if provider == "" {
-		// Nothing selects a provider: the binding provably has no
-		// credential of its own.
-		ev.State = protocol.CredentialStateUnconfigured
-		return ev
-	}
-	if !protocol.ValidCredentialProvider(provider) {
-		// The label shape cannot cross the wire; keep the facts, mark the
-		// rest unknown. The provider label stays unset, never transformed.
-		ev.Provider = ""
-		ev.State = protocol.CredentialStateUnknown
-		ev.Reason = protocol.CredentialReasonUnrecognized
-		return ev
-	}
-	ev.Provider = provider
+// readFailedEvidence is the shared read-failed conclusion: recognition ran
+// but a required configuration source could not be read or parsed, so it
+// could not conclude.
+func readFailedEvidence(cli string) credentialEvidence {
+	return credentialEvidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonReadFailed}
+}
 
-	var providers piModelsConfig
-	modelsFailed := false
-	if raw, missing, failed := boundedReadFile(src + "/models.json"); failed {
-		modelsFailed = true
-	} else if !missing && json.Unmarshal(raw, &providers) != nil {
-		modelsFailed = true
-	}
-	prov := providers.Providers[provider]
-
-	// Endpoint evidence first: it decides the service identity.
-	service := protocol.ServiceIdentity{}
-	if strings.TrimSpace(prov.BaseURL) != "" {
-		service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: provider, BaseURL: strings.TrimSpace(prov.BaseURL)}
-	} else {
-		service = protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: provider}
-	}
-
-	// Credential evidence: auth.json entry for the provider, else the
-	// models.json apiKey.
-	authFailed := false
-	var auth map[string]piAuthEntry
-	if raw, missing, failed := boundedReadFile(src + "/auth.json"); failed {
-		authFailed = true
-	} else if !missing {
-		if json.Unmarshal(raw, &auth) != nil {
-			authFailed = true
-		}
-	}
-	entry, hasEntry := auth[provider]
-	if key, ok := credentialKeyMaterial(entry, prov.APIKey); ok && key != "" {
-		ev.State = protocol.CredentialStateIdentified
-		ev.Service = service
-		ev.Subject = protocol.CredentialSubjectAPIKey
-		ev.material = key
-		return ev
-	}
-	if authFailed || modelsFailed {
-		// A configuration file that should hold the credential exists but
-		// could not be read or parsed: recognition could not conclude.
-		ev.State = protocol.CredentialStateUnknown
-		ev.Reason = protocol.CredentialReasonReadFailed
-		return ev
-	}
-	if !hasEntry && strings.TrimSpace(prov.APIKey) == "" {
-		// No credential entry exists for the selected provider anywhere:
-		// provably unconfigured.
-		ev.State = protocol.CredentialStateUnconfigured
-		return ev
-	}
-	// A credential of an unrecognized shape exists (OAuth tokens, an entry
-	// without a documented key field, a "!command" template that must never
-	// be executed, or a template variable that is not set): keep the facts,
-	// stay unknown.
+// unrecognizedEvidence clears every label: the evidence carried credential
+// material in a reportable position, so nothing about it may be shown.
+func unrecognizedEvidence(ev credentialEvidence) credentialEvidence {
+	ev.Model, ev.Provider = "", ""
 	ev.State = protocol.CredentialStateUnknown
 	ev.Reason = protocol.CredentialReasonUnrecognized
+	ev.Service = protocol.ServiceIdentity{}
+	ev.Subject = ""
+	ev.material = ""
 	return ev
 }
 
-// credentialKeyMaterial picks the API key evidence: the auth.json entry's
-// documented key field first, then the models.json provider apiKey. Empty
-// fields are not evidence. The second return is false when the value is a
-// credential template that recognition must not evaluate.
-func credentialKeyMaterial(entry piAuthEntry, fallback string) (string, bool) {
+// credentialLabelsReportable applies the secret-safety filter over the
+// resolved labels: a model or provider label that equals the credential
+// material, one of the other local credential values, or a documented
+// API-key environment value must never be reported.
+func credentialLabelsReportable(model, provider, material string, localKeys []string) bool {
+	secret := func(v string) bool {
+		if v == "" {
+			return false
+		}
+		if v == material {
+			return true
+		}
+		for _, k := range localKeys {
+			if k != "" && v == k {
+				return true
+			}
+		}
+		return procenv.CredentialEnvMaterial(v)
+	}
+	return !secret(model) && !secret(provider)
+}
+
+// piProviderConfig is one provider entry of Pi's documented models.json:
+// only the fields recognition needs. apiKey is the credential material and
+// stays local; baseUrl is the endpoint evidence of a custom service.
+type piProviderConfig struct {
+	APIKey  string `json:"apiKey"`
+	BaseURL string `json:"baseUrl"`
+}
+
+// piModelsConfig is the bounded shape of Pi's models.json.
+type piModelsConfig struct {
+	Providers map[string]piProviderConfig `json:"providers"`
+}
+
+// piSettings is the bounded shape of Pi's settings.json defaults.
+type piSettings struct {
+	DefaultProvider string `json:"defaultProvider"`
+	DefaultModel    string `json:"defaultModel"`
+}
+
+// piAuthEntry is one provider entry of Pi's auth.json, in the documented
+// schema: an API credential carries a key field; an OAuth credential
+// carries tokens, which are never account identifiers. Only an explicitly
+// account-named field could serve as a stable OAuth account identifier, and
+// none is documented, so OAuth entries stay without account evidence.
+type piAuthEntry struct {
+	Type   string `json:"type"`
+	Key    string `json:"key"`
+	APIKey string `json:"api_key"`
+	AccKey string `json:"apiKey"`
+}
+
+// piAuthKeyField returns the entry's documented API-key field value, if one
+// is present. Empty fields are not evidence.
+func piAuthKeyField(entry piAuthEntry) string {
 	for _, v := range []string{entry.Key, entry.APIKey, entry.AccKey} {
 		if v != "" {
-			return resolveCredentialTemplate(strings.TrimSpace(v))
+			return strings.TrimSpace(v)
 		}
 	}
-	return resolveCredentialTemplate(strings.TrimSpace(fallback))
+	return ""
+}
+
+// piAuthIsOAuth reports whether the entry's type names an OAuth login. Such
+// an entry never falls back to another provider's API key: tokens are not
+// account identifiers and no account field is documented.
+func piAuthIsOAuth(entry piAuthEntry) bool {
+	t := strings.ToLower(strings.TrimSpace(entry.Type))
+	return t != "" && t != "api" && t != "api_key"
+}
+
+// recognizePiCredential recognizes the Pi binding. The provider comes from
+// the launch argv (--provider, or the provider/id model pattern), else the
+// documented settings.json default; the model the same way. Credential
+// evidence follows the launch precedence: the runtime --api-key override,
+// the selected provider's auth.json entry, its models.json apiKey, then the
+// provider's documented API-key environment variable. A models.json baseUrl
+// turns the provider into a custom service with endpoint evidence; without
+// one only a documented builtin provider may be reported as builtin — any
+// other name keeps the facts and stays unknown (service-unresolved).
+func recognizePiCredential(sel intakeSelector, src string) credentialEvidence {
+	var settings piSettings
+	if sel.provider == "" || sel.model == "" {
+		raw, missing, failed := boundedReadFile(filepath.Join(src, "settings.json"))
+		if failed {
+			return readFailedEvidence(intakeNativePi)
+		} else if !missing && json.Unmarshal(raw, &settings) != nil {
+			return readFailedEvidence(intakeNativePi)
+		}
+	}
+	provider := sel.provider
+	if provider == "" {
+		provider = strings.TrimSpace(settings.DefaultProvider)
+	}
+	model := piModelLabel(sel.model)
+	if model == "" {
+		model = strings.TrimSpace(settings.DefaultModel)
+	}
+	ev, ok := credentialEvidenceWith(intakeNativePi, model, provider)
+	if !ok {
+		return ev
+	}
+
+	// models.json carries the endpoint evidence and the apiKey fallback
+	// source. While it cannot be read or parsed, neither can be confirmed:
+	// recognition must not conclude — in particular it must not derive a
+	// builtin identity from auth.json alone.
+	rawM, missingM, failedM := boundedReadFile(filepath.Join(src, "models.json"))
+	if failedM {
+		return readFailedEvidence(intakeNativePi)
+	}
+	var providers piModelsConfig
+	if !missingM && json.Unmarshal(rawM, &providers) != nil {
+		return readFailedEvidence(intakeNativePi)
+	}
+	prov := providers.Providers[provider]
+
+	// auth.json is the highest-precedence stored source. While it cannot be
+	// read or parsed, the lower-precedence sources must not be guessed at.
+	authPresent := false
+	var auth map[string]piAuthEntry
+	if sel.apiKey == "" {
+		rawA, missingA, failedA := boundedReadFile(filepath.Join(src, "auth.json"))
+		if failedA {
+			return readFailedEvidence(intakeNativePi)
+		}
+		if !missingA {
+			authPresent = true
+			if json.Unmarshal(rawA, &auth) != nil {
+				return readFailedEvidence(intakeNativePi)
+			}
+		}
+	}
+
+	if provider == "" {
+		// Nothing selects a provider. The binding is provably unconfigured
+		// only when no credential source could apply to an unnamed default:
+		// no runtime override, no stored entry, no models.json apiKey, no
+		// documented environment key. Anything else stays unknown.
+		if sel.apiKey != "" || (authPresent && len(auth) > 0) {
+			ev.Reason = protocol.CredentialReasonUnrecognized
+			return ev
+		}
+		for _, p := range providers.Providers {
+			if strings.TrimSpace(p.APIKey) != "" {
+				ev.Reason = protocol.CredentialReasonUnrecognized
+				return ev
+			}
+		}
+		if procenv.PiAnyEnvKeySet() {
+			ev.Reason = protocol.CredentialReasonUnrecognized
+			return ev
+		}
+		ev.State = protocol.CredentialStateUnconfigured
+		ev.Reason = ""
+		return ev
+	}
+
+	// Credential evidence in the launch precedence order.
+	material := ""
+	if sel.apiKey != "" {
+		resolved, ok := resolveCredentialTemplate(sel.apiKey)
+		if !ok {
+			return ev // unknown/unrecognized: the override cannot be confirmed
+		}
+		material = resolved
+	} else if entry, hasEntry := auth[provider]; hasEntry {
+		if key := piAuthKeyField(entry); key != "" {
+			resolved, ok := resolveCredentialTemplate(key)
+			if !ok {
+				return ev
+			}
+			material = resolved
+		} else if piAuthIsOAuth(entry) {
+			// An OAuth login: tokens are never account identifiers and the
+			// entry never falls back to another API key.
+			ev.State = protocol.CredentialStateUnknown
+			ev.Reason = protocol.CredentialReasonNoAccountEvidence
+			return ev
+		} else {
+			return ev // an entry of an unrecognized shape
+		}
+	} else if key := strings.TrimSpace(prov.APIKey); key != "" {
+		resolved, ok := resolveCredentialTemplate(key)
+		if !ok {
+			return ev
+		}
+		material = resolved
+	} else if envKey, documented := procenv.PiProviderEnvKey(provider); documented {
+		if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+			material = v
+		}
+	}
+
+	if material == "" {
+		// Every credential source the selected provider could use is
+		// demonstrably absent or empty: provably unconfigured.
+		ev.State = protocol.CredentialStateUnconfigured
+		ev.Reason = ""
+		return ev
+	}
+
+	// Endpoint evidence decides the service identity; only a documented
+	// builtin provider may claim the builtin kind.
+	var service protocol.ServiceIdentity
+	if base := strings.TrimSpace(prov.BaseURL); base != "" {
+		service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: provider, BaseURL: base}
+	} else if procenv.PiDocumentedProvider(provider) {
+		service = protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: provider}
+	} else {
+		// A local alias without endpoint evidence: no stable cross-device
+		// identity. The known facts stay; no ID is invented.
+		ev.State = protocol.CredentialStateUnknown
+		ev.Reason = protocol.CredentialReasonServiceUnresolved
+		return ev
+	}
+
+	if !credentialLabelsReportable(ev.Model, ev.Provider, material, piLocalKeyValues(auth, providers)) {
+		return unrecognizedEvidence(ev)
+	}
+	ev.State = protocol.CredentialStateIdentified
+	ev.Service = service
+	ev.Subject = protocol.CredentialSubjectAPIKey
+	ev.material = material
+	return ev
+}
+
+// piLocalKeyValues collects the resolvable credential values of the read
+// configuration (auth.json key fields and models.json apiKey entries) for
+// the reportability filter. Template forms that cannot be resolved
+// contribute nothing.
+func piLocalKeyValues(auth map[string]piAuthEntry, providers piModelsConfig) []string {
+	var keys []string
+	for _, entry := range auth {
+		if key := piAuthKeyField(entry); key != "" {
+			if resolved, ok := resolveCredentialTemplate(key); ok {
+				keys = append(keys, resolved)
+			}
+		}
+	}
+	for _, p := range providers.Providers {
+		if key := strings.TrimSpace(p.APIKey); key != "" {
+			if resolved, ok := resolveCredentialTemplate(key); ok {
+				keys = append(keys, resolved)
+			}
+		}
+	}
+	return keys
 }
 
 // credentialTemplateCommand marks Pi's "!command" key template form. Its
@@ -363,109 +589,77 @@ func resolveCredentialTemplate(v string) (string, bool) {
 	return strings.TrimSpace(value), true
 }
 
-// codexAuthConfig is the bounded shape of Codex's auth.json: the API-key
-// credential field and the documented stable account identifier inside
-// tokens. Access and refresh tokens are never read.
-type codexAuthConfig struct {
-	APIKey string `json:"OPENAI_API_KEY"`
-	Tokens struct {
-		AccountID string `json:"account_id"`
-	} `json:"tokens"`
-}
-
-// recognizeCodexCredential recognizes Codex's binding: the API-key field of
-// auth.json (builtin openai service), else the documented stable account
-// identifier of an OAuth login. Without any evidence the binding is
-// unconfigured; an unreadable auth.json stays read-failed.
-func recognizeCodexCredential(sel intakeSelector, src string) credentialEvidence {
-	ev, _ := credentialEvidenceWith(intakeNativeCodex, sel.model, "")
-	var cfg codexAuthConfig
-	raw, missing, failed := boundedReadFile(src + "/auth.json")
-	switch {
-	case failed:
-		ev.State = protocol.CredentialStateUnknown
-		ev.Reason = protocol.CredentialReasonReadFailed
-		return ev
-	case missing:
-		ev.State = protocol.CredentialStateUnconfigured
-		return ev
-	case json.Unmarshal(raw, &cfg) != nil:
-		ev.State = protocol.CredentialStateUnknown
-		ev.Reason = protocol.CredentialReasonReadFailed
-		return ev
-	}
-	if key := strings.TrimSpace(cfg.APIKey); key != "" {
-		ev.State = protocol.CredentialStateIdentified
-		ev.Service = protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "openai"}
-		ev.Subject = protocol.CredentialSubjectAPIKey
-		ev.material = key
-		return ev
-	}
-	if account := strings.TrimSpace(cfg.Tokens.AccountID); account != "" {
-		// The CLI's own stable account identifier: a reliable OAuth
-		// identity, unlike any token.
-		ev.State = protocol.CredentialStateIdentified
-		ev.Service = protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "openai"}
-		ev.Subject = protocol.CredentialSubjectOAuthAccount
-		ev.material = account
-		return ev
-	}
-	ev.State = protocol.CredentialStateUnconfigured
-	return ev
-}
-
 // claudeEnvConfig is the bounded shape of Claude Code's settings.json env
 // block: only the documented credential and endpoint selectors are read.
 type claudeEnvConfig struct {
 	Env struct {
-		APIKey  string `json:"ANTHROPIC_API_KEY"`
-		BaseURL string `json:"ANTHROPIC_BASE_URL"`
+		APIKey    string `json:"ANTHROPIC_API_KEY"`
+		AuthToken string `json:"ANTHROPIC_AUTH_TOKEN"`
+		BaseURL   string `json:"ANTHROPIC_BASE_URL"`
 	} `json:"env"`
 }
 
 // recognizeClaudeCredential recognizes Claude Code's binding: an explicit
-// API key in settings.json env (builtin anthropic, or a custom service when
-// the env also names the endpoint), else an OAuth login. Claude Code's
-// documented local credential store holds tokens only and exposes no stable
-// account identifier, so an OAuth login stays unknown with the fixed
-// no-account-evidence reason; an absent credential store is unconfigured.
+// API key in the settings.json env block or the process environment
+// (builtin anthropic, or a custom service when an endpoint is also named),
+// else an OAuth login. A bearer token (ANTHROPIC_AUTH_TOKEN) is credential
+// material but never an API-key or account subject, so it stays unknown.
+// Claude Code's documented local credential store holds tokens only and
+// exposes no stable account identifier, so an OAuth login stays unknown
+// with the fixed no-account-evidence reason; when every credential source
+// is provably absent the binding is unconfigured.
 func recognizeClaudeCredential(sel intakeSelector, src string) credentialEvidence {
 	ev, _ := credentialEvidenceWith(intakeNativeClaude, sel.model, "")
+	raw, missing, failed := boundedReadFile(filepath.Join(src, "settings.json"))
+	if failed {
+		return readFailedEvidence(intakeNativeClaude)
+	}
 	var cfg claudeEnvConfig
-	raw, missing, failed := boundedReadFile(src + "/settings.json")
-	switch {
-	case failed:
-		ev.State = protocol.CredentialStateUnknown
-		ev.Reason = protocol.CredentialReasonReadFailed
-		return ev
-	case !missing:
-		if json.Unmarshal(raw, &cfg) != nil {
-			ev.State = protocol.CredentialStateUnknown
-			ev.Reason = protocol.CredentialReasonReadFailed
-			return ev
-		}
+	if !missing && json.Unmarshal(raw, &cfg) != nil {
+		return readFailedEvidence(intakeNativeClaude)
 	}
-	if key := strings.TrimSpace(cfg.Env.APIKey); key != "" {
+	apiKey := strings.TrimSpace(cfg.Env.APIKey)
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+	}
+	baseURL := strings.TrimSpace(cfg.Env.BaseURL)
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
+	}
+	authToken := strings.TrimSpace(cfg.Env.AuthToken)
+	if authToken == "" {
+		authToken = strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN"))
+	}
+	if apiKey != "" {
+		service := protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "anthropic"}
+		if baseURL != "" {
+			service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: baseURL}
+		}
+		if !credentialLabelsReportable(ev.Model, ev.Provider, apiKey, []string{authToken}) {
+			return unrecognizedEvidence(ev)
+		}
 		ev.State = protocol.CredentialStateIdentified
-		ev.Service = protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "anthropic"}
-		if base := strings.TrimSpace(cfg.Env.BaseURL); base != "" {
-			ev.Service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: base}
-		}
+		ev.Service = service
 		ev.Subject = protocol.CredentialSubjectAPIKey
-		ev.material = key
+		ev.material = apiKey
 		return ev
 	}
-	if _, missing, failed := boundedReadFile(src + "/.credentials.json"); failed {
-		ev.State = protocol.CredentialStateUnknown
-		ev.Reason = protocol.CredentialReasonReadFailed
+	if authToken != "" {
+		// A bearer token is credential material but is never an API-key or
+		// account subject: recognition keeps the facts and stays unknown.
+		ev.Reason = protocol.CredentialReasonUnrecognized
 		return ev
-	} else if !missing {
+	}
+	_, missingC, failedC := boundedReadFile(filepath.Join(src, ".credentials.json"))
+	if failedC {
+		return readFailedEvidence(intakeNativeClaude)
+	} else if !missingC {
 		// An OAuth login exists; tokens are never account identifiers and
 		// no stable account field is exposed.
-		ev.State = protocol.CredentialStateUnknown
 		ev.Reason = protocol.CredentialReasonNoAccountEvidence
 		return ev
 	}
 	ev.State = protocol.CredentialStateUnconfigured
+	ev.Reason = ""
 	return ev
 }
