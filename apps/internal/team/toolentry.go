@@ -63,8 +63,9 @@ const (
 
 // probeTimeout bounds one host toolchain version/functional probe of the
 // Team families entry (execprep's shared Go/Node probe keeps its own
-// bound).
-const probeTimeout = 10 * time.Second
+// bound). It is a variable only so failure-path tests can bound the
+// launcher-loop recovery; production always uses the 10s bound.
+var probeTimeout = 10 * time.Second
 
 // provisionAcquire is the supply wave's entry. It is a variable only so
 // tests can replace it; production always uses provision.Acquire.

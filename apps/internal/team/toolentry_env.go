@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
@@ -248,6 +249,15 @@ func toolchainProbeVersionEnv(ctx context.Context, path, bin string, tool toolen
 	}
 	cmd := exec.CommandContext(pctx, path, arg)
 	cmd.Env = env
+	setProbeProcessGroup(cmd)
+	// Bounded process-group cleanup (#1198): when the deadline fires, the
+	// whole probe process group is killed, so a launcher that kept
+	// re-executing itself or any child it spawned cannot outlive the probe.
+	cmd.Cancel = func() error {
+		killProbeGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return ""
@@ -291,10 +301,18 @@ func parseJDKVersion(out string) string {
 
 // jdkHomeFromBinary derives JAVA_HOME from a probed java executable. A
 // symlinked host launcher is resolved first so the real JDK home is used.
+// A macOS system launcher (/usr/bin/java, /usr/bin/javac — hard-linked
+// stubs whose symlink resolution and sibling checks still look like a JDK)
+// is never a JDK home: deriving one from it yields /usr and, under
+// JAVA_HOME=/usr, makes the launcher re-execute itself (#1198), so an
+// empty home is reported instead.
 func jdkHomeFromBinary(binary string) string {
 	real := binary
 	if r, err := filepath.EvalSymlinks(binary); err == nil {
 		real = r
+	}
+	if jdkSystemLauncherPath(real) {
+		return ""
 	}
 	dir := filepath.Dir(real)
 	if filepath.Base(dir) == "bin" {
