@@ -192,6 +192,15 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	beatCtx, stopBeats := context.WithCancel(ctx)
 	defer background.Wait()
 	defer stopBeats()
+	// #1193: the independent credential-identification reporter runs beside
+	// the claim loop in the main process (the one holding the server
+	// token). It is read-only and never blocks claiming or heartbeats; its
+	// lifecycle is the beat context, like every other Serve goroutine.
+	background.Add(1)
+	go func() {
+		defer background.Done()
+		RunCredentialReport(beatCtx, c, client)
+	}()
 	var active atomic.Int64
 	facts := newStorageFacts() // the sweep's failure facts, reported on their own route
 	beating := false

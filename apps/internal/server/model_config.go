@@ -250,28 +250,40 @@ func (s *Server) ModelsConfig() (ModelsConfigView, error) {
 // Model. A disabled identity resolves to nil. Runtime dispatch keeps its
 // existing freeze path (issue #1082 non-goal); this entry is for reads.
 func (s *Server) EffectiveModel(project, runner, id string) (*p.IdentityModel, error) {
+	m, _, err := s.effectiveModelTiered(project, runner, id)
+	return m, err
+}
+
+// effectiveModelTiered resolves the same authoritative fold as
+// EffectiveModel and additionally attributes the most specific tier that
+// contributed a field to the result: the identity model → CredentialScope
+// identity, else the project default → project, else the runner/global
+// default → device, per the #1193 report scope vocabulary. A disabled
+// identity or an unsolvable projection returns a nil model with no scope:
+// nothing was configured, nothing is attributed, nothing is guessed.
+func (s *Server) effectiveModelTiered(project, runner, id string) (*p.IdentityModel, string, error) {
 	if _, ok := s.projects[project]; !ok {
-		return nil, fmt.Errorf("%w: project %q", ErrIdentityNotFound, project)
+		return nil, "", fmt.Errorf("%w: project %q", ErrIdentityNotFound, project)
 	}
 	if !p.ValidIdentityID(id) {
-		return nil, fmt.Errorf("%w: invalid id %q", p.ErrIdentityInvalid, id)
+		return nil, "", fmt.Errorf("%w: invalid id %q", p.ErrIdentityInvalid, id)
 	}
 	s.identitiesLock()
 	defer s.identitiesUnlock()
 	cat, err := s.loadIdentitiesLocked()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var runnerDefault *p.IdentityModel
 	if runner != "" {
 		if !runnerIDPattern.MatchString(runner) {
-			return nil, fmt.Errorf("%w: runner %q", ErrIdentityNotFound, runner)
+			return nil, "", fmt.Errorf("%w: runner %q", ErrIdentityNotFound, runner)
 		}
 		s.runnersMu.Lock()
 		_, registered := s.runners[runner]
 		s.runnersMu.Unlock()
 		if !registered {
-			return nil, fmt.Errorf("%w: runner %q is not registered", ErrIdentityNotFound, runner)
+			return nil, "", fmt.Errorf("%w: runner %q is not registered", ErrIdentityNotFound, runner)
 		}
 		runnerDefault = effectiveRunnerDefault(cat, runner)
 	}
@@ -281,19 +293,69 @@ func (s *Server) EffectiveModel(project, runner, id string) (*p.IdentityModel, e
 			spec = &o
 		}
 		if !g.EnabledOrTrue() || (spec != nil && !spec.EnabledOrTrue()) {
-			return nil, nil
+			return nil, "", nil
 		}
-		return p.ResolveTieredModel(cat.GlobalDefault, g.Model, runnerDefault, cat.Projects[project].Default, specModel(spec)).Clone(), nil
+		identityModel := specModel(spec)
+		resolved := p.ResolveTieredModel(cat.GlobalDefault, g.Model, runnerDefault, cat.Projects[project].Default, identityModel).Clone()
+		return resolved, credentialScopeGlobalIdentity(cat.GlobalDefault, g.Model, runnerDefault, cat.Projects[project].Default, identityModel), nil
 	}
 	for _, l := range cat.Projects[project].Local {
 		if l.ID == id {
 			if !l.EnabledOrTrue() {
-				return nil, nil
+				return nil, "", nil
 			}
-			return p.ResolveTieredModel(cat.GlobalDefault, runnerDefault, cat.Projects[project].Default, l.Model).Clone(), nil
+			resolved := p.ResolveTieredModel(cat.GlobalDefault, runnerDefault, cat.Projects[project].Default, l.Model).Clone()
+			return resolved, credentialScopeLocalIdentity(cat.GlobalDefault, runnerDefault, cat.Projects[project].Default, l.Model), nil
 		}
 	}
-	return nil, fmt.Errorf("%w: %q", ErrIdentityNotFound, id)
+	return nil, "", fmt.Errorf("%w: %q", ErrIdentityNotFound, id)
+}
+
+// credentialScopeGlobalIdentity attributes the most specific tier that
+// contributed to the global-identity fold (the exact sequence the branch
+// folds: global default, the identity's global model, the runner default,
+// the project default, the project overlay). The fold merges set fields
+// rather than replacing whole tiers, so each attribution compares the
+// resolved preference against the same fold with that tier removed — an
+// exact trailing-prefix test, because nil tiers fold as no-ops. The
+// identity's global model and the overlay are identity-level; the project
+// default is project-level; everything the device tiers alone produce is
+// device.
+func credentialScopeGlobalIdentity(globalDefault, globalIdentity, runnerDefault, projectDefault, overlay *p.IdentityModel) string {
+	resolved := p.ResolveTieredModel(globalDefault, globalIdentity, runnerDefault, projectDefault, overlay)
+	if !credentialModelEqual(resolved, p.ResolveTieredModel(globalDefault, globalIdentity, runnerDefault, projectDefault)) {
+		return p.CredentialScopeIdentity // the project overlay contributed
+	}
+	if !credentialModelEqual(resolved, p.ResolveTieredModel(globalDefault, runnerDefault, projectDefault)) {
+		return p.CredentialScopeIdentity // the identity's global model contributed
+	}
+	if !credentialModelEqual(resolved, p.ResolveTieredModel(globalDefault, runnerDefault)) {
+		return p.CredentialScopeProject // the project default contributed
+	}
+	return p.CredentialScopeDevice
+}
+
+// credentialScopeLocalIdentity is the same attribution for a
+// project-exclusive local identity, whose fold is global default, runner
+// default, project default, identity model.
+func credentialScopeLocalIdentity(globalDefault, runnerDefault, projectDefault, identity *p.IdentityModel) string {
+	resolved := p.ResolveTieredModel(globalDefault, runnerDefault, projectDefault, identity)
+	if !credentialModelEqual(resolved, p.ResolveTieredModel(globalDefault, runnerDefault, projectDefault)) {
+		return p.CredentialScopeIdentity
+	}
+	if !credentialModelEqual(resolved, p.ResolveTieredModel(globalDefault, runnerDefault)) {
+		return p.CredentialScopeProject
+	}
+	return p.CredentialScopeDevice
+}
+
+// credentialModelEqual compares two folded preferences. Two nils are the
+// same fact: nothing is configured anywhere, which is the device scope.
+func credentialModelEqual(a, b *p.IdentityModel) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 // specModel extracts an overlay's model preference.

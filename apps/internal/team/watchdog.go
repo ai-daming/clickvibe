@@ -92,6 +92,10 @@ func (p *progressTracker) setPGID(pgid int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.pgid = pgid
+	// The process actually starting is the first activity of the session:
+	// the idle clock counts from here, not from the tracker's creation, so
+	// launch overhead before the process existed never counts as idleness.
+	p.last = time.Now()
 }
 
 func (p *progressTracker) currentPGID() int {
@@ -140,11 +144,16 @@ func (t *team) watchRoundWithProbe(cctx context.Context, cancel context.CancelFu
 			case <-cctx.Done():
 				return
 			case <-tick.C:
-				if pgid := prog.currentPGID(); pgid > 0 && activity.check(pgid) {
+				pgid := prog.currentPGID()
+				if pgid > 0 && activity.check(pgid) {
 					prog.touch()
 				}
 				idle, busy := prog.idle(time.Now())
-				if busy || idle < t.guard.noProgress {
+				// A member that has not started its process yet is launching,
+				// not idle: launch preparation (toolchain selection, sandbox
+				// setup, git sync) has no process group to terminate and stays
+				// bounded by the round timeout, never by this watchdog.
+				if pgid <= 0 || busy || idle < t.guard.noProgress {
 					continue
 				}
 				cause = fmt.Sprintf("watchdog: no progress for %s (no tool call or activity); terminated the member process group", idle.Round(time.Second))

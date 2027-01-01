@@ -237,6 +237,17 @@ func cooldownUntil(mf protocol.ModelFailure, now time.Time) time.Time {
 }
 
 func (t *team) modelCandidates(m *member) [][]string {
+	return OrderedModelCandidates(t.models, m.role, m.argv)
+}
+
+// OrderedModelCandidates returns the ordered launch candidates for one
+// member: its primary command first, then the role's configured fallbacks,
+// in configured order — the exact sequence a launch tries, one entry at a
+// time. A command already seen collapses to its first slot and an empty
+// command is skipped, so no candidate ever repeats. The read-only
+// credential reporting (#1193) reuses this function so it reports the
+// same candidate sequence the actual execution runs.
+func OrderedModelCandidates(models protocol.Models, role string, primary []string) [][]string {
 	seen := map[string]bool{}
 	var out [][]string
 	add := func(argv []string) {
@@ -250,8 +261,8 @@ func (t *team) modelCandidates(m *member) [][]string {
 		seen[k] = true
 		out = append(out, argv)
 	}
-	add(m.argv)
-	for _, fb := range t.models.Fallbacks(m.role) {
+	add(primary)
+	for _, fb := range models.Fallbacks(role) {
 		add(fb)
 	}
 	return out

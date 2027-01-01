@@ -149,3 +149,13 @@ func identityModelArgv(local protocol.Models, role string, m *protocol.IdentityM
 	}
 	return append(out, cmd[end:]...)
 }
+
+// IdentityModelArgv builds the exact launch argv the Team runs for one
+// frozen identity's model projection, on the Runner's local device-default
+// configuration. It is the single authority the read-only credential
+// recognition reuses (#1193): the recognition reads the same launch
+// selector the actual execution uses, never a re-derived guess. An empty
+// result means the projection names no runnable model (unknown).
+func IdentityModelArgv(local protocol.Models, role string, m *protocol.IdentityModel) []string {
+	return identityModelArgv(local, role, m)
+}
