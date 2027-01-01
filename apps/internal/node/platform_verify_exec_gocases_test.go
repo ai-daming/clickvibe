@@ -593,6 +593,93 @@ func TestGoCaseArgvInjection(t *testing.T) {
 	}
 }
 
+// TestGoCaseGoGlobalCPrefix covers the conventional global `-C dir`
+// change-directory prefix before the test subcommand: the collector and
+// flag injection reach the test subcommand behind it, in both the two-token
+// and equals forms, while other subcommands and unknown global flags stay
+// out. The real managed #1131 entry names `go -C apps test ...`.
+func TestGoCaseGoGlobalCPrefix(t *testing.T) {
+	cases := []struct {
+		argv []string
+		want string // empty means no collector / argv untouched
+	}{
+		{[]string{"go", "-C", "apps", "test", "./..."}, "go -C apps test -json -count=1 ./..."},
+		{[]string{"go", "-C=apps", "test", "./..."}, "go -C=apps test -json -count=1 ./..."},
+		{[]string{"go", "-C", "apps", "test", "-json", "-count=2", "./..."}, "go -C apps test -json -count=2 ./..."},
+		{[]string{"./go", "-C", "apps", "test", "./..."}, "./go -C apps test -json -count=1 ./..."},
+		// Unknown global flags and other subcommands stay out.
+		{[]string{"go", "-x", "test", "./..."}, ""},
+		{[]string{"go", "-C", "apps", "build", "./..."}, ""},
+		{[]string{"go", "-C", "apps"}, ""},
+		{[]string{"go", "-C", "apps", "test"}, "go -C apps test -json -count=1"},
+		{[]string{"go", "test"}, "go test -json -count=1"},
+		// A trailing -C without its value never reaches the test subcommand.
+		{[]string{"go", "-C"}, ""},
+		{[]string{"go"}, ""},
+	}
+	for _, tc := range cases {
+		col := newVerifyGoCaseCollector(p.PlatformVerifyCommand{
+			Argv:     tc.argv,
+			Required: []p.PlatformVerifyGoCase{goCase("m", "TestA")},
+		})
+		if tc.want == "" {
+			if col != nil {
+				t.Fatalf("argv %v produced a collector", tc.argv)
+			}
+			continue
+		}
+		if col == nil {
+			t.Fatalf("argv %v produced no collector", tc.argv)
+			continue
+		}
+		got := col.applyJSON(tc.argv)
+		if strings.Join(got, " ") != tc.want {
+			t.Fatalf("argv %v injected to %v, want %v", tc.argv, got, tc.want)
+		}
+	}
+}
+
+// TestPlatformVerifyGoCasesGoCDirRealRun runs the real production entry from
+// the module parent with the exact `go -C <dir> test` shape the native
+// #1131 verify command uses, so the case collector stays available behind
+// the global prefix and the facts come from actual streamed events.
+func TestPlatformVerifyGoCasesGoCDirRealRun(t *testing.T) {
+	requireRealVerifySandbox(t)
+	work := t.TempDir()
+	mod := filepath.Join(work, "mod")
+	if err := os.MkdirAll(mod, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pkg := writeGoCaseModule(t, mod, `package caseprobe
+
+import "testing"
+
+func TestCDir(t *testing.T) {}
+
+func TestCDirSkip(t *testing.T) { t.Skip("not here") }
+`)
+	required := []p.PlatformVerifyGoCase{goCase(pkg, "TestCDir"), goCase(pkg, "TestCDirSkip")}
+	scratch, env, toolPath := verifyTestEnv(t, work)
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name:     "go-test",
+		Argv:     []string{"go", "-C", "mod", "test", "./..."},
+		Required: required,
+	}, nil, 3*time.Minute)
+	if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
+		t.Fatalf("command: %+v", res)
+	}
+	if len(res.GoCases) != 2 || res.GoCases[0].Outcome != p.PlatformVerifyPassed || res.GoCases[1].Outcome != p.PlatformVerifyUntested || res.GoCases[1].Cause == "" {
+		t.Fatalf("case facts: %+v", res.GoCases)
+	}
+	if res.GoCasesIncomplete != "" {
+		t.Fatalf("incomplete note on clean stream: %q", res.GoCasesIncomplete)
+	}
+	// The receipt records the requested argv, global prefix included.
+	if strings.Join(res.Argv, " ") != "go -C mod test ./..." {
+		t.Fatalf("receipt argv %v", res.Argv)
+	}
+}
+
 // TestGoCaseCollectorStreamAfterCommand covers the split the issue names:
 // stderr alone stays failure diagnostics and is never parsed as events, so
 // a stderr line naming a case can never invent a fact.

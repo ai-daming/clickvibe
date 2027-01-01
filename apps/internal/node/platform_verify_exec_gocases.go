@@ -118,20 +118,51 @@ func newVerifyGoCaseCollector(cmd p.PlatformVerifyCommand) *verifyGoCaseCollecto
 // isGoTestArgv reports whether argv is a bare `go test` invocation: argv[0]
 // names the go tool and argv[1] is the test subcommand.
 func isGoTestArgv(argv []string) bool {
+	return goTestSubcommandIndex(argv) >= 0
+}
+
+// goTestSubcommandIndex returns the argv index of the test subcommand in a
+// bare go invocation: argv[0] names the go tool and the subcommand follows
+// the conventional global `-C dir` change-directory prefix (either as two
+// tokens or as `-C=dir`), which the Go CLI accepts before any subcommand.
+// It returns -1 for anything else, including unknown global flags, so a
+// wrapper or another subcommand never reaches the collector.
+func goTestSubcommandIndex(argv []string) int {
 	if len(argv) < 2 {
-		return false
+		return -1
 	}
 	name := argv[0]
 	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
 		name = name[i+1:]
 	}
-	return name == "go" && argv[1] == "test"
+	if name != "go" {
+		return -1
+	}
+	i := 1
+	for i < len(argv) {
+		a := argv[i]
+		if a == "-C" || a == "--C" {
+			// The directory value sits in the next token; a trailing -C
+			// without one leaves the range and fails below.
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "-C=") || strings.HasPrefix(a, "--C=") {
+			i++
+			continue
+		}
+		break
+	}
+	if i < len(argv) && argv[i] == "test" {
+		return i
+	}
+	return -1
 }
 
 // applyJSON rewrites one already prepared launch argv so the same test run
 // streams test2json events on stdout: `-json` and `-count=1` go right after
-// the `test` subcommand, before any package pattern, so they stay go-test
-// flags. `-count=1` disables the Go test result cache so every reported
+// the `test` subcommand (which may sit behind a global `-C dir` prefix),
+// before any package pattern, so they stay go-test flags. `-count=1` disables the Go test result cache so every reported
 // fact is an actual run. An argv that already streams JSON or already pins
 // a count — before or after the package patterns, wherever the Go CLI
 // accepts its own test flags — keeps its own flags and gets only the
@@ -139,11 +170,12 @@ func isGoTestArgv(argv []string) bool {
 // does not pin the count either way: whatever wins, no evidence without
 // runs is accepted.
 func (c *verifyGoCaseCollector) applyJSON(argv []string) []string {
-	if !isGoTestArgv(argv) {
+	idx := goTestSubcommandIndex(argv)
+	if idx < 0 {
 		return argv
 	}
 	hasJSON, hasCount := false, false
-	flags := argv[2:]
+	flags := argv[idx+1:]
 	// The Go CLI accepts its own test flags before and after the package
 	// patterns (it passes unknown flags to the test binary), so exact
 	// -json/-count tokens are scanned across the whole argv; everything
@@ -169,14 +201,14 @@ func (c *verifyGoCaseCollector) applyJSON(argv []string) []string {
 		}
 	}
 	out := make([]string, 0, len(argv)+2)
-	out = append(out, argv[0], argv[1])
+	out = append(out, argv[:idx+1]...)
 	if !hasJSON {
 		out = append(out, "-json")
 	}
 	if !hasCount {
 		out = append(out, "-count=1")
 	}
-	return append(out, argv[2:]...)
+	return append(out, argv[idx+1:]...)
 }
 
 type goTestEvent struct {
