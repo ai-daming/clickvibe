@@ -12,6 +12,7 @@ package credrecog
 // mapped value must show up as the provable file injection it is.
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,10 +159,28 @@ func TestManagedLaunchMatchesRecognition(t *testing.T) {
 		}
 	})
 
-	t.Run("pi template referencing an allowlisted variable resolves", func(t *testing.T) {
+	t.Run("pi template referencing an allowlisted verbatim variable resolves", func(t *testing.T) {
 		clearCredentialEnv(t)
-		const proxy = "https://fixture-proxy.example.com:3128"
-		t.Setenv("HTTPS_PROXY", proxy)
+		t.Setenv("LANG", "C.UTF-8")
+		fixtureCLIState(t, NativePi, map[string]string{
+			"auth.json":   `{}`,
+			"models.json": `{"providers": {"deepseek": {"apiKey": "$LANG"}}}`,
+		})
+		argv := []string{"pi", "--provider", "deepseek"}
+		managedStateFixture(t, NativePi, argv)
+		ev := Recognize(argv)
+		if ev.State != protocol.CredentialStateIdentified || ev.material != "C.UTF-8" {
+			t.Fatalf("ev=%+v", ev)
+		}
+	})
+
+	// A name the launch rewrites when composing the base environment (the
+	// proxy family: userinfo stripped, spelling canonicalized, credential-
+	// only values dropped) cannot be resolved from the recognition process's
+	// own host value: the reference stays unknown.
+	t.Run("pi template referencing a rewritten base entry stays unknown", func(t *testing.T) {
+		clearCredentialEnv(t)
+		t.Setenv("HTTPS_PROXY", "https://fixture-proxy.example.com:3128")
 		fixtureCLIState(t, NativePi, map[string]string{
 			"auth.json":   `{}`,
 			"models.json": `{"providers": {"deepseek": {"apiKey": "$HTTPS_PROXY"}}}`,
@@ -169,7 +188,7 @@ func TestManagedLaunchMatchesRecognition(t *testing.T) {
 		argv := []string{"pi", "--provider", "deepseek"}
 		managedStateFixture(t, NativePi, argv)
 		ev := Recognize(argv)
-		if ev.State != protocol.CredentialStateIdentified || ev.material != proxy {
+		if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized || ev.material != "" {
 			t.Fatalf("ev=%+v", ev)
 		}
 	})
@@ -307,4 +326,75 @@ func TestManagedLaunchMatchesRecognition(t *testing.T) {
 			t.Fatalf("ev=%+v", ev)
 		}
 	})
+}
+
+// TestManagedClaudeMappedRelayEndpointMatchesRecognition walks the F7 rule
+// through the real ProvisionEnvLogin: when a host API-key login is mapped
+// without host routing, the provisioned settings.json keeps the source env
+// block intact — its own ANTHROPIC_BASE_URL is the endpoint in effect — and
+// host routing the provisioning writes overrides the block. Recognition is
+// asserted per field against the state the launch actually wrote.
+func TestManagedClaudeMappedRelayEndpointMatchesRecognition(t *testing.T) {
+	clearCredentialEnv(t)
+	t.Setenv("ANTHROPIC_API_KEY", "sk-managed-mapped")
+	argv := []string{"claude", "-m", "opus"}
+
+	// Mapped without host routing: the block's own relay endpoint survives
+	// provisioning and governs recognition.
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"env": {"ANTHROPIC_BASE_URL": "https://relay.example.com"}}`,
+	})
+	state, note := managedStateFixture(t, NativeClaude, argv)
+	if note != "" {
+		t.Fatalf("mapping must be applied, note = %q", note)
+	}
+	raw, err := os.ReadFile(filepath.Join(state, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var provisioned struct {
+		APIKeyHelper json.RawMessage `json:"apiKeyHelper"`
+		Env          struct {
+			BaseURL string `json:"ANTHROPIC_BASE_URL"`
+		} `json:"env"`
+	}
+	if err := json.Unmarshal(raw, &provisioned); err != nil {
+		t.Fatal(err)
+	}
+	if !claudeSettingsHasOwnLogin(provisioned.APIKeyHelper) {
+		t.Fatalf("provisioning did not install the helper: %s", raw)
+	}
+	if provisioned.Env.BaseURL != "https://relay.example.com" {
+		t.Fatalf("provisioned env block lost the source relay endpoint: %s", raw)
+	}
+	ev := Recognize(argv)
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-managed-mapped" ||
+		ev.Subject != protocol.CredentialSubjectAPIKey || ev.Model != "opus" ||
+		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: "https://relay.example.com"}) {
+		t.Fatalf("ev=%+v", ev)
+	}
+
+	// Host routing the provisioning writes overrides the source block's
+	// endpoint: the provisioned env block carries the gateway URL, and
+	// recognition reports the same.
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.example.com")
+	state, note = managedStateFixture(t, NativeClaude, argv)
+	if note != "" {
+		t.Fatalf("mapping must be applied, note = %q", note)
+	}
+	raw, err = os.ReadFile(filepath.Join(state, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &provisioned); err != nil {
+		t.Fatal(err)
+	}
+	if provisioned.Env.BaseURL != "https://gateway.example.com" {
+		t.Fatalf("provisioned routing not overridden: %s", raw)
+	}
+	ev = Recognize(argv)
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-managed-mapped" ||
+		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: "https://gateway.example.com"}) {
+		t.Fatalf("ev=%+v", ev)
+	}
 }

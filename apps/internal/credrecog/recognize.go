@@ -421,9 +421,14 @@ func envKeyValue(provider string) string {
 // on top (member directories, CLI state keys, the CLICKVIBE_* tool
 // endpoint) is task metadata, never credential material. A name the
 // allowlist does not carry resolves to nothing — the host value is a
-// dormant credential the launch never sees.
+// dormant credential the launch never sees. A name the base environment
+// carries but the launch rewrites when composing it (the proxy family:
+// userinfo stripped, spelling canonicalized, credential-only values
+// dropped) is equally unresolvable — the recognition process reads its own
+// host value, not the one the managed child receives — so it too resolves
+// to nothing and a reference to it stays unknown.
 func managedEnvValue(name string) (string, bool) {
-	if !procenv.BaseEntry(name) {
+	if !procenv.BaseEntry(name) || procenv.RewrittenEntry(name) {
 		return "", false
 	}
 	value := strings.TrimSpace(os.Getenv(name))
@@ -688,7 +693,9 @@ func claudeSettingsHasOwnLogin(raw json.RawMessage) bool {
 // is either the settings.json evidence itself (the env block the CLI
 // applies), the launch provisioning's own mapping of the host environment
 // into the private state (provisionClaudeEnvLogin: the apiKeyHelper plus
-// the api-key file, with ANTHROPIC_BASE_URL carried in the env block), or
+// the api-key file, with the host routing written into the env block — a
+// mapping without host routing leaves the source block, including its own
+// ANTHROPIC_BASE_URL, intact in the provisioned copy), or
 // a file login that governs. The order mirrors provisioning exactly: a
 // settings.json that configures its own apiKeyHelper governs (recognition
 // never executes the helper, so the binding stays unknown and the env
@@ -775,16 +782,27 @@ func recognizeClaudeCredential(sel selector, src string) Evidence {
 		return ev
 	case mapped != "":
 		// The provisioned apiKeyHelper is the credential in effect — the
-		// provable file injection — with the routing carried in the env
-		// block; a settings bearer token alongside it keeps the binding
+		// provable file injection — with the effective routing carried in
+		// the env block (host routing, else the source block's own);
+		// a settings bearer token alongside it keeps the binding
 		// unknown (undocumented precedence), otherwise it is the sole login.
 		if settingsToken != "" {
 			ev.Reason = protocol.CredentialReasonUnrecognized
 			return ev
 		}
+		// The endpoint the provisioned launch actually applies: the host
+		// routing written by provisioning overrides the block; without host
+		// routing the provisioned copy keeps the source settings.json env
+		// block intact, so the block's own ANTHROPIC_BASE_URL is the endpoint
+		// evidence in effect (envlogin.go writes the routing only when the
+		// host carries one). An endpoint no source confirms stays builtin.
+		baseURL := mappedBase
+		if baseURL == "" {
+			baseURL = settingsBase
+		}
 		service := protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "anthropic"}
-		if mappedBase != "" {
-			service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: mappedBase}
+		if baseURL != "" {
+			service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: baseURL}
 		}
 		if !credentialLabelsReportable(ev.Model, ev.Provider, mapped, localKeys) {
 			return unrecognizedEvidence(ev)

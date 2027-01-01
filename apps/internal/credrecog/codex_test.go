@@ -319,3 +319,34 @@ func TestCodexConfigOverrideParsing(t *testing.T) {
 		}
 	}
 }
+
+// TestRecognizeCodexCredentialRewrittenEnvKey covers the shared
+// managed-environment rule for a custom provider's env_key: a name the
+// launch rewrites when composing the base environment (the proxy family —
+// userinfo stripped, spelling canonicalized, credential-only values
+// dropped) cannot be resolved from the recognition process's own host
+// value, so the binding stays provably unconfigured instead of reporting a
+// value the managed Codex process never receives.
+func TestRecognizeCodexCredentialRewrittenEnvKey(t *testing.T) {
+	clearCredentialEnv(t)
+	fixtureCLIState(t, NativeCodex, map[string]string{
+		"auth.json":   `{"OPENAI_API_KEY": "sk-fixture-codex"}`,
+		"config.toml": "model_provider = \"relay\"\n\n[model_providers.relay]\nbase_url = \"https://relay.example.com/v1\"\nenv_key = \"HTTPS_PROXY\"\n",
+	})
+	t.Setenv("HTTPS_PROXY", "https://fixture-proxy.example.com:3128")
+	ev := Recognize([]string{"codex", "exec"})
+	if ev.State != protocol.CredentialStateUnconfigured || ev.material != "" {
+		t.Fatalf("ev=%+v", ev)
+	}
+	// An allowlisted name the launch passes through verbatim still resolves.
+	t.Setenv("HTTPS_PROXY", "")
+	fixtureCLIState(t, NativeCodex, map[string]string{
+		"auth.json":   `{"OPENAI_API_KEY": "sk-fixture-codex"}`,
+		"config.toml": "model_provider = \"relay\"\n\n[model_providers.relay]\nbase_url = \"https://relay.example.com/v1\"\nenv_key = \"LANG\"\n",
+	})
+	t.Setenv("LANG", "C.UTF-8")
+	ev = Recognize([]string{"codex", "exec"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "C.UTF-8" {
+		t.Fatalf("ev=%+v", ev)
+	}
+}

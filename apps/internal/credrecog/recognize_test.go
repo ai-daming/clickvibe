@@ -390,23 +390,36 @@ func TestRecognizePiCredentialSecretLabelFiltered(t *testing.T) {
 func TestRecognizePiCredentialTemplates(t *testing.T) {
 	clearCredentialEnv(t)
 	// A "$VAR" template resolves from the CLI process environment the actual
-	// launch composes: the closed allowlist carries proxy variables, so a
-	// template naming one resolves to the value the CLI would really use.
+	// launch composes: the closed allowlist carries a name only when the
+	// launch passes it through verbatim, so a template naming one resolves
+	// to the value the CLI would really use.
+	t.Setenv("LANG", "C.UTF-8")
+	fixtureCLIState(t, NativePi, map[string]string{
+		"auth.json": `{"deepseek": {"type": "api", "key": "$LANG"}}`,
+	})
+	ev := Recognize([]string{"pi", "--provider", "deepseek"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "C.UTF-8" {
+		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	}
+	// A name the launch rewrites when composing the base environment (the
+	// proxy family: userinfo stripped, spelling canonicalized, credential-
+	// only values dropped) cannot be resolved from the recognition process's
+	// own host value — either "$VAR" or "${VAR}" stays unknown/unrecognized.
 	t.Setenv("HTTPS_PROXY", "https://fixture-proxy.example.com:3128")
 	fixtureCLIState(t, NativePi, map[string]string{
 		"auth.json": `{"deepseek": {"type": "api", "key": "$HTTPS_PROXY"}}`,
 	})
-	ev := Recognize([]string{"pi", "--provider", "deepseek"})
-	if ev.State != protocol.CredentialStateIdentified || ev.material != "https://fixture-proxy.example.com:3128" {
-		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	ev = Recognize([]string{"pi", "--provider", "deepseek"})
+	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized || ev.material != "" {
+		t.Fatalf("state=%q reason=%q material=%q", ev.State, ev.Reason, ev.material)
 	}
 	// The "${VAR}" form too.
 	fixtureCLIState(t, NativePi, map[string]string{
 		"auth.json": `{"deepseek": {"type": "api", "key": "${HTTPS_PROXY}"}}`,
 	})
 	ev = Recognize([]string{"pi", "--provider", "deepseek"})
-	if ev.State != protocol.CredentialStateIdentified || ev.material != "https://fixture-proxy.example.com:3128" {
-		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized || ev.material != "" {
+		t.Fatalf("state=%q reason=%q material=%q", ev.State, ev.Reason, ev.material)
 	}
 	// A host value the allowlist does not carry is a dormant credential: the
 	// template references it, the CLI process never sees it, and the
@@ -723,6 +736,59 @@ func TestRecognizeClaudeCredentialAmbientGatewayEnv(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-fixture-claude")
 	ev = Recognize([]string{"claude"})
 	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-fixture-claude" {
+		t.Fatalf("ev=%+v", ev)
+	}
+}
+
+// TestRecognizeClaudeCredentialMappedRelayEndpoint covers the endpoint the
+// provisioned launch actually applies when a host API-key login is mapped
+// without host routing: provisionClaudeEnvLogin writes the helper but leaves
+// the source settings.json env block intact, so the block's own
+// ANTHROPIC_BASE_URL is the endpoint evidence in effect — never the builtin
+// default. Host routing the provisioning writes overrides the block.
+func TestRecognizeClaudeCredentialMappedRelayEndpoint(t *testing.T) {
+	clearCredentialEnv(t)
+	t.Setenv("ANTHROPIC_API_KEY", "sk-fixture-mapped")
+
+	// Mapped without host routing: the provisioned copy keeps the source
+	// env block, whose own relay endpoint governs the CLI's API client.
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"env": {"ANTHROPIC_BASE_URL": "https://relay.example.com"}}`,
+	})
+	ev := Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-fixture-mapped" ||
+		ev.Subject != protocol.CredentialSubjectAPIKey ||
+		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: "https://relay.example.com"}) {
+		t.Fatalf("ev=%+v", ev)
+	}
+
+	// Without any endpoint evidence the mapping stays the builtin login.
+	fixtureCLIState(t, NativeClaude, nil)
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-fixture-mapped" ||
+		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "anthropic"}) {
+		t.Fatalf("ev=%+v", ev)
+	}
+
+	// Host routing the provisioning writes overrides the source block's own
+	// endpoint — the same is true for a mapped gateway token.
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "tok-fixture-gateway")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.example.com")
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"env": {"ANTHROPIC_BASE_URL": "https://relay.example.com"}}`,
+	})
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "tok-fixture-gateway" ||
+		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: "https://gateway.example.com"}) {
+		t.Fatalf("ev=%+v", ev)
+	}
+
+	// A mapped host key (no gateway token) with usable host routing keeps
+	// the host endpoint too: the written routing wins over the block.
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != "sk-fixture-mapped" ||
+		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: "https://gateway.example.com"}) {
 		t.Fatalf("ev=%+v", ev)
 	}
 }
