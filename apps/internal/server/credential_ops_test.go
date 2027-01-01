@@ -10,6 +10,7 @@ package server
 // refusal, and the no-leak rule for ordinary surfaces.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -534,4 +535,117 @@ func TestCredentialNoLeakToOrdinarySurfaces1193(t *testing.T) {
 	if !strings.Contains(w.Body.String(), id) {
 		t.Fatalf("admin view lost the credential ID: %s", w.Body.String())
 	}
+}
+
+// TestCredentialBootstrapFreezeParity1193 pins the F1 fix: the bootstrap
+// projection resolves every identity exactly as the claim-time freeze does
+// — with the Runner's raw own default, never the global default
+// substituted into the runner tier. Proven over real local HTTP bootstrap
+// against the same Server's frozen snapshot, field by field, across the
+// reviewer's repro (a registered Runner without its own default under a
+// set GlobalDefault and an identity-own model) and the runner-default /
+// project-default / identity-overlay contrasts.
+func TestCredentialBootstrapFreezeParity1193(t *testing.T) {
+	s, h := credentialEnv(t, "")
+	const rid = "aaaaaaaaaaaaaaaa"
+	modelBeat(t, h, rid, fullCLICaps(map[string][]string{"claude": {
+		"claude-sonnet-4-5", "global-model", "identity-model", "runner-model", "project-model", "overlay-model",
+	}}))
+
+	claimCtx := context.WithValue(context.Background(), claimRunnerKey{}, runnerIdentity{id: rid})
+	setWorker := func(model string) {
+		t.Helper()
+		if _, err := s.UpdateGlobalIdentity("worker", p.TeamIdentity{
+			ID: "worker", Name: "Worker", Role: p.IdentityRoleWorker, Prompt: "worker prompt.",
+			Model: &p.IdentityModel{CLI: p.CLIToolClaude, Model: model},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bootstrap := func() map[string]p.CredentialIdentityModel {
+		t.Helper()
+		w := credentialReq(t, h, "GET", p.CredentialBootstrapPath, "", credentialRunnerToken,
+			map[string]string{"X-ClickVibe-Runner-ID": rid})
+		if w.Code != http.StatusOK {
+			t.Fatalf("bootstrap: %d %s", w.Code, w.Body.String())
+		}
+		var boot p.CredentialBootstrap
+		credentialDecode(t, w, &boot)
+		for _, proj := range boot.Projects {
+			if proj.Project != "demo" {
+				continue
+			}
+			out := map[string]p.CredentialIdentityModel{}
+			for _, m := range proj.Models {
+				out[m.Identity] = m
+			}
+			return out
+		}
+		t.Fatalf("bootstrap carried no demo project: %+v", boot.Projects)
+		return nil
+	}
+	check := func(wantModel, wantScope string) {
+		t.Helper()
+		snap, err := s.freezeIdentitySnapshot(claimCtx, "demo")
+		if err != nil {
+			t.Fatalf("freeze: %v", err)
+		}
+		frozen := map[string]p.FrozenIdentity{}
+		for _, f := range snap.Identities {
+			frozen[f.ID] = f
+		}
+		proj := bootstrap()
+		for id, f := range frozen {
+			m, ok := proj[id]
+			if !ok {
+				t.Fatalf("bootstrap lost identity %q: %+v", id, proj)
+			}
+			if (f.Model == nil) != (m.Model == nil) {
+				t.Fatalf("%s: freeze model %+v vs bootstrap model %+v", id, f.Model, m.Model)
+			}
+			if f.Model != nil {
+				if f.Model.CLI != m.Model.CLI || f.Model.Model != m.Model.Model || f.Model.Effort != m.Model.Effort {
+					t.Fatalf("%s: freeze model %+v vs bootstrap model %+v", id, f.Model, m.Model)
+				}
+			}
+			_ = wantModel
+			_ = wantScope
+		}
+		m := proj["worker"]
+		if m.Model == nil || m.Model.Model != wantModel {
+			t.Fatalf("worker: want model %q, got %+v", wantModel, m.Model)
+		}
+		if m.Scope != wantScope {
+			t.Fatalf("worker scope: want %q, got %q", wantScope, m.Scope)
+		}
+	}
+
+	// Reviewer repro at 90e84fdc: a registered Runner with no own default,
+	// a set GlobalDefault and an identity-own model. The freeze runs
+	// prov/identity-own; the old bootstrap fold answered global-default.
+	if _, err := s.SetGlobalDefaultModel(&p.IdentityModel{CLI: p.CLIToolClaude, Model: "global-model"}); err != nil {
+		t.Fatal(err)
+	}
+	setWorker("identity-model")
+	check("identity-model", p.CredentialScopeIdentity)
+
+	// Contrast: with a runner default of its own, both folds use it.
+	if _, err := s.SetRunnerDefaultModel(rid, &p.IdentityModel{CLI: p.CLIToolClaude, Model: "runner-model"}); err != nil {
+		t.Fatal(err)
+	}
+	check("runner-model", p.CredentialScopeDevice)
+
+	// Contrast: a project default fills the project tier.
+	if _, err := s.SetProjectDefaultModel("demo", &p.IdentityModel{CLI: p.CLIToolClaude, Model: "project-model"}); err != nil {
+		t.Fatal(err)
+	}
+	check("project-model", p.CredentialScopeProject)
+
+	// Contrast: the project overlay on the identity wins at the top.
+	if _, err := s.SetProjectOverlay("demo", "worker", p.IdentityOverlay{
+		Mode: p.IdentityOverlayAppend, Model: &p.IdentityModel{CLI: p.CLIToolClaude, Model: "overlay-model"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check("overlay-model", p.CredentialScopeIdentity)
 }

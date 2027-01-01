@@ -84,10 +84,10 @@ const credentialReportMaxBytes = 256 << 10
 // serveCredentialBootstrap answers GET p.CredentialBootstrapPath with the
 // derived credential-ID key plus — for a Runner only — the per-project
 // identity/role/model projections the node needs to recognize its local
-// configuration credentials. The projection reuses the one authoritative
-// effective-model fold (s.EffectiveModel): a projection that cannot be
-// solved carries no model (unknown), never a guess. An unregistered Runner
-// ID is not an error: the runner-default tier is simply skipped, because
+// configuration credentials. The projection resolves through the same
+// projectRequirements fold the claim-time freeze runs with: a projection
+// that cannot be solved carries no model (unknown), never a guess. An
+// unregistered Runner ID is not an error: the runner-default tier is simply skipped, because
 // bootstrap must answer before the first claim registered the device.
 func (s *Server) serveCredentialBootstrap(w http.ResponseWriter, r *http.Request, secret, intakeToken string) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -110,11 +110,11 @@ func (s *Server) serveCredentialBootstrap(w http.ResponseWriter, r *http.Request
 }
 
 // credentialBootstrapProjects resolves, per project, every identity's
-// effective model through the same fold the management API reads with. The
-// runner default tier applies only when the header names a registered
-// Runner; a resolution failure or a disabled identity leaves the model nil
-// (unknown) with no scope — the node reports the scope unknown, never a
-// guess.
+// effective model through the same solve the claim-time freeze runs with
+// (credentialProjectIdentityModels): the model and the source scope always
+// describe one resolution. The runner default tier applies only when the
+// header names a registered Runner; a catalog load failure leaves the
+// whole projection empty — never a partial guess.
 func (s *Server) credentialBootstrapProjects(runnerID string) []p.CredentialProjectModels {
 	runner := runnerID
 	if runner != "" {
@@ -125,36 +125,72 @@ func (s *Server) credentialBootstrapProjects(runnerID string) []p.CredentialProj
 			runner = ""
 		}
 	}
-	globals, err := s.GlobalIdentities()
-	if err != nil {
-		return nil
-	}
 	names := s.Projects()
 	out := make([]p.CredentialProjectModels, 0, len(names))
 	for _, name := range names {
-		entry := p.CredentialProjectModels{Project: name, Models: []p.CredentialIdentityModel{}}
-		add := func(id p.TeamIdentity) {
-			if !p.ValidIdentityID(id.ID) {
-				return
-			}
-			m := p.CredentialIdentityModel{Identity: id.ID, Role: string(id.Role)}
-			if resolved, scope, err := s.effectiveModelTiered(name, runner, id.ID); err == nil && resolved != nil {
-				m.Model = resolved
-				m.Scope = scope
-			}
-			entry.Models = append(entry.Models, m)
+		models, ok := s.credentialProjectIdentityModels(name, runner)
+		if !ok {
+			return nil
 		}
-		for _, g := range globals {
-			add(g)
-		}
-		if view, err := s.ProjectIdentities(name); err == nil {
-			for _, l := range view.Local {
-				add(l)
-			}
-		}
-		out = append(out, entry)
+		out = append(out, p.CredentialProjectModels{Project: name, Models: models})
 	}
 	return out
+}
+
+// credentialProjectIdentityModels resolves one project's identity models
+// and source scopes from one authoritative solve: the exact
+// projectRequirements fold the claim-time freeze (freezeIdentitySnapshot)
+// runs, with the requesting Runner's raw own default. Unlike the
+// management-API read (EffectiveModel → effectiveRunnerDefault) the raw
+// catalog entry never substitutes the global default into the runner tier:
+// a registered Runner without its own default leaves that tier nil, so an
+// identity's own model survives the mid-sequence fold exactly as the
+// launch freezes it. The scope attribution consumes the same tier inputs
+// the same solve consumed, so scope and model always describe one
+// resolution, per the #1193 report scope vocabulary (device / project /
+// identity); a disabled identity or an all-empty fold leaves the model nil
+// with no scope — nothing configured, nothing attributed, nothing guessed.
+// The bool answers whether the catalog loaded at all.
+func (s *Server) credentialProjectIdentityModels(project, runnerID string) ([]p.CredentialIdentityModel, bool) {
+	s.identitiesLock()
+	defer s.identitiesUnlock()
+	cat, err := s.loadIdentitiesLocked()
+	if err != nil {
+		return nil, false
+	}
+	var runnerDefault *p.IdentityModel
+	if runnerID != "" {
+		runnerDefault = cat.RunnerDefaults[runnerID]
+	}
+	pj := cat.Projects[project]
+	reqs := map[string]*p.IdentityModel{}
+	for _, r := range projectRequirements(cat, project, runnerDefault) {
+		reqs[r.ID] = r.Model
+	}
+	out := []p.CredentialIdentityModel{}
+	for _, g := range sortedIdentities(cat.Global) {
+		m := p.CredentialIdentityModel{Identity: g.ID, Role: string(g.Role)}
+		var spec *p.IdentityOverlay
+		if o, has := pj.Overlays[g.ID]; has {
+			spec = &o
+		}
+		if g.EnabledOrTrue() && (spec == nil || spec.EnabledOrTrue()) && p.ValidIdentityID(g.ID) {
+			if m.Model = reqs[g.ID].Clone(); m.Model != nil {
+				m.Scope = credentialScopeGlobalIdentity(cat.GlobalDefault, g.Model, runnerDefault, pj.Default, specModel(spec))
+			}
+		}
+		out = append(out, m)
+	}
+	for _, l := range pj.Local {
+		m := p.CredentialIdentityModel{Identity: l.ID, Role: string(l.Role)}
+		if l.EnabledOrTrue() && p.ValidIdentityID(l.ID) {
+			if m.Model = reqs[l.ID].Clone(); m.Model != nil {
+				m.Scope = credentialScopeLocalIdentity(cat.GlobalDefault, runnerDefault, pj.Default, l.Model)
+			}
+		}
+		out = append(out, m)
+	}
+	return out, true
 }
 
 // serveCredentialReport accepts POST p.CredentialReportPath: a node's
