@@ -241,6 +241,45 @@ func TestPlatformVerifyAllCasesPass(t *testing.T) {
 	}
 }
 
+// A terminal replay is compared only after its identity is revalidated:
+// normalization drops facts this request does not require, so a replay of
+// the accepted receipt with one appended unknown case must conflict — never
+// be acknowledged as a duplicate of the stored record — while the exact raw
+// replay and the older Runner's missing-fact shape still stay duplicates.
+func TestPlatformVerifyTerminalReplayExtraCaseConflicts(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, binding := verifyFixture(t)
+
+	req, c := verifyGoClaim(t, s, binding, "pv-go-replay-extra", verifyGoCases(verifyGoPkg, "TestKept")...)
+	facts := []p.PlatformVerifyGoCaseResult{verifyGoCase(verifyGoPkg, "TestKept", p.PlatformVerifyPassed, "")}
+	ack := verifyGoPost(t, s, verifyGoReceipt(req, c.Attempt, facts), c.Lease)
+	if ack.Outcome != p.PlatformVerifyReceiptAccepted || ack.Status.State != p.PlatformVerifyPassed {
+		t.Fatalf("the accepted receipt must pass: %+v", ack)
+	}
+	accepted := *ack.Status.Receipt
+
+	// The exact raw receipt replays as a duplicate.
+	if replay := verifyGoPost(t, s, accepted, "pv-replayed-lease"); replay.Outcome != p.PlatformVerifyReceiptDuplicate {
+		t.Fatalf("exact replay must stay a duplicate: %+v", replay)
+	}
+	// The same receipt with one appended fact for a case this request never
+	// required must conflict: normalization may never silently reduce it to
+	// the stored record.
+	forged := accepted
+	forged.Commands = append([]p.PlatformVerifyCommandResult(nil), accepted.Commands...)
+	forged.Commands[0].GoCases = append(append([]p.PlatformVerifyGoCaseResult(nil), facts...),
+		verifyGoCase("example.org/other", "TestUnwanted", p.PlatformVerifyPassed, ""))
+	w, dec := verifyPost(t, s, p.PlatformVerifyReceiptPath, forged, p.PlatformVerifyLeaseHeader, "pv-replayed-lease")
+	var conflict p.PlatformVerifyReceiptAck
+	if w.Code != http.StatusOK || dec(&conflict) != nil || conflict.Outcome != p.PlatformVerifyReceiptConflict {
+		t.Fatalf("a terminal replay with an extra case must conflict: %d %+v %s", w.Code, conflict, w.Body.String())
+	}
+	if conflict.Status.State != p.PlatformVerifyPassed || conflict.Status.Receipt == nil ||
+		len(conflict.Status.Receipt.Commands[0].GoCases) != 1 {
+		t.Fatalf("the conflict must keep the accepted record untouched: %+v", conflict.Status)
+	}
+}
+
 // A fact naming a case the request never required is a conflict — never
 // silently dropped evidence — and the record keeps waiting.
 func TestPlatformVerifyUnknownCaseFactConflicts(t *testing.T) {

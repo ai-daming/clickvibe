@@ -159,21 +159,6 @@ func (s *Server) restoreVerifyRecords() error {
 				rec.Request.Validate() != nil || rec.Deadline.IsZero() || rec.State == "" {
 				continue
 			}
-			// The persisted terminal state is the effective acceptance of the
-			// required cases (#1190), not the receipt's command execution
-			// outcome. A record written before this reconciliation (or by an
-			// older Server) reloads at its effective acceptance, so a required
-			// case without a passed fact can never reload as passed. The
-			// in-memory state is authoritative from here; the next save of the
-			// record persists the reconciled conclusion.
-			if rec.Receipt != nil {
-				switch rec.State {
-				case p.PlatformVerifyPassed, p.PlatformVerifyFailed, p.PlatformVerifyUntested:
-					if eff := p.PlatformVerifyEffectiveOutcome(rec.Request, rec.Receipt.Commands); eff != "" && eff != rec.State {
-						rec.State = eff
-					}
-				}
-			}
 			if s.verify.records[pd.Name()] == nil {
 				s.verify.records[pd.Name()] = map[string]*verifyRecord{}
 			}
@@ -642,12 +627,19 @@ func (s *Server) platformVerifyReceipt(ctx context.Context, lease string, r p.Pl
 		(rec.State == p.PlatformVerifyUntested && rec.Receipt != nil) {
 		if rec.Receipt != nil {
 			// An exact replay is a duplicate whether the stored receipt is the
-			// raw wire form or the normalized persisted form (#1190): the
-			// normalization is deterministic, so replaying the same raw receipt
-			// normalizes to the stored record and changes nothing.
-			norm, comparable := verifyNormalizedReceipt(rec.Request, r)
-			if r.Equal(*rec.Receipt) || (comparable && norm.Equal(*rec.Receipt)) {
+			// raw wire form or the normalized persisted form (#1190). The
+			// raw comparison comes first; normalization may then only confirm
+			// a replay whose identity has been revalidated with ValidateFor,
+			// because normalization drops facts this request does not require
+			// and a replay carrying a forged extra case must conflict instead
+			// of silently reducing to the stored record.
+			if r.Equal(*rec.Receipt) {
 				return p.PlatformVerifyReceiptAck{Outcome: p.PlatformVerifyReceiptDuplicate, Status: current}, nil
+			}
+			if err := r.ValidateFor(rec.Request, rec.Attempt); err == nil {
+				if norm, comparable := verifyNormalizedReceipt(rec.Request, r); comparable && norm.Equal(*rec.Receipt) {
+					return p.PlatformVerifyReceiptAck{Outcome: p.PlatformVerifyReceiptDuplicate, Status: current}, nil
+				}
 			}
 		}
 		verifyNote("platform verify receipt conflicts with the accepted result", r, "")
