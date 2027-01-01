@@ -22,10 +22,15 @@
 //
 // Publication and consumption are each atomic: the Runner replaces the
 // file by rename (a reader sees either the whole previous file or the
-// whole next one), and the Team gates every live read by revision — a
-// missing, unreadable, malformed or strictly older live file never
-// rolls the applied state back, so a cleared entry can never be
-// resurrected by stale data, and a revision is applied exactly once.
+// whole next one) and serializes every publication under its install
+// lock, and the Team applies every whole, successful read as the current
+// effective state — the file is the single effective boundary. A missing,
+// unreadable or malformed publication keeps the applied state as it is,
+// so a cleared entry can never be resurrected from the frozen job data;
+// the job snapshot seeds the state only while no live file has ever been
+// read. A publication whose revision reset (a restarted Runner's local
+// declaration republish, or a Server whose revision numbering restarted)
+// therefore applies instead of being rejected forever.
 // This wave still delivers the data connection only: the snapshot carries
 // no probe results and no versions; tool enumeration, candidate selection,
 // version validation, launch verification and sandbox access are
@@ -34,6 +39,7 @@ package team
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -47,10 +53,11 @@ import (
 // claim directory — so no new channel or protocol travels between them.
 const ToolchainDirsFile = "toolchain_dirs.json"
 
-// maxToolchainDirs bounds one live snapshot: the Runner's own snapshot is
-// bounded by its validated downlink and configuration, and the bound here
-// keeps a corrupt or hand-planted file from growing the applied state.
-const maxToolchainDirs = 64
+// maxToolchainDirsBytes bounds one live publication read. The Runner's
+// own snapshot is already bounded — every downlink path carries at most
+// maxExpectedPathBytes — so a file larger than this bound is a corrupt or
+// hand-planted one and is rejected whole: never silently truncated.
+const maxToolchainDirsBytes = 64 << 10
 
 // toolchainDirs returns the development-tool directories currently in
 // effect, in the Runner's precedence order, or nil when none apply. Every
@@ -80,13 +87,18 @@ func (t *team) toolchainDirsRevision() int64 {
 }
 
 // refreshToolchainDirsLocked advances the run's applied state to the
-// newest revision the Runner has published. The job snapshot seeds the
-// state exactly once — the compatibility default for a run whose Runner
-// publishes nothing live — and afterwards only a live revision that is
-// not older than the applied one may replace it: a missing or unreadable
-// file (the Runner publishes nothing, or has not yet rewritten it after a
-// restart) keeps the applied state as it is, so a clear already read by
-// an execution is never overwritten by the frozen job data again.
+// Runner's current publication. The job snapshot seeds the state exactly
+// once — the compatibility default for a run whose Runner publishes
+// nothing live — and afterwards every whole, successful live read is the
+// applied state: the Runner is the runtime root's only writer and replaces
+// the file by rename, so any file the Team reads whole is its current
+// publication, not stale data. That includes a post-restart publication
+// whose revision reset — a restarted Runner republishing its local
+// declarations as revision 0, or a Server whose revision numbering
+// restarted — and a lower revision after a publish failure's repair; the
+// previous applied state keeps standing only while no readable file exists
+// (a missing, unreadable or malformed publication), never as a revision
+// gate that could reject the Runner's current source indefinitely.
 func (t *team) refreshToolchainDirsLocked() {
 	if !t.toolchainSeeded {
 		t.toolchainSeeded = true
@@ -94,7 +106,7 @@ func (t *team) refreshToolchainDirsLocked() {
 		t.toolchainDirsLive = toolchainJobDirs(t.job)
 	}
 	snap := readToolchainDirsLive(filepath.Join(filepath.Dir(t.dir), ToolchainDirsFile))
-	if snap == nil || snap.Revision < t.toolchainRev {
+	if snap == nil {
 		return
 	}
 	t.toolchainRev = snap.Revision
@@ -122,14 +134,19 @@ func toolchainJobRevision(job p.Job) int64 {
 }
 
 // readToolchainDirsLive reads one Runner publication. Any failure — a
-// missing file, an unreadable one, a malformed body — returns nil and
-// leaves the run's applied state untouched: the Team never fabricates
-// directories from a source it could not fully read. Absolute entries
-// only are kept, bounded by maxToolchainDirs; a relative entry contributes
-// nothing.
+// missing file, an unreadable one, a malformed or oversized body — returns
+// nil and leaves the run's applied state untouched: the Team never
+// fabricates directories from a source it could not fully read, and it
+// never applies a partial one. Absolute entries only are kept; a relative
+// entry contributes nothing.
 func readToolchainDirsLive(path string) *p.ToolchainDirs {
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) == 0 {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxToolchainDirsBytes+1))
+	if err != nil || len(b) == 0 || len(b) > maxToolchainDirsBytes {
 		return nil
 	}
 	var snap p.ToolchainDirs
@@ -141,9 +158,6 @@ func readToolchainDirsLive(path string) *p.ToolchainDirs {
 	}
 	dirs := make([]string, 0, len(snap.Dirs))
 	for _, d := range snap.Dirs {
-		if len(dirs) >= maxToolchainDirs {
-			break
-		}
 		if !filepath.IsAbs(d) {
 			continue
 		}

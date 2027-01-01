@@ -99,6 +99,9 @@ func (c *Client) pathsSnapshot(snap p.RunnerSnapshot) p.RunnerSnapshot {
 // resend while that report is in flight changes nothing.
 func (c *Client) applyExpectedConfig(next *p.ExpectedPathConfig) {
 	if next == nil {
+		// A beat without a downlink is still a chance to repair a failed
+		// publication of the current configuration.
+		c.repairToolchainDirsPublish()
 		return
 	}
 	if err := next.Validate(); err != nil {
@@ -114,7 +117,10 @@ func (c *Client) applyExpectedConfig(next *p.ExpectedPathConfig) {
 		}
 		if prev != nil && next.Revision == prev.Revision {
 			if sameExpectedPaths(prev, next) {
-				return // the resend of a configuration already owned here
+				// The resend of a configuration already owned here: still a
+				// chance to repair a failed publication of this revision.
+				c.repairToolchainDirsPublish()
+				return
 			}
 			// Content conflict under a non-reusable revision: reject whole
 			// and keep the current configuration and its published results
@@ -122,24 +128,37 @@ func (c *Client) applyExpectedConfig(next *p.ExpectedPathConfig) {
 			c.bgLog.Warn("heartbeat-paths", "err", errors.New("revision content conflict rejected"))
 			return
 		}
-		// Installation holds pathsMu so it cannot interleave with a pass's
-		// publish (check and store under the same lock): a revision is
-		// either fully installed before the pass's decision or wholly after
-		// its stale store.
+		// Installation holds pathsMu, and the live publication of the
+		// installed revision happens under the same lock: install and
+		// publish are one ordered step, so a publish can never interleave
+		// with another install's publish and an older capture can never
+		// rename over a newer one (the single effective boundary).
 		c.pathsMu.Lock()
-		if c.pathsCfg.CompareAndSwap(prev, next) {
+		if !c.pathsCfg.CompareAndSwap(prev, next) {
 			c.pathsMu.Unlock()
-			break
+			continue
 		}
+		c.publishToolchainDirsLocked()
 		c.pathsMu.Unlock()
+		break
 	}
 	// #1198 wave 2: the installed revision — an update or a clear — becomes
 	// the Teams' live source at once, so every new execution inside an
-	// active Team reads it from its next consumption entry onward. The
-	// publish follows the install; a publish failure keeps the previous
-	// file and the Team-side revision gate rejects the stale content.
-	c.publishToolchainDirs()
+	// active Team reads it from its next consumption entry onward. A
+	// publication failure marks pathsPublishDirty, keeping the previous
+	// file until a later beat or the owned revision's resend repairs it.
 	c.startPathsProbe(next)
+}
+
+// repairToolchainDirsPublish republishes the currently installed
+// configuration when the last live publication failed. It takes pathsMu
+// like every publication, so it lands in the same single effective
+// boundary and can never interleave with a concurrent install.
+func (c *Client) repairToolchainDirsPublish() {
+	if !c.pathsPublishDirty.Load() {
+		return
+	}
+	c.publishToolchainDirs()
 }
 
 // sameExpectedPaths reports whether two configurations of the same
