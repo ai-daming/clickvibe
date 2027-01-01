@@ -1,12 +1,12 @@
 package team
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -138,8 +138,7 @@ func TestTeamToolchainDirsLiveRefreshPerExecution(t *testing.T) {
 }
 
 // A live snapshot lists absolute directories only, without any silent
-// truncation; a relative entry contributes nothing, and an oversized
-// hand-planted file is rejected whole — never partially applied.
+// truncation; a relative entry contributes nothing.
 func TestTeamToolchainDirsLiveSanitized(t *testing.T) {
 	runtime := t.TempDir()
 	dir := filepath.Join(runtime, "claim-1")
@@ -173,18 +172,82 @@ func TestTeamToolchainDirsLiveSanitized(t *testing.T) {
 			t.Fatalf("a relative entry was applied: %q", d)
 		}
 	}
+}
 
-	// A body over the read bound is rejected whole, not truncated.
-	over := bytes.Repeat([]byte("x"), maxToolchainDirsBytes+1)
-	if err := os.WriteFile(live, over, 0o600); err != nil {
+// A valid publication has no size cap: the protocol bounds one downlink
+// path, not the total, so an effective configuration can legitimately
+// produce a body well over any fixed bound. One team, one consumption
+// entry, three sequential oversized Runner publications — an update, a
+// further update and a clear — each apply whole: the Runner's successful
+// publication is never invisible to the Team's read, and a clear is never
+// resurrected from the frozen job snapshot.
+func TestTeamToolchainDirsLiveOversizeAppliesWhole(t *testing.T) {
+	runtime := t.TempDir()
+	dir := filepath.Join(runtime, "claim-1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	tm2 := &team{dir: dir}
-	if got := tm2.toolchainDirs(); got != nil {
-		t.Fatalf("an oversized publication was applied: %q", got)
+	live := filepath.Join(runtime, ToolchainDirsFile)
+	// The frozen job snapshot: the compatibility default a later clear must
+	// not resurrect.
+	job := p.Job{ToolchainDirs: &p.ToolchainDirs{Revision: 1, Dirs: []string{"/console/jdk/bin"}}}
+	tm := &team{job: job, dir: dir}
+
+	// A long but legitimate publication: every pushed path carries the
+	// protocol's maximum length, so the body is far over the fixed bound a
+	// reader might otherwise invent.
+	overseaDirs := func(prefix string) []string {
+		dirs := make([]string, 0, 140)
+		for i := 0; i < 140; i++ {
+			dirs = append(dirs, prefix+strings.Repeat("d", 480)+fmt.Sprintf("-%d", i))
+		}
+		return dirs
 	}
-	if tm2.toolchainDirsRevision() != 0 {
-		t.Fatalf("an oversized publication set a revision")
+	write := func(rev int64, dirs []string) {
+		t.Helper()
+		body, err := json.Marshal(p.ToolchainDirs{Revision: rev, Dirs: dirs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(dirs) > 0 && len(body) <= 64<<10 {
+			t.Fatalf("fixture body is %d bytes, want a publication over 64 KiB", len(body))
+		}
+		if err := os.WriteFile(live, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The oversized update applies whole, in the Runner's order.
+	first := overseaDirs("/console/a/")
+	write(2, first)
+	if got := tm.toolchainDirs(); !reflect.DeepEqual(got, first) {
+		t.Fatalf("oversized update read %d directories, want all %d", len(got), len(first))
+	}
+	if rev := tm.toolchainDirsRevision(); rev != 2 {
+		t.Fatalf("revision = %d, want 2", rev)
+	}
+
+	// A further oversized update replaces the applied state whole.
+	second := overseaDirs("/console/b/")
+	write(3, second)
+	if got := tm.toolchainDirs(); !reflect.DeepEqual(got, second) {
+		t.Fatalf("oversized second update read %d directories, want all %d", len(got), len(second))
+	}
+
+	// The downlink clear: an empty list clears everything, and the cleared
+	// entries never come back from the frozen job data.
+	write(4, []string{})
+	if got := tm.toolchainDirs(); got != nil {
+		t.Fatalf("read after the oversized clear = %q, want none", got)
+	}
+	if rev := tm.toolchainDirsRevision(); rev != 4 {
+		t.Fatalf("revision after the clear = %d, want 4", rev)
+	}
+	if err := os.Remove(live); err != nil {
+		t.Fatal(err)
+	}
+	if got := tm.toolchainDirs(); got != nil {
+		t.Fatalf("a missing publication resurrected cleared entries: %q", got)
 	}
 }
 

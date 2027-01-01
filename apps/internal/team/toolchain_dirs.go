@@ -53,12 +53,6 @@ import (
 // claim directory — so no new channel or protocol travels between them.
 const ToolchainDirsFile = "toolchain_dirs.json"
 
-// maxToolchainDirsBytes bounds one live publication read. The Runner's
-// own snapshot is already bounded — every downlink path carries at most
-// maxExpectedPathBytes — so a file larger than this bound is a corrupt or
-// hand-planted one and is rejected whole: never silently truncated.
-const maxToolchainDirsBytes = 64 << 10
-
 // toolchainDirs returns the development-tool directories currently in
 // effect, in the Runner's precedence order, or nil when none apply. Every
 // call is one consumption point for one execution: it re-reads the
@@ -133,20 +127,30 @@ func toolchainJobRevision(job p.Job) int64 {
 	return job.ToolchainDirs.Revision
 }
 
-// readToolchainDirsLive reads one Runner publication. Any failure — a
-// missing file, an unreadable one, a malformed or oversized body — returns
-// nil and leaves the run's applied state untouched: the Team never
-// fabricates directories from a source it could not fully read, and it
-// never applies a partial one. Absolute entries only are kept; a relative
-// entry contributes nothing.
+// readToolchainDirsLive reads one Runner publication, whole. Any failure —
+// a missing file, an unreadable one, a malformed body — returns nil and
+// leaves the run's applied state untouched: the Team never fabricates
+// directories from a source it could not fully read, and it never applies
+// a partial one. Absolute entries only are kept; a relative entry
+// contributes nothing.
+//
+// There is deliberately no byte cap. The protocol bounds one downlink path
+// (maxExpectedPathBytes), but neither the pushed list's length nor the
+// Runner's local toolchain_paths declarations are bounded, so a valid
+// effective configuration can produce a publication of any size; a fixed
+// read-side cap would make the Runner's successful publication of such a
+// configuration invisible to every Team read forever. Corruption is caught
+// by the whole-body JSON validation and the whole-or-nothing application
+// instead: the runtime root is Runner-owned spool space whose only writer
+// is the Runner, and the file is replaced by rename.
 func readToolchainDirsLive(path string) *p.ToolchainDirs {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, maxToolchainDirsBytes+1))
-	if err != nil || len(b) == 0 || len(b) > maxToolchainDirsBytes {
+	b, err := io.ReadAll(f)
+	if err != nil || len(b) == 0 {
 		return nil
 	}
 	var snap p.ToolchainDirs

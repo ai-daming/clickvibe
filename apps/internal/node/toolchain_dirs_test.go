@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -245,6 +246,50 @@ func TestNodePublishToolchainDirsAtomicRead(t *testing.T) {
 				t.Fatalf("a concurrent read saw a mixed publication: %q (started at %q)", snap, first)
 			}
 		}
+	}
+}
+
+// The write side has no size cap either: an effective configuration the
+// protocol considers valid — 140 pushed paths of the maximum length, far
+// over any fixed byte bound — installs and publishes whole, and a later
+// downlink clear publishes as cleared, so the Runner's successful
+// publication is never divergent from what a Team read can accept.
+func TestNodePublishToolchainDirsOversizeValidConfig(t *testing.T) {
+	runtime := t.TempDir()
+	c := NewClient("http://127.0.0.1:1", "t", "", runtime)
+	c.setRunner(Config{Runtime: runtime, ToolchainPaths: []string{"/opt/local"}})
+	live := filepath.Join(runtime, team.ToolchainDirsFile)
+
+	var paths []p.ExpectedPath
+	for i := 0; i < 140; i++ {
+		paths = append(paths, tcPath(i, "/console/"+strings.Repeat("d", 480)+fmt.Sprintf("-%d", i)))
+	}
+	c.applyExpectedConfig(pushedConfig(1, paths...))
+	if c.pathsPublishDirty.Load() {
+		t.Fatal("the oversized valid configuration must publish cleanly")
+	}
+	got := readPublishedDirs(t, live)
+	if len(got) != 141 {
+		t.Fatalf("published %d directories, want the 140 pushed ones plus the local one", len(got))
+	}
+	for i, d := range got[:140] {
+		if d != paths[i].Path {
+			t.Fatalf("published entry %d = %q, want the pushed path", i, d)
+		}
+	}
+	if b, err := os.ReadFile(live); err != nil || len(b) <= 64<<10 {
+		t.Fatalf("published body = %d bytes (err %v), want a publication over 64 KiB", len(b), err)
+	}
+
+	// The downlink clear: the pushed list empties (an empty, non-nil Paths
+	// list — a nil one is refused), only the local declaration keeps
+	// applying, under the new revision.
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 2, Paths: []p.ExpectedPath{}})
+	if got := readPublishedDirs(t, live); !reflect.DeepEqual(got, []string{"/opt/local"}) {
+		t.Fatalf("published dirs after the clear = %q", got)
+	}
+	if rev := readPublishedRevision(t, live); rev != 2 {
+		t.Fatalf("published revision after the clear = %d, want 2", rev)
 	}
 }
 
