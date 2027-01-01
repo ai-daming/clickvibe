@@ -453,7 +453,7 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	// their chains.
 	if w := d.Wait; w != nil && !gapLive && w.Stage == p.WaitStagePlatform &&
 		w.Capability == nil && w.Platform != "" {
-		proceed, err := s.adjudicatePlatformHandoff(ctx, pr, i, &d, base, w)
+		proceed, err := s.adjudicatePlatformHandoff(ctx, pr, i, &d, base, w, open)
 		if err != nil || !proceed {
 			unlock()
 			return p.Job{}, err

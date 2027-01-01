@@ -823,12 +823,31 @@ func TestHandoffQueue1199TargetRefusalKeepsBinding(t *testing.T) {
 	if after.revision != before.revision || after.Wait == nil || after.Wait.Load != before.Wait.Load {
 		t.Fatalf("repeated original-platform poll rewrote the queued decision: rev %q -> %q, load %q -> %+v", before.revision, after.revision, before.Wait.Load, after.Wait)
 	}
+	// Refusals are independent of the failure budget: the loop advances no
+	// clock at all and alternates the target and the original platform, and
+	// every round leaves the hold empty, the count at its queued value and
+	// the target binding exactly as the refusal wrote it — repeated
+	// refusals can never manufacture a human pause.
+	for n := 0; n < maxWaitCount+2; n++ {
+		h.claimEmpty(q1199linuxID, "linux/amd64")
+		h.claimEmpty(q1199macID, "darwin/arm64")
+		rd := readDecisionOr(t, t.Context(), h.pr, "opaque")
+		if rd.Hold != "" {
+			t.Fatalf("round %d turned the refusal into a hold %q", n, rd.Hold)
+		}
+		if rd.Wait == nil || rd.Wait.Count != 1 || rd.Wait.Stage != p.WaitStagePlatform ||
+			rd.Wait.Platform != "linux/amd64" || rd.Wait.Reason != "native linux check" ||
+			rd.Wait.Kind != "model" || !strings.Contains(rd.Wait.Load, "目标领取请求被拒绝") {
+			t.Fatalf("round %d dissolved the handoff binding: %+v", n, rd.Wait)
+		}
+	}
 	// The real /api/items view names the refusal reason and the actual
 	// waited-on dependency, field by field — no fake re-check clock.
+	items := h.items()
 	var blocked *p.Item
-	for idx := range h.items() {
-		if h.items()[idx].Issue.ID == "opaque" {
-			blocked = &h.items()[idx]
+	for idx := range items {
+		if items[idx].Issue.ID == "opaque" {
+			blocked = &items[idx]
 		}
 	}
 	if blocked == nil {

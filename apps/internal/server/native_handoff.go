@@ -85,7 +85,7 @@ type handoffFleet struct {
 // claim's capability gates, slot gate and issue lease stay the only
 // authority over the real handout — and only an explicit human pause or
 // cancel ends the handoff early.
-func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i p.Issue, d *decision, base string, w *extWait) (bool, error) {
+func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i p.Issue, d *decision, base string, w *extWait, open map[string]bool) (bool, error) {
 	// A request whose platform matches the persisted target always proceeds
 	// to the ordinary claim before any fleet read — never gated by the
 	// heartbeat's full/free split, any snapshot verdict, or a display read
@@ -99,10 +99,6 @@ func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i 
 	if current, ok := claimPlatformOf(ctx); ok && current.String() == w.Platform {
 		return true, nil
 	}
-	fleet, err := s.adjudicateHandoffFleet(ctx, pr, i.ID, base, w.Platform)
-	if err != nil {
-		return false, err
-	}
 	// A proved dependency refusal the target's claim wrote (#1199) stays the
 	// displayed blocker while it actually holds: the note from the last
 	// claim failure still carries its live dependency references, so an
@@ -110,12 +106,22 @@ func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i 
 	// with the fleet's load phrase. The same existing dependency check
 	// re-proves recovery, so the reason disappears on the first poll after
 	// the dependency clears — one note read, one dependency read, no new
-	// cache or state, and the ordinary phrase resumes.
+	// cache or state, and the ordinary phrase resumes. The check runs
+	// before the fleet snapshot below: a dependency verdict needs no fleet
+	// read at all, and the snapshot is display evidence only. The open map
+	// dispatchCandidate already holds from this pass's confirmed listing
+	// reuses those facts — a prerequisite the same listing proved open
+	// blocks without another host read — and an unconfirmed reference is
+	// still judged only by the real host Get, never by the listing alone.
 	if note := s.waitNote(pr.Name, i.ID); len(note.waitingFor) > 0 {
-		if err := s.checkDependencies(ctx, pr, dependencies(i), nil); err != nil {
+		if err := s.checkDependencies(ctx, pr, dependencies(i), open); err != nil {
 			return false, nil
 		}
 		s.clearWait(pr.Name, i.ID)
+	}
+	fleet, err := s.adjudicateHandoffFleet(ctx, pr, i.ID, base, w.Platform)
+	if err != nil {
+		return false, err
 	}
 	phrase := fleetPhrase(w.Platform, fleet)
 	if phrase == w.Load {
