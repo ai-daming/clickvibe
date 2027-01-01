@@ -52,8 +52,10 @@ const jdkMaxRecordedAttempts = 8
 // resolveHostJDK selects a complete, compatible host JDK for the effective
 // environment of this run. req carries the requested version/compatibility
 // line and the entry (java or javac) the command must launch; env carries
-// the environment additions already composed for this run.
-func resolveHostJDK(ctx context.Context, probeBin string, req *toolRequirement, env []string) (*resolvedTool, error) {
+// the environment additions already composed for this run; dirCandidates
+// are the java executables the run's frozen development-tool directories
+// offer, in the snapshot's precedence order.
+func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string, req *toolRequirement, env []string) (*resolvedTool, error) {
 	var selected *resolvedTool
 	var attempts []string
 	record := func(format string, args ...any) {
@@ -119,9 +121,17 @@ func resolveHostJDK(ctx context.Context, probeBin string, req *toolRequirement, 
 		}
 	}
 
-	// Candidate order: the PATH-selected java first (the unchanged primary
-	// source on every platform), then the platform's discovered real
-	// installations, each only once per real home.
+	// Candidate order: the run's configured development-tool directories
+	// first (#1198 wave 2: the console's pushed entries in pushed order, then
+	// the Runner's local declarations, in configured order), then the
+	// PATH-selected java, then the platform's discovered real installations,
+	// each only once per real home.
+	for _, dirJava := range dirCandidates {
+		if selected != nil {
+			break
+		}
+		try(dirJava, dirJava)
+	}
 	if host, err := exec.LookPath(probeBin); err == nil {
 		if abs, absErr := filepath.Abs(host); absErr == nil {
 			host = abs

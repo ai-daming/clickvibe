@@ -187,6 +187,10 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// One read of the frozen development-tool directories per member launch:
+	// every family of this launch selects under the same effective snapshot
+	// through the team.toolchainDirs() consumption entry.
+	dirs := t.toolchainDirs()
 	asm = memberAssembly{close: func() {}}
 	// Every return path, including a worktree with no declarations, states
 	// the sandbox environment facts once after the per-family diagnostics.
@@ -339,7 +343,7 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 			continue
 		}
 		req.request, req.ranges = request, ranges
-		res, rerr := t.resolveCommandTool(ctx, []string{req.entry}, req, resolved, wt, tmp, env, nil)
+		res, rerr := t.resolveCommandTool(ctx, []string{req.entry}, req, resolved, wt, tmp, env, nil, dirs)
 		if rerr != nil {
 			asm.note(fmt.Sprintf("%s: %s; assembly skipped, other families and checks continue",
 				tool, rerr.Error()))

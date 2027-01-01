@@ -12,7 +12,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -40,7 +39,7 @@ type resolvedTool struct {
 // resolveCommandTool resolves one planned tool to its absolute entry and
 // environment root. resolved holds tools already selected for this command
 // (Node is resolved before Pnpm so its bin directory can lead PATH).
-func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolRequirement, resolved map[toolenv.Tool]*resolvedTool, wt, tmp string, env, extraWritable []string) (*resolvedTool, error) {
+func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolRequirement, resolved map[toolenv.Tool]*resolvedTool, wt, tmp string, env, extraWritable []string, dirs []string) (*resolvedTool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -57,43 +56,48 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 		// before any execution, discovers real installations and probes java
 		// and javac under the run's effective environment; the recorded
 		// causes follow into the managed fallback's error when it also fails.
-		if res, err := resolveHostJDK(ctx, probeBin, req, env); err == nil {
+		// The run's frozen development-tool directories lead the candidate
+		// order, ahead of the ambient PATH.
+		if res, err := resolveHostJDK(ctx, toolchainDirJavaCandidates(dirs), probeBin, req, env); err == nil {
 			return res, nil
 		} else {
 			hostPartial = err
 		}
-	} else if host, hostErr := exec.LookPath(probeBin); hostErr == nil {
-		if abs, absErr := filepath.Abs(host); absErr == nil {
-			host = abs
-		}
-		probeEnv := os.Environ()
-		if tool == toolenv.Pnpm {
-			node := resolved[toolenv.Node]
-			if node == nil {
-				return nil, fmt.Errorf("pnpm: the selected Node.js runtime is unavailable for the pnpm probe")
+	} else {
+		// #1198: the configured development-tool directories decide first, in
+		// the Runner's frozen precedence order; the ambient PATH is only the
+		// fallback for a tool no configured directory carries. An incompatible
+		// or unusable configured candidate falls through to the next one and
+		// then to PATH; a compatible host lacking a required sibling stays a
+		// concrete prerequisite failure (the unchanged existing rule).
+		for _, host := range toolchainHostCandidates(dirs, probeBin) {
+			probeEnv := os.Environ()
+			if tool == toolenv.Pnpm {
+				node := resolved[toolenv.Node]
+				if node == nil {
+					return nil, fmt.Errorf("pnpm: the selected Node.js runtime is unavailable for the pnpm probe")
+				}
+				// The pnpm launcher runs under the selected Node; probe the host
+				// pnpm with that Node leading PATH so the pairing is verified.
+				path := toolchainPath(node.binDir, toolEnvPath(nil))
+				probeEnv = append(overrideEnv(probeEnv, []string{"PATH=" + path}), "PATH="+path)
 			}
-			// The pnpm launcher runs under the selected Node; probe the host
-			// pnpm with that Node leading PATH so the pairing is verified.
-			path := toolchainPath(node.binDir, toolEnvPath(nil))
-			probeEnv = append(overrideEnv(probeEnv, []string{"PATH=" + path}), "PATH="+path)
-		}
-		hostVersion := toolchainProbeVersionEnv(ctx, host, probeBin, tool, probeEnv)
-		if hostVersion != "" && hostToolCompatible(tool, hostVersion, req.request) && versionRangesAccept(req.ranges, hostVersion) {
+			hostVersion := toolchainProbeVersionEnv(ctx, host, probeBin, tool, probeEnv)
+			if hostVersion == "" || !hostToolCompatible(tool, hostVersion, req.request) || !versionRangesAccept(req.ranges, hostVersion) {
+				// An unprovable or incompatible configured or PATH candidate is
+				// not usable: the next candidate decides, and the managed
+				// fallback follows when none is usable.
+				continue
+			}
 			res, err := resolveHostEntry(host, probeBin, req.entry, tool)
 			if err == nil {
 				res.actual = hostVersion
 				return res, nil
 			}
-			if tool == toolenv.JDK {
-				// A host JRE is not a usable JDK: keep going so a managed
-				// complete JDK can satisfy the compilation requirement.
-				hostPartial = err
-			} else {
-				// A compatible host lacking a required sibling (for example
-				// node without npm) is a concrete prerequisite failure, not
-				// a reason to silently use a partial host distribution.
-				return nil, err
-			}
+			// A compatible host lacking a required sibling (for example node
+			// without npm) is a concrete prerequisite failure, not a reason to
+			// silently use a partial host distribution.
+			return nil, err
 		}
 	}
 

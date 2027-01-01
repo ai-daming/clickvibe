@@ -221,6 +221,12 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 			_ = closes[i]()
 		}
 	}
+	// One read of the frozen development-tool directories per command
+	// execution (#1198 wave 2): every family of this command selects under
+	// the same effective snapshot, through the team.toolchainDirs()
+	// consumption entry. The live configuration refresh updates the entry's
+	// source between executions; a command never mixes two configurations.
+	dirs := t.toolchainDirs()
 	resolved := map[toolenv.Tool]*resolvedTool{}
 	for tool, res := range preResolved {
 		resolved[tool] = res
@@ -231,7 +237,7 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 		if _, done := resolved[req.tool]; done {
 			continue
 		}
-		res, rerr := t.resolveCommandTool(ctx, argv, req, resolved, wt, tmp, env, extraWritable)
+		res, rerr := t.resolveCommandTool(ctx, argv, req, resolved, wt, tmp, env, extraWritable, dirs)
 		if rerr != nil {
 			if plan.needs(toolenv.Pnpm) && req.tool == toolenv.Node {
 				rerr = fmt.Errorf("pnpm requires a selected Node.js runtime: %w", rerr)

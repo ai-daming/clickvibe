@@ -70,7 +70,7 @@ func TestResolveHostJDKSelectsCompleteHostUnderEffectiveEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := &toolRequirement{tool: toolenv.JDK, entry: "java", request: "21"}
-	res, err := resolveHostJDK(context.Background(), "java", req, nil)
+	res, err := resolveHostJDK(context.Background(), nil, "java", req, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestResolveHostJDKSelectsCompleteHostUnderEffectiveEnv(t *testing.T) {
 	// The javac entry of the same selection: both binaries are probed, the
 	// requested entry is the one that launches.
 	req.entry = "javac"
-	res, err = resolveHostJDK(context.Background(), "java", req, nil)
+	res, err = resolveHostJDK(context.Background(), nil, "java", req, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestResolveHostJDKSelectsCompleteHostUnderEffectiveEnv(t *testing.T) {
 	}
 	t.Setenv("PATH", linkBin)
 	req.entry = "java"
-	res, err = resolveHostJDK(context.Background(), "java", req, nil)
+	res, err = resolveHostJDK(context.Background(), nil, "java", req, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestResolveHostJDKRecordsPhaseCausesForUnusableHosts(t *testing.T) {
 	}
 	t.Setenv("PATH", jreBin)
 	req := &toolRequirement{tool: toolenv.JDK, entry: "java", request: "21"}
-	_, err := resolveHostJDK(context.Background(), "java", req, nil)
+	_, err := resolveHostJDK(context.Background(), nil, "java", req, nil)
 	if err == nil {
 		t.Fatal("a JRE-only host must not satisfy the JDK selection")
 	}
@@ -165,7 +165,7 @@ func TestResolveHostJDKRecordsPhaseCausesForUnusableHosts(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", oldBin)
-	_, err = resolveHostJDK(context.Background(), "java", req, nil)
+	_, err = resolveHostJDK(context.Background(), nil, "java", req, nil)
 	if err == nil {
 		t.Fatal("an incompatible host version must not satisfy the JDK selection")
 	}
@@ -179,7 +179,7 @@ func TestResolveHostJDKRecordsPhaseCausesForUnusableHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", emptyBin)
-	_, err = resolveHostJDK(context.Background(), "java", req, nil)
+	_, err = resolveHostJDK(context.Background(), nil, "java", req, nil)
 	if err == nil {
 		t.Fatal("a host without java must not satisfy the JDK selection")
 	}
@@ -307,7 +307,7 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 
 	req := &toolRequirement{tool: toolenv.JDK, entry: "java", request: "21"}
 	start := time.Now()
-	_, err := resolveHostJDK(context.Background(), "java", req, nil)
+	_, err := resolveHostJDK(context.Background(), nil, "java", req, nil)
 	if err == nil {
 		t.Fatal("a self-re-executing launcher must not satisfy the JDK selection")
 	}
@@ -398,7 +398,7 @@ func TestResolveHostJDKBoundedByContext(t *testing.T) {
 	t.Cleanup(func() { probeTimeout = saved })
 	req := &toolRequirement{tool: toolenv.JDK, entry: "java", request: "21"}
 	start := time.Now()
-	_, err := resolveHostJDK(context.Background(), "java", req, nil)
+	_, err := resolveHostJDK(context.Background(), nil, "java", req, nil)
 	if err == nil {
 		t.Fatal("a hanging host java must not satisfy the JDK selection")
 	}
