@@ -133,6 +133,12 @@ func (c *Client) applyExpectedConfig(next *p.ExpectedPathConfig) {
 		}
 		c.pathsMu.Unlock()
 	}
+	// #1198 wave 2: the installed revision — an update or a clear — becomes
+	// the Teams' live source at once, so every new execution inside an
+	// active Team reads it from its next consumption entry onward. The
+	// publish follows the install; a publish failure keeps the previous
+	// file and the Team-side revision gate rejects the stale content.
+	c.publishToolchainDirs()
 	c.startPathsProbe(next)
 }
 

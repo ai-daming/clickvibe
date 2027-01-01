@@ -168,6 +168,10 @@ type Client struct {
 	pathsCfg   atomic.Pointer[p.ExpectedPathConfig]
 	pathsProbe atomic.Pointer[pathsProbeResult]
 	pathsMu    sync.Mutex
+	// toolchainPaths is this Runner's local toolchain_paths declarations
+	// (#1198), the second source of the development-tool directory snapshot
+	// published to the active Teams beside the pushed configuration.
+	toolchainPaths []string
 	// pathsRouteUnsupported marks an older Server's definitive refusal of
 	// the heartbeat-paths route (#1082); after the same short backoff the
 	// route is retried, so a Server upgraded mid-lifecycle starts
@@ -361,6 +365,7 @@ func (c *Client) setRunner(cfg Config) {
 	c.runnerName = p.RunnerName(cfg.Name, c.token, c.key)
 	c.goBuildCache = cfg.GoBuildCache
 	c.models = cfg.Models
+	c.toolchainPaths = cfg.ToolchainPaths
 }
 
 // defaultAttemptTimeout is the ordinary request's per-attempt bound in

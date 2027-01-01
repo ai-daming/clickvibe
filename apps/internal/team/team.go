@@ -290,6 +290,14 @@ type team struct {
 	cacheIssue            string         // redacted reason the managed cache was refused, "" while it serves
 	toolCacheLease        *gocache.Lease // shared lease on the managed shared tool cache, held for the team's lifetime
 	toolCacheIssue        string         // redacted reason the managed tool cache was refused, "" while it serves
+	// Issue #1198 wave 2: the applied Runner→Team development-tool directory
+	// state. The job snapshot seeds it once; each execution then reads the
+	// Runner's live publication through toolchainDirs() and advances the
+	// revision-gated state under the mutex.
+	toolchainMu       sync.Mutex
+	toolchainSeeded   bool
+	toolchainRev      int64
+	toolchainDirsLive []string
 	order                 []string
 	promptFeedback        string
 	capabilityContextDone bool              // the work-start capability note fired once (#1064)

@@ -2,10 +2,15 @@ package node
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 func pushedConfig(rev int64, paths ...p.ExpectedPath) *p.ExpectedPathConfig {
@@ -152,4 +157,118 @@ func TestJobToolchainDirsJSONRoundTrip(t *testing.T) {
 	if legacy.ToolchainDirs != nil {
 		t.Fatalf("legacy payload decoded a snapshot: %+v", legacy.ToolchainDirs)
 	}
+}
+
+// Issue #1198 wave 2: the Runner publishes its effective snapshot to the
+// shared Runner→Team live source — the runtime root — at startup, on every
+// downlink update and on every downlink clear, always by atomic rename.
+// One publish path, three real publications read back whole.
+func TestNodePublishToolchainDirsUpdateAndClear(t *testing.T) {
+	runtime := t.TempDir()
+	c := NewClient("http://127.0.0.1:1", "t", "", runtime)
+	c.setRunner(Config{Runtime: runtime, ToolchainPaths: []string{"/opt/local"}})
+	live := filepath.Join(runtime, team.ToolchainDirsFile)
+	// The live source sits in the Runner-owned runtime root — outside any
+	// member workspace, so a workspace can never forge it.
+	if filepath.Dir(live) != runtime {
+		t.Fatalf("live source %q is not in the runtime root", live)
+	}
+
+	// Startup: no downlink installed yet, only local declarations apply.
+	c.publishToolchainDirs()
+	if got := readPublishedDirs(t, live); !reflect.DeepEqual(got, []string{"/opt/local"}) {
+		t.Fatalf("startup publication = %q", got)
+	}
+
+	// A real downlink update, applied the way the heartbeat applies it: the
+	// console entry lands first, the local declaration follows, and the
+	// revision travels.
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 3, Paths: []p.ExpectedPath{
+		{Kind: p.PathKindToolchain, Index: 0, Path: "/console/jdk"},
+	}})
+	if got := readPublishedDirs(t, live); !reflect.DeepEqual(got, []string{"/console/jdk", "/opt/local"}) {
+		t.Fatalf("publication after the downlink update = %q", got)
+	}
+	if rev := readPublishedRevision(t, live); rev != 3 {
+		t.Fatalf("publication revision = %d, want 3", rev)
+	}
+
+	// A real downlink clear: revision 4 removes every pushed entry and the
+	// publication stops offering the cleared directory.
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 4, Paths: []p.ExpectedPath{}})
+	if got := readPublishedDirs(t, live); !reflect.DeepEqual(got, []string{"/opt/local"}) {
+		t.Fatalf("publication after the downlink clear = %q", got)
+	}
+
+	// A lagging resend never rewrites the publication: the clear stands.
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 3, Paths: []p.ExpectedPath{
+		{Kind: p.PathKindToolchain, Index: 0, Path: "/console/jdk"},
+	}})
+	if got := readPublishedDirs(t, live); !reflect.DeepEqual(got, []string{"/opt/local"}) {
+		t.Fatalf("publication after a lagging resend = %q", got)
+	}
+}
+
+// The rename publication never leaves a reader a truncated mix: every
+// concurrent read sees one whole file, either the previous body or the
+// next one.
+func TestNodePublishToolchainDirsAtomicRead(t *testing.T) {
+	runtime := t.TempDir()
+	c := NewClient("http://127.0.0.1:1", "t", "", runtime)
+	c.setRunner(Config{Runtime: runtime})
+	live := filepath.Join(runtime, team.ToolchainDirsFile)
+	c.publishToolchainDirs()
+	first := readPublishedDirs(t, live)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 64; i++ {
+			c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: int64(i + 1), Paths: []p.ExpectedPath{
+				{Kind: p.PathKindToolchain, Index: 0, Path: fmt.Sprintf("/opt/tool-%d", i)},
+			}})
+		}
+	}()
+	stop := time.After(200 * time.Millisecond)
+	for {
+		select {
+		case <-done:
+			got := readPublishedDirs(t, live)
+			if len(got) != 1 || got[0] == "" {
+				t.Fatalf("final publication = %q", got)
+			}
+			return
+		case <-stop:
+			snap := readPublishedDirs(t, live)
+			if len(snap) > 1 {
+				t.Fatalf("a concurrent read saw a mixed publication: %q (started at %q)", snap, first)
+			}
+		}
+	}
+}
+
+func readPublishedDirs(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap p.ToolchainDirs
+	if err := json.Unmarshal(b, &snap); err != nil {
+		t.Fatal(err)
+	}
+	return snap.Dirs
+}
+
+func readPublishedRevision(t *testing.T, path string) int64 {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap p.ToolchainDirs
+	if err := json.Unmarshal(b, &snap); err != nil {
+		t.Fatal(err)
+	}
+	return snap.Revision
 }
