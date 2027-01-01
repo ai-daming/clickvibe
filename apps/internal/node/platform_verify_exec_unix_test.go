@@ -146,7 +146,7 @@ func TestPlatformVerifyCommandBoundKillsProcessTree(t *testing.T) {
 		// unique command line can be polled with pgrep on both Linux and
 		// macOS.
 		Argv: argv,
-	}, time.Now().Add(bound), bound)
+	}, time.Now().Add(bound), bound, nil)
 	if res.Outcome != p.PlatformVerifyFailed {
 		t.Fatalf("outcome: %s, want failed", res.Outcome)
 	}

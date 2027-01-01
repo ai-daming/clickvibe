@@ -1,0 +1,461 @@
+package node
+
+// Required Go test-case evidence on the real platform-verify Go command
+// entry (#1190): a `go test` command named by a request with required cases
+// streams test2json on stdout inside the same isolation workflow, every
+// required case gets a bounded per-case fact, and the command's own outcome
+// and exit code stay independent facts. The real-run tests execute actual
+// Go test binaries on this Linux host through runVerifyCommand.
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// writeGoCaseModule lays down a minimal candidate module with one test file.
+func writeGoCaseModule(t *testing.T, work, testFile string) string {
+	t.Helper()
+	mod := "module caseprobe\n\ngo 1.22\n"
+	if err := os.WriteFile(filepath.Join(work, "go.mod"), []byte(mod), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "caseprobe_test.go"), []byte(testFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return "caseprobe"
+}
+
+// runGoTestRequired runs one real `go test ./...` command for the module in
+// work with the given required cases, through the full production entry.
+func runGoTestRequired(t testing.TB, work string, required []p.PlatformVerifyGoCase, bound time.Duration) p.PlatformVerifyCommandResult {
+	t.Helper()
+	scratch, env, toolPath := verifyTestEnv(t, work)
+	return runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name:     "go-test",
+		Argv:     []string{"go", "test", "./..."},
+		Required: required,
+	}, nil, bound)
+}
+
+func goCase(pkg, test string) p.PlatformVerifyGoCase {
+	return p.PlatformVerifyGoCase{Package: pkg, Test: test}
+}
+
+func goFact(pkg, test, outcome string) p.PlatformVerifyGoCaseResult {
+	return p.PlatformVerifyGoCaseResult{Package: pkg, Test: test, Outcome: outcome}
+}
+
+// TestPlatformVerifyGoCasesAllPassRealRun proves the pass path with proof of
+// an actual run: the required test appends to a marker file inside the
+// candidate checkout, and two attempts on the same checkout append twice —
+// cached results could not produce the second marker, because the entry
+// pins -count=1 and the facts come from the streamed events.
+func TestPlatformVerifyGoCasesAllPassRealRun(t *testing.T) {
+	requireRealVerifySandbox(t)
+	work := t.TempDir()
+	pkg := writeGoCaseModule(t, work, `package caseprobe
+
+import (
+	"os"
+	"testing"
+)
+
+func TestMarker(t *testing.T) {
+	f, err := os.OpenFile("runs.marker", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("ran\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOtherPass(t *testing.T) {}
+`)
+	required := []p.PlatformVerifyGoCase{goCase(pkg, "TestMarker"), goCase(pkg, "TestOtherPass")}
+	for run := 1; run <= 2; run++ {
+		res := runGoTestRequired(t, work, required, 3*time.Minute)
+		if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
+			t.Fatalf("run %d: %+v", run, res)
+		}
+		if len(res.GoCases) != 2 {
+			t.Fatalf("run %d: case facts %+v", run, res.GoCases)
+		}
+		for i, want := range required {
+			got := res.GoCases[i]
+			if got.Package != want.Package || got.Test != want.Test || got.Outcome != p.PlatformVerifyPassed || got.Cause != "" {
+				t.Fatalf("run %d fact %d: %+v, want passed %v", run, i, got, want)
+			}
+		}
+		// The receipt records the requested argv: flag injection stays an
+		// execution detail, not a change to what was asked for.
+		if strings.Join(res.Argv, " ") != "go test ./..." {
+			t.Fatalf("run %d: receipt argv %v", run, res.Argv)
+		}
+	}
+	marker, err := os.ReadFile(filepath.Join(work, "runs.marker"))
+	if err != nil || string(marker) != "ran\nran\n" {
+		t.Fatalf("the required case did not actually run twice: %v %q", err, marker)
+	}
+}
+
+// TestPlatformVerifyGoCasesFailSkipZeroMixRealRun covers failure dominance,
+// a skipped required case, and a zero match in one real run: the command
+// exits non-zero, the failed fact dominates, the skipped and zero-matched
+// cases are untested with their own reasons, and no pass can mask the
+// failure.
+func TestPlatformVerifyGoCasesFailSkipZeroMixRealRun(t *testing.T) {
+	requireRealVerifySandbox(t)
+	work := t.TempDir()
+	pkg := writeGoCaseModule(t, work, `package caseprobe
+
+import "testing"
+
+func TestPassing(t *testing.T) {}
+
+func TestFailing(t *testing.T) { t.Fatal("boom") }
+
+func TestSkipping(t *testing.T) { t.Skip("not for this platform") }
+`)
+	required := []p.PlatformVerifyGoCase{
+		goCase(pkg, "TestPassing"),
+		goCase(pkg, "TestFailing"),
+		goCase(pkg, "TestSkipping"),
+		goCase(pkg, "TestNeverWritten"),
+	}
+	res := runGoTestRequired(t, work, required, 3*time.Minute)
+	if res.Outcome != p.PlatformVerifyFailed || res.ExitCode == nil || *res.ExitCode == 0 {
+		t.Fatalf("command result: %+v", res)
+	}
+	if len(res.GoCases) != 4 {
+		t.Fatalf("case facts: %+v", res.GoCases)
+	}
+	want := []p.PlatformVerifyGoCaseResult{
+		goFact(pkg, "TestPassing", p.PlatformVerifyPassed),
+		goFact(pkg, "TestFailing", p.PlatformVerifyFailed),
+		goFact(pkg, "TestSkipping", p.PlatformVerifyUntested),
+		goFact(pkg, "TestNeverWritten", p.PlatformVerifyUntested),
+	}
+	for i, w := range want {
+		got := res.GoCases[i]
+		if got.Package != w.Package || got.Test != w.Test || got.Outcome != w.Outcome {
+			t.Fatalf("fact %d: %+v, want %+v", i, got, w)
+		}
+		if got.Outcome == p.PlatformVerifyUntested && got.Cause == "" {
+			t.Fatalf("fact %d: untested without a cause: %+v", i, got)
+		}
+	}
+	if !strings.Contains(res.GoCases[2].Cause, "skipped") {
+		t.Fatalf("skip fact cause: %q", res.GoCases[2].Cause)
+	}
+	if !strings.Contains(res.GoCases[3].Cause, "zero match") {
+		t.Fatalf("zero-match fact cause: %q", res.GoCases[3].Cause)
+	}
+	// Failure dominance: the effective acceptance can never be passed here.
+	req := p.PlatformVerifyRequest{Commands: []p.PlatformVerifyCommand{{Argv: res.Argv, Required: required}}}
+	if eff := p.PlatformVerifyEffectiveOutcome(req, []p.PlatformVerifyCommandResult{res}); eff != p.PlatformVerifyFailed {
+		t.Fatalf("effective outcome %q, want failed", eff)
+	}
+}
+
+// TestPlatformVerifyGoCasesZeroMatchExitZeroRealRun proves the exit-0
+// misreport the issue warns about cannot come back: the command passes on
+// its own terms (exit 0, passing unrelated tests) but a zero-matched
+// required case keeps the whole acceptance untested.
+func TestPlatformVerifyGoCasesZeroMatchExitZeroRealRun(t *testing.T) {
+	requireRealVerifySandbox(t)
+	work := t.TempDir()
+	pkg := writeGoCaseModule(t, work, `package caseprobe
+
+import "testing"
+
+func TestUnrelated(t *testing.T) {}
+`)
+	required := []p.PlatformVerifyGoCase{goCase(pkg, "TestAbsent")}
+	res := runGoTestRequired(t, work, required, 3*time.Minute)
+	if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
+		t.Fatalf("command result: %+v — exit 0 stays the command's own outcome", res)
+	}
+	if len(res.GoCases) != 1 || res.GoCases[0].Outcome != p.PlatformVerifyUntested ||
+		!strings.Contains(res.GoCases[0].Cause, "zero match") {
+		t.Fatalf("case facts: %+v", res.GoCases)
+	}
+	req := p.PlatformVerifyRequest{Commands: []p.PlatformVerifyCommand{{Argv: res.Argv, Required: required}}}
+	if eff := p.PlatformVerifyEffectiveOutcome(req, []p.PlatformVerifyCommandResult{res}); eff != p.PlatformVerifyUntested {
+		t.Fatalf("effective outcome %q, want untested: a zero-exit command never promotes absent evidence", eff)
+	}
+}
+
+// TestPlatformVerifyGoCasesSkippedParentRealRun reproduces the #1131 shape
+// on this Linux host — a required case whose parent calls t.Skip, so the
+// child never runs — and proves the parent skip and the unrun child each
+// keep their own reason while an unrelated optional skip stays irrelevant.
+func TestPlatformVerifyGoCasesSkippedParentRealRun(t *testing.T) {
+	requireRealVerifySandbox(t)
+	work := t.TempDir()
+	pkg := writeGoCaseModule(t, work, `package caseprobe
+
+import "testing"
+
+func TestSandbox(t *testing.T) {
+	t.Skip("isolated start unavailable")
+	t.Run("child", func(t *testing.T) { t.Fatal("must never run") })
+}
+
+func TestReal(t *testing.T) {}
+
+func TestOptional(t *testing.T) { t.Skip("optional on this host") }
+`)
+	required := []p.PlatformVerifyGoCase{
+		goCase(pkg, "TestSandbox"),
+		goCase(pkg, "TestSandbox/child"),
+		goCase(pkg, "TestReal"),
+	}
+	res := runGoTestRequired(t, work, required, 3*time.Minute)
+	if res.ExitCode == nil || *res.ExitCode != 0 {
+		t.Fatalf("the skips keep the go exit at 0: %+v", res)
+	}
+	if len(res.GoCases) != 3 {
+		t.Fatalf("case facts: %+v", res.GoCases)
+	}
+	parent, child, real := res.GoCases[0], res.GoCases[1], res.GoCases[2]
+	if parent.Outcome != p.PlatformVerifyUntested || !strings.Contains(parent.Cause, "skipped") {
+		t.Fatalf("skipped parent fact: %+v", parent)
+	}
+	if child.Outcome != p.PlatformVerifyUntested || !strings.Contains(child.Cause, "ancestor test skipped") {
+		t.Fatalf("unrun child fact: %+v", child)
+	}
+	if real.Outcome != p.PlatformVerifyPassed || real.Cause != "" {
+		t.Fatalf("passed required fact: %+v", real)
+	}
+	// The optional skip produced no fact at all — only required cases do.
+	req := p.PlatformVerifyRequest{Commands: []p.PlatformVerifyCommand{{Argv: res.Argv, Required: required}}}
+	if eff := p.PlatformVerifyEffectiveOutcome(req, []p.PlatformVerifyCommandResult{res}); eff != p.PlatformVerifyUntested {
+		t.Fatalf("effective outcome %q, want untested", eff)
+	}
+}
+
+// TestPlatformVerifyGoCasesInterruptedStreamRealRun kills the command mid
+// run: the cases the stream already closed stay proven, the case it never
+// reached stays untested with the incomplete-evidence cause, and the kill
+// itself remains a command failure.
+func TestPlatformVerifyGoCasesInterruptedStreamRealRun(t *testing.T) {
+	requireRealVerifySandbox(t)
+	work := t.TempDir()
+	pkg := writeGoCaseModule(t, work, `package caseprobe
+
+import "testing"
+
+func TestEarlyPass(t *testing.T) {}
+
+func TestLateStall(t *testing.T) { select {} }
+`)
+	required := []p.PlatformVerifyGoCase{goCase(pkg, "TestEarlyPass"), goCase(pkg, "TestLateStall")}
+	res := runGoTestRequired(t, work, required, 8*time.Second)
+	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "killed after the") {
+		t.Fatalf("command result: %+v", res)
+	}
+	if len(res.GoCases) != 2 {
+		t.Fatalf("case facts: %+v", res.GoCases)
+	}
+	early, late := res.GoCases[0], res.GoCases[1]
+	if early.Outcome != p.PlatformVerifyPassed || early.Cause != "" {
+		t.Fatalf("proven early fact lost: %+v", early)
+	}
+	if late.Outcome != p.PlatformVerifyUntested ||
+		!strings.HasPrefix(late.Cause, p.PlatformVerifyCaseEvidenceIncomplete) {
+		t.Fatalf("unreached fact: %+v", late)
+	}
+}
+
+// TestPlatformVerifyGoCasesEntryKeepsNonGoCommandUntouched proves a required
+// list on a non-`go test` command never injects flags and never invents
+// case facts: the entry runs the command exactly as requested and leaves
+// every required case to the protocol's incomplete-evidence handling.
+func TestPlatformVerifyGoCasesEntryKeepsNonGoCommandUntouched(t *testing.T) {
+	requireRealVerifySandbox(t)
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "probe.sh"),
+		[]byte("#!/bin/sh\nprintf 'ran\\n' > runs.marker\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	scratch, env, toolPath := verifyTestEnv(t, work)
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name:     "sh",
+		Argv:     []string{"./probe.sh"},
+		Required: []p.PlatformVerifyGoCase{goCase("caseprobe", "TestX")},
+	}, nil, time.Minute)
+	if res.Outcome != p.PlatformVerifyPassed || res.GoCases != nil {
+		t.Fatalf("non-go command result: %+v", res)
+	}
+	if _, err := os.ReadFile(filepath.Join(work, "runs.marker")); err != nil {
+		t.Fatalf("the requested command did not run: %v", err)
+	}
+}
+
+// TestGoCaseCollectorParserFailurePaths covers the parser directly: corrupt
+// lines are counted and dropped without poisoning proven facts, repeated
+// outcomes never hide a failure, a truncated stream fails closed with the
+// protocol's incomplete-evidence cause, and the flag injection respects
+// flags the request already carries.
+func TestGoCaseCollectorParserFailurePaths(t *testing.T) {
+	t.Run("corrupt lines keep proven facts", func(t *testing.T) {
+		c := newVerifyGoCaseCollector(p.PlatformVerifyCommand{
+			Argv:     []string{"go", "test", "./..."},
+			Required: []p.PlatformVerifyGoCase{goCase("m", "TestA"), goCase("m", "TestB")},
+		})
+		stream := "not json at all\n" +
+			`{"Action":"run","Package":"m","Test":"TestA"}` + "\n" +
+			"--- FAIL: garbage\n" +
+			`{"Action":"pass","Package":"m","Test":"TestA"}` + "\n" +
+			"\n" +
+			`{"Action":"pass","Package":"m"}` + "\n"
+		if _, err := c.Write([]byte(stream)); err != nil {
+			t.Fatal(err)
+		}
+		if c.corrupt != 2 {
+			t.Fatalf("corrupt count %d, want 2", c.corrupt)
+		}
+		facts := c.finalize()
+		if facts[0].Outcome != p.PlatformVerifyPassed {
+			t.Fatalf("proven fact lost: %+v", facts[0])
+		}
+		if facts[1].Outcome != p.PlatformVerifyUntested ||
+			(!strings.HasPrefix(facts[1].Cause, p.PlatformVerifyCaseEvidenceIncomplete) &&
+				!strings.Contains(facts[1].Cause, "zero match")) {
+			t.Fatalf("truncated-tail fact: %+v", facts[1])
+		}
+	})
+	t.Run("repeated outcomes never hide a failure", func(t *testing.T) {
+		c := newVerifyGoCaseCollector(p.PlatformVerifyCommand{
+			Argv:     []string{"go", "test", "./..."},
+			Required: []p.PlatformVerifyGoCase{goCase("m", "TestA")},
+		})
+		stream := `{"Action":"pass","Package":"m","Test":"TestA"}` + "\n" +
+			`{"Action":"fail","Package":"m","Test":"TestA"}` + "\n" +
+			`{"Action":"pass","Package":"m","Test":"TestA"}` + "\n"
+		if _, err := c.Write([]byte(stream)); err != nil {
+			t.Fatal(err)
+		}
+		if facts := c.finalize(); facts[0].Outcome != p.PlatformVerifyFailed {
+			t.Fatalf("repeated events fact: %+v", facts[0])
+		}
+	})
+	t.Run("truncated stream fails closed", func(t *testing.T) {
+		c := newVerifyGoCaseCollector(p.PlatformVerifyCommand{
+			Argv:     []string{"go", "test", "./..."},
+			Required: []p.PlatformVerifyGoCase{goCase("m", "TestA")},
+		})
+		if _, err := c.Write([]byte(`{"Action":"run","Package":"m","Test":"TestA"}` + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		facts := c.finalize()
+		if facts[0].Outcome != p.PlatformVerifyUntested ||
+			!strings.HasPrefix(facts[0].Cause, p.PlatformVerifyCaseEvidenceIncomplete) {
+			t.Fatalf("truncated fact: %+v", facts[0])
+		}
+	})
+	t.Run("parse bound stops interpretation but facts already proven stay", func(t *testing.T) {
+		c := newVerifyGoCaseCollector(p.PlatformVerifyCommand{
+			Argv:     []string{"go", "test", "./..."},
+			Required: []p.PlatformVerifyGoCase{goCase("m", "TestA")},
+		})
+		line := `{"Action":"pass","Package":"m","Test":"TestA"}` + "\n"
+		if _, err := c.Write([]byte(line)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write([]byte(strings.Repeat(line, (goCaseParseByteCap/len(line))+1))); err != nil {
+			t.Fatal(err)
+		}
+		if !c.overCap {
+			t.Fatal("parse bound never tripped")
+		}
+		if facts := c.finalize(); facts[0].Outcome != p.PlatformVerifyPassed {
+			t.Fatalf("fact proven before the bound lost: %+v", facts[0])
+		}
+	})
+	t.Run("a skip under an unparseable line still reads untested", func(t *testing.T) {
+		c := newVerifyGoCaseCollector(p.PlatformVerifyCommand{
+			Argv:     []string{"go", "test", "./..."},
+			Required: []p.PlatformVerifyGoCase{goCase("m", "TestA")},
+		})
+		stream := "garbage\n" + `{"Action":"skip","Package":"m","Test":"TestA"}` + "\n"
+		if _, err := c.Write([]byte(stream)); err != nil {
+			t.Fatal(err)
+		}
+		if facts := c.finalize(); facts[0].Outcome != p.PlatformVerifyUntested ||
+			!strings.Contains(facts[0].Cause, "skipped") {
+			t.Fatalf("skip fact: %+v", facts[0])
+		}
+	})
+}
+
+// TestGoCaseArgvInjection covers the argv rewrite: flags go right after the
+// test subcommand, existing -json/-count are respected, package patterns
+// and test-binary flags stay in place, and non-go argv is untouched.
+func TestGoCaseArgvInjection(t *testing.T) {
+	col := newVerifyGoCaseCollector(p.PlatformVerifyCommand{
+		Argv:     []string{"go", "test", "./...", "-run", "X"},
+		Required: []p.PlatformVerifyGoCase{goCase("m", "TestA")},
+	})
+	if col == nil {
+		t.Fatal("go test command produced no collector")
+	}
+	got := col.applyJSON([]string{"go", "test", "./...", "-run", "X"})
+	want := []string{"go", "test", "-json", "-count=1", "./...", "-run", "X"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("argv %v, want %v", got, want)
+	}
+	got = col.applyJSON([]string{"go", "test", "-json", "-count=2", "./..."})
+	if strings.Join(got, " ") != "go test -json -count=2 ./..." {
+		t.Fatalf("existing flags not respected: %v", got)
+	}
+	if got := col.applyJSON([]string{"sh", "-c", "go test ./..."}); strings.Join(got, " ") != "sh -c go test ./..." {
+		t.Fatalf("wrapper argv rewritten: %v", got)
+	}
+	if newVerifyGoCaseCollector(p.PlatformVerifyCommand{
+		Argv:     []string{"sh", "-c", "go test ./..."},
+		Required: []p.PlatformVerifyGoCase{goCase("m", "TestA")},
+	}) != nil {
+		t.Fatal("wrapper command produced a collector")
+	}
+}
+
+// TestGoCaseCollectorStreamAfterCommand covers the split the issue names:
+// stderr alone stays failure diagnostics and is never parsed as events, so
+// a stderr line naming a case can never invent a fact.
+func TestGoCaseCollectorStreamAfterCommand(t *testing.T) {
+	work := t.TempDir()
+	pkg := writeGoCaseModule(t, work, `package caseprobe
+
+import (
+	"os"
+	"testing"
+)
+
+func TestStderrWriter(t *testing.T) {
+	os.Stderr.WriteString("--- PASS: TestGhost (0.00s)\n")
+}
+`)
+	scratch, env, toolPath := verifyTestEnv(t, work)
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name:     "go-test",
+		Argv:     []string{"go", "test", "-run", "TestStderrWriter", "./..."},
+		Required: []p.PlatformVerifyGoCase{goCase(pkg, "TestGhost")},
+	}, nil, 3*time.Minute)
+	if res.Outcome != p.PlatformVerifyPassed {
+		t.Fatalf("command result: %+v", res)
+	}
+	if len(res.GoCases) != 1 || res.GoCases[0].Outcome != p.PlatformVerifyUntested ||
+		!strings.Contains(res.GoCases[0].Cause, "zero match") {
+		t.Fatalf("a stderr line invented a fact: %+v", res.GoCases)
+	}
+}

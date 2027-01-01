@@ -273,12 +273,19 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	}
 	defer accepted.Close()
 	tools := verifyToolEvidence(accepted)
-	// A managed family rewrote argv[0] to the exact resolved binary only
-	// when the bare argv[0] named that family; a wrapper or path-qualified
-	// command keeps the original argv and is resolved against the
-	// controlled PATH as before — extra families alone never skip wrapper
-	// executable resolution.
+	// Required Go cases (#1190): a bare `go test` command with required
+	// cases streams test2json on stdout so each required case gets a real
+	// per-case fact. The collector is dropped when the prepared launch is
+	// no longer a `go test` argv; the requested argv in the receipt stays
+	// untouched either way.
+	collector := newVerifyGoCaseCollector(cmd)
 	argv := append([]string(nil), accepted.Launch...)
+	if collector != nil {
+		argv = collector.applyJSON(argv)
+		if !isGoTestArgv(argv) {
+			collector = nil
+		}
+	}
 	cmdEnv := append(slices.Clone(env), accepted.Additions...)
 	if len(argv) > 0 && argv[0] == cmd.Argv[0] {
 		exe0, lookupErr := lookupVerifyExecutable(argv[0], work, toolPath)
@@ -338,7 +345,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 			return preStartVerifyCommand(cmd, verifyPrepPrefix,
 				"dependency restore filesystem isolation unavailable: "+rerr.Error()+"; original command did not run")
 		}
-		restoreRes := runVerifyPrepared(pctx, work, restoreBoxed, cmdEnv, p.PlatformVerifyCommand{Name: "npm-restore", Argv: restoreArgv}, deadline, bound)
+		restoreRes := runVerifyPrepared(pctx, work, restoreBoxed, cmdEnv, p.PlatformVerifyCommand{Name: "npm-restore", Argv: restoreArgv}, deadline, bound, nil)
 		restore := verifyRestoreEvidence(restoreArgv, restoreRes)
 		if restoreRes.Outcome != p.PlatformVerifyPassed {
 			detail := fmt.Sprintf("dependency restore %s", strings.Join(restoreArgv, " "))
@@ -359,12 +366,12 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 			res.Restore = restore
 			return res
 		}
-		res := runVerifyPrepared(pctx, work, boxed, cmdEnv, cmd, deadline, bound)
+		res := runVerifyPrepared(pctx, work, boxed, cmdEnv, cmd, deadline, bound, nil)
 		res.Restore = restore
 		res.Tools = tools
 		return res
 	}
-	res := runVerifyPrepared(pctx, work, boxed, cmdEnv, cmd, deadline, bound)
+	res := runVerifyPrepared(pctx, work, boxed, cmdEnv, cmd, deadline, bound, collector)
 	res.Tools = tools
 	return res
 }
@@ -416,14 +423,20 @@ func verifyRestoreEvidence(argv []string, res p.PlatformVerifyCommandResult) *p.
 // failed evidence — including when the runner is shutting down or the bound
 // expired mid-run; only a command whose sandbox process verifiably never
 // launched is untested.
-func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cmd p.PlatformVerifyCommand, deadline time.Time, bound time.Duration) p.PlatformVerifyCommandResult {
+func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cmd p.PlatformVerifyCommand, deadline time.Time, bound time.Duration, cases *verifyGoCaseCollector) p.PlatformVerifyCommandResult {
 	cctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	exe := verifyCommandLauncher(cctx, boxed...)
 	exe.Dir = work
 	exe.Env = env
 	var out boundedBuffer
-	exe.Stdout, exe.Stderr = &out, &out
+	if cases != nil {
+		// Required-case evidence streams on stdout alone; stderr keeps its
+		// role as bounded failure diagnostics and is never parsed as events.
+		exe.Stdout, exe.Stderr = cases, &out
+	} else {
+		exe.Stdout, exe.Stderr = &out, &out
+	}
 	started := time.Now()
 	err := exe.Run()
 	ended := time.Now()
@@ -443,10 +456,13 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 	}
 	if err == nil {
 		// The process really exited zero; a shutdown racing the end cannot
-		// turn an observed success into a failure or a skip.
+		// turn an observed success into a failure or a skip. Required-case
+		// facts stay separate from the exit: a zero exit with a failed case
+		// still records a passed command plus the failed case fact.
 		res.Outcome = p.PlatformVerifyPassed
 		code := 0
 		res.ExitCode = &code
+		res.GoCases = cases.finalize()
 		return res
 	}
 	res.Outcome = p.PlatformVerifyFailed
@@ -462,6 +478,9 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 		cause = "runner is shutting down: " + p.DiagnosticTail(out.String())
 	}
 	res.Cause = cause
+	// An interrupted stream keeps its proven case facts; cases the stream
+	// never reached stay absent so the protocol reports them incomplete.
+	res.GoCases = cases.finalize()
 	return res
 }
 
