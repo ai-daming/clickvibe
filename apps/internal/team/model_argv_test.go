@@ -10,6 +10,7 @@ package team
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -145,7 +146,10 @@ func TestSnapshotCurrentModelCodexShortModelPerRole(t *testing.T) {
 // carries). The argv parsing, the launch span, the durable journal record
 // and the role wiring are all the original production paths. Every role's
 // journal launch record must name cli=codex, model=gpt-6.2-sol, and the
-// default reviewer keeps its reserved "review" identity.
+// default reviewer keeps its reserved "review" identity. The default
+// durable journal records the launches: the assertions read the actual
+// persisted JournalKind summaries the run published, the same records
+// production archives.
 func TestLaunchJournalCodexShortModelPerRole(t *testing.T) {
 	useSandboxStandinIfNestedDenied(t)
 	repo, bin, dir := launchFixture(t)
@@ -168,44 +172,52 @@ func TestLaunchJournalCodexShortModelPerRole(t *testing.T) {
 	lead = append(lead, argvTail...)
 	worker = append(worker, argvTail...)
 	reviewer = append(reviewer, argvTail...)
-	jr := &launchRecorder{}
 	sink := &recSink{memSink: memSink{repo: repo}}
 	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 2, TimeoutSeconds: 60}
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Digest = "job-digest-codex-m"
 	j.Branch = "clickvibe/codex-short-model"
-	res, err := Run(context.Background(), j, models, dir, sink, withLaunchJournalForTest(jr))
+	res, err := Run(context.Background(), j, models, dir, sink)
 	if err != nil || res.Status != "ready" {
 		t.Fatalf("Run: %v status=%+v", err, res)
 	}
-	for _, tc := range []struct {
-		id, role string
-	}{
-		{"lead", "lead"},
-		{"dev", "worker"},
-		{"review", "reviewer"},
-	} {
-		recs := jr.forMember(tc.id)
-		if len(recs) < 1 {
-			t.Fatalf("%s must have journaled launches", tc.id)
+	want := map[string]string{"lead": "lead", "dev": "worker", "review": "reviewer"}
+	got := map[string]int{"lead": 0, "dev": 0, "review": 0}
+	sums, _ := journalKinds(&sink.memSink)
+	for i, e := range sums {
+		var js p.JournalSummary
+		if err := json.Unmarshal([]byte(e.Text), &js); err != nil {
+			t.Fatalf("summary %d: %v", i, err)
 		}
-		for i, rec := range recs {
-			if rec.CLI != "codex" {
-				t.Fatalf("%s record %d CLI = %q, want codex", tc.id, i, rec.CLI)
-			}
-			if rec.Model != "gpt-6.2-sol" {
-				t.Fatalf("%s record %d Model = %q, want gpt-6.2-sol", tc.id, i, rec.Model)
-			}
-			if rec.Role != tc.role {
-				t.Fatalf("%s record %d Role = %q, want %s", tc.id, i, rec.Role, tc.role)
-			}
-			if rec.Ident.Launch != i+1 || rec.Ident.Attempt != 1 {
-				t.Fatalf("%s record %d identity %+v: launches must be 1-based, first attempt", tc.id, i, rec.Ident)
-			}
-			if rec.Outcome != LaunchOK || rec.Cause != "" {
-				t.Fatalf("%s record %d outcome=%s cause=%q", tc.id, i, rec.Outcome, rec.Cause)
-			}
+		if js.Kind != "" {
+			continue // shared evidence summary, not an actual CLI launch record
+		}
+		role, ok := want[js.Member]
+		if !ok {
+			t.Fatalf("summary %d names unexpected member %q", i, js.Member)
+		}
+		got[js.Member]++
+		n := got[js.Member]
+		if js.CLI != "codex" {
+			t.Fatalf("%s launch %d CLI = %q, want codex", js.Member, n, js.CLI)
+		}
+		if js.Model != "gpt-6.2-sol" {
+			t.Fatalf("%s launch %d Model = %q, want gpt-6.2-sol", js.Member, n, js.Model)
+		}
+		if js.Role != role {
+			t.Fatalf("%s launch %d Role = %q, want %s", js.Member, n, js.Role, role)
+		}
+		if js.Launch != n || js.Attempt != 1 {
+			t.Fatalf("%s launch %d identity launch=%d attempt=%d: launches must be 1-based, first attempt", js.Member, n, js.Launch, js.Attempt)
+		}
+		if js.Outcome != LaunchOK || js.Cause != "" {
+			t.Fatalf("%s launch %d outcome=%s cause=%q", js.Member, n, js.Outcome, js.Cause)
+		}
+	}
+	for id, n := range got {
+		if n < 1 {
+			t.Fatalf("%s must have journaled launches", id)
 		}
 	}
 }
