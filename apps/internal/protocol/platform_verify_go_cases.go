@@ -170,7 +170,10 @@ func (r PlatformVerifyGoCaseResult) Validate() error {
 // any failed command or failed required case returns failed. Any required
 // case without a passed fact — absent, skipped, zero-match or filled in by
 // normalization — returns at best untested, so missing evidence never
-// promotes a request to passed. A request without required cases derives
+// promotes a request to passed. A command whose receipt carries the
+// GoCasesIncomplete note stays at best untested too: an apparent all-pass
+// over an incomplete evidence stream is never accepted, while proven
+// failures still dominate. A request without required cases derives
 // exactly the execution outcome of its commands. Results that do not account
 // for every requested command yield "" so a caller fails closed.
 func PlatformVerifyEffectiveOutcome(req PlatformVerifyRequest, results []PlatformVerifyCommandResult) string {
@@ -201,6 +204,9 @@ func PlatformVerifyEffectiveOutcome(req PlatformVerifyRequest, results []Platfor
 			default:
 				outcome = PlatformVerifyUntested
 			}
+		}
+		if result.GoCasesIncomplete != "" && outcome == PlatformVerifyPassed {
+			outcome = PlatformVerifyUntested
 		}
 	}
 	return outcome

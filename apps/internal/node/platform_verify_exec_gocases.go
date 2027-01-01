@@ -6,16 +6,30 @@ package node
 // bounded fact per required case from the real test2json events. The
 // command's own execution outcome and exit code stay exactly what they were
 // — a zero exit stays a passed command even when a required case failed —
-// and the Server derives the effective acceptance from the case facts.
+// and the Server derives the effective acceptance from the case facts plus
+// the per-command incomplete-evidence note.
+//
+// A case fact reads as passed only when the evidence is complete for that
+// exact case: a run event and a terminal pass event for the full test name
+// inside its package, that package's own terminal event, and a stream
+// without corruption, a dangling fragment or an exceeded bound. Anything
+// less keeps the proven pieces (a failure stays failed, a skip stays its
+// reason) and reports untested with the strongest known reason — an
+// apparent all-pass over an incomplete stream never reads as passed, and
+// the command result carries the bounded incomplete-evidence note so the
+// acceptance stays at best untested.
 //
 // Parsing stays bounded: raw event lines are never persisted, only the
 // worst observed terminal outcome per tracked test name and the per-package
-// terminal state, under hard caps on tracked names and parsed bytes.
+// terminal state, under a hard cap on parsed bytes. Only required cases,
+// their ancestor names (for skip attribution) and packages are tracked.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -23,15 +37,17 @@ import (
 const (
 	// goCaseParseByteCap bounds the stdout bytes the collector parses. A
 	// pathological stream is still drained (so the command ends normally)
-	// but stops being interpreted; required cases without observed facts
+	// but stops being interpreted; required cases without accepted facts
 	// then report the bounded incomplete-evidence cause, never a pass.
 	goCaseParseByteCap = 16 << 20
 
-	// goCaseMaxTracked bounds the distinct test names tracked. Required
-	// cases stay tracked regardless; beyond the cap new irrelevant names
-	// are dropped and the zero-match wording can no longer be proven, so
-	// missing facts fall back to the incomplete-evidence cause.
-	goCaseMaxTracked = 4096
+	// goCaseMaxDiagLines and goCaseMaxDiagLineRunes bound the stdout build
+	// and test-failure diagnostics the collector keeps for the command
+	// cause and the incomplete-evidence note. Each line is redacted and
+	// collapsed by the shared diagnostic renderer first.
+	goCaseMaxDiagLines      = 6
+	goCaseMaxDiagLineRunes  = 160
+	goCaseMaxDiagTotalRunes = 600
 )
 
 // Worst-outcome ordering for repeated events on one test name: failures
@@ -49,17 +65,20 @@ type goCaseKey struct{ pkg, test string }
 // command and, at the end of the stream, renders one bounded fact per
 // required case. It never stores raw event text.
 type verifyGoCaseCollector struct {
-	required []p.PlatformVerifyGoCase
+	required    []p.PlatformVerifyGoCase
+	requiredSet map[goCaseKey]bool
+	ancestors   map[string]map[string]bool // pkg -> ancestor names worth tracking
 
-	worst   map[goCaseKey]int    // worst observed terminal outcome per test
-	skipped map[goCaseKey]string // tests whose terminal event was a skip
+	worst   map[goCaseKey]int    // worst observed terminal outcome per tracked test
+	ran     map[goCaseKey]bool   // tests with an observed run event
+	skipped map[goCaseKey]string // tracked tests whose terminal event was a skip
 	pkgDone map[string]int       // worst package-level terminal outcome per package
 
-	tracked int
 	corrupt int
 	parsed  int
 	overCap bool
 
+	diag     []string
 	lineTail []byte
 }
 
@@ -72,12 +91,28 @@ func newVerifyGoCaseCollector(cmd p.PlatformVerifyCommand) *verifyGoCaseCollecto
 	if len(cmd.Required) == 0 || !isGoTestArgv(cmd.Argv) {
 		return nil
 	}
-	return &verifyGoCaseCollector{
-		required: append([]p.PlatformVerifyGoCase(nil), cmd.Required...),
-		worst:    make(map[goCaseKey]int),
-		skipped:  make(map[goCaseKey]string),
-		pkgDone:  make(map[string]int),
+	c := &verifyGoCaseCollector{
+		required:    append([]p.PlatformVerifyGoCase(nil), cmd.Required...),
+		requiredSet: make(map[goCaseKey]bool, len(cmd.Required)),
+		ancestors:   make(map[string]map[string]bool),
+		worst:       make(map[goCaseKey]int),
+		ran:         make(map[goCaseKey]bool),
+		skipped:     make(map[goCaseKey]string),
+		pkgDone:     make(map[string]int),
 	}
+	for _, want := range cmd.Required {
+		key := goCaseKey{want.Package, want.Test}
+		c.requiredSet[key] = true
+		segments := strings.Split(want.Test, "/")
+		for i := 1; i < len(segments); i++ {
+			ancestor := strings.Join(segments[:i], "/")
+			if c.ancestors[want.Package] == nil {
+				c.ancestors[want.Package] = make(map[string]bool)
+			}
+			c.ancestors[want.Package][ancestor] = true
+		}
+	}
+	return c
 }
 
 // isGoTestArgv reports whether argv is a bare `go test` invocation: argv[0]
@@ -98,26 +133,39 @@ func isGoTestArgv(argv []string) bool {
 // the `test` subcommand, before any package pattern, so they stay go-test
 // flags. `-count=1` disables the Go test result cache so every reported
 // fact is an actual run. An argv that already streams JSON or already pins
-// a count keeps its own flags.
+// a count — before or after the package patterns, wherever the Go CLI
+// accepts its own test flags — keeps its own flags and gets only the
+// missing one injected. A `-count` that does not actually run tests (0)
+// does not pin the count either way: whatever wins, no evidence without
+// runs is accepted.
 func (c *verifyGoCaseCollector) applyJSON(argv []string) []string {
 	if !isGoTestArgv(argv) {
 		return argv
 	}
 	hasJSON, hasCount := false, false
-	for _, a := range argv[2:] {
-		if !strings.HasPrefix(a, "-") {
-			break // package patterns (and test-binary flags) begin
+	flags := argv[2:]
+	// The Go CLI accepts its own test flags before and after the package
+	// patterns (it passes unknown flags to the test binary), so exact
+	// -json/-count tokens are scanned across the whole argv; everything
+	// after a bare -args belongs to the test binary verbatim and stops the
+	// scan. A package path can never collide with these tokens.
+	for i := 0; i < len(flags); i++ {
+		a := flags[i]
+		if a == "-args" || a == "--args" {
+			break
 		}
 		if a == "-json" || a == "--json" {
 			hasJSON = true
 		}
+		if a == "-count" || a == "--count" {
+			if i+1 < len(flags) && flags[i+1] != "0" {
+				hasCount = true
+			}
+			i++
+			continue
+		}
 		if strings.HasPrefix(a, "-count=") || strings.HasPrefix(a, "--count=") {
 			hasCount = a != "-count=0" && a != "--count=0"
-		}
-		if a == "-count" || a == "--count" {
-			// A following value keeps whatever it says; the conservative
-			// reading is that a count is already pinned.
-			hasCount = true
 		}
 	}
 	out := make([]string, 0, len(argv)+2)
@@ -137,28 +185,23 @@ type goTestEvent struct {
 	Test    string `json:"Test"`
 }
 
-// Write parses one stdout chunk line by line. Unparseable lines are counted
-// and dropped: the stream keeps flowing and the facts that did parse stay
-// proven. The collector is handed to exec.Stdout and written sequentially by
-// the exec copy goroutine while Run blocks, so no extra locking is needed.
+// Write parses one stdout chunk line by line. Each byte is counted against
+// the bound exactly once — when its line completes — and the pending
+// fragment is itself bounded, so an unterminated oversized line cannot grow
+// the buffer without limit. Unparseable lines are counted, redacted into
+// the bounded build-output diagnostic and dropped: the stream keeps
+// flowing and the facts that did parse stay proven. The collector is handed
+// to exec.Stdout and written sequentially by the exec copy goroutine while
+// Run blocks, so no extra locking is needed.
 func (c *verifyGoCaseCollector) Write(data []byte) (int, error) {
 	if c.overCap {
 		return len(data), nil
 	}
 	n := len(data)
 	buf := append(c.lineTail, data...)
-	for len(buf) > 0 {
-		idx := -1
-		for i, b := range buf {
-			if b == '\n' {
-				idx = i
-				break
-			}
-		}
+	for {
+		idx := bytes.IndexByte(buf, '\n')
 		if idx < 0 {
-			// An unterminated tail counts against the cap but nothing
-			// parses without a line end.
-			c.parsed += len(buf)
 			break
 		}
 		line := buf[:idx]
@@ -172,36 +215,59 @@ func (c *verifyGoCaseCollector) Write(data []byte) (int, error) {
 	}
 	if c.overCap {
 		c.lineTail = nil
-	} else {
-		c.lineTail = append(c.lineTail[:0], buf...)
+		return n, nil
 	}
+	// The fragment pending its line end is not double counted: its bytes
+	// hit the bound once, here, and are re-tracked only through the buffer
+	// itself, never through c.parsed again.
+	if c.parsed+len(buf) > goCaseParseByteCap {
+		c.overCap = true
+		c.lineTail = nil
+		return n, nil
+	}
+	c.lineTail = append(c.lineTail[:0], buf...)
 	return n, nil
 }
 
 // consumeLine interprets one complete test2json line. Blank lines are
-// ignored; a line that is not a JSON object or carries no action counts as
-// corrupt.
+// ignored; a line that is not a JSON object, carries no action or no
+// package counts as corrupt and feeds the bounded stdout diagnostic.
 func (c *verifyGoCaseCollector) consumeLine(line []byte) {
 	trimmed := strings.TrimSpace(string(line))
 	if trimmed == "" {
 		return
 	}
 	var ev goTestEvent
-	if err := json.Unmarshal([]byte(trimmed), &ev); err != nil || ev.Action == "" {
+	if err := json.Unmarshal([]byte(trimmed), &ev); err != nil || ev.Action == "" || ev.Package == "" {
 		c.corrupt++
-		return
-	}
-	if ev.Package == "" {
+		c.noteDiag(line)
 		return
 	}
 	switch ev.Action {
+	case "run":
+		if ev.Test != "" && c.isTracked(ev.Package, ev.Test) {
+			c.ran[goCaseKey{ev.Package, ev.Test}] = true
+		}
 	case "pass", "fail", "skip":
 		if ev.Test == "" {
 			c.notePkg(ev.Package, ev.Action)
 			return
 		}
-		c.noteTest(goCaseKey{ev.Package, ev.Test}, ev.Action)
+		if c.isTracked(ev.Package, ev.Test) {
+			c.noteTest(goCaseKey{ev.Package, ev.Test}, ev.Action)
+		}
 	}
+}
+
+// isTracked reports whether a test name participates in the required-case
+// evidence: it is a required case itself or an ancestor of one (whose skip
+// explains a child that never ran). Everything else is ignored, so the
+// collector's memory stays bounded by the requested case list.
+func (c *verifyGoCaseCollector) isTracked(pkg, test string) bool {
+	if c.requiredSet[goCaseKey{pkg, test}] {
+		return true
+	}
+	return c.ancestors[pkg][test]
 }
 
 func (c *verifyGoCaseCollector) notePkg(pkg, action string) {
@@ -209,25 +275,43 @@ func (c *verifyGoCaseCollector) notePkg(pkg, action string) {
 }
 
 func (c *verifyGoCaseCollector) noteTest(k goCaseKey, action string) {
-	if _, tracked := c.worst[k]; !tracked {
-		if c.tracked >= goCaseMaxTracked && !c.isRequiredCase(k) {
-			return // bounded bookkeeping: irrelevant overflow is dropped
-		}
-		c.tracked++
-	}
 	c.worst[k] = max(c.worst[k], goCaseWorstFromAction(action))
 	if action == "skip" {
 		c.skipped[k] = action
 	}
 }
 
-func (c *verifyGoCaseCollector) isRequiredCase(k goCaseKey) bool {
-	for _, want := range c.required {
-		if want.Package == k.pkg && want.Test == k.test {
-			return true
-		}
+// noteDiag keeps one redacted bounded line of stdout build/test-failure
+// output. `go test -json` prints compilation and package-level failures as
+// plain text before the JSON stream, and that text used to reach the
+// command cause through stdout; it is preserved here, redacted and bounded,
+// so a failed build stays attributable without raw event text in a receipt.
+func (c *verifyGoCaseCollector) noteDiag(line []byte) {
+	if len(c.diag) >= goCaseMaxDiagLines {
+		return
 	}
-	return false
+	text := p.DiagnosticLine(string(line))
+	if text == "" {
+		return
+	}
+	if r := []rune(text); len(r) > goCaseMaxDiagLineRunes {
+		text = string(r[:goCaseMaxDiagLineRunes])
+	}
+	c.diag = append(c.diag, text)
+}
+
+// stdoutDiagnostic renders the bounded redacted build/test-failure text
+// captured from stdout, for the command's failure cause and the
+// incomplete-evidence note. Empty when stdout was all parseable events.
+func (c *verifyGoCaseCollector) stdoutDiagnostic() string {
+	if len(c.diag) == 0 {
+		return ""
+	}
+	text := strings.Join(c.diag, "; ")
+	if r := []rune(text); len(r) > goCaseMaxDiagTotalRunes {
+		text = string(r[:goCaseMaxDiagTotalRunes])
+	}
+	return text
 }
 
 func goCaseWorstFromAction(action string) int {
@@ -246,9 +330,9 @@ func goCaseWorstFromAction(action string) int {
 // unobserved child under a skipped ancestor keeps that proven reason instead
 // of a bare absence.
 func (c *verifyGoCaseCollector) skippedAncestor(pkg, test string) (string, bool) {
-	segs := strings.Split(test, "/")
-	for i := len(segs) - 1; i >= 1; i-- {
-		ancestor := strings.Join(segs[:i], "/")
+	segments := strings.Split(test, "/")
+	for i := len(segments) - 1; i >= 1; i-- {
+		ancestor := strings.Join(segments[:i], "/")
 		if _, ok := c.skipped[goCaseKey{pkg, ancestor}]; ok {
 			return ancestor, true
 		}
@@ -256,12 +340,45 @@ func (c *verifyGoCaseCollector) skippedAncestor(pkg, test string) (string, bool)
 	return "", false
 }
 
+// incompleteReasons names the stream-level defects that keep observed
+// terminal passes from reading as accepted evidence. All are bounded,
+// redacted and carry no raw event text.
+func (c *verifyGoCaseCollector) incompleteReasons() []string {
+	var reasons []string
+	if c.corrupt > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d unparseable lines", c.corrupt))
+	}
+	if c.overCap {
+		reasons = append(reasons, "the parse bound was exceeded")
+	}
+	if len(c.lineTail) > 0 {
+		reasons = append(reasons, "the stream ended mid-line")
+	}
+	return reasons
+}
+
+// missingPackages lists the required packages whose own terminal event the
+// stream never reported.
+func (c *verifyGoCaseCollector) missingPackages() []string {
+	var missing []string
+	seen := make(map[string]bool)
+	for _, want := range c.required {
+		if _, done := c.pkgDone[want.Package]; !done && !seen[want.Package] {
+			seen[want.Package] = true
+			missing = append(missing, want.Package)
+		}
+	}
+	return missing
+}
+
 // finalize renders one bounded fact per required case once the command
-// ended. Proven results are kept as observed with failure dominance over
-// repeated events; every case without a proven terminal event is untested
-// with its preserved reason — a skip, a skipped ancestor, a zero match in a
-// completed package, or the bounded incomplete-evidence cause from the
-// protocol when the stream simply ended before the case.
+// ended. Proven failures keep failing and observed skips keep their reason
+// with failure dominance over repeated events; a terminal pass is accepted
+// only with its correlated run event, its package's terminal event and a
+// clean untruncated stream — everything else reports untested with the
+// preserved reason, so an apparent all-pass over incomplete evidence never
+// reads as passed. The command-level GoCasesIncomplete note summarizes the
+// stream-level defects for the receipt.
 func (c *verifyGoCaseCollector) finalize() []p.PlatformVerifyGoCaseResult {
 	if c == nil {
 		return nil
@@ -279,7 +396,23 @@ func (c *verifyGoCaseCollector) finalize() []p.PlatformVerifyGoCaseResult {
 			fact.Outcome = p.PlatformVerifyUntested
 			fact.Cause = "the case skipped itself in the evidence stream"
 		case observed:
-			fact.Outcome = p.PlatformVerifyPassed
+			// A terminal pass: accepted only with full evidence.
+			reasons := c.incompleteReasons()
+			if _, done := c.pkgDone[k.pkg]; !done {
+				reasons = append(reasons, "the package result never arrived")
+			}
+			switch {
+			case !c.ran[k]:
+				fact.Outcome = p.PlatformVerifyUntested
+				fact.Cause = p.PlatformVerifyCaseEvidenceIncomplete +
+					"the case reported a terminal pass without a matching run event"
+			case len(reasons) > 0:
+				fact.Outcome = p.PlatformVerifyUntested
+				fact.Cause = p.PlatformVerifyCaseEvidenceIncomplete +
+					"the case ran and passed but " + strings.Join(reasons, "; ")
+			default:
+				fact.Outcome = p.PlatformVerifyPassed
+			}
 		default:
 			fact.Outcome = p.PlatformVerifyUntested
 			fact.Cause = c.missingCause(k)
@@ -289,21 +422,51 @@ func (c *verifyGoCaseCollector) finalize() []p.PlatformVerifyGoCaseResult {
 	return facts
 }
 
-// missingCause preserves the strongest known reason one required case has no
-// observed result. Every produced cause keeps the case from ever reading as
-// a pass.
+// missingCause preserves the strongest known reason one required case has
+// no accepted result. Every produced cause keeps the case from ever reading
+// as a pass, and corruption or a bound is always considered before a zero
+// match is claimed.
 func (c *verifyGoCaseCollector) missingCause(k goCaseKey) string {
 	if ancestor, ok := c.skippedAncestor(k.pkg, k.test); ok {
 		return fmt.Sprintf("the case never ran: ancestor test skipped: %s", ancestor)
 	}
-	if _, ran := c.pkgDone[k.pkg]; ran {
+	if c.ran[k] {
+		return p.PlatformVerifyCaseEvidenceIncomplete + "the case started but its terminal result never arrived"
+	}
+	if reasons := c.incompleteReasons(); len(reasons) > 0 {
+		return p.PlatformVerifyCaseEvidenceIncomplete + strings.Join(reasons, "; ")
+	}
+	if _, done := c.pkgDone[k.pkg]; done {
 		return fmt.Sprintf("zero match: no test with this full name ran in package %s", k.pkg)
 	}
-	if c.overCap {
-		return p.PlatformVerifyCaseEvidenceIncomplete + "the evidence stream exceeded the parse bound"
+	return p.PlatformVerifyCaseEvidenceIncomplete + "the evidence stream ended before the package completed"
+}
+
+// incompleteNote renders the command-level marker for the receipt: non-empty
+// exactly when the case evidence stream is known to be incomplete (corrupt
+// lines, a dangling fragment, an exceeded bound, a package whose terminal
+// event never arrived or stdout build/failure output instead of events).
+// Empty when every required case has an accepted fact from a clean, complete
+// stream — a zero match on a completed package is a complete observation,
+// not incomplete evidence. The text is bounded, single-line and redacted.
+func (c *verifyGoCaseCollector) incompleteNote() string {
+	if c == nil {
+		return ""
 	}
-	if c.tracked >= goCaseMaxTracked {
-		return p.PlatformVerifyCaseEvidenceIncomplete + "the evidence stream exceeded the tracked-test bound"
+	var parts []string
+	if missing := c.missingPackages(); len(missing) > 0 {
+		parts = append(parts, "no package result for "+strings.Join(missing, ", "))
 	}
-	return p.PlatformVerifyCaseEvidenceIncomplete + "the evidence stream ended before the case result"
+	parts = append(parts, c.incompleteReasons()...)
+	if len(parts) == 0 {
+		return ""
+	}
+	note := "case evidence stream incomplete: " + strings.Join(parts, "; ")
+	if diag := c.stdoutDiagnostic(); diag != "" {
+		note += "; stdout output: " + diag
+	}
+	if !utf8.ValidString(note) {
+		note = strings.ToValidUTF8(note, string(utf8.RuneError))
+	}
+	return p.DiagnosticTail(note)
 }

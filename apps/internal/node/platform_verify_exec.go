@@ -463,6 +463,7 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 		code := 0
 		res.ExitCode = &code
 		res.GoCases = cases.finalize()
+		res.GoCasesIncomplete = cases.incompleteNote()
 		return res
 	}
 	res.Outcome = p.PlatformVerifyFailed
@@ -477,10 +478,20 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 	} else if cctx.Err() != nil || ctx.Err() != nil {
 		cause = "runner is shutting down: " + p.DiagnosticTail(out.String())
 	}
+	if cases != nil {
+		// With required cases streaming, stdout carries test2json events and
+		// the plain-text build/package failures around them, so the bounded
+		// redacted stdout diagnostic joins the failure cause instead of
+		// being lost with the JSON stream.
+		if diag := cases.stdoutDiagnostic(); diag != "" {
+			cause = p.DiagnosticTail(cause + " stdout: " + diag)
+		}
+	}
 	res.Cause = cause
 	// An interrupted stream keeps its proven case facts; cases the stream
 	// never reached stay absent so the protocol reports them incomplete.
 	res.GoCases = cases.finalize()
+	res.GoCasesIncomplete = cases.incompleteNote()
 	return res
 }
 
