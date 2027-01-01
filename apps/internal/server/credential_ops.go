@@ -113,7 +113,8 @@ func (s *Server) serveCredentialBootstrap(w http.ResponseWriter, r *http.Request
 // effective model through the same fold the management API reads with. The
 // runner default tier applies only when the header names a registered
 // Runner; a resolution failure or a disabled identity leaves the model nil
-// (unknown), never a guess.
+// (unknown) with no scope — the node reports the scope unknown, never a
+// guess.
 func (s *Server) credentialBootstrapProjects(runnerID string) []p.CredentialProjectModels {
 	runner := runnerID
 	if runner != "" {
@@ -137,8 +138,9 @@ func (s *Server) credentialBootstrapProjects(runnerID string) []p.CredentialProj
 				return
 			}
 			m := p.CredentialIdentityModel{Identity: id.ID, Role: string(id.Role)}
-			if resolved, err := s.EffectiveModel(name, runner, id.ID); err == nil && resolved != nil {
+			if resolved, scope, err := s.effectiveModelTiered(name, runner, id.ID); err == nil && resolved != nil {
 				m.Model = resolved
+				m.Scope = scope
 			}
 			entry.Models = append(entry.Models, m)
 		}
