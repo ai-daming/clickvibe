@@ -146,6 +146,67 @@ func unescapeMount(p string) string {
 // whose destination the mask covers is re-applied after it (bubblewrap
 // applies mounts in argv order, so a re-applied bind survives the mask).
 // Caller Hide entries are not duplicated.
+// dedupeMountMasks drops the duplicate masks mountMasks emits for nested
+// mount points: when a mount and its submount are both projected under one
+// bind, the submount mask lands strictly inside the already-masked parent
+// destination, and bubblewrap — which creates the destination directory of
+// every later mount inside the earlier mount — re-creates an empty
+// directory inside a tree that the parent mask must show as completely
+// empty. Shadowing is judged against each projected sandbox destination,
+// never against the host ancestors: the same mount under two binds with
+// different destinations is masked independently at each of them, and an
+// aliased projection keeps its own mask even when the canonical one is
+// dropped.
+//
+// A masked destination covered by a re-applied child grant stays: the
+// grant's recursive bind re-exposes that subtree, so the submounts inside
+// it still need their masks. Masks under a caller Hide entry or an
+// internal mask (already exact-deduplicated by the hidden set) are dropped
+// the same way when no re-applied grant covers them. The rebinds are
+// returned unchanged: their deduplication against host/box pairs is
+// independent of which mask emitted them.
+func dedupeMountMasks(masks []string, rebinds []bind, hidden map[string]bool, priorRO, priorRW []bind) ([]string, []bind) {
+	covered := func(p string) bool {
+		for _, r := range priorRO {
+			if containsPath(r.box, p) {
+				return true
+			}
+		}
+		for _, r := range priorRW {
+			if containsPath(r.box, p) {
+				return true
+			}
+		}
+		for _, r := range rebinds {
+			if containsPath(r.box, p) {
+				return true
+			}
+		}
+		return false
+	}
+	shadowed := func(p string) bool {
+		for h := range hidden {
+			if containsPath(h, p) {
+				return true
+			}
+		}
+		for _, a := range masks {
+			if a != p && containsPath(a, p) {
+				return true
+			}
+		}
+		return false
+	}
+	var out []string
+	for _, m := range masks {
+		if shadowed(m) && !covered(m) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out, rebinds
+}
+
 func mountMasks(mounts []string, binds []bind, tmpfs, hidden map[string]bool) ([]string, []bind) {
 	var out []string
 	var rebinds []bind

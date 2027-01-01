@@ -637,6 +637,12 @@ func validate(spec Spec) (layout, error) {
 	}
 	allBinds = append(append([]bind{}, l.readOnly...), l.writable...)
 	masks, rebinds := mountMasks(mounts, allBinds, tmpfsSet, hiddenSet)
+	// Nested mount points must not re-mask inside an already-masked
+	// destination: deduplicate against the projected sandbox destinations,
+	// keeping every mask a re-applied child grant still needs. The
+	// re-applied grants recorded so far are the internal-mask rebinds
+	// computed above; the mount rebinds deduplicate alongside them.
+	masks, rebinds = dedupeMountMasks(masks, rebinds, hiddenSet, l.rebindRO, l.rebindRW)
 	if len(masks) > maxMountMasks {
 		return layout{}, fmt.Errorf("fsbox mount table: %d mounted trees under bound paths exceed the %d-mask bound; narrow the grants", len(masks), maxMountMasks)
 	}
