@@ -1,9 +1,13 @@
 package node
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 // Issue #1198 wave 1: the Runner→Team development-tool directory contract.
@@ -66,4 +70,70 @@ func appendResolvedDir(dirs []string, decl, home string) []string {
 func (c *Client) toolchainDirs(cfg Config) *p.ToolchainDirs {
 	home, _ := os.UserHomeDir()
 	return toolchainDirsSnapshot(cfg, c.pathsCfg.Load(), home)
+}
+
+// publishToolchainDirs writes the Runner's current effective snapshot —
+// the pushed configuration exactly as the heartbeat last installed it,
+// plus the Runner's local declarations — to the shared Runner→Team live
+// source (team.ToolchainDirsFile in the runtime root, the parent of every
+// claim directory). Every active Team reads it at each new execution, so
+// a downlink update or clear applies to the executions after it without a
+// restart.
+//
+// The write is atomic: the body is spooled to a temporary file in the same
+// directory and renamed over the target, so a Team's read always sees one
+// whole publication — never a truncated mix. A publication failure keeps
+// the previous file in place; Teams gate their applied state by revision,
+// so a stale file can never overwrite a clear they already read, and the
+// next successful publish repairs the source. The runtime root is
+// Runner-owned spool space outside the member workspace and outside the
+// sandbox's writable set: a workspace cannot forge this file to gain
+// extra sandbox access.
+func (c *Client) publishToolchainDirs() {
+	c.pathsMu.Lock()
+	defer c.pathsMu.Unlock()
+	c.publishToolchainDirsLocked()
+}
+
+// publishToolchainDirsLocked is the single effective boundary of the
+// Runner→Team live source: the caller holds pathsMu, so an install and its
+// publication are one ordered step and two publications can never
+// interleave. Each publication captures the configuration installed last
+// under the same lock, so an older capture can never rename over a newer
+// one and the file always holds the snapshot of the newest installed
+// configuration. A publication failure keeps the previous file in place
+// and marks pathsPublishDirty: the same revision's resend, or any later
+// beat, republishes until it succeeds.
+func (c *Client) publishToolchainDirsLocked() {
+	home, _ := os.UserHomeDir()
+	snap := toolchainDirsSnapshot(Config{ToolchainPaths: c.toolchainPaths}, c.pathsCfg.Load(), home)
+	path := filepath.Join(c.dir, team.ToolchainDirsFile)
+	b, err := json.Marshal(snap)
+	if err != nil {
+		c.pathsPublishDirty.Store(true)
+		c.bgLog.Warn("toolchain-dirs publish", "err", err)
+		return
+	}
+	tmp, err := os.CreateTemp(c.dir, "."+team.ToolchainDirsFile+"-*")
+	if err != nil {
+		c.pathsPublishDirty.Store(true)
+		c.bgLog.Warn("toolchain-dirs publish", "err", err)
+		return
+	}
+	name := tmp.Name()
+	_, werr := tmp.Write(b)
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(name)
+		c.pathsPublishDirty.Store(true)
+		c.bgLog.Warn("toolchain-dirs publish", "err", errors.Join(werr, cerr))
+		return
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		c.pathsPublishDirty.Store(true)
+		c.bgLog.Warn("toolchain-dirs publish", "err", err)
+		return
+	}
+	c.pathsPublishDirty.Store(false)
 }

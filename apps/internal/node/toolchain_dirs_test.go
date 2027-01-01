@@ -2,10 +2,16 @@ package node
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 func pushedConfig(rev int64, paths ...p.ExpectedPath) *p.ExpectedPathConfig {
@@ -151,5 +157,197 @@ func TestJobToolchainDirsJSONRoundTrip(t *testing.T) {
 	}
 	if legacy.ToolchainDirs != nil {
 		t.Fatalf("legacy payload decoded a snapshot: %+v", legacy.ToolchainDirs)
+	}
+}
+
+// Issue #1198 wave 2: the Runner publishes its effective snapshot to the
+// shared Runner→Team live source — the runtime root — at startup, on every
+// downlink update and on every downlink clear, always by atomic rename.
+// One publish path, three real publications read back whole.
+func TestNodePublishToolchainDirsUpdateAndClear(t *testing.T) {
+	runtime := t.TempDir()
+	c := NewClient("http://127.0.0.1:1", "t", "", runtime)
+	c.setRunner(Config{Runtime: runtime, ToolchainPaths: []string{"/opt/local"}})
+	live := filepath.Join(runtime, team.ToolchainDirsFile)
+	// The live source sits in the Runner-owned runtime root — outside any
+	// member workspace, so a workspace can never forge it.
+	if filepath.Dir(live) != runtime {
+		t.Fatalf("live source %q is not in the runtime root", live)
+	}
+
+	// Startup: no downlink installed yet, only local declarations apply.
+	c.publishToolchainDirs()
+	if got := readPublishedDirs(t, live); !reflect.DeepEqual(got, []string{"/opt/local"}) {
+		t.Fatalf("startup publication = %q", got)
+	}
+
+	// A real downlink update, applied the way the heartbeat applies it: the
+	// console entry lands first, the local declaration follows, and the
+	// revision travels.
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 3, Paths: []p.ExpectedPath{
+		{Kind: p.PathKindToolchain, Index: 0, Path: "/console/jdk"},
+	}})
+	if got := readPublishedDirs(t, live); !reflect.DeepEqual(got, []string{"/console/jdk", "/opt/local"}) {
+		t.Fatalf("publication after the downlink update = %q", got)
+	}
+	if rev := readPublishedRevision(t, live); rev != 3 {
+		t.Fatalf("publication revision = %d, want 3", rev)
+	}
+
+	// A real downlink clear: revision 4 removes every pushed entry and the
+	// publication stops offering the cleared directory.
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 4, Paths: []p.ExpectedPath{}})
+	if got := readPublishedDirs(t, live); !reflect.DeepEqual(got, []string{"/opt/local"}) {
+		t.Fatalf("publication after the downlink clear = %q", got)
+	}
+
+	// A lagging resend never rewrites the publication: the clear stands.
+	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 3, Paths: []p.ExpectedPath{
+		{Kind: p.PathKindToolchain, Index: 0, Path: "/console/jdk"},
+	}})
+	if got := readPublishedDirs(t, live); !reflect.DeepEqual(got, []string{"/opt/local"}) {
+		t.Fatalf("publication after a lagging resend = %q", got)
+	}
+}
+
+// The rename publication never leaves a reader a truncated mix: every
+// concurrent read sees one whole file, either the previous body or the
+// next one.
+func TestNodePublishToolchainDirsAtomicRead(t *testing.T) {
+	runtime := t.TempDir()
+	c := NewClient("http://127.0.0.1:1", "t", "", runtime)
+	c.setRunner(Config{Runtime: runtime})
+	live := filepath.Join(runtime, team.ToolchainDirsFile)
+	c.publishToolchainDirs()
+	first := readPublishedDirs(t, live)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 64; i++ {
+			c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: int64(i + 1), Paths: []p.ExpectedPath{
+				{Kind: p.PathKindToolchain, Index: 0, Path: fmt.Sprintf("/opt/tool-%d", i)},
+			}})
+		}
+	}()
+	stop := time.After(200 * time.Millisecond)
+	for {
+		select {
+		case <-done:
+			got := readPublishedDirs(t, live)
+			if len(got) != 1 || got[0] == "" {
+				t.Fatalf("final publication = %q", got)
+			}
+			return
+		case <-stop:
+			snap := readPublishedDirs(t, live)
+			if len(snap) > 1 {
+				t.Fatalf("a concurrent read saw a mixed publication: %q (started at %q)", snap, first)
+			}
+		}
+	}
+}
+
+func readPublishedDirs(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap p.ToolchainDirs
+	if err := json.Unmarshal(b, &snap); err != nil {
+		t.Fatal(err)
+	}
+	return snap.Dirs
+}
+
+func readPublishedRevision(t *testing.T, path string) int64 {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap p.ToolchainDirs
+	if err := json.Unmarshal(b, &snap); err != nil {
+		t.Fatal(err)
+	}
+	return snap.Revision
+}
+
+// The single effective boundary: an install and its publication are one
+// ordered step under pathsMu, so concurrent installs can never let an
+// older capture rename over a newer one — the file always holds the
+// snapshot of the newest installed configuration, and a failed write is
+// the only way the file lags the install (and then it is repaired).
+func TestNodePublishToolchainDirsSerializedUnderInstall(t *testing.T) {
+	runtime := t.TempDir()
+	c := NewClient("http://127.0.0.1:1", "t", "", runtime)
+	c.setRunner(Config{Runtime: runtime})
+	live := filepath.Join(runtime, team.ToolchainDirsFile)
+
+	var wg sync.WaitGroup
+	for rev := int64(1); rev <= 50; rev++ {
+		wg.Add(1)
+		go func(rev int64) {
+			defer wg.Done()
+			c.applyExpectedConfig(pushedConfig(rev, tcPath(0, fmt.Sprintf("/opt/tool-%d", rev))))
+		}(rev)
+	}
+	wg.Wait()
+
+	if c.pathsPublishDirty.Load() {
+		t.Fatal("a successful publication must clear the dirty marker")
+	}
+	if installed, published := c.pathsCfg.Load().Revision, readPublishedRevision(t, live); installed != published {
+		t.Fatalf("published revision = %d, want the installed revision %d", published, installed)
+	}
+}
+
+// A publication failure after an install keeps the previous file in place
+// but must not leave it in effect indefinitely: the owned revision's
+// resend — and any later beat without a downlink — republishes until the
+// write succeeds, so a since-revoked directory list is repaired instead of
+// silently remaining the Teams' live source.
+func TestNodePublishToolchainDirsFailureRepairsOnResendAndBeat(t *testing.T) {
+	broken := filepath.Join(t.TempDir(), "absent") // no such directory: every write fails
+	c := NewClient("http://127.0.0.1:1", "t", "", broken)
+	c.setRunner(Config{Runtime: broken, ToolchainPaths: []string{"/opt/local"}})
+	rev1 := pushedConfig(1, tcPath(0, "/console/jdk"))
+
+	// The first install's publication fails: the marker is set, no file
+	// exists at all.
+	c.applyExpectedConfig(rev1)
+	if !c.pathsPublishDirty.Load() {
+		t.Fatal("a failed publication must mark the dirty marker")
+	}
+	if _, err := os.Stat(filepath.Join(broken, team.ToolchainDirsFile)); !os.IsNotExist(err) {
+		t.Fatalf("a failed publication must not leave a file: %v", err)
+	}
+
+	// The environment recovers; the same revision's resend repairs the
+	// publication instead of returning as a bare no-op.
+	c.dir = t.TempDir()
+	c.applyExpectedConfig(rev1)
+	if c.pathsPublishDirty.Load() {
+		t.Fatal("the owned revision's resend must repair the publication")
+	}
+	if rev := readPublishedRevision(t, filepath.Join(c.dir, team.ToolchainDirsFile)); rev != 1 {
+		t.Fatalf("repaired publication revision = %d, want 1", rev)
+	}
+
+	// A later publication failure is repaired by the next beat without a
+	// downlink, the way every ordinary heartbeat arrives.
+	c.dir = broken
+	c.applyExpectedConfig(pushedConfig(2, tcPath(0, "/console/gradle")))
+	if !c.pathsPublishDirty.Load() {
+		t.Fatal("a failed publication must mark the dirty marker again")
+	}
+	c.dir = t.TempDir()
+	c.applyExpectedConfig(nil)
+	if c.pathsPublishDirty.Load() {
+		t.Fatal("a beat without a downlink must repair the publication")
+	}
+	if got := readPublishedDirs(t, filepath.Join(c.dir, team.ToolchainDirsFile)); !reflect.DeepEqual(got, []string{"/console/gradle", "/opt/local"}) {
+		t.Fatalf("repaired publication dirs = %q", got)
 	}
 }
