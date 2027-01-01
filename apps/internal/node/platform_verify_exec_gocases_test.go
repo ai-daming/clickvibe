@@ -703,8 +703,11 @@ func TestCDirSkip(t *testing.T) { t.Skip("not here") }
 
 // TestGoCaseCollectorStreamAfterCommand covers the split the issue names:
 // stderr alone stays failure diagnostics and is never parsed as events, so
-// a stderr line naming a case can never invent a fact.
+// a stderr line naming a case can never invent a fact. Like every other
+// live run through runVerifyCommand it requires the real nested sandbox,
+// without which the command cannot execute and no events can stream.
 func TestGoCaseCollectorStreamAfterCommand(t *testing.T) {
+	requireRealVerifySandbox(t)
 	work := t.TempDir()
 	pkg := writeGoCaseModule(t, work, `package caseprobe
 
