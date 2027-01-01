@@ -467,6 +467,17 @@ func recognizeCodexCredential(sel selector, src string) Evidence {
 			}
 		}
 	} else if service.Kind == protocol.ServiceBuiltin {
+		// Endpoint note: the ambient OPENAI_BASE_URL never reaches the managed
+		// Codex CLI, so no recognition branch may attribute an endpoint effect
+		// to it. The managed launch composes the child environment from the
+		// allowlisted base environment only (team execution.go: procBaseEnv →
+		// procenv.BaseEnv, which keeps just BaseEntry's allowlist) plus the
+		// member additions and the CLICKVIBE_* tool endpoint — procenv's
+		// allowlist explicitly excludes the provider prefixes (OPENAI_*,
+		// ANTHROPIC_*, CODEX_*), and no provisioner writes a base URL into the
+		// private state (provisionCodexEnvLogin maps only OPENAI_API_KEY into
+		// auth.json). A base URL therefore exists only inside a config.toml
+		// provider table, which the recognized subset above already carries.
 		if key := strings.TrimSpace(cfg.APIKey); key != "" {
 			material, subject = key, protocol.CredentialSubjectAPIKey
 		} else if account := strings.TrimSpace(cfg.Tokens.AccountID); account != "" {

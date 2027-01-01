@@ -465,6 +465,55 @@ func TestRecognizePiCredentialManagedEnvProvisioningPrecedence(t *testing.T) {
 	}
 }
 
+// TestRecognizePiCredentialAuthPresentWithoutEntry covers the file shapes
+// the provisioning gate distinguishes: provisionPiEnvLogin keys on the
+// presence of auth.json itself, not on the selected provider's entry, so
+// with an auth.json that carries no entry for this provider nothing is
+// provisioned and Pi's own precedence applies — the models.json apiKey
+// ranks above the provider's environment variable, which is only the last
+// resort when no stored source carries a key. Contrast: the truly absent
+// auth.json of TestRecognizePiCredentialManagedEnvProvisioningPrecedence,
+// where the environment key outranks the models.json apiKey.
+func TestRecognizePiCredentialAuthPresentWithoutEntry(t *testing.T) {
+	clearCredentialEnv(t)
+	const envKeyValue = "sk-env-dormant"
+	const modelsKeyValue = "sk-models-wins"
+	t.Setenv("DEEPSEEK_API_KEY", envKeyValue)
+
+	// auth.json exists with another provider's entry: the selected
+	// provider's models.json apiKey outranks the dormant environment key.
+	fixtureCLIState(t, NativePi, map[string]string{
+		"auth.json":   `{"backup": {"type": "api", "key": "sk-other"}}`,
+		"models.json": `{"providers": {"deepseek": {"apiKey": "` + modelsKeyValue + `"}}}`,
+	})
+	ev := Recognize([]string{"pi", "--provider", "deepseek"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != modelsKeyValue {
+		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	}
+
+	// An empty auth.json object is the same file-present shape: with no
+	// models.json apiKey the environment key is Pi's own last-resort source.
+	fixtureCLIState(t, NativePi, map[string]string{
+		"auth.json": `{}`,
+	})
+	ev = Recognize([]string{"pi", "--provider", "deepseek"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != envKeyValue {
+		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	}
+
+	// The same file-present shape without either source stays unconfigured:
+	// every source the provider could use is demonstrably absent or empty.
+	t.Setenv("DEEPSEEK_API_KEY", "")
+	fixtureCLIState(t, NativePi, map[string]string{
+		"auth.json":   `{}`,
+		"models.json": `{"providers": {"deepseek": {"apiKey": ""}}}`,
+	})
+	ev = Recognize([]string{"pi", "--provider", "deepseek"})
+	if ev.State != protocol.CredentialStateUnconfigured || ev.material != "" {
+		t.Fatalf("state=%q material=%q", ev.State, ev.material)
+	}
+}
+
 func TestRecognizeClaudeCredential(t *testing.T) {
 	const key = "sk-fixture-claude"
 	clearCredentialEnv(t)

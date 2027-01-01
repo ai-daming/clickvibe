@@ -18,8 +18,10 @@ package credrecog
 //     the stored auth.json entry of the selected provider, then — when
 //     auth.json is absent, because the managed launch provisions it from
 //     the provider's documented API-key environment variable before Pi
-//     resolves any stored source — that environment variable, then the
-//     models.json apiKey. A higher-precedence source that exists but
+//     resolves any stored source — that environment variable; with
+//     auth.json present but without this provider's entry the models.json
+//     apiKey ranks next and that environment variable is Pi's own
+//     last-resort source; then the models.json apiKey. A higher-precedence source that exists but
 //     cannot be read blocks the
 //     conclusion (read-failed) — it is never skipped in favour of a lower
 //     one, and an OAuth entry never falls back to another API key.
@@ -378,6 +380,23 @@ func piAuthIsOAuth(entry piAuthEntry) bool {
 	return t != "" && t != "api" && t != "api_key"
 }
 
+// envCredential reports whether the provider has a documented API-key
+// environment variable and that variable carries a non-empty value in this
+// process.
+func envCredential(provider string) bool {
+	return envKeyValue(provider) != ""
+}
+
+// envKeyValue returns the provider's documented API-key environment value,
+// trimmed; an undocumented provider or an empty value yields "".
+func envKeyValue(provider string) string {
+	envKey, documented := procenv.PiProviderEnvKey(provider)
+	if !documented {
+		return ""
+	}
+	return strings.TrimSpace(os.Getenv(envKey))
+}
+
 // recognizePiCredential recognizes the Pi binding. The provider comes from
 // the launch argv (--provider, or the provider/id model pattern), else the
 // documented settings.json default; the model the same way. Credential
@@ -467,7 +486,16 @@ func recognizePiCredential(sel selector, src string) Evidence {
 		return ev
 	}
 
-	// Credential evidence in the launch precedence order.
+	// Credential evidence in the launch precedence order. The managed
+	// provisioning gate (procenv provisionPiEnvLogin) is the presence of
+	// auth.json itself, not the presence of the selected provider's entry:
+	// only a genuinely absent auth.json gets the documented environment key
+	// provisioned into it, so only then does that key outrank the models.json
+	// apiKey. With auth.json present but carrying no entry for this provider
+	// the provisioning gate stays shut and Pi's own precedence applies: the
+	// stored auth.json has nothing for this provider, the models.json apiKey
+	// ranks next, and the provider's environment variable is the last resort
+	// Pi itself resolves when no stored source carries a key.
 	material := ""
 	if sel.apiKey != "" {
 		resolved, ok := resolveCredentialTemplate(sel.apiKey)
@@ -491,18 +519,23 @@ func recognizePiCredential(sel selector, src string) Evidence {
 		} else {
 			return ev // an entry of an unrecognized shape
 		}
-	} else if envKey, documented := procenv.PiProviderEnvKey(provider); documented && strings.TrimSpace(os.Getenv(envKey)) != "" {
+	} else if !authPresent && envCredential(provider) {
 		// auth.json is absent, so the managed launch provisions one from the
 		// provider's documented API-key environment variable before Pi resolves
 		// any stored source: under managed provisioning that key is the
 		// credential in effect and outranks the models.json apiKey.
-		material = strings.TrimSpace(os.Getenv(envKey))
+		material = envKeyValue(provider)
 	} else if key := strings.TrimSpace(prov.APIKey); key != "" {
 		resolved, ok := resolveCredentialTemplate(key)
 		if !ok {
 			return ev
 		}
 		material = resolved
+	} else if envCredential(provider) {
+		// auth.json exists without an entry for this provider and the
+		// models.json apiKey is absent or empty: Pi's own last-resort source
+		// is the provider's documented API-key environment variable.
+		material = envKeyValue(provider)
 	}
 
 	if material == "" {
