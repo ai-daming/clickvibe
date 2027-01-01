@@ -386,6 +386,15 @@ func readDecision(ctx context.Context, pr p.Project, id string) (decision, error
 	if e = json.Unmarshal([]byte(content), &d); e != nil {
 		return d, fmt.Errorf("decode project decision: %w", e)
 	}
+	// A persisted wait left over from before the entry/platform-verify empty
+	// probe was retired (#1187) must not survive a restart as a permanent
+	// block: the retired requirement and its combination's platform
+	// preference are neutralized on restore, keeping the schedule, count,
+	// candidate and every other gate exactly as saved.
+	if d.Wait != nil && d.Wait.Capability.IsLegacyPlatformVerify() {
+		neutralizeLegacyCapabilityWait(d.Wait)
+		d.Detail = stripLegacyCapabilitySummary(d.Detail)
+	}
 	d.revision = rev
 	return d, nil
 }
