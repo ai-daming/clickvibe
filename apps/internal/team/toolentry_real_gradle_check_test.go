@@ -2,22 +2,40 @@
 
 package team
 
-// The real formal check entry acceptance for the shared candidate strategy
-// (#1198 wave 3): the exact configured check argv `./gradlew compileJava
-// compileTestJava --no-daemon` is driven through the Team's formal check
-// entry (runCheckEvidence) — the real wrapper, the real Gradle distribution
-// and the real JDK compilation, never a `java -version` or another Gradle
-// argv stand-in. The wrapper's JDK resolves through the one shared
-// candidate strategy from the run's frozen development-tool directories,
-// and the selected real home is asserted before the compile runs.
+// The real formal-check entry acceptance for the shared candidate strategy
+// (#1198 wave 3). The exact configured check argv `./gradlew compileJava
+// compileTestJava --no-daemon` is driven through the Team's real formal
+// check entry (runCheckEvidence — the same entry the checks loop calls) and
+// through the shared toolchainEnv selection entry for a member command in a
+// second working directory. The wrapper is the real Gradle Wrapper, the
+// build is the real Gradle distribution and the compiler is the real JDK.
 //
-// Preconditions, each reported when unmet (unexecuted stays visibly
-// unexecuted):
-//   - CV_TOOLENTRY_REAL_GRADLE=1 opts in: the fixture bootstraps a real
-//     Gradle Wrapper and the wrapper downloads its distribution (network);
-//   - a real JDK 17+ on the host (java and javac) to compile with;
-//   - a real gradle executable on the host to bootstrap the wrapper;
-//   - network access for the distribution download.
+// Stand-in boundary, stated explicitly:
+//   - REAL: runCheckEvidence (full sandbox + evidence entry), toolchainEnv
+//     (the shared selection entry), ./gradlew, the Gradle distribution, the
+//     JDK compilation and its artifacts.
+//   - STAND-IN: the member agent's model CLI is not launched — the member
+//     scenario exercises the same shared selection entry and environment a
+//     member command receives, with a real Gradle build in a second cwd.
+//     The fixture project itself is a fixture, not a business repository.
+//
+// Preconditions, each reported precisely when unmet (unexecuted stays
+// visibly unexecuted):
+//   - CV_TOOLENTRY_REAL_GRADLE=1 opts in (the wrapper bootstrap and the
+//     check download a Gradle distribution: network is required);
+//   - a real complete host JDK 17+ (a real java and javac that run) to
+//     compile with;
+//   - a real host `gradle` executable on the ambient PATH to bootstrap the
+//     wrapper (bounded, in an isolated staging project).
+//
+// cv_platform_verify argv (from apps/, bounded, opt-in):
+//
+//	env CV_TOOLENTRY_REAL_GRADLE=1 go test ./internal/team/ \
+//	  -run TestRealGradleWrapperCompileCheckFromConfiguredJDKDir -v -timeout 45m
+//
+// When CV_TOOLENTRY_REAL_GRADLE is unset the test skips and names the
+// unexecuted scope; when it is set but a precondition is missing, the
+// failure names exactly which one is missing.
 
 import (
 	"context"
@@ -30,95 +48,377 @@ import (
 	"time"
 )
 
-func TestRealGradleWrapperCompileCheckFromConfiguredJDKDir(t *testing.T) {
-	if os.Getenv("CV_TOOLENTRY_REAL_GRADLE") != "1" {
-		t.Skip("CV_TOOLENTRY_REAL_GRADLE=1 not set; the real Gradle formal check was not executed here")
+// fixtureJDK is the expected real JDK the fixture discovered from an
+// independent trusted complete-JDK entry, verified by bounded real runs of
+// java and javac. The fixture never derives a home from LookPath("java"):
+// on macOS /usr/bin/java is the system launcher and deriving a home from it
+// yields /usr — the exact #1198 defect. The launcher default candidate
+// /usr/bin stays in the configured directories as a candidate and the
+// fixture never launches it; the shared strategy must skip it without
+// executing it and select the real home instead.
+type fixtureJDK struct {
+	home     string // resolved real installation home
+	version  string // the version bin/java reported
+	javacVer string // the version bin/javac reported
+}
+
+// boundedHostRun runs one bounded host command with a process group that is
+// killed on deadline, returning its combined output.
+func boundedHostRun(t *testing.T, argv []string, dir string, env []string, bound time.Duration) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = dir
+	if env != nil {
+		cmd.Env = env
 	}
-	if runtime.GOOS == "windows" {
-		t.Skip("this fixture drives the Unix bubblewrap/sandbox-exec boundary")
+	setProbeProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		killProbeGroup(cmd)
+		return nil
 	}
-	gradle, err := exec.LookPath("gradle")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("CV_TOOLENTRY_REAL_GRADLE=1 requires a real host gradle to bootstrap the wrapper: %v", err)
+		t.Fatalf("bounded host run %s: %v\n%s", strings.Join(argv, " "), err, out)
 	}
-	java, err := exec.LookPath("java")
-	if err != nil {
-		t.Fatalf("CV_TOOLENTRY_REAL_GRADLE=1 requires a real host JDK: %v", err)
+	return string(out)
+}
+
+// verifyFixtureJDK proves one candidate home is a complete working JDK by
+// running its own java and javac bounded, and records their versions.
+func verifyFixtureJDK(t *testing.T, home string) (fixtureJDK, bool) {
+	t.Helper()
+	bin := filepath.Join(home, "bin")
+	javaPath := filepath.Join(bin, "java"+exeSuffix())
+	javacPath := filepath.Join(bin, "javac"+exeSuffix())
+	if _, err := os.Stat(javaPath); err != nil {
+		return fixtureJDK{}, false
+	}
+	if _, err := os.Stat(javacPath); err != nil {
+		return fixtureJDK{}, false
+	}
+	env := []string{"JAVA_HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin"}
+	javaOut := boundedHostRun(t, []string{javaPath, "-version"}, t.TempDir(), env, 2*time.Minute)
+	javaVersion := parseJDKProbe(javaOut)
+	if javaVersion == "" {
+		return fixtureJDK{}, false
+	}
+	javacOut := boundedHostRun(t, []string{javacPath, "-version"}, t.TempDir(), env, 2*time.Minute)
+	javacVersion := parseJDKProbe(javacOut)
+	if javacVersion == "" || javacVersion != javaVersion {
+		return fixtureJDK{}, false
+	}
+	return fixtureJDK{home: home, version: javaVersion, javacVer: javacVersion}, true
+}
+
+// discoverFixtureJDK finds the expected real JDK from an independent
+// trusted complete-JDK entry. macOS: the standard-installation discovery
+// (the production trusted source, which also covers symlinked and
+// IDE-managed installs). Other Unix: LookPath("javac") — a javac only
+// exists in a complete JDK, never in a JRE or a launcher-only install.
+func discoverFixtureJDK(t *testing.T) fixtureJDK {
+	t.Helper()
+	if runtime.GOOS == "darwin" {
+		homes := jdkHostHomes()
+		for _, h := range homes {
+			if jdk, ok := verifyFixtureJDK(t, h.Real); ok {
+				return jdk
+			}
+		}
+		t.Fatalf("CV_TOOLENTRY_REAL_GRADLE=1 requires a real complete JDK 17+ on this macOS host: "+
+			"the standard installation discovery found %d installation(s) %v and none offered a working java+javac pair. "+
+			"Install a real JDK (for example Temurin 21) or name it through the configured development-tool directories; "+
+			"the fixture does not derive a home from /usr/bin/java", len(homes), homes)
 	}
 	javac, err := exec.LookPath("javac")
 	if err != nil {
-		t.Fatalf("CV_TOOLENTRY_REAL_GRADLE=1 requires a complete host JDK with javac: %v", err)
+		t.Fatalf("CV_TOOLENTRY_REAL_GRADLE=1 requires a real complete host JDK: no javac on PATH (%v). "+
+			"Install a real JDK or name it through the configured development-tool directories", err)
 	}
-	javaHome := ""
-	if resolved, err := filepath.EvalSymlinks(java); err == nil {
-		javaHome = filepath.Dir(filepath.Dir(resolved))
+	real := javac
+	if r, err := filepath.EvalSymlinks(javac); err == nil {
+		real = r
 	}
-	javaVersion, err := exec.Command(java, "-version").CombinedOutput()
-	if err != nil {
-		t.Fatalf("host java -version: %v\n%s", err, javaVersion)
+	home := jdkHomeFromBinary(real)
+	if home == "" {
+		t.Fatalf("CV_TOOLENTRY_REAL_GRADLE=1 requires a real complete host JDK: javac at %s does not name an installation home", real)
 	}
-	t.Logf("real host JDK evidence: java=%s javac=%s home=%s\n%s", java, javac, javaHome, javaVersion)
+	jdk, ok := verifyFixtureJDK(t, home)
+	if !ok {
+		t.Fatalf("CV_TOOLENTRY_REAL_GRADLE=1 requires a real complete host JDK: the discovered home %s (from javac %s) does not offer a working java+javac pair", home, real)
+	}
+	return jdk
+}
 
-	clearToolchainTestEnv(t)
-	useRealSandboxProbe(t)
-	t.Setenv("PATH", emptyHostPath(t))
-	jdkBinDir := filepath.Dir(java)
-
-	// The team first: its own worktree is the fixture project.
-	tk, wt, tmp := unitToolchainTeamWithDirs(t, "", []string{jdkBinDir})
-
-	// The project fixture: a minimal Java library with main and test source
-	// sets, so compileJava and compileTestJava both have real work.
+// fixtureGradleProject writes a minimal Java library whose configuration
+// phase prints the JDK home and version the build JVM actually runs with,
+// so the formal check's own output proves the actual selection.
+func fixtureGradleProject(t *testing.T, wt string) {
+	t.Helper()
 	writeTextFile(t, filepath.Join(wt, "settings.gradle"), "rootProject.name = 'gradle-check-fixture'\n", 0o644)
-	writeTextFile(t, filepath.Join(wt, "build.gradle"), "plugins { id 'java' }\n", 0o644)
+	writeTextFile(t, filepath.Join(wt, "build.gradle"), `plugins { id 'java' }
+println 'FIXTURE_JDK_HOME=' + System.getProperty('java.home')
+println 'FIXTURE_JDK_VERSION=' + System.getProperty('java.version')
+`, 0o644)
 	writeTextFile(t, filepath.Join(wt, "src", "main", "java", "Fixture.java"),
 		"public class Fixture { public static String hello() { return \"compiled\"; } }\n", 0o644)
 	writeTextFile(t, filepath.Join(wt, "src", "test", "java", "FixtureTest.java"),
 		"public class FixtureTest { public void unused() { Fixture.hello(); } }\n", 0o644)
+}
 
-	// Bootstrap the real wrapper from the host gradle (bounded).
-	wrapCtx, wrapCancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer wrapCancel()
-	wrapCmd := exec.CommandContext(wrapCtx, gradle, "wrapper", "--gradle-version", "8.10", "--no-daemon")
-	wrapCmd.Dir = wt
-	wrapOut, err := wrapCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("gradle wrapper bootstrap: %v\n%s", err, wrapOut)
+// bootstrapRealWrapper bootstraps a real Gradle Wrapper once, in an
+// isolated staging project with an isolated HOME and GRADLE_USER_HOME, an
+// explicit JAVA_HOME pointing at the verified real JDK and a bounded
+// deadline — never the ambient environment, never unbounded. The wrapper
+// files are then copied into every project worktree.
+func bootstrapRealWrapper(t *testing.T, gradle string, jdk fixtureJDK, wt string) {
+	t.Helper()
+	stage := t.TempDir()
+	stageHome := filepath.Join(stage, "home")
+	stageGradle := filepath.Join(stage, "gradle-user-home")
+	for _, d := range []string{stageHome, stageGradle} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for _, f := range []string{"gradlew", "gradle/wrapper/gradle-wrapper.properties"} {
-		if _, err := os.Stat(filepath.Join(wt, f)); err != nil {
+	bin := filepath.Join(jdk.home, "bin")
+	env := []string{
+		"PATH=" + bin + ":/usr/bin:/bin",
+		"JAVA_HOME=" + jdk.home,
+		"HOME=" + stageHome,
+		"GRADLE_USER_HOME=" + stageGradle,
+	}
+	bootstrapCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(bootstrapCtx, gradle, "wrapper", "--gradle-version", "8.10", "--no-daemon")
+	cmd.Dir = stage
+	cmd.Env = env
+	setProbeProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		killProbeGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bounded isolated gradle wrapper bootstrap (gradle=%s JAVA_HOME=%s): %v\n%s", gradle, jdk.home, err, out)
+	}
+	for _, f := range []string{"gradlew", "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties"} {
+		src := filepath.Join(stage, f)
+		if _, err := os.Stat(src); err != nil {
 			t.Fatalf("wrapper bootstrap did not produce %s: %v", f, err)
+		}
+		body, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(wt, f)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mode := os.FileMode(0o755)
+		if filepath.Base(f) != "gradlew" {
+			mode = 0o644
+		}
+		if err := os.WriteFile(dst, body, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// assertRealBuildOutput asserts the actual Gradle output of one real run:
+// the exact tasks, success, and the JDK home/version the build JVM
+// actually ran with — the real selection evidence, not a precheck.
+func assertRealBuildOutput(t *testing.T, out string, jdk fixtureJDK, what string) {
+	t.Helper()
+	for _, task := range []string{":compileJava", ":compileTestJava"} {
+		if !strings.Contains(out, "> Task "+task) {
+			t.Fatalf("%s output does not show the real task %s executed:\n%s", what, task, out)
+		}
+	}
+	if !strings.Contains(out, "BUILD SUCCESSFUL") {
+		t.Fatalf("%s output missing BUILD SUCCESSFUL:\n%s", what, out)
+	}
+	if !strings.Contains(out, "FIXTURE_JDK_HOME=") || !strings.Contains(out, "FIXTURE_JDK_VERSION=") {
+		t.Fatalf("%s output missing the fixture JDK evidence lines:\n%s", what, out)
+	}
+	home := ""
+	version := ""
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if v, ok := strings.CutPrefix(line, "FIXTURE_JDK_HOME="); ok {
+			home = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(line, "FIXTURE_JDK_VERSION="); ok {
+			version = strings.TrimSpace(v)
+		}
+	}
+	realHome, err := filepath.EvalSymlinks(jdk.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotHome, herr := filepath.EvalSymlinks(home)
+	if herr != nil || gotHome != realHome {
+		t.Fatalf("%s actually ran with java.home=%q (err %v), want the verified real JDK home %q", what, home, herr, realHome)
+	}
+	if version != jdk.version {
+		t.Fatalf("%s actually ran with java.version=%q, want the verified JDK version %q (home %s)", what, version, jdk.version, realHome)
+	}
+}
+
+// assertCompiledArtifacts proves the compilation produced real class files.
+func assertCompiledArtifacts(t *testing.T, wt string, what string) {
+	t.Helper()
+	for _, f := range []string{"build/classes/java/main/Fixture.class", "build/classes/java/test/FixtureTest.class"} {
+		if _, err := os.Stat(filepath.Join(wt, f)); err != nil {
+			t.Fatalf("%s did not produce the real artifact %s: %v", what, f, err)
+		}
+	}
+}
+
+func TestRealGradleWrapperCompileCheckFromConfiguredJDKDir(t *testing.T) {
+	if os.Getenv("CV_TOOLENTRY_REAL_GRADLE") != "1" {
+		t.Skip("CV_TOOLENTRY_REAL_GRADLE=1 not set: the real Gradle formal check was not executed here " +
+			"(run with env CV_TOOLENTRY_REAL_GRADLE=1 go test ./internal/team/ -run TestRealGradleWrapperCompileCheckFromConfiguredJDKDir -v)")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("this fixture drives the Unix bubblewrap/sandbox-exec boundary")
+	}
+	// The host gradle is resolved from the ambient PATH before it is
+	// cleared: it only bootstraps the wrapper, isolated and bounded.
+	gradle, err := exec.LookPath("gradle")
+	if err != nil {
+		t.Fatalf("CV_TOOLENTRY_REAL_GRADLE=1 requires a real host gradle on PATH to bootstrap the wrapper: %v", err)
+	}
+	jdk := discoverFixtureJDK(t)
+	t.Logf("independently verified real JDK: home=%s java=%s javac=%s version=%s", jdk.home, filepath.Join(jdk.home, "bin", "java"), filepath.Join(jdk.home, "bin", "javac"), jdk.version)
+
+	clearToolchainTestEnv(t)
+	useRealSandboxProbe(t)
+	t.Setenv("PATH", emptyHostPath(t))
+
+	// The configured development-tool directories: the real JDK's bin first
+	// in value, and on macOS the actual system launcher default candidate
+	// /usr/bin stays configured as a candidate the fixture never launches —
+	// the shared strategy must reject it without executing it and select
+	// the real home. On Linux no launcher default exists and /usr/bin stays
+	// out of the configuration.
+	dirs := []string{filepath.Join(jdk.home, "bin")}
+	if runtime.GOOS == "darwin" {
+		if _, err := os.Stat("/usr/bin/java"); err == nil {
+			dirs = []string{"/usr/bin", filepath.Join(jdk.home, "bin")}
 		}
 	}
 
-	// The wrapper's JDK selection: the same candidate strategy selects the
-	// real configured JDK home for the wrapper flow before the compile.
-	launch, additions, closeFn, err := tk.toolchainEnv(context.Background(), []string{"./gradlew", "compileJava", "compileTestJava", "--no-daemon"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+	tk, wt, tmp := unitToolchainTeamWithDirs(t, "", dirs)
+
+	// Precheck of the shared selection (also the member-command environment
+	// source): JAVA_HOME must be the verified real home, never /usr.
+	_, additions, closeFn, err := tk.toolchainEnv(context.Background(), []string{"./gradlew", "compileJava", "compileTestJava", "--no-daemon"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
 	if err != nil {
 		t.Fatalf("wrapper JDK resolution failed: %v", err)
 	}
-	_ = launch
 	javaHomeAdd := ""
 	for _, a := range additions {
-		if strings.HasPrefix(a, "JAVA_HOME=") {
-			javaHomeAdd = strings.TrimPrefix(a, "JAVA_HOME=")
+		if v, ok := strings.CutPrefix(a, "JAVA_HOME="); ok {
+			javaHomeAdd = v
 		}
 	}
-	if realHome, err := filepath.EvalSymlinks(javaHome); err != nil || javaHomeAdd != realHome {
-		t.Fatalf("wrapper JAVA_HOME = %q, want the real configured JDK home %q (err %v)", javaHomeAdd, realHome, err)
+	if realHome, err := filepath.EvalSymlinks(jdk.home); err != nil || javaHomeAdd != realHome {
+		closeFn()
+		t.Fatalf("selection JAVA_HOME = %q, want the verified real JDK home %q (err %v)", javaHomeAdd, realHome, err)
 	}
 	closeFn()
 
-	// The real formal check entry with the exact configured argv.
-	sink := &memSink{}
-	sink.artifactRoot = t.TempDir()
-	tk.sink = sink
-	res, err := tk.runCheckEvidence(context.Background(), []string{"./gradlew", "compileJava", "compileTestJava", "--no-daemon"}, wt, nil, EvidenceIdent{}, checkEvidenceRun{})
+	// Two fixture projects in two working directories: the formal check
+	// runs in wt, the member-command scenario in a second cwd.
+	memberWt := filepath.Join(t.TempDir(), "member-wt")
+	if err := os.MkdirAll(memberWt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGradleProject(t, wt)
+	fixtureGradleProject(t, memberWt)
+	bootstrapRealWrapper(t, gradle, jdk, wt)
+	bootstrapRealWrapper(t, gradle, jdk, memberWt)
+
+	// The real formal check entry with the exact configured argv, bounded:
+	// the wrapper downloads its distribution here (network), which is the
+	// preconditions the opt-in names.
+	journal := &capturingJournal{}
+	checkCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer cancel()
+	res, err := tk.runCheckEvidence(checkCtx, []string{"./gradlew", "compileJava", "compileTestJava", "--no-daemon"}, wt, journal, EvidenceIdent{Kind: EvidenceCheck, Session: "real-gradle-check", Member: "@checks", Seq: 1}, checkEvidenceRun{
+		Phase:    "real-gradle-check",
+		StageEnv: []string{"GRADLE_USER_HOME=" + filepath.Join(tmp, "gradle-user-home")},
+	})
 	if err != nil {
 		t.Fatalf("real Gradle formal check failed: %v\n%s", err, res)
 	}
-	if !strings.Contains(res, "BUILD SUCCESSFUL") {
-		t.Fatalf("real Gradle formal check output missing BUILD SUCCESSFUL:\n%s", res)
+	assertRealBuildOutput(t, res, jdk, "real Gradle formal check")
+	assertCompiledArtifacts(t, wt, "real Gradle formal check")
+
+	// The formal check's recorded tool facts name the entry the run actually
+	// selected: the JDK entry must live under the verified real home and
+	// never be the macOS launcher /usr/bin/java.
+	if len(journal.reports) == 0 {
+		t.Fatalf("the formal check recorded no evidence report to assert the actual selection against:\n%s", res)
 	}
+	var jdkEntry string
+	for _, r := range journal.reports {
+		for _, tool := range r.Tools {
+			if tool.Tool == "jdk" {
+				jdkEntry = tool.Entry
+			}
+			if tool.Entry == "/usr/bin/java" || tool.Entry == "/usr/bin/javac" {
+				t.Fatalf("the formal check recorded the macOS system launcher %s as a selected tool entry; the launcher must never be selected or executed:\n%s", tool.Entry, res)
+			}
+		}
+	}
+	if jdkEntry == "" {
+		t.Fatalf("the formal check recorded no jdk tool fact; the actual selection is not provable:\n%s", res)
+	}
+	if realHome, err := filepath.EvalSymlinks(jdk.home); err != nil || filepath.Dir(filepath.Dir(jdkEntry)) != realHome {
+		t.Fatalf("the formal check's recorded jdk entry %q is not under the verified real home %q (err %v)", jdkEntry, realHome, err)
+	}
+
+	// The member scenario: a second working directory, the same real build,
+	// through the shared selection entry (toolchainEnv) — the same entry
+	// every member command resolves through — followed by a real execution
+	// of the exact same ./gradlew argv with the composed environment. The
+	// member's model CLI is a stand-in here and is not launched; the executed
+	// commands are real.
+	memberTmp := filepath.Join(t.TempDir(), "member-tmp")
+	if err := os.MkdirAll(memberTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	memberCtx, memberCancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	defer memberCancel()
+	_, memberAdditions, memberClose, err := tk.toolchainEnv(memberCtx, []string{"./gradlew", "compileJava", "compileTestJava", "--no-daemon"}, memberWt, memberTmp, []string{"TMPDIR=" + memberTmp}, nil)
+	if err != nil {
+		t.Fatalf("member JDK resolution failed: %v", err)
+	}
+	defer memberClose()
+	isolated := filepath.Join(memberTmp, "gradle-user-home")
+	memberAdditions = append(memberAdditions, "GRADLE_USER_HOME="+isolated)
+	base := append([]string(nil), os.Environ()...)
+	cmd := exec.CommandContext(memberCtx, "./gradlew", "compileJava", "compileTestJava", "--no-daemon")
+	cmd.Dir = memberWt
+	cmd.Env = append(overrideEnv(base, memberAdditions), memberAdditions...)
+	setProbeProcessGroup(cmd)
+	cmd.Cancel = func() error {
+		killProbeGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = time.Second
+	memberOut, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("member real Gradle build (second cwd, shared selection) failed: %v\n%s", err, memberOut)
+	}
+	assertRealBuildOutput(t, string(memberOut), jdk, "member real Gradle build")
+	assertCompiledArtifacts(t, memberWt, "member real Gradle build")
+
 	t.Logf("real Gradle formal check raw output:\n%s", res)
+	t.Logf("member real Gradle build raw output (second cwd):\n%s", memberOut)
 }
