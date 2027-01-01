@@ -798,14 +798,31 @@ func TestHandoffQueue1199TargetRefusalKeepsBinding(t *testing.T) {
 		t.Fatalf("hold %q, want the queued handoff preserved", d.Hold)
 	}
 	w := d.Wait
-	if w == nil || w.Count != 2 || w.Stage != p.WaitStagePlatform || w.Platform != "linux/amd64" ||
+	// The refusal preserves the queued handoff and consumes no failure
+	// budget: the count stays at the queued value, so repeated refusals
+	// can never reach the pause threshold.
+	if w == nil || w.Count != 1 || w.Stage != p.WaitStagePlatform || w.Platform != "linux/amd64" ||
 		w.Reason != "native linux check" || w.Kind != "model" {
 		t.Fatalf("refused claim lost the handoff binding: %+v", w)
+	}
+	if !strings.Contains(w.Load, "目标领取请求被拒绝") {
+		t.Fatalf("refused claim lost the actual blocker display: %s", w.Load)
 	}
 	// The original platform stays isolated while the target blocks.
 	h.claimEmpty(q1199macID, "darwin/arm64")
 	if d2 := readDecisionOr(t, t.Context(), h.pr, "opaque"); d2.Wait == nil || d2.Wait.Platform != "linux/amd64" {
 		t.Fatalf("original-platform poll dissolved the binding: %+v", d2.Wait)
+	}
+
+	for attempt := 0; attempt <= maxWaitCount; attempt++ {
+		d = readDecisionOr(t, t.Context(), h.pr, "opaque")
+		if d.Hold != "" || d.Wait == nil {
+			t.Fatalf("dependency still open at repeat %d: hold=%q wait=%+v", attempt, d.Hold, d.Wait)
+		}
+		h.advance(max(time.Second, d.Wait.Next.Sub(h.s.now())+time.Second))
+		h.beat(q1199linuxID, 5, 4, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
+		h.claimEmpty(q1199linuxID, "linux/amd64")
+		h.claimEmpty(q1199macID, "darwin/arm64")
 	}
 
 	// The block clears: the same target completes the handoff — no human
@@ -852,7 +869,6 @@ func TestHandoffQueue1199UnobservedPlatformStaysUnknown(t *testing.T) {
 		t.Fatalf("unobserved platform was misjudged: %s", d.Detail)
 	}
 	// The target platform appears and completes the handoff directly.
-	h.beat(q1199linuxID, 5, 0, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
 	j := h.claimMust(q1199linuxID, "linux/amd64")
 	if j.NativeCheck != "native linux check" {
 		t.Fatalf("appearing target lost the summary: %+v", j)

@@ -529,16 +529,21 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		if d.Wait != nil && d.Wait.Capability == nil &&
 			d.Wait.Stage == p.WaitStagePlatform && d.Wait.Platform != "" {
 			// A proved refusal of the target-platform request never dissolves
-			// the handoff binding (#1199): the wait keeps its target identity —
-			// stage, platform and the saved summary the taking-over Team
-			// receives — and the bounded refusal re-drives the same schedule,
-			// so the original platform's later polls can never reclaim the
-			// issue into the idle loop (#1128 core) while the target blocks.
-			// Only an explicit human pause or cancel ends the handoff early.
-			s.auditDelivery(pr, i, &d, d.Wait.Kind, attemptWaiting,
-				"目标领取请求被拒绝，保留原交接目标："+p.Diagnostic(Safe(err)))
-			failure := p.WaitFailure{Stage: p.WaitStagePlatform, Platform: d.Wait.Platform, Reason: d.Wait.Reason}
-			if e := s.armWaitUntil(ctx, pr, i, &d, d.Wait.Kind, failure, proofUnknown, time.Time{}, false, false); e != nil {
+			// the handoff binding (#1199) and never consumes the ordinary
+			// failure budget: the wait keeps its target identity, count and
+			// schedule — stage, platform and the saved summary the taking-over
+			// Team receives — and the bounded refusal becomes the wait's
+			// displayed blocker, so the original platform's later polls can
+			// never reclaim the issue into the idle loop (#1128 core) while
+			// the target blocks. The next due pass re-drives the same
+			// handoff; only an explicit human pause or cancel ends it early,
+			// and the real transient, CI and external-service retry chains
+			// keep their own budgets.
+			w := d.Wait
+			w.Load = "目标领取请求被拒绝：" + p.Diagnostic(Safe(err))
+			d.Detail = s.waitDetailFor(w)
+			s.auditDelivery(pr, i, &d, w.Kind, attemptWaiting, d.Detail)
+			if e := d.save(ctx, pr, i.ID); e != nil {
 				unlock()
 				return p.Job{}, e
 			}

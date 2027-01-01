@@ -71,12 +71,6 @@ type handoffFleet struct {
 	free     int // eligible with a confirmed free slot
 	mismatch int // provably ineligible: declared platform facts or a model requirement exclude it
 	unknown  int // eligibility not provable either way yet (undeclared platform, absent load report, unknown capability facts)
-
-	// eligible records, per online target Runner id, whether the snapshot
-	// left the Runner eligible (free, full or unknown) — only a proved
-	// mismatch or an offline lapse excludes. The heartbeat load is display
-	// evidence; the real slot and claim right are re-checked by admission.
-	eligible map[string]bool
 }
 
 // adjudicatePlatformHandoff is the ordinary handoff judgment (#1199) that
@@ -85,34 +79,28 @@ type handoffFleet struct {
 // target condition is still missing the issue stays queued on its own
 // persisted wait — progress kept, no slot consumed, no Team started, no
 // failure counted, the original platform never reclaimed into the idle
-// loop, and no missing-target cause pauses for a human. Offline, provably
-// ineligible, fact-thin and eligible-but-busy target Runners are automatic
-// waits; only an explicit human pause or cancel ends the handoff early.
-// An online target Runner the fleet snapshot did not prove ineligible and
-// a target-platform request proceeds to the ordinary claim — the heartbeat
-// load split is display evidence, and the actual claim's slot gate,
-// admission gates and issue lease stay the only authority over the real
-// handout.
+// loop, and no missing-target cause pauses for a human. The fleet
+// snapshot is display evidence only: a request whose platform matches the
+// persisted target always proceeds to the ordinary claim — the actual
+// claim's capability gates, slot gate and issue lease stay the only
+// authority over the real handout — and only an explicit human pause or
+// cancel ends the handoff early.
 func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i p.Issue, d *decision, base string, w *extWait) (bool, error) {
 	fleet, err := s.adjudicateHandoffFleet(ctx, pr, i.ID, base, w.Platform)
 	if err != nil {
 		return false, err
 	}
-	if err != nil {
-		return false, err
-	}
-	// A target-platform request proceeds when the requesting Runner itself
-	// is an online target Runner the snapshot did not prove ineligible —
-	// never by the heartbeat's full/free count. A node updates its stats and
-	// claims its slots synchronously while the heartbeat travels separately,
-	// so a stale 5/5 report proves nothing about the slot the poller holds
-	// right now: the actual claim rules — the Server's admission gates and
-	// issue lease, plus the Runner's own slot gate — stay the only authority
-	// over the real handout (#1199).
+	// A request whose platform matches the persisted target always proceeds
+	// to the ordinary claim — never gated by the heartbeat's full/free split
+	// or by any snapshot verdict. A node updates its stats and claims its
+	// slots synchronously while the heartbeat travels separately, so a
+	// stale, lapsed or absent load report proves nothing about the slot the
+	// poller holds right now: the actual claim rules — the Server's
+	// capability gates and issue lease, plus the Runner's own slot gate —
+	// stay the only authority over the real handout (#1199). The snapshot
+	// above is display evidence only.
 	if current, ok := claimPlatformOf(ctx); ok && current.String() == w.Platform {
-		if r, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity); r.id != "" && fleet.eligible[r.id] {
-			return true, nil
-		}
+		return true, nil
 	}
 	phrase := fleetPhrase(w.Platform, fleet)
 	if phrase == w.Load {
@@ -144,7 +132,6 @@ func (s *Server) adjudicateHandoffFleet(ctx context.Context, pr p.Project, issue
 	}
 	s.runnersMu.Lock()
 	var online []targetRunner
-	fleet.eligible = map[string]bool{}
 	for id, rec := range s.runners {
 		caps := cloneRunnerCapabilities(rec.snap.Capabilities)
 		if effectiveRunnerPlatform(rec, caps) != platform {
@@ -179,7 +166,6 @@ func (s *Server) adjudicateHandoffFleet(ctx context.Context, pr p.Project, issue
 				fleet.mismatch++
 			} else {
 				fleet.unknown++
-				fleet.eligible[e.id] = true
 			}
 			continue
 		}
@@ -190,12 +176,10 @@ func (s *Server) adjudicateHandoffFleet(ctx context.Context, pr p.Project, issue
 					fleet.mismatch++
 				} else {
 					fleet.unknown++
-					fleet.eligible[e.id] = true
 				}
 				continue
 			}
 		}
-		fleet.eligible[e.id] = true
 		switch {
 		case e.capacity <= 0:
 			// No heartbeat load fact: neither full nor free is proved.
