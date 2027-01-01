@@ -105,12 +105,14 @@ type extWait struct {
 	// to approve, so the user-facing line names the approval next instead
 	// of the automatic merge.
 	Approval bool `json:"approval,omitempty"`
-	// CapacityWait marks a platform handoff queued on the target platform's
-	// Runner load (#1199): the target is online but every online Runner
-	// reports its slots full, so the issue keeps its progress and stays
-	// queued — no failure counted, no budget spent — until a re-check finds
-	// capacity free. Additive: legacy records omit it and keep their line.
-	CapacityWait bool `json:"capacity_wait,omitempty"`
+	// Load carries a due plain platform handoff's adjudicated target
+	// state (#1199): the one heartbeat snapshot's per-Runner categories —
+	// eligible-full, eligible-free, provably ineligible, fact-thin — and
+	// the platform-level offline cause. It is the queued handoff's display
+	// phrase only; the wait's identity (Kind, Stage, Platform, Reason) and
+	// its retry schedule stay untouched, and any computed re-arm clears it:
+	// the next line renders the failure the chain actually carries.
+	Load string `json:"load,omitempty"`
 }
 
 func (w *extWait) isCI() bool {
@@ -218,8 +220,8 @@ func renderWaitLine(w *extWait, showNext bool) string {
 		if w.Kind == "env" {
 			return renderEnvWaitLine(w, next)
 		}
-		if w.CapacityWait && w.Stage == p.WaitStagePlatform {
-			return capacityWaitLine(w, next)
+		if w.Stage == p.WaitStagePlatform && w.Load != "" {
+			return handoffQueueLine(w)
 		}
 		head := fmt.Sprintf("外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 %d 次）：", w.Count)
 		if w.Stage == p.WaitStagePlatform {
@@ -249,18 +251,13 @@ func renderWaitLine(w *extWait, showNext bool) string {
 	return composeWaitLine(w, head, waitCause(w), "")
 }
 
-// capacityWaitLine renders the queued platform handoff (#1199): the wait
-// is the target platform's temporary full load, not a failure — the line
-// names the observed load, the kept handoff cause and the automatic
-// recovery condition, and never a human to-do.
-func capacityWaitLine(w *extWait, next string) string {
-	head := "平台交接排队等待容量：目标平台 " + w.Platform + " 的在线 Runner 当前全部满载，"
-	tail := "。工单进度已保留，任一目标 Runner 释放容量后将自动接手并继续，无需人工介入。"
-	line := composeWaitLine(w, head, waitCause(w), tail)
-	if next != "" {
-		line += "\n将于 " + next + " 自动重新检查目标平台容量。"
-	}
-	return line
+// handoffQueueLine renders the queued platform handoff (#1199): the wait
+// is the adjudicated target state, not a failure — the line names the
+// observed fleet categories, the kept handoff cause and the automatic
+// recovery condition, and never a human to-do or a fake re-check clock.
+func handoffQueueLine(w *extWait) string {
+	head := "平台交接排队等待目标环境接手（" + w.Load + "），进度已保留，暂无需人工介入："
+	return composeWaitLine(w, head, waitCause(w), "。任一合格目标 Runner 空出容量后将自动接手并继续。")
 }
 
 func waitStageLabel(stage p.WaitStage) string {
@@ -460,10 +457,11 @@ func computedWait(d *decision, kind string, failure p.WaitFailure, proof writePr
 	case proof == proofWritten:
 		w.Rewrite = false
 	}
-	// A capacity queue (#1199) never survives a computed re-arm: every arm
-	// through here observes a failure, not the fleet's load, so the next
-	// line renders the failure the chain actually carries.
-	w.CapacityWait = false
+	// A queued handoff's adjudicated phrase (#1199) never survives a
+	// computed re-arm: every arm through here observes a failure, not the
+	// fleet's load, so the next line renders the failure the chain actually
+	// carries.
+	w.Load = ""
 	// A proved environment gap (#1024) opens its own backoff chain: the
 	// env kind never inherits the ordinary failure count it interrupts,
 	// and a later ordinary failure never inherits the env chain's count —
@@ -637,14 +635,7 @@ func (s *Server) manualWaitPauseLine(w *extWait, note string) string {
 
 // pauseWait releases an exhausted wait's lane position and keeps the
 // delivery receipts for verification on resume.
-// platformPauseOutcome carries what the dispatch pass itself observed when
-// it decided to pause an unconfirmed platform handoff (#1128): the pause
-// line's cause must come from the same observation as the trigger, not
-// from a second registry read that a heartbeat may have changed in
-// between. It lives only in the pause call — nothing new is persisted.
-type platformPauseOutcome struct{ offline bool }
-
-func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, w *extWait, handoff ...platformPauseOutcome) error {
+func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, w *extWait) error {
 	if x := d.Delivery; x != nil && x.Pending != "merge" && x.Pending != "close" && x.Pending != "review" && x.Pending != "publish" && x.Pending != "gate" {
 		// No write is in flight: the marker returns to its pre-write value
 		// so nothing auto-redrives while the human decides. A write whose
@@ -672,19 +663,15 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	if w.Capability != nil {
 		cause = s.capabilityWaitSummary(w)
 	} else if w.Stage == p.WaitStagePlatform && w.Platform != "" {
-		// A paused platform handoff (#1128) names the missing target and its
-		// real cause — the trigger and the rendered line stay on one
-		// observation: the dispatch pass carries its own outcome here instead
-		// of leaving the line to re-read a registry a heartbeat may have
-		// changed. The two genuine causes render distinctly: a confirmed
-		// offline target, or an online target that let the preference window
-		// pass without taking the issue. It never renders as the
-		// external-fault "waited N times, verify the remote" template, and no
-		// remote write is what is blocked — a matching Runner is.
+		// A paused platform handoff names the missing target and its
+		// real cause from one registry read: a confirmed offline target,
+		// or an online target that never took the issue while its wait ran.
+		// It never renders as the external-fault "waited N times, verify
+		// the remote" template, and no remote write is what is blocked —
+		// a matching Runner is. The dispatch pass no longer reaches here
+		// for a merely missing target (#1199): only a wait whose budget a
+		// real failure chain exhausted pauses automatically.
 		offline := !slices.Contains(s.onlinePlatforms(), w.Platform)
-		if len(handoff) == 1 {
-			offline = handoff[0].offline
-		}
 		head = "平台交接未完成，已暂停等待人工处理：目标平台 " + w.Platform
 		if offline {
 			head += " 离线，原因："

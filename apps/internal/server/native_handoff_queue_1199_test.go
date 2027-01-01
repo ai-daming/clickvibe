@@ -1,22 +1,23 @@
 package server
 
-// Issue #1199 platform-handoff capacity queue acceptance (worker chain).
+// Issue #1199 platform-handoff adjudication acceptance (worker chain).
 //
 // Every scenario drives the production handlers over a real local HTTP
 // listener: claims enter through POST /api/v1/exec/claim with the Runner
 // identity and platform headers, handoffs arm through the real result
-// route, Runner load facts travel on the real heartbeat-capabilities route,
-// and the user-facing state is read back field by field through
-// GET /api/items and GET /api/status.
+// route, Runner load and capability facts travel on the real
+// heartbeat-capabilities route, and the user-facing state is read back
+// field by field through GET /api/items and GET /api/status.
 //
 // Declared substitutions (kept outside the production chain):
 //   - the Runner processes are the package's controlled heartbeats: the
-//     load facts (Capacity/Active) and the capability platform block are
-//     reported through the real HTTP heartbeat route exactly as a Runner
-//     reports them, but no real Runner binary runs;
-//   - the Server clock is the package's existing fake clock so the
-//     preference window, the offline window and the re-check schedule are
-//     deterministic without sleeping;
+//     load facts (Capacity/Active) and the capability blocks are reported
+//     through the real HTTP heartbeat route exactly as a Runner reports
+//     them, but no real Runner binary runs;
+//   - the Server clock is the package's existing fake clock so the armed
+//     backoff and the offline window are deterministic without sleeping;
+//     after a slot is released no artificial time advance is ever needed —
+//     the first claim pass hands the issue out;
 //   - "Team started once" is observed as claims handed out and Team rows on
 //     /api/status: the Server's dispatch is the boundary a Team start
 //     follows, and no real Team process runs inside this test.
@@ -29,6 +30,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +45,7 @@ const (
 	q1199macID   = "cccccccccccccccc"
 	q1199linuxID = "aaaaaaaaaaaaaaaa"
 	q1199linuxB  = "bbbbbbbbbbbbbbbb"
+	q1199linuxC  = "dddddddddddddddd"
 )
 
 type q1199Harness struct {
@@ -123,6 +127,7 @@ func (h *q1199Harness) post(path string, body any, headers map[string]string) (*
 	return resp, raw2
 }
 
+// beat reports a heartbeat with a declared platform block.
 func (h *q1199Harness) beat(id string, capacity, active int, plat *p.RunnerPlatform) {
 	h.t.Helper()
 	snap := p.RunnerSnapshot{
@@ -135,6 +140,89 @@ func (h *q1199Harness) beat(id string, capacity, active int, plat *p.RunnerPlatf
 	if resp.StatusCode != http.StatusOK {
 		h.t.Fatalf("heartbeat %s: %d %s", id, resp.StatusCode, raw)
 	}
+}
+
+// beatUnknown reports a heartbeat with no capability block at all: the
+// Runner declares nothing — an unknown condition, never a judged fact.
+func (h *q1199Harness) beatUnknown(id string, capacity, active int) {
+	h.t.Helper()
+	snap := p.RunnerSnapshot{ID: id, Version: "dev", Capacity: capacity, Active: active, StartedAt: h.startedAt.UTC()}
+	resp, raw := h.post("/api/v1/exec/heartbeat-capabilities", snap,
+		map[string]string{"Authorization": "Bearer exec-secret"})
+	if resp.StatusCode != http.StatusOK {
+		h.t.Fatalf("heartbeat %s: %d %s", id, resp.StatusCode, raw)
+	}
+}
+
+// claudeCaps builds a declared capability block whose claude CLI probe is
+// concluded available, configured and sandboxed, with the given model
+// catalog — the minimum live fact set a model requirement judges.
+func claudeCaps(plat *p.RunnerPlatform, models []string) *p.RunnerCapabilities {
+	return &p.RunnerCapabilities{
+		Platform: plat,
+		CLITools: []p.CLIToolObservation{{
+			Name: "claude", State: p.ObservationAvailable,
+			Auth:    &p.CLIToolAuth{State: p.AuthConfigured},
+			Sandbox: &p.SandboxObservation{State: p.ObservationAvailable},
+		}},
+		ModelCatalog: []p.CLIModels{{CLI: "claude", Models: models}},
+	}
+}
+
+// beatCap reports a heartbeat with a full declared capability block.
+func (h *q1199Harness) beatCap(id string, capacity, active int, caps *p.RunnerCapabilities) {
+	h.t.Helper()
+	snap := p.RunnerSnapshot{ID: id, Version: "dev", Capacity: capacity, Active: active, StartedAt: h.startedAt.UTC(), Capabilities: caps}
+	resp, raw := h.post("/api/v1/exec/heartbeat-capabilities", snap,
+		map[string]string{"Authorization": "Bearer exec-secret"})
+	if resp.StatusCode != http.StatusOK {
+		h.t.Fatalf("heartbeat %s: %d %s", id, resp.StatusCode, raw)
+	}
+}
+
+// requireModel writes the project identity catalog before its first read:
+// the demo project's local identity resolves to one concrete CLI → model
+// requirement, so the fleet's live capability facts judge every Runner.
+func (h *q1199Harness) requireModel(cli, model string) {
+	h.t.Helper()
+	cat := map[string]any{
+		"initialized": true,
+		"global":      map[string]any{},
+		"projects": map[string]any{
+			h.pr.Name: map[string]any{
+				"local": []map[string]any{{
+					"id": "builder", "name": "builder", "role": "worker",
+					"model": map[string]string{"cli": cli, "model": model},
+				}},
+			},
+		},
+	}
+	raw, err := json.Marshal(cat)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.root, "identities.json"), raw, 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// proveCPUCondition configures the project's checks and commits a proved
+// hard cpu=arm64 condition into its baseline: the exact tree the next
+// dispatch would run on excludes every amd64 machine.
+func (h *q1199Harness) proveCPUCondition() {
+	h.t.Helper()
+	h.pr.Checks = [][]string{{"npm", "ci"}}
+	h.s.projects[h.pr.Name] = h.pr
+	write(h.t, h.pr.Path, "package.json", `{"engines":{"cpu":["arm64"]}}`)
+	h.fix.base = commitAll(h.t, h.pr)
+}
+
+// dropCPUCondition moves the baseline onto a commit without the condition:
+// the same Runner re-judges against the changed tree on the next pass.
+func (h *q1199Harness) dropCPUCondition() {
+	h.t.Helper()
+	write(h.t, h.pr.Path, "package.json", `{"name":"demo"}`)
+	h.fix.base = commitAll(h.t, h.pr)
 }
 
 func (h *q1199Harness) claim(t *testing.T, id, platform string) (int, p.Job) {
@@ -179,6 +267,13 @@ func (h *q1199Harness) claimEmpty(id, platform string) {
 func (h *q1199Harness) armHandoff(reason string) {
 	h.t.Helper()
 	h.beat(q1199macID, 1, 0, &p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"})
+	h.finishHandoff(reason)
+}
+
+// finishHandoff arms the handoff from an already-registered original Runner
+// — used when the harness has reported richer capability facts for it.
+func (h *q1199Harness) finishHandoff(reason string) {
+	h.t.Helper()
 	j := h.claimMust(q1199macID, "darwin/arm64")
 	if j.Issue.ID != "opaque" {
 		h.t.Fatalf("claimed %q, want opaque", j.Issue.ID)
@@ -226,18 +321,18 @@ func (h *q1199Harness) teams() []teamView {
 	return out.Teams
 }
 
-// armQueue drives the full 5/5 scenario up to the queued state: the handoff
-// is armed, the target platform's only Runner reports 5/5 full, the
-// preference window elapses and the original platform's due poll keeps the
-// issue queued. It returns the re-check instant the queue armed.
-func (h *q1199Harness) armQueue() time.Time {
+// armQueued drives the full scenario up to the queued state: the handoff
+// is armed, the target platform's only Runner reports 5/5 full, the armed
+// backoff elapses and the original platform's due poll keeps the issue
+// queued on the adjudicated wait. The wait's own schedule stays untouched.
+func (h *q1199Harness) armQueued() time.Time {
 	h.t.Helper()
 	h.armHandoff("native linux check")
 	// The target platform is online and completely loaded: 5 slots, 5 busy.
 	// A full Runner never polls for work, so only its heartbeat carries the
 	// load fact.
 	h.beat(q1199linuxID, 5, 5, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
-	h.advance(waitBackoff(1, "model") + 2*time.Minute + time.Second)
+	h.advance(waitBackoff(1, "model") + time.Second)
 	// The heartbeat renews with the clock: the due pass judges the load the
 	// registry reports at that instant.
 	h.beat(q1199linuxID, 5, 5, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
@@ -247,17 +342,17 @@ func (h *q1199Harness) armQueue() time.Time {
 		h.t.Fatalf("queued issue must not be held: hold %q", d.Hold)
 	}
 	w := d.Wait
-	if w == nil || !w.CapacityWait {
-		h.t.Fatalf("wait %+v, want the capacity queue marker", w)
-	}
-	if w.Count != 1 {
-		h.t.Fatalf("capacity queue counted %d waits, want the untouched budget", w.Count)
+	if w == nil || w.Count != 1 || w.Load == "" {
+		h.t.Fatalf("wait %+v, want the queued handoff phrase on an untouched budget", w)
 	}
 	if w.Reason != "native linux check" || w.Stage != p.WaitStagePlatform || w.Platform != "linux/amd64" || w.Kind != "model" {
 		h.t.Fatalf("queued wait lost its handoff identity: %+v", w)
 	}
-	if !strings.Contains(d.Detail, "满载") || !strings.Contains(d.Detail, "无需人工介入") {
-		h.t.Fatalf("queued detail lost the capacity cause and the automatic recovery: %s", d.Detail)
+	if !strings.Contains(w.Load, "合格但满载 1 台") || strings.Contains(w.Load, "满载 2") {
+		h.t.Fatalf("queued phrase lost the observed load: %s", w.Load)
+	}
+	if !strings.Contains(d.Detail, "无需人工介入") {
+		h.t.Fatalf("queued detail lost the automatic recovery: %s", d.Detail)
 	}
 	if strings.Contains(d.Detail, "平台交接未完成") || strings.Contains(d.Detail, "优先窗口") {
 		h.t.Fatalf("queued detail kept a pause template: %s", d.Detail)
@@ -265,11 +360,16 @@ func (h *q1199Harness) armQueue() time.Time {
 	return w.Next
 }
 
+// The full target is a temporary load, not a missing target: the issue
+// stays queued with progress kept, no slot consumed, no Team started and
+// no failure counted — and a released slot is taken by the target's very
+// next claim pass, with no artificial time advance after the release.
 func TestHandoffQueue1199FullTargetQueuesAndResumes(t *testing.T) {
 	h := newQ1199(t)
-	next := h.armQueue()
+	h.armQueued()
 
-	// The user-facing item projection carries the same truthful state.
+	// The user-facing item projection carries the same truthful state and
+	// no fake re-check clock.
 	items := h.items()
 	if len(items) != 1 {
 		t.Fatalf("items: %d", len(items))
@@ -278,23 +378,21 @@ func TestHandoffQueue1199FullTargetQueuesAndResumes(t *testing.T) {
 	if it.Status != "blocked" {
 		t.Fatalf("item status %q, want blocked", it.Status)
 	}
-	if !strings.Contains(p.Diagnostic(it.Detail), "满载") || !strings.Contains(p.Diagnostic(it.Detail), "无需人工介入") {
-		t.Fatalf("item detail lost the capacity cause: %s", it.Detail)
+	if !strings.Contains(p.Diagnostic(it.Detail), "合格但满载") || !strings.Contains(p.Diagnostic(it.Detail), "无需人工介入") {
+		t.Fatalf("item detail lost the adjudicated cause: %s", it.Detail)
 	}
-	if it.WaitNext == nil || it.WaitNext.Sub(next) > time.Second || next.Sub(*it.WaitNext) > time.Second {
-		t.Fatalf("item WaitNext %+v, want the re-check schedule %s", it.WaitNext, next)
+	if it.WaitNext != nil {
+		t.Fatalf("item WaitNext %+v, want no fake re-check clock", *it.WaitNext)
 	}
 	if teams := h.teams(); len(teams) != 0 {
 		t.Fatalf("queued issue started teams: %+v", teams)
 	}
 
-	// Capacity is released before the re-check: the heartbeat now reports a
-	// free slot. The clock moves first, the heartbeat renews at the new
-	// instant, then the claims run.
-	h.advance(2*time.Minute + time.Second)
+	// Capacity is released: the heartbeat now reports a free slot. The very
+	// next claim pass hands the issue out — no clock advance.
 	h.beat(q1199linuxID, 5, 4, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
-	// The original platform still yields: the renewed preference window
-	// belongs to the target until it passes.
+	// The original platform still yields: the target keeps the issue until
+	// it actually claims.
 	h.claimEmpty(q1199macID, "darwin/arm64")
 
 	// The target platform claims with a free slot and carries the saved
@@ -314,8 +412,7 @@ func TestHandoffQueue1199FullTargetQueuesAndResumes(t *testing.T) {
 
 func TestHandoffQueue1199ConcurrentClaimsStartOnce(t *testing.T) {
 	h := newQ1199(t)
-	h.armQueue()
-	h.advance(2*time.Minute + time.Second)
+	h.armQueued()
 	h.beat(q1199linuxID, 5, 4, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
 	h.beat(q1199linuxB, 5, 0, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
 
@@ -359,10 +456,11 @@ func TestHandoffQueue1199ConcurrentClaimsStartOnce(t *testing.T) {
 
 func TestHandoffQueue1199SurvivesRestartAndKeepsTarget(t *testing.T) {
 	h := newQ1199(t)
-	h.armQueue()
+	h.armQueued()
 
 	// A Server restart rebuilds from the persisted decision: the queue and
-	// its target platform survive, the re-check schedule continues.
+	// its target platform survive. With no registry yet the target reads
+	// offline — an automatic wait, never a pause.
 	s2, err := New(h.root, []p.Project{h.pr}, map[string]p.Host{h.pr.Name: h.fix}, true)
 	if err != nil {
 		t.Fatal(err)
@@ -373,19 +471,16 @@ func TestHandoffQueue1199SurvivesRestartAndKeepsTarget(t *testing.T) {
 		return h.now
 	}
 	h.startServer(s2)
-	h.beat(q1199linuxID, 5, 5, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
-	h.advance(2*time.Minute + time.Second)
-	h.beat(q1199linuxID, 5, 5, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
 	h.claimEmpty(q1199macID, "darwin/arm64")
 	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
-	if d.Hold != "" || d.Wait == nil || !d.Wait.CapacityWait || d.Wait.Platform != "linux/amd64" {
+	if d.Hold != "" || d.Wait == nil || d.Wait.Platform != "linux/amd64" || d.Wait.Reason != "native linux check" {
 		t.Fatalf("restart lost the queue: hold %q wait %+v", d.Hold, d.Wait)
 	}
-	if d.Wait.Reason != "native linux check" {
-		t.Fatalf("restart lost the handoff summary: %+v", d.Wait)
+	if !strings.Contains(d.Detail, "离线") {
+		t.Fatalf("restart queue lost the offline cause: %s", d.Detail)
 	}
-	// Capacity frees and the restarted Server hands the issue to the target.
-	h.advance(2*time.Minute + time.Second)
+	// The target returns with a free slot and the restarted Server hands
+	// the issue over — no clock advance, no human step.
 	h.beat(q1199linuxID, 5, 4, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
 	j := h.claimMust(q1199linuxID, "linux/amd64")
 	if j.NativeCheck != "native linux check" {
@@ -393,52 +488,57 @@ func TestHandoffQueue1199SurvivesRestartAndKeepsTarget(t *testing.T) {
 	}
 }
 
-func TestHandoffQueue1199OfflineTargetPausesWithRealCause(t *testing.T) {
+// An offline target is an automatic wait: the due pass keeps the handoff
+// with the real cause, and the target's return completes it without any
+// human step.
+func TestHandoffQueue1199OfflineTargetAutoWaitsAndReturns(t *testing.T) {
 	h := newQ1199(t)
 	h.armHandoff("native linux check")
-	// The target platform's heartbeat lapses: the registry goes offline
-	// before the due pass. A brief lapse below the offline window never
-	// touches the queue; the cause is judged at the due pass only.
-	h.advance(waitBackoff(1, "model") + 2*time.Minute + time.Second)
+	// The target platform never registers: the registry goes offline before
+	// the due pass. A brief lapse below the offline window never touches
+	// the queue; the cause is judged at the due pass only.
+	h.advance(waitBackoff(1, "model") + runnerOfflineAfter + time.Second)
 	h.claimEmpty(q1199macID, "darwin/arm64")
 	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
-	if d.Hold != "paused" {
-		t.Fatalf("hold %q, want paused", d.Hold)
+	if d.Hold != "" {
+		t.Fatalf("hold %q, want an automatic wait", d.Hold)
 	}
 	if !strings.Contains(d.Detail, "linux/amd64") || !strings.Contains(d.Detail, "离线") {
-		t.Fatalf("offline pause lost the real cause: %s", d.Detail)
+		t.Fatalf("offline wait lost the real cause: %s", d.Detail)
 	}
-	if strings.Contains(d.Detail, "满载") {
-		t.Fatalf("offline pause misreported capacity: %s", d.Detail)
+	if strings.Contains(d.Detail, "满载") || strings.Contains(d.Detail, "平台交接未完成") {
+		t.Fatalf("offline wait misreported the fleet or kept a pause template: %s", d.Detail)
 	}
-	// The target comes back and the explicit resume completes the handoff.
+	// The target comes back and completes the handoff directly — no resume.
 	h.beat(q1199linuxID, 5, 0, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
-	if err := h.s.Act(t.Context(), p.Action{Project: h.pr.Name, Issue: "opaque", Action: "resume"}); err != nil {
-		t.Fatal(err)
-	}
 	j := h.claimMust(q1199linuxID, "linux/amd64")
-	if j.Issue.ID != "opaque" {
-		t.Fatalf("resume dispatched %q", j.Issue.ID)
+	if j.Issue.ID != "opaque" || j.NativeCheck != "native linux check" {
+		t.Fatalf("offline return dispatched %q", j.Issue.ID)
 	}
 }
 
-func TestHandoffQueue1199FreeSlotUnclaimedPausesNotMisreport(t *testing.T) {
+// A released slot the target never polls for stays an automatic wait that
+// names the open slot — never a window-elapsed pause — and an explicit
+// human cancel still ends it.
+func TestHandoffQueue1199FreeSlotUnclaimedAutoWaitsAndCancels(t *testing.T) {
 	h := newQ1199(t)
-	next := h.armQueue()
-	// Capacity frees, but the target Runner never polls for the issue: the
-	// renewed preference window elapses with the slot open.
-	h.advance(next.Sub(h.now) + 2*time.Minute + time.Second)
+	h.armQueued()
+	// Capacity frees, but the target Runner never polls for the issue.
 	h.beat(q1199linuxID, 5, 4, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
 	h.claimEmpty(q1199macID, "darwin/arm64")
 	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
-	if d.Hold != "paused" {
-		t.Fatalf("hold %q, want paused", d.Hold)
+	if d.Hold != "" || d.Wait == nil || d.Wait.Count != 1 {
+		t.Fatalf("wait %+v hold %q, want the untouched queued handoff", d.Wait, d.Hold)
 	}
-	if !strings.Contains(d.Detail, "优先窗口") {
-		t.Fatalf("window-elapsed pause lost its cause: %s", d.Detail)
+	if !strings.Contains(d.Detail, "合格且有空位 1 台") {
+		t.Fatalf("queue line lost the open slot: %s", d.Detail)
 	}
-	if strings.Contains(d.Detail, "满载") {
-		t.Fatalf("a free slot was misreported as full load: %s", d.Detail)
+	if strings.Contains(d.Detail, "优先窗口") || strings.Contains(d.Detail, "平台交接未完成") {
+		t.Fatalf("queue line kept a pause template: %s", d.Detail)
+	}
+	items := h.items()
+	if len(items) != 1 || items[0].Status != "blocked" || items[0].WaitNext != nil {
+		t.Fatalf("item projection: %+v", items)
 	}
 	// A cancelled queued issue stays closed for every claim.
 	if err := h.s.Act(t.Context(), p.Action{Project: h.pr.Name, Issue: "opaque", Action: "cancel", Text: "不做了"}); err != nil {
@@ -451,24 +551,185 @@ func TestHandoffQueue1199FreeSlotUnclaimedPausesNotMisreport(t *testing.T) {
 	}
 }
 
+// The explicit human pause and resume of a queued issue keep working: the
+// pause holds every claim, the resume re-opens the handoff and the target
+// takes the issue.
 func TestHandoffQueue1199ManualPauseAndResumeOfQueuedIssue(t *testing.T) {
 	h := newQ1199(t)
-	h.armQueue()
+	h.armQueued()
 	if err := h.s.Act(t.Context(), p.Action{Project: h.pr.Name, Issue: "opaque", Action: "pause"}); err != nil {
 		t.Fatal(err)
 	}
 	h.claimEmpty(q1199macID, "darwin/arm64")
+	h.claimEmpty(q1199linuxID, "linux/amd64")
 	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
 	if d.Hold != "paused" {
 		t.Fatalf("hold %q, want paused", d.Hold)
 	}
-	// Cancelling the paused issue is the human's other terminal decision.
-	if err := h.s.Act(t.Context(), p.Action{Project: h.pr.Name, Issue: "opaque", Action: "cancel", Text: "不做了"}); err != nil {
+	if err := h.s.Act(t.Context(), p.Action{Project: h.pr.Name, Issue: "opaque", Action: "resume"}); err != nil {
 		t.Fatal(err)
 	}
+	h.beat(q1199linuxID, 5, 0, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
+	j := h.claimMust(q1199linuxID, "linux/amd64")
+	if j.Issue.ID != "opaque" {
+		t.Fatalf("resume dispatched %q", j.Issue.ID)
+	}
+}
+
+// A full target platform whose every Runner the issue's proved platform
+// condition excludes is a proved mismatch, never a合格满载: the platform
+// string alone never confirms eligibility. The queue names the mismatch,
+// the mismatched Runner never claims, and a changed baseline recovers the
+// same Runner into an eligible full load that then hands the issue over.
+func TestHandoffQueue1199FullButConditionMismatchRecovers(t *testing.T) {
+	h := newQ1199(t)
+	h.proveCPUCondition()
+	h.armHandoff("native linux check")
+	h.beat(q1199linuxID, 5, 5, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
+	h.advance(waitBackoff(1, "model") + time.Second)
+	h.beat(q1199linuxID, 5, 5, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || d.Wait.Count != 1 {
+		t.Fatalf("wait %+v hold %q, want the queued handoff", d.Wait, d.Hold)
+	}
+	if !strings.Contains(d.Wait.Load, "明确能力不符 1 台") || strings.Contains(d.Wait.Load, "满载") {
+		t.Fatalf("a condition-excluded full Runner was misreported as eligible load: %s", d.Wait.Load)
+	}
+	// The mismatched Runner's real claim is refused by admission too.
 	h.claimEmpty(q1199linuxID, "linux/amd64")
+
+	// The baseline changes: the same Runner re-judges as eligible against
+	// the changed tree, its full load queues the issue again, and the
+	// released slot hands the issue over on the next pass.
+	h.dropCPUCondition()
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	if d := readDecisionOr(t, t.Context(), h.pr, "opaque"); !strings.Contains(d.Wait.Load, "合格但满载 1 台") {
+		t.Fatalf("changed baseline did not re-judge the Runner eligible: %s", d.Wait.Load)
+	}
+	h.beat(q1199linuxID, 5, 4, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
+	j := h.claimMust(q1199linuxID, "linux/amd64")
+	if j.NativeCheck != "native linux check" {
+		t.Fatalf("recovered claim lost the summary: %+v", j)
+	}
+}
+
+// Eligible-full and provably-ineligible-idle Runners of one target platform
+// are shown as two separate known categories: the ineligible idle Runner
+// never takes the issue despite its free slot, and the queue never reads
+// one full Runner as a confirmed whole fleet.
+func TestHandoffQueue1199MixedEligibleFullAndIneligibleIdle(t *testing.T) {
+	h := newQ1199(t)
+	h.requireModel("claude", "opus-4")
+	// The original platform's Runner satisfies the requirement, so the
+	// project gate lets the handoff arm at all.
+	h.beatCap(q1199macID, 1, 0, claudeCaps(&p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"}, []string{"opus-4"}))
+	h.finishHandoff("native linux check")
+	// Target Runner A: requirement satisfied, 5/5 full.
+	h.beatCap(q1199linuxID, 5, 5, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	// Target Runner B: live facts prove the required model absent — idle,
+	// but provably ineligible.
+	h.beatCap(q1199linuxB, 5, 0, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"other-model"}))
+	h.advance(waitBackoff(1, "model") + time.Second)
+	h.beatCap(q1199linuxID, 5, 5, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	h.beatCap(q1199linuxB, 5, 0, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"other-model"}))
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || d.Wait.Count != 1 {
+		t.Fatalf("wait %+v hold %q, want the queued handoff", d.Wait, d.Hold)
+	}
+	if !strings.Contains(d.Wait.Load, "合格但满载 1 台") || !strings.Contains(d.Wait.Load, "明确能力不符 1 台") {
+		t.Fatalf("mixed fleet lost its two known categories: %s", d.Wait.Load)
+	}
+	if strings.Contains(d.Wait.Load, "事实不足") || strings.Contains(d.Wait.Load, "满载 2") {
+		t.Fatalf("mixed fleet invented unknown or over-counted load: %s", d.Wait.Load)
+	}
+	// The ineligible idle Runner's claim is refused despite its free slot,
+	// the page data stays visible and recoverable, and no Team starts.
+	h.claimEmpty(q1199linuxB, "linux/amd64")
+	items := h.items()
+	if len(items) != 1 || items[0].Status != "blocked" ||
+		!strings.Contains(p.Diagnostic(items[0].Detail), "明确能力不符") {
+		t.Fatalf("item projection lost the mixed cause: %+v", items)
+	}
+	if teams := h.teams(); len(teams) != 0 {
+		t.Fatalf("queued issue started teams: %+v", teams)
+	}
+	// Only the eligible Runner's release hands the issue over.
+	h.beatCap(q1199linuxID, 5, 4, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	j := h.claimMust(q1199linuxID, "linux/amd64")
+	if j.NativeCheck != "native linux check" {
+		t.Fatalf("eligible claim lost the summary: %+v", j)
+	}
+}
+
+// A full target Runner whose facts prove nothing — no platform declaration,
+// no capability block — stays 事实不足待确认: the queue must not read a full
+// load or a platform match as a confirmed eligible fleet.
+func TestHandoffQueue1199EvidenceThinFullStaysUnconfirmed(t *testing.T) {
+	h := newQ1199(t)
+	h.requireModel("claude", "opus-4")
+	h.beatCap(q1199macID, 1, 0, claudeCaps(&p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"}, []string{"opus-4"}))
+	h.finishHandoff("native linux check")
+	// Target Runner C: 5/5 full by heartbeat, but it declares nothing.
+	h.beatUnknown(q1199linuxC, 5, 5)
+	h.advance(waitBackoff(1, "model") + time.Second)
+	h.beatUnknown(q1199linuxC, 5, 5)
+	// C's own poll records its effective platform without declaring one.
+	h.claimEmpty(q1199linuxC, "linux/amd64")
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || d.Wait.Count != 1 {
+		t.Fatalf("wait %+v hold %q, want the queued handoff", d.Wait, d.Hold)
+	}
+	if !strings.Contains(d.Wait.Load, "事实不足待确认 1 台") {
+		t.Fatalf("an undeclared full Runner was not kept unconfirmed: %s", d.Wait.Load)
+	}
+	if strings.Contains(d.Wait.Load, "满载") || strings.Contains(d.Wait.Load, "不符") {
+		t.Fatalf("missing facts were reported as judged categories: %s", d.Wait.Load)
+	}
+	// C's real claim is refused by admission too, and no Team starts.
+	h.claimEmpty(q1199linuxC, "linux/amd64")
+	if teams := h.teams(); len(teams) != 0 {
+		t.Fatalf("queued issue started teams: %+v", teams)
+	}
+}
+
+// When the project's model gate refuses every request early — no online
+// Runner satisfies the requirement — the queued issue keeps its visible,
+// recoverable page data without any Team or dispatch, and the persisted
+// wait stays untouched.
+func TestHandoffQueue1199ProjectGateKeepsReasonVisible(t *testing.T) {
+	h := newQ1199(t)
+	h.requireModel("claude", "opus-4")
+	h.beatCap(q1199macID, 1, 0, claudeCaps(&p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"}, []string{"opus-4"}))
+	h.beatCap(q1199linuxID, 5, 5, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	h.finishHandoff("native linux check")
+	h.advance(waitBackoff(1, "model") + time.Second)
+	h.beatCap(q1199linuxID, 5, 5, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || !strings.Contains(d.Wait.Load, "合格但满载 1 台") {
+		t.Fatalf("wait %+v hold %q, want the queued full-load handoff", d.Wait, d.Hold)
+	}
+
+	// Both satisfying Runners lapse; only an unsatisfying one remains. The
+	// project gate refuses every request before any dispatch: the page data
+	// keeps the last adjudicated cause, no Team starts, nothing re-arms.
+	h.advance(runnerOfflineAfter + time.Second)
+	h.beatUnknown(q1199linuxC, 5, 0)
+	h.claimEmpty(q1199linuxC, "linux/amd64")
+	h.claimEmpty(q1199macID, "darwin/arm64")
 	d = readDecisionOr(t, t.Context(), h.pr, "opaque")
-	if d.Hold != "cancelled" {
-		t.Fatalf("hold %q, want cancelled", d.Hold)
+	if d.Hold != "" || d.Wait == nil || d.Wait.Count != 1 || d.Wait.Load != "目标平台 linux/amd64 在线 Runner：合格但满载 1 台" {
+		t.Fatalf("gate refusal touched the queued wait: hold %q wait %+v", d.Hold, d.Wait)
+	}
+	items := h.items()
+	if len(items) != 1 || items[0].Status != "blocked" ||
+		!strings.Contains(p.Diagnostic(items[0].Detail), "合格但满载") {
+		t.Fatalf("gate refusal hid the page data: %+v", items)
+	}
+	if teams := h.teams(); len(teams) != 0 {
+		t.Fatalf("gate refusal started teams: %+v", teams)
 	}
 }

@@ -3,7 +3,8 @@ package server
 import (
 	"context"
 	"slices"
-	"time"
+	"strconv"
+	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -41,54 +42,190 @@ func (s *Server) onlinePlatforms() []string {
 	return slices.Compact(out)
 }
 
-// Preference only. Don't strand an issue when a runner is busy, disappears,
-// or the baseline excludes it. Reapply ordinary platform gates to every claim.
-// A capability wait is stricter: only an online Runner whose live capability
+// Preference only for capability waits (#1064). A capability wait is
+// stricter than any preference: only an online Runner whose live capability
 // fact is ready (and whose platform matches when explicitly narrowed) may
 // claim; unknown/offline/mismatched Runners never satisfy it, and it never
-// falls back to a non-matching Runner after a preference window.
-func (s *Server) nativeHandoffWindowOver(w *extWait) bool {
-	return !s.now().Before(w.Next.Add(2 * time.Minute))
-}
-
+// falls back to a non-matching Runner. A plain platform handoff (#1062)
+// has no per-request restriction here — its due-pass adjudication below
+// keeps the issue on the target and judges every target Runner against
+// the same snapshot admission uses.
 func (s *Server) preferNative(ctx context.Context, w *extWait) bool {
-	if w == nil || w.Stage != p.WaitStagePlatform {
+	if w == nil || w.Stage != p.WaitStagePlatform || w.Capability == nil {
 		return false
 	}
-	if w.Capability != nil {
-		return !s.claimerMeetsCapability(ctx, *w.Capability, w.Platform)
-	}
-	if w.Platform == "" || s.nativeHandoffWindowOver(w) {
-		return false
-	}
-	current, _ := claimPlatformOf(ctx)
-	return current.String() != w.Platform && slices.Contains(s.onlinePlatforms(), w.Platform)
+	return !s.claimerMeetsCapability(ctx, *w.Capability, w.Platform)
 }
 
-// capacityWaitPoll paces the re-checks of a platform handoff queued on the
-// target's full Runner load (#1199): the same cadence as the preference
-// window and the hosted-CI poll, so a freed slot is taken within one
-// re-check and the heartbeat registry stays the only capacity fact source.
-// The queue spends no execution slot, starts no Team and counts no failure:
-// the persisted wait's retry budget stays untouched while it runs.
-const capacityWaitPoll = 2 * time.Minute
+// handoffFleet is one due-pass adjudication of a plain platform handoff's
+// target platform (#1199): what the one heartbeat registry, the candidate's
+// proved platform conditions and the project's model requirements can prove
+// about each of that platform's Runners at this instant. The categories are
+// per-Runner facts, never a platform-string verdict: a platform match or a
+// single full Runner never proves the whole fleet's eligibility, and a fact
+// only a real claim can settle (the slot gate, the environment chain, the
+// issue lease) stays with admission.
+type handoffFleet struct {
+	offline  int // registered target Runners whose heartbeat lapsed
+	full     int // eligible, self-reported slots full
+	free     int // eligible with a confirmed free slot
+	mismatch int // provably ineligible: declared platform facts or a model requirement exclude it
+	unknown  int // eligibility not provable either way yet (undeclared platform, absent load report, unknown capability facts)
+}
 
-// queueCapacityWait keeps a platform handoff queued on the target
-// platform's temporary full load (#1199): the persisted wait keeps its
-// identity — Kind, Stage, Platform and the handoff Reason the taking-over
-// Team receives as NativeCheck — and gains only the capacity marker and a
-// fresh re-check schedule. The preference window restarts with the
-// schedule: while the re-check is ahead, an online target keeps its
-// preference, and only a target that lets the renewed window pass with
-// capacity free reaches the #1128 pause.
-func (s *Server) queueCapacityWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, w *extWait) error {
-	now := s.now().UTC()
-	w.CapacityWait = true
-	w.Next = now.Add(capacityWaitPoll)
+// adjudicatePlatformHandoff is the ordinary handoff judgment (#1199) that
+// replaced the #1128 missing-target pause: a due plain platform handoff is
+// judged against the same heartbeat snapshot the claim reads, and while the
+// target condition is still missing the issue stays queued on its own
+// persisted wait — progress kept, no slot consumed, no Team started, no
+// failure counted, the original platform never reclaimed into the idle
+// loop, and no missing-target cause pauses for a human. Offline, provably
+// ineligible, fact-thin and eligible-but-busy target Runners are automatic
+// waits; only an explicit human pause or cancel ends the handoff early.
+// An eligible Runner with a confirmed free slot and a target-platform
+// request proceeds to the ordinary claim, whose slot gate, admission gates
+// and issue lease stay the only authority over the real handout.
+func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i p.Issue, d *decision, base string, w *extWait) (bool, error) {
+	fleet, err := s.adjudicateHandoffFleet(ctx, pr, i.ID, base, w.Platform)
+	if err != nil {
+		return false, err
+	}
+	if fleet.free > 0 {
+		if current, _ := claimPlatformOf(ctx); current.String() == w.Platform {
+			return true, nil
+		}
+	}
+	phrase := fleetPhrase(w.Platform, fleet)
+	if phrase == w.Load {
+		return false, nil
+	}
+	w.Load = phrase
 	d.Wait = w
 	d.Detail = s.waitDetailFor(w)
-	next := w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")
-	s.auditDelivery(pr, i, d, w.Kind, attemptWaiting,
-		"平台交接排队等待容量：目标平台 "+w.Platform+" 的在线 Runner 当前全部满载，将于 "+next+" 重新检查。")
-	return d.save(ctx, pr, i.ID)
+	s.auditDelivery(pr, i, d, w.Kind, attemptWaiting, d.Detail)
+	return false, d.save(ctx, pr, i.ID)
+}
+
+// adjudicateHandoffFleet classifies one target platform's Runners from the
+// one heartbeat registry. Offline-only platforms never touch the slower
+// fact reads; with online target Runners the candidate's proved platform
+// conditions (#1022) and the project's model requirements (#1085) judge
+// each Runner against the same snapshot admission will use. A failed
+// identity read is fail-closed like every capability gate: the error
+// propagates and nothing is proved from an unreadable fact.
+func (s *Server) adjudicateHandoffFleet(ctx context.Context, pr p.Project, issue, base, platform string) (handoffFleet, error) {
+	var fleet handoffFleet
+	now := s.now()
+	type targetRunner struct {
+		id       string
+		caps     *p.RunnerCapabilities
+		platform string
+		active   int
+		capacity int
+	}
+	s.runnersMu.Lock()
+	var online []targetRunner
+	for id, rec := range s.runners {
+		caps := cloneRunnerCapabilities(rec.snap.Capabilities)
+		if effectiveRunnerPlatform(rec, caps) != platform {
+			continue
+		}
+		if !isRunnerOnline(rec, now) {
+			fleet.offline++
+			continue
+		}
+		online = append(online, targetRunner{id: id, caps: caps, platform: platform, active: rec.snap.Active, capacity: rec.snap.Capacity})
+	}
+	s.runnersMu.Unlock()
+	if len(online) == 0 {
+		return fleet, nil
+	}
+	// The same bounded snapshot the claim gate reads (#1022): no checks
+	// configured reads nothing at all, and a failed derivation proves
+	// nothing and blocks nothing.
+	snap := s.claimEnvironment(ctx, pr, issue, base, "", false)
+	capFact, err := s.RuntimeCapability(pr.Name)
+	if err != nil {
+		return fleet, err
+	}
+	for _, e := range online {
+		declared := e.caps != nil && e.caps.Platform != nil
+		platTok, _ := p.ParseRunnerPlatform(e.platform)
+		if reason := platformDispatchBlock(snap, platTok, declared); reason != "" {
+			// A declared platform that misses the issue's proved conditions
+			// is a proved mismatch; an undeclared machine is an unknown
+			// condition, never a judged failure.
+			if declared {
+				fleet.mismatch++
+			} else {
+				fleet.unknown++
+			}
+			continue
+		}
+		if capFact.Required() {
+			r, ok := capFact.Runner(e.id)
+			if !ok || !r.Online || !r.Satisfied {
+				if ok && r.Online && runtimeMismatchProved(r.Diagnostics) {
+					fleet.mismatch++
+				} else {
+					fleet.unknown++
+				}
+				continue
+			}
+		}
+		switch {
+		case e.capacity <= 0:
+			// No heartbeat load fact: neither full nor free is proved.
+			fleet.unknown++
+		case e.active >= e.capacity:
+			fleet.full++
+		default:
+			fleet.free++
+		}
+	}
+	return fleet, nil
+}
+
+// runtimeMismatchProved reports whether a capability fact's diagnostics
+// carry a concluded (non-unknown) refusal: an explicit model, CLI, auth or
+// sandbox unavailability, never a probe that could not conclude.
+func runtimeMismatchProved(diags []RuntimeCapabilityDiagnostic) bool {
+	for _, dg := range diags {
+		if !strings.HasSuffix(string(dg.Reason), "unknown") &&
+			dg.Reason != RuntimeCapabilityReasonRunnerOffline {
+			return true
+		}
+	}
+	return false
+}
+
+// fleetPhrase renders the adjudicated fleet state as one bounded display
+// phrase: the known blockers per category, the unconfirmed count named as
+// such, and the platform-level offline cause. It never suggests that a
+// full group or a platform match has confirmed every potential Runner.
+func fleetPhrase(platform string, f handoffFleet) string {
+	if f.full+f.free+f.mismatch+f.unknown == 0 {
+		if f.offline > 0 {
+			return "目标平台 " + platform + " 当前离线（已注册 " + strconv.Itoa(f.offline) + " 台 Runner 心跳超时）"
+		}
+		return "目标平台 " + platform + " 当前离线，无在线 Runner"
+	}
+	var parts []string
+	if f.full > 0 {
+		parts = append(parts, "合格但满载 "+strconv.Itoa(f.full)+" 台")
+	}
+	if f.free > 0 {
+		parts = append(parts, "合格且有空位 "+strconv.Itoa(f.free)+" 台")
+	}
+	if f.mismatch > 0 {
+		parts = append(parts, "明确能力不符 "+strconv.Itoa(f.mismatch)+" 台")
+	}
+	if f.unknown > 0 {
+		parts = append(parts, "事实不足待确认 "+strconv.Itoa(f.unknown)+" 台")
+	}
+	phrase := "目标平台 " + platform + " 在线 Runner：" + strings.Join(parts, "、")
+	if f.offline > 0 {
+		phrase += "；另有 " + strconv.Itoa(f.offline) + " 台离线"
+	}
+	return phrase
 }

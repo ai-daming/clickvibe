@@ -856,7 +856,9 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		if d.Wait.Kind == "checks" && d.Wait.Fault {
 			x.WaitKind = "external"
 		}
-		if !d.Wait.Next.IsZero() {
+		// A queued handoff's adjudicated phrase (#1199) names a standing
+		// automatic wait, not a scheduled retry: no next clock travels.
+		if !d.Wait.Next.IsZero() && d.Wait.Load == "" {
 			next := d.Wait.Next.UTC()
 			x.WaitNext = &next
 		}
