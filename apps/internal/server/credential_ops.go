@@ -101,7 +101,13 @@ func (s *Server) serveCredentialBootstrap(w http.ResponseWriter, r *http.Request
 		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 		return
 	}
-	out := p.CredentialBootstrap{Key: p.DeriveCredentialIDKey([]byte(secret))}
+	out := p.CredentialBootstrap{
+		Key: p.DeriveCredentialIDKey([]byte(secret)),
+		// #1195: the protocol version of the quota-report extension this
+		// Server accepts. Old nodes ignore it; new nodes only report quota
+		// observations when the version matches what they implement.
+		QuotaReportVersion: p.CredentialQuotaReportVersion,
+	}
 	if !intake {
 		runner := requestRunner(r, nil).id
 		out.Projects = s.credentialBootstrapProjects(runner)
@@ -316,8 +322,69 @@ func (s *Server) storeCredentialReport(node string, rep p.CredentialReport) erro
 	if err := ensureManagedDirUnder(s.root, dir); err != nil {
 		return err
 	}
+	// #1195: a repeated failure (including one right after a node restart)
+	// may not carry the credential's quota history. The last successful
+	// snapshot the Server already persists for the SAME node and the SAME
+	// credential ID then backfills the new failure observation, so the
+	// admin view keeps "old value, marked old by its times" instead of
+	// losing the last success. The merge is strictly per node and per
+	// credential ID — never across keys or nodes — and the new report's
+	// own fields always win: stored history only ever fills the absent
+	// last_success of an unavailable observation, never overwrites a state,
+	// reason, attempt time or snapshot the node just sent.
+	if len(rep.QuotaObservations) > 0 {
+		if prev, ok := s.readCredentialReportLocked(node); ok {
+			rep = backfillQuotaObservations(prev.Report, rep)
+		}
+	}
 	rec := credentialReportRecord{ReportedAt: s.now().UTC(), Report: rep}
 	return s.atomicWrite(credentialReportPath(s.root, node), rec)
+}
+
+// readCredentialReportLocked reads one node's stored record. The caller
+// holds credentialMu.
+func (s *Server) readCredentialReportLocked(node string) (credentialReportRecord, bool) {
+	data, ok := readFactFile(credentialReportPath(s.root, node))
+	if !ok {
+		return credentialReportRecord{}, false
+	}
+	var rec credentialReportRecord
+	if json.Unmarshal(data, &rec) != nil || rec.Report.Node == "" {
+		return credentialReportRecord{}, false
+	}
+	return rec, true
+}
+
+// backfillQuotaObservations merges the previous report's last successful
+// quota snapshots into the new report's failure observations. Only an
+// observation with state unavailable and no snapshot of its own receives
+// history, only from the same credential ID in the same node's previous
+// report, and only when the retained snapshot is not later than the new
+// attempt time (honest time order, as the DTO contract requires).
+func backfillQuotaObservations(prev, rep p.CredentialReport) p.CredentialReport {
+	if len(prev.QuotaObservations) == 0 {
+		return rep
+	}
+	old := make(map[string]p.CredentialQuotaSnapshot, len(prev.QuotaObservations))
+	for _, o := range prev.QuotaObservations {
+		if o.LastSuccess != nil {
+			old[o.CredentialID] = *o.LastSuccess
+		}
+	}
+	if len(old) == 0 {
+		return rep
+	}
+	for i, o := range rep.QuotaObservations {
+		if o.State != p.CredentialQuotaStateUnavailable || o.LastSuccess != nil {
+			continue
+		}
+		snap, ok := old[o.CredentialID]
+		if !ok || snap.ObservedAt.After(o.LastAttempt) {
+			continue
+		}
+		rep.QuotaObservations[i].LastSuccess = &snap
+	}
+	return rep
 }
 
 // loadCredentialReports reads every stored node report. A damaged or
