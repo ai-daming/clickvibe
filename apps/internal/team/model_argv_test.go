@@ -10,6 +10,7 @@ package team
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,13 +135,17 @@ func TestSnapshotCurrentModelCodexShortModelPerRole(t *testing.T) {
 
 // TestLaunchJournalCodexShortModelPerRole drives a real team Run whose
 // Lead, Worker and Reviewer all launch through the same Codex argv shape
-// (`codex exec --sandbox runner -m gpt-6.2-sol -`). The CLI processes are
-// controlled local fixtures (captureCLIFixture stand-ins that record their
-// argv and stdin, write a native session file under the private CLI state
-// dir and emit one scripted MCP action per turn) — the argv parsing, the
-// launch span, the durable journal record and the role wiring are all the
-// original production paths. Every role's journal launch record must name
-// cli=codex, model=gpt-6.2-sol.
+// (`codex exec --sandbox runner -m gpt-6.2-sol -`). That shape maps to the
+// production App Server duplex path (#740), so the CLI processes are
+// controlled local fixtures speaking the app-server JSON-RPC protocol: they
+// record their argv, write a rollout session file under the private
+// CODEX_HOME the launch configured, answer thread/start and thread/resume,
+// and emit their scripted ephemeral MCP action on turn/start (the same
+// endpoint channel the production `-c mcp_servers.clickvibe.*` injection
+// carries). The argv parsing, the launch span, the durable journal record
+// and the role wiring are all the original production paths. Every role's
+// journal launch record must name cli=codex, model=gpt-6.2-sol, and the
+// default reviewer keeps its reserved "review" identity.
 func TestLaunchJournalCodexShortModelPerRole(t *testing.T) {
 	useSandboxStandinIfNestedDenied(t)
 	repo, bin, dir := launchFixture(t)
@@ -149,24 +154,20 @@ func TestLaunchJournalCodexShortModelPerRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lead := append(captureCLIFixture(t, filepath.Join(bin, "lead"), "codex", []string{
+	lead := codexAppFixture(t, filepath.Join(bin, "lead"), "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"write codex model evidence"}],"spec":"add a file"}}`,
 		`{"name":"cv_review","arguments":{}}`,
-	}), "exec", "--sandbox", "runner", "-m", "gpt-6.2-sol", "-")
-	worker := append(captureCLIFixture(t, filepath.Join(bin, "dev"), "codex", []string{
+	})
+	worker := codexAppFixture(t, filepath.Join(bin, "dev"), "echo hello > feature.txt\n", []string{
 		`{"name":"cv_done","arguments":{"summary":"delivered the codex model evidence"}}`,
-	}), "exec", "--sandbox", "runner", "-m", "gpt-6.2-sol", "-")
-	// The worker stand-in must make a real edit so the round has a candidate.
-	script, err := os.ReadFile(worker[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(worker[0], []byte(strings.Replace(string(script), "#!/bin/sh\n", "#!/bin/sh\necho hello > feature.txt\n", 1)), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	reviewer := append(captureCLIFixture(t, filepath.Join(bin, "reviewer"), "codex", []string{
+	})
+	reviewer := codexAppFixture(t, filepath.Join(bin, "review"), "", []string{
 		`{"name":"cv_approve","arguments":{"summary":"looks good"}}`,
-	}), "exec", "--sandbox", "runner", "-m", "gpt-6.2-sol", "-")
+	})
+	argvTail := []string{"exec", "--sandbox", "runner", "-m", "gpt-6.2-sol", "-"}
+	lead = append(lead, argvTail...)
+	worker = append(worker, argvTail...)
+	reviewer = append(reviewer, argvTail...)
 	jr := &launchRecorder{}
 	sink := &recSink{memSink: memSink{repo: repo}}
 	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 2, TimeoutSeconds: 60}
@@ -183,7 +184,7 @@ func TestLaunchJournalCodexShortModelPerRole(t *testing.T) {
 	}{
 		{"lead", "lead"},
 		{"dev", "worker"},
-		{"reviewer", "reviewer"},
+		{"review", "reviewer"},
 	} {
 		recs := jr.forMember(tc.id)
 		if len(recs) < 1 {
@@ -207,4 +208,71 @@ func TestLaunchJournalCodexShortModelPerRole(t *testing.T) {
 			}
 		}
 	}
+}
+
+// codexAppFixture builds a Codex App Server stand-in named codex under
+// bin: on each invocation it records its effective argv, extracts the
+// ephemeral MCP endpoint from the production `-c mcp_servers.clickvibe.url=`
+// injection, and speaks the JSON-RPC duplex the mapped launch drives —
+// initialize, thread/start (writing a rollout file into the private
+// CODEX_HOME), turn/start (where it makes the scripted MCP call and emits
+// one agentMessage plus the completed notification) and thread/resume for
+// the follow-up launches of an established session. The optional pre lines
+// run on the worktree before the scripted action, so a worker stand-in can
+// make a real edit.
+func codexAppFixture(t *testing.T, bin, pre string, lines []string) []string {
+	t.Helper()
+	sub := filepath.Join(bin, "codex-fixture")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(sub, "lines")
+	if err := os.WriteFile(data, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh := fmt.Sprintf(`#!/bin/sh
+d=%q
+n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1))
+echo "$n" > "$d.n"
+printf '%%s\n' "$0" > "$d.argv-$n"
+for a in "$@"; do printf '%%s\n' "$a"; done >> "$d.argv-$n"
+url=""
+for a in "$@"; do
+  case "$a" in
+    mcp_servers.clickvibe.url=*) u=${a#mcp_servers.clickvibe.url=}; url=$(printf '%%s' "$u" | tr -d '"') ;;
+  esac
+done
+[ -n "$url" ] || exit 42
+[ -n "$CODEX_HOME" ] || exit 41
+file="$CODEX_HOME/sessions/2026/rollout-codex-m.jsonl"
+thread="thread-codex-m"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialized"'*) : ;;
+    *'"method":"initialize"'*)
+      printf '{"id":1,"result":{}}\n' ;;
+    *'"method":"thread/resume"'*)
+      printf '{"id":2,"result":{"thread":{"id":"%%s"}}}\n' "$thread" ;;
+    *'"method":"thread/start"'*)
+      mkdir -p "$(dirname "$file")"
+      printf '{"type":"session_meta","payload":{"id":"%%s"}}\n' "$thread" > "$file"
+      printf '{"id":2,"result":{"thread":{"id":"%%s"}}}\n' "$thread" ;;
+    *'"method":"turn/start"'*)
+%s
+      params=$(sed -n "${n}p" %q)
+      if [ -n "$params" ]; then
+        curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'"$params"'}' "$url" >/dev/null || exit 23
+      fi
+      printf '{"id":3,"result":{"turn":{"id":"turn-1"}}}\n'
+      printf '{"method":"item/completed","params":{"threadId":"%%s","turnId":"turn-1","item":{"id":"i1","type":"agentMessage","text":"Completed the tool request"}}}\n' "$thread"
+      printf '{"method":"turn/completed","params":{"threadId":"%%s","turn":{"id":"turn-1","status":"completed"}}}\n' "$thread"
+      echo "native turn $n from codex" >> "$file" ;;
+  esac
+done
+`, data, pre, data)
+	script := filepath.Join(sub, "codex")
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return []string{script}
 }
