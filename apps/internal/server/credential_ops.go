@@ -150,6 +150,7 @@ func (s *Server) credentialBootstrapProjects(runnerID string) []p.CredentialProj
 // resolution, per the #1193 report scope vocabulary (device / project /
 // identity); a disabled identity or an all-empty fold leaves the model nil
 // with no scope — nothing configured, nothing attributed, nothing guessed.
+// An invalid identity ID is skipped entirely, as the projection always did.
 // The bool answers whether the catalog loaded at all.
 func (s *Server) credentialProjectIdentityModels(project, runnerID string) ([]p.CredentialIdentityModel, bool) {
 	s.identitiesLock()
@@ -167,26 +168,35 @@ func (s *Server) credentialProjectIdentityModels(project, runnerID string) ([]p.
 	for _, r := range projectRequirements(cat, project, runnerDefault) {
 		reqs[r.ID] = r.Model
 	}
+	// projectRequirements already folded enablement and overlay enablement
+	// into the map: a present entry IS the enabled identity's own solve, so
+	// the projection reuses it instead of re-running the same judgment. The
+	// entry order keeps the projection's own conventions: global identities
+	// in sortedIdentities order, local identities by ID, invalid IDs skipped.
 	out := []p.CredentialIdentityModel{}
 	for _, g := range sortedIdentities(cat.Global) {
+		if !p.ValidIdentityID(g.ID) {
+			continue
+		}
 		m := p.CredentialIdentityModel{Identity: g.ID, Role: string(g.Role)}
 		var spec *p.IdentityOverlay
 		if o, has := pj.Overlays[g.ID]; has {
 			spec = &o
 		}
-		if g.EnabledOrTrue() && (spec == nil || spec.EnabledOrTrue()) && p.ValidIdentityID(g.ID) {
-			if m.Model = reqs[g.ID].Clone(); m.Model != nil {
-				m.Scope = credentialScopeGlobalIdentity(cat.GlobalDefault, g.Model, runnerDefault, pj.Default, specModel(spec))
-			}
+		if m.Model = reqs[g.ID].Clone(); m.Model != nil {
+			m.Scope = credentialScopeGlobalIdentity(cat.GlobalDefault, g.Model, runnerDefault, pj.Default, specModel(spec))
 		}
 		out = append(out, m)
 	}
-	for _, l := range pj.Local {
+	local := append([]p.TeamIdentity(nil), pj.Local...)
+	sort.SliceStable(local, func(i, j int) bool { return local[i].ID < local[j].ID })
+	for _, l := range local {
+		if !p.ValidIdentityID(l.ID) {
+			continue
+		}
 		m := p.CredentialIdentityModel{Identity: l.ID, Role: string(l.Role)}
-		if l.EnabledOrTrue() && p.ValidIdentityID(l.ID) {
-			if m.Model = reqs[l.ID].Clone(); m.Model != nil {
-				m.Scope = credentialScopeLocalIdentity(cat.GlobalDefault, runnerDefault, pj.Default, l.Model)
-			}
+		if m.Model = reqs[l.ID].Clone(); m.Model != nil {
+			m.Scope = credentialScopeLocalIdentity(cat.GlobalDefault, runnerDefault, pj.Default, l.Model)
 		}
 		out = append(out, m)
 	}

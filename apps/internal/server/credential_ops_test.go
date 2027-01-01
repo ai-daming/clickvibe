@@ -12,6 +12,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -564,13 +565,33 @@ func TestCredentialBootstrapFreezeParity1193(t *testing.T) {
 	}
 	bootstrap := func() map[string]p.CredentialIdentityModel {
 		t.Helper()
-		w := credentialReq(t, h, "GET", p.CredentialBootstrapPath, "", credentialRunnerToken,
-			map[string]string{"X-ClickVibe-Runner-ID": rid})
-		if w.Code != http.StatusOK {
-			t.Fatalf("bootstrap: %d %s", w.Code, w.Body.String())
+		// The bootstrap step goes over a real local HTTP connection: the
+		// listener fronts the very handler the Server serves, so the request
+		// crosses the network stack and the same authentication as production.
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+p.CredentialBootstrapPath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+credentialRunnerToken)
+		req.Header.Set("X-ClickVibe-Runner-ID", rid)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("bootstrap: %d %s", resp.StatusCode, body)
 		}
 		var boot p.CredentialBootstrap
-		credentialDecode(t, w, &boot)
+		if err := json.Unmarshal(body, &boot); err != nil {
+			t.Fatalf("decode: %v: %s", err, body)
+		}
 		for _, proj := range boot.Projects {
 			if proj.Project != "demo" {
 				continue
@@ -608,8 +629,6 @@ func TestCredentialBootstrapFreezeParity1193(t *testing.T) {
 					t.Fatalf("%s: freeze model %+v vs bootstrap model %+v", id, f.Model, m.Model)
 				}
 			}
-			_ = wantModel
-			_ = wantScope
 		}
 		m := proj["worker"]
 		if m.Model == nil || m.Model.Model != wantModel {
