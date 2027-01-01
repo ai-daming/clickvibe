@@ -59,6 +59,10 @@ type cancelHost struct {
 	// confirmCanceledViaCtx records that the held confirmation read woke
 	// because the caller's context canceled — the real shutdown race.
 	confirmCanceledViaCtx atomic.Bool
+	// confirmEntered signals the confirmation read has gone in-flight
+	// (blocked on blockLookup under a live context), so the test can
+	// order the shutdown after the read truly started.
+	confirmEntered chan struct{}
 	// mergeAfterCancel: the merge write completes even under a canceled
 	// context — the write landed before the shutdown was noticed. The
 	// confirmation read then sees the dead context and fails, exactly at
@@ -152,6 +156,12 @@ func (h *cancelHost) Lookup(ctx context.Context, id, b string) (p.PR, error) {
 		// test releases it or the caller's cancellation arrives — the
 		// shutdown races the read itself.
 		if h.blockLookup != nil {
+			// Announce the read is in-flight before it blocks: waiting for
+			// this signal is what orders the shutdown after the read
+			// started, instead of racing it.
+			if h.confirmEntered != nil {
+				h.confirmEntered <- struct{}{}
+			}
 			select {
 			case <-h.blockLookup:
 			case <-ctx.Done():
@@ -164,7 +174,7 @@ func (h *cancelHost) Lookup(ctx context.Context, id, b string) (p.PR, error) {
 }
 
 func newCancelHost(f *fixture) *cancelHost {
-	return &cancelHost{fixture: f, mergeEntered: make(chan struct{}, 1)}
+	return &cancelHost{fixture: f, mergeEntered: make(chan struct{}, 1), confirmEntered: make(chan struct{}, 1)}
 }
 
 // dueWait marks the armed automatic wait due so the very next claim pass
@@ -452,6 +462,15 @@ func TestMergeCancel1133ShutdownCancelsConfirmationReadReadsBackLater(t *testing
 	case <-h.mergeEntered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the delivery never reached the merge gate")
+	}
+	// The shutdown must cancel the confirmation read mid-flight: wait
+	// until the read is actually blocked in flight, otherwise the
+	// shutdown can win the race and the read returns at the dead-context
+	// entry check without ever having been in flight.
+	select {
+	case <-h.confirmEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the confirmation read never went in-flight")
 	}
 	stop() // the shutdown cancels the confirmation read mid-flight
 	if err := <-done; err != nil {

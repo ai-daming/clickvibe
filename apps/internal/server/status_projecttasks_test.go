@@ -441,6 +441,21 @@ func (h *blockerHost) Blockers(_ context.Context, id string) ([]string, error) {
 	return h.open[id], nil
 }
 
+// pickBlockerHost narrows the native read failure to one chosen issue, so
+// the two-source determinism can be observed per issue: the other issues'
+// native reads stay healthy and decidable while the chosen one fails.
+type pickBlockerHost struct {
+	*blockerHost
+	failID string
+}
+
+func (h *pickBlockerHost) Blockers(ctx context.Context, id string) ([]string, error) {
+	if h.fail.Load() && (h.failID == "" || h.failID == id) {
+		return nil, errors.New("blockers lost: ghp_blockfailed")
+	}
+	return h.open[id], nil
+}
+
 // depGetFailHost fails Get for one chosen dependency identity so the
 // eligibility read can genuinely fail and recover on demand.
 type depGetFailHost struct {
