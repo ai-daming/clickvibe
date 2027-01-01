@@ -698,6 +698,135 @@ func TestArgvNestedChildGrantMaskedThenReapplied(t *testing.T) {
 	}
 }
 
+// TestArgvNestedMountMasksDeduplicated: when a mount and its submount are
+// both projected under one bind, the submount mask lands strictly inside
+// the already-masked parent destination and must be dropped — bubblewrap
+// creates the destination of every later mount inside the earlier one, so
+// the duplicate mask would re-create an empty directory inside a tree the
+// parent mask must show as completely empty. Shadowing is judged per
+// projected sandbox destination: the same mount under an aliased bind of
+// the same directory keeps its own mask at the aliased path.
+func TestArgvNestedMountMasksDeduplicated(t *testing.T) {
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	deep := filepath.Join(mnt, "deep")
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	table := "1 0 8:1 / / rw - ext4 - rw\n" +
+		"2 1 8:1 /x " + mnt + " rw - ext4 - rw\n" +
+		"3 2 8:1 /y " + deep + " rw - ext4 - rw\n"
+	path := filepath.Join(work, "mountinfo")
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), ReadOnly: []string{work}})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	joined := strings.Join(argv, "\n")
+	if !strings.Contains(joined, "--tmpfs\n"+mnt) {
+		t.Fatalf("mounted parent not masked: %v", argv)
+	}
+	if strings.Contains(joined, deep) {
+		t.Fatalf("submount mask re-created inside the already-masked parent: %v", argv)
+	}
+
+	// An aliased projection of the same directory is masked independently
+	// at its own destination: the parent mask there deduplicates its
+	// submount, the mask itself stays.
+	argv, err = Argv([]string{"sh"}, Spec{
+		Dir:     t.TempDir(),
+		Aliases: []Alias{{Host: work, Box: "/opt/alias"}},
+	})
+	if err != nil {
+		t.Fatalf("Argv alias: %v", err)
+	}
+	joined = strings.Join(argv, "\n")
+	if !strings.Contains(joined, "--tmpfs\n/opt/alias/mnt") {
+		t.Fatalf("aliased mounted parent not masked at its own destination: %v", argv)
+	}
+	if strings.Contains(joined, "/opt/alias/mnt/deep") {
+		t.Fatalf("aliased submount mask duplicated under the aliased parent mask: %v", argv)
+	}
+}
+
+// TestArgvMaskUnderMaskKeptForReappliedChildGrant: a submount mask under
+// another mask must survive when a re-applied child grant re-exposes that
+// subtree — the grant's recursive bind carries its submounts, and the
+// re-applied tree still needs its masks; a submount outside every
+// re-applied grant is still dropped.
+func TestArgvMaskUnderMaskKeptForReappliedChildGrant(t *testing.T) {
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	child := filepath.Join(mnt, "child")
+	sub := filepath.Join(child, "sub")
+	deep := filepath.Join(mnt, "deep")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	table := "1 0 8:1 / / rw - ext4 - rw\n" +
+		"2 1 8:1 /x " + mnt + " rw - ext4 - rw\n" +
+		"3 2 8:1 /y " + sub + " rw - ext4 - rw\n" +
+		"4 2 8:1 /z " + deep + " rw - ext4 - rw\n"
+	path := filepath.Join(work, "mountinfo")
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), ReadOnly: []string{work, child}})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	joined := strings.Join(argv, "\n")
+	for _, want := range []string{"--tmpfs\n" + mnt, "--tmpfs\n" + sub, "--ro-bind\n" + child} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("re-applied child grant lost its submount mask (%q missing): %v", want, argv)
+		}
+	}
+	if strings.Contains(joined, "--tmpfs\n"+deep) {
+		t.Fatalf("submount outside every re-applied grant re-created under the parent mask: %v", argv)
+	}
+	if strings.Contains(joined, "--ro-bind\n"+deep) {
+		t.Fatalf("unauthorized submount re-applied: %v", argv)
+	}
+}
+
+// TestArgvMountTableFailureFailsClosed: a synthetic mount table that cannot
+// be read or parsed makes Argv fail closed with the mount-table diagnostic;
+// the launch must not proceed against an unknown mount state.
+func TestArgvMountTableFailureFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mountinfo")
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+
+	// Missing table.
+	_, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "mount table") {
+		t.Fatalf("unreadable mount table must fail closed: %v", err)
+	}
+
+	// Malformed table.
+	if err := os.WriteFile(path, []byte("garbage line without separator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Argv([]string{"sh"}, Spec{Dir: t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "mount table") || !strings.Contains(err.Error(), "malformed mountinfo") {
+		t.Fatalf("malformed mount table must fail closed through Argv: %v", err)
+	}
+}
+
 // TestArgvSystemRuntimeMaskProjectedOverAliases: an aliased /usr is masked
 // at its aliased destination too, so /usr/local leaks nowhere; an explicit
 // grant strictly inside /usr/local keeps the mask and is re-applied after
