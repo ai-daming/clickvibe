@@ -1,4 +1,4 @@
-package intake
+package credrecog
 
 // Codex recognition (Issue #1193): the service and credential a Codex
 // launch actually uses. Codex resolves its service from config.toml
@@ -315,10 +315,10 @@ func applyCodexConfigPath(doc *codexTomlDoc, path []string, value string, isStri
 // cannot be read or recognized stays read-failed — in particular a valid
 // auth.json never derives a builtin openai identity while config.toml is
 // unreadable.
-func recognizeCodexCredential(sel intakeSelector, src string) credentialEvidence {
+func recognizeCodexCredential(sel selector, src string) Evidence {
 	doc, ok := readCodexConfig(filepath.Join(src, "config.toml"))
 	if !ok {
-		return readFailedEvidence(intakeNativeCodex)
+		return readFailedEvidence(NativeCodex)
 	}
 
 	// Apply the argv `-c` overrides over the scanned document, in order.
@@ -333,7 +333,7 @@ func recognizeCodexCredential(sel intakeSelector, src string) credentialEvidence
 	}
 	for _, ov := range sel.overrides {
 		if !ov.complete {
-			ev, _ := credentialEvidenceWith(intakeNativeCodex, sel.model, "")
+			ev, _ := credentialEvidenceWith(NativeCodex, sel.model, "")
 			return ev // `-c` without a key=value pair: unrecognizable
 		}
 		switch {
@@ -345,12 +345,12 @@ func recognizeCodexCredential(sel intakeSelector, src string) credentialEvidence
 			rest, _ := strings.CutPrefix(ov.key, "model_providers.")
 			parts := strings.Split(rest, ".")
 			if len(parts) != 2 || !codexBareKey(parts[0]) {
-				ev, _ := credentialEvidenceWith(intakeNativeCodex, sel.model, "")
+				ev, _ := credentialEvidenceWith(NativeCodex, sel.model, "")
 				return ev
 			}
 			p := providers[parts[0]]
 			if !codexProviderField(parts[1], &p, ov.value) {
-				ev, _ := credentialEvidenceWith(intakeNativeCodex, sel.model, "")
+				ev, _ := credentialEvidenceWith(NativeCodex, sel.model, "")
 				return ev
 			}
 			providers[parts[0]] = p
@@ -358,19 +358,19 @@ func recognizeCodexCredential(sel intakeSelector, src string) credentialEvidence
 			rest, _ := strings.CutPrefix(ov.key, "profiles.")
 			parts := strings.Split(rest, ".")
 			if len(parts) != 2 || !codexBareKey(parts[0]) {
-				ev, _ := credentialEvidenceWith(intakeNativeCodex, sel.model, "")
+				ev, _ := credentialEvidenceWith(NativeCodex, sel.model, "")
 				return ev
 			}
 			p := profiles[parts[0]]
 			if !codexProfileField(parts[1], &p, ov.value) {
-				ev, _ := credentialEvidenceWith(intakeNativeCodex, sel.model, "")
+				ev, _ := credentialEvidenceWith(NativeCodex, sel.model, "")
 				return ev
 			}
 			profiles[parts[0]] = p
 		default:
 			// An override recognition does not understand may change the
 			// actual service or authentication: stay unknown.
-			ev, _ := credentialEvidenceWith(intakeNativeCodex, sel.model, "")
+			ev, _ := credentialEvidenceWith(NativeCodex, sel.model, "")
 			return ev
 		}
 	}
@@ -382,7 +382,7 @@ func recognizeCodexCredential(sel intakeSelector, src string) credentialEvidence
 		if !has {
 			// The launch would start without the selected profile's
 			// configuration: the evidence cannot describe the binding.
-			ev, _ := credentialEvidenceWith(intakeNativeCodex, sel.model, "")
+			ev, _ := credentialEvidenceWith(NativeCodex, sel.model, "")
 			return ev
 		}
 		if modelProvider == "" {
@@ -406,17 +406,17 @@ func recognizeCodexCredential(sel intakeSelector, src string) credentialEvidence
 		model = doc.model
 	}
 
-	ev, _ := credentialEvidenceWith(intakeNativeCodex, model, "")
+	ev, _ := credentialEvidenceWith(NativeCodex, model, "")
 
 	// auth.json is the stored credential source. While it cannot be read or
 	// parsed, no conclusion is possible.
 	var cfg codexAuthConfig
 	rawA, missingA, failedA := boundedReadFile(filepath.Join(src, "auth.json"))
 	if failedA {
-		return readFailedEvidence(intakeNativeCodex)
+		return readFailedEvidence(NativeCodex)
 	}
 	if !missingA && json.Unmarshal(rawA, &cfg) != nil {
-		return readFailedEvidence(intakeNativeCodex)
+		return readFailedEvidence(NativeCodex)
 	}
 
 	// The effective service: a provider table entry with endpoint evidence

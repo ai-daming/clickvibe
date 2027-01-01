@@ -1,7 +1,7 @@
-package intake
+package credrecog
 
-// Issue #1193: local, read-only recognition of the Intake's actual startup
-// model configuration and its credential. The recognition happens where the
+// Issue #1193: local, read-only recognition of an actual model launch
+// configuration and its credential, shared by the Intake and the Runner. The recognition happens where the
 // credential lives; only the redacted conclusion (protocol.CredentialUsage)
 // is ever reported. Nothing here launches a model, sends a request or
 // changes any business selection.
@@ -10,7 +10,7 @@ package intake
 //
 //   - Known facts come from the actual startup argv (the configured model
 //     command is what actually launches) plus the same controlled CLI state
-//     source the launches use (privateCLIStateNamesFor / privateCLISourceDir),
+//     source the launches use (PrivateCLIStateNamesFor / PrivateCLISourceDir),
 //     read with bounded reads. A value the evidence does not prove stays
 //     empty (unknown), never guessed.
 //   - The credential evidence order is exactly the order the launches
@@ -50,12 +50,12 @@ import (
 // is not parseable evidence, it is an anomaly and stays read-failed.
 const maxCredentialConfigBytes = 1 << 20 // 1 MiB
 
-// credentialEvidence is the local recognition result. SubjectMaterial is
+// Evidence is the local recognition result. SubjectMaterial is
 // the credential value itself (the API key or the stable account
 // identifier) and exists only in memory as the derivation input; it is
 // never logged, serialized or reported. State is one of the
 // protocol.CredentialState* values.
-type credentialEvidence struct {
+type Evidence struct {
 	CLI      string
 	Model    string
 	Provider string // public service/Provider label, valid shape or empty
@@ -89,10 +89,10 @@ func boundedReadFile(path string) (data []byte, missing, failed bool) {
 	return raw, false, false
 }
 
-// intakeSelector is the launch selector parsed from the actual startup argv:
+// selector is the launch selector parsed from the actual startup argv:
 // which model, which provider and which runtime credential override the
 // launch explicitly selects. Anything the argv does not name stays empty.
-type intakeSelector struct {
+type selector struct {
 	model     string
 	provider  string
 	apiKey    string // runtime credential override (Pi --api-key), raw value
@@ -133,12 +133,12 @@ func readSelectorValue(flag, arg string, argv []string, i *int) string {
 // override. Codex options start after its `exec` subcommand: `--model`,
 // `-p`/`--profile` and repeatable `-c key=value` overrides. Nothing is
 // invented: a flag without a value selects nothing.
-func parseIntakeSelector(cli string, argv []string) intakeSelector {
+func parseIntakeSelector(cli string, argv []string) selector {
 	start := 1
-	if cli == intakeNativeCodex {
+	if cli == NativeCodex {
 		start = 2 // "codex exec ..."
 	}
-	var sel intakeSelector
+	var sel selector
 	for i := start; i < len(argv); i++ {
 		if argv[i] == "--" {
 			break
@@ -151,7 +151,7 @@ func parseIntakeSelector(cli string, argv []string) intakeSelector {
 			sel.model = v
 			continue
 		}
-		if cli == intakeNativePi {
+		if cli == NativePi {
 			if v := readSelectorValue("--provider", argv[i], argv, &i); v != "" {
 				sel.provider = v
 				continue
@@ -165,7 +165,7 @@ func parseIntakeSelector(cli string, argv []string) intakeSelector {
 				continue
 			}
 		}
-		if cli == intakeNativeCodex {
+		if cli == NativeCodex {
 			if v := readSelectorValue("--profile", argv[i], argv, &i); v != "" {
 				sel.profile = v
 				continue
@@ -184,7 +184,7 @@ func parseIntakeSelector(cli string, argv []string) intakeSelector {
 	// Pi's documented model pattern: the first `provider/id` form names the
 	// provider the launch restricts itself to (same resolution as the
 	// launch mapping). The argv `--provider` flag keeps precedence.
-	if cli == intakeNativePi && sel.provider == "" {
+	if cli == NativePi && sel.provider == "" {
 		pattern := strings.SplitN(sel.model, ",", 2)[0]
 		if provider, _, ok := strings.Cut(pattern, "/"); ok {
 			sel.provider = strings.TrimSpace(provider)
@@ -229,34 +229,34 @@ func piModelLabel(pattern string) string {
 	return strings.TrimSpace(model)
 }
 
-// recognizeIntakeCredential recognizes the Intake's actual startup model
+// Recognize recognizes the Intake's actual startup model
 // configuration and its credential from the configured launch argv and the
 // controlled CLI state source. It is read-only and never launches anything.
-func recognizeIntakeCredential(argv []string) credentialEvidence {
-	cli := nativeCLIFor(argv)
+func Recognize(argv []string) Evidence {
+	cli := NativeCLIFor(argv)
 	if cli == "" {
-		return credentialEvidence{State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnsupported}
+		return Evidence{State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnsupported}
 	}
 	sel := parseIntakeSelector(cli, argv)
-	names, ok := privateCLIStateNamesFor(cli)
+	names, ok := PrivateCLIStateNamesFor(cli)
 	if !ok {
-		return credentialEvidence{State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnsupported}
+		return Evidence{State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnsupported}
 	}
-	src, err := privateCLISourceDir(cli, names)
+	src, err := PrivateCLISourceDir(cli, names)
 	if err != nil {
 		// The controlled configuration source could not be resolved: no
 		// recognition ran.
-		return credentialEvidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonReadFailed}
+		return Evidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonReadFailed}
 	}
 	switch cli {
-	case intakeNativePi:
+	case NativePi:
 		return recognizePiCredential(sel, src)
-	case intakeNativeCodex:
+	case NativeCodex:
 		return recognizeCodexCredential(sel, src)
-	case intakeNativeClaude:
+	case NativeClaude:
 		return recognizeClaudeCredential(sel, src)
 	}
-	return credentialEvidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnsupported}
+	return Evidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnsupported}
 }
 
 // credentialEvidenceWith fills the CLI/model facts shared by every CLI and
@@ -267,8 +267,8 @@ func recognizeIntakeCredential(argv []string) credentialEvidence {
 // material — it equals a documented API-key environment value — is never
 // reported: the whole evidence becomes unknown/unrecognized with the
 // labels cleared.
-func credentialEvidenceWith(cli, model, provider string) (credentialEvidence, bool) {
-	ev := credentialEvidence{CLI: cli, Model: model, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnrecognized}
+func credentialEvidenceWith(cli, model, provider string) (Evidence, bool) {
+	ev := Evidence{CLI: cli, Model: model, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnrecognized}
 	if model != "" && !protocol.ValidIdentityModel(model) {
 		ev.Model = ""
 	}
@@ -287,13 +287,13 @@ func credentialEvidenceWith(cli, model, provider string) (credentialEvidence, bo
 // readFailedEvidence is the shared read-failed conclusion: recognition ran
 // but a required configuration source could not be read or parsed, so it
 // could not conclude.
-func readFailedEvidence(cli string) credentialEvidence {
-	return credentialEvidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonReadFailed}
+func readFailedEvidence(cli string) Evidence {
+	return Evidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonReadFailed}
 }
 
 // unrecognizedEvidence clears every label: the evidence carried credential
 // material in a reportable position, so nothing about it may be shown.
-func unrecognizedEvidence(ev credentialEvidence) credentialEvidence {
+func unrecognizedEvidence(ev Evidence) Evidence {
 	ev.Model, ev.Provider = "", ""
 	ev.State = protocol.CredentialStateUnknown
 	ev.Reason = protocol.CredentialReasonUnrecognized
@@ -384,14 +384,14 @@ func piAuthIsOAuth(entry piAuthEntry) bool {
 // turns the provider into a custom service with endpoint evidence; without
 // one only a documented builtin provider may be reported as builtin — any
 // other name keeps the facts and stays unknown (service-unresolved).
-func recognizePiCredential(sel intakeSelector, src string) credentialEvidence {
+func recognizePiCredential(sel selector, src string) Evidence {
 	var settings piSettings
 	if sel.provider == "" || sel.model == "" {
 		raw, missing, failed := boundedReadFile(filepath.Join(src, "settings.json"))
 		if failed {
-			return readFailedEvidence(intakeNativePi)
+			return readFailedEvidence(NativePi)
 		} else if !missing && json.Unmarshal(raw, &settings) != nil {
-			return readFailedEvidence(intakeNativePi)
+			return readFailedEvidence(NativePi)
 		}
 	}
 	provider := sel.provider
@@ -402,7 +402,7 @@ func recognizePiCredential(sel intakeSelector, src string) credentialEvidence {
 	if model == "" {
 		model = strings.TrimSpace(settings.DefaultModel)
 	}
-	ev, ok := credentialEvidenceWith(intakeNativePi, model, provider)
+	ev, ok := credentialEvidenceWith(NativePi, model, provider)
 	if !ok {
 		return ev
 	}
@@ -413,11 +413,11 @@ func recognizePiCredential(sel intakeSelector, src string) credentialEvidence {
 	// builtin identity from auth.json alone.
 	rawM, missingM, failedM := boundedReadFile(filepath.Join(src, "models.json"))
 	if failedM {
-		return readFailedEvidence(intakeNativePi)
+		return readFailedEvidence(NativePi)
 	}
 	var providers piModelsConfig
 	if !missingM && json.Unmarshal(rawM, &providers) != nil {
-		return readFailedEvidence(intakeNativePi)
+		return readFailedEvidence(NativePi)
 	}
 	prov := providers.Providers[provider]
 
@@ -428,12 +428,12 @@ func recognizePiCredential(sel intakeSelector, src string) credentialEvidence {
 	if sel.apiKey == "" {
 		rawA, missingA, failedA := boundedReadFile(filepath.Join(src, "auth.json"))
 		if failedA {
-			return readFailedEvidence(intakeNativePi)
+			return readFailedEvidence(NativePi)
 		}
 		if !missingA {
 			authPresent = true
 			if json.Unmarshal(rawA, &auth) != nil {
-				return readFailedEvidence(intakeNativePi)
+				return readFailedEvidence(NativePi)
 			}
 		}
 	}
@@ -608,15 +608,15 @@ type claudeEnvConfig struct {
 // exposes no stable account identifier, so an OAuth login stays unknown
 // with the fixed no-account-evidence reason; when every credential source
 // is provably absent the binding is unconfigured.
-func recognizeClaudeCredential(sel intakeSelector, src string) credentialEvidence {
-	ev, _ := credentialEvidenceWith(intakeNativeClaude, sel.model, "")
+func recognizeClaudeCredential(sel selector, src string) Evidence {
+	ev, _ := credentialEvidenceWith(NativeClaude, sel.model, "")
 	raw, missing, failed := boundedReadFile(filepath.Join(src, "settings.json"))
 	if failed {
-		return readFailedEvidence(intakeNativeClaude)
+		return readFailedEvidence(NativeClaude)
 	}
 	var cfg claudeEnvConfig
 	if !missing && json.Unmarshal(raw, &cfg) != nil {
-		return readFailedEvidence(intakeNativeClaude)
+		return readFailedEvidence(NativeClaude)
 	}
 	apiKey := strings.TrimSpace(cfg.Env.APIKey)
 	if apiKey == "" {
@@ -652,7 +652,7 @@ func recognizeClaudeCredential(sel intakeSelector, src string) credentialEvidenc
 	}
 	_, missingC, failedC := boundedReadFile(filepath.Join(src, ".credentials.json"))
 	if failedC {
-		return readFailedEvidence(intakeNativeClaude)
+		return readFailedEvidence(NativeClaude)
 	} else if !missingC {
 		// An OAuth login exists; tokens are never account identifiers and
 		// no stable account field is exposed.
