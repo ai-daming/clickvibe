@@ -73,7 +73,9 @@ func newDurableJournal(t *team) LaunchJournal {
 // before exec, and SpoolNative carries the request evidence over it; a
 // recovery rescan preserves the pre-exec record's proven facts as they
 // are. The durable file is the selection's only state: the journal keeps
-// no in-memory copy of it.
+// no in-memory copy of it. It lives under the version-safe private spool
+// name (CredentialSelectionSpoolName) so a rolled-back Runner's legacy
+// scanner can never enumerate it as ordinary input.
 func (j *durableJournal) SpoolSelection(id LaunchIdent, sel launchSelection, sw launchSwitch) error {
 	sel.Ident = id
 	sel.Project, sel.Issue = j.t.job.Project.Name, j.t.job.Issue.ID
@@ -446,10 +448,14 @@ func (j *durableJournal) Record(rec LaunchRecord) {
 }
 
 // spoolFileEntries lists every captured file in a spool directory — the
-// bodies, the native session files and the metadata — with digests taken
-// from the bytes on disk. Bookkeeping files (markers, ledger) are never
-// listed; an unreadable file becomes no entry, so a torn file cannot sneak
-// a wrong digest into the record.
+// bodies, the native session files, the metadata and the credential-
+// selection sidecar — with digests taken from the bytes on disk.
+// Bookkeeping files (markers, ledger) are never listed; an unreadable file
+// becomes no entry, so a torn file cannot sneak a wrong digest into the
+// record. The selection sidecar's durable name ends in ".tmp" so a
+// rolled-back Runner's legacy scanner never enumerates it; this scanner
+// names it explicitly, and its handoff marks the entry admin-private —
+// never an ordinary original.
 func spoolFileEntries(dir string) []protocol.JournalEntry {
 	var out []protocol.JournalEntry
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -459,7 +465,7 @@ func spoolFileEntries(dir string) []protocol.JournalEntry {
 		rel, rerr := filepath.Rel(dir, path)
 		if rerr != nil || rel == protocol.JournalOpenName ||
 			rel == protocol.JournalLedgerName || rel == protocol.JournalArchivedName ||
-			strings.HasSuffix(rel, ".tmp") {
+			(strings.HasSuffix(rel, ".tmp") && rel != protocol.CredentialSelectionSpoolName) {
 			return nil
 		}
 		b, rerr := os.ReadFile(path)

@@ -20,7 +20,13 @@ import (
 // Scope must match it exactly.
 
 const (
-	archiveBodyLimit = 128 << 20
+	// ArchiveBodyLimit is the shared archive record body bound. It is
+	// exported so the Intake caller can enforce it locally: a record that
+	// exceeds it fails at the caller instead of drawing the archive
+	// endpoint's uniform decode-failure 400, which is reserved for the
+	// definitive old-peer strict-decode rejection of the selection field.
+	ArchiveBodyLimit = 128 << 20
+	archiveBodyLimit = ArchiveBodyLimit
 	archiveUploadMax = 128 << 20
 )
 

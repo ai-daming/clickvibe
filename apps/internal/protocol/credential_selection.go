@@ -109,6 +109,24 @@ import (
 // Server reads it back by digest through the same original store.
 const CredentialSelectionName = "selection.json"
 
+// CredentialSelectionSpoolName is the version-safe durable spool name of the
+// same sidecar (#1194 mixed-version follow-up). A Runner rolled back to a
+// release without the selection extension walks an unfinished spool with
+// the legacy scanner, which lists every regular file except the fixed
+// bookkeeping names and any "*.tmp" suffix — and hands each listed file to
+// the ordinary original ingress, where an old Server publishes it to
+// ordinary readers. The durable private bytes therefore live under a name
+// that scanner can never enumerate: it ends in ".tmp", the legacy scanner's
+// torn-write exclusion, so a rollback recovery publishes nothing instead of
+// publishing the selection as an ordinary original. The name is also never
+// any plain spool rel's transient write name (writeSpoolFile writes
+// rel+".tmp"), so an ordinary spool write can never clobber it. The new Runner lists
+// the name explicitly (spoolFileEntries) and hands it off under the
+// admin-only private ingress kind; the archive-boundary citations match
+// either name, so spools written by earlier builds of this extension
+// archive privately too.
+const CredentialSelectionSpoolName = "selection.admin.json.tmp"
+
 // Selection kinds. Exactly one per selection record.
 const (
 	CredentialSelectionInitial       = "initial"

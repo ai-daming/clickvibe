@@ -778,7 +778,7 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 		}
 		path := filepath.Join(c.dir, f.Name())
 		var event p.Event
-		publish := strings.HasSuffix(f.Name(), pendingArtifactSuffix)
+		publish := pendingPublish(f.Name())
 		record := path
 		if publish {
 			if !f.IsDir() {

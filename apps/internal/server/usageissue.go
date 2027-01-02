@@ -79,7 +79,7 @@ func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project
 			if f.Rel == legacyEvidenceName && f.Digest != "" {
 				evidence = f.Digest
 			}
-			if f.Rel == p.CredentialSelectionName && f.Digest != "" {
+			if (f.Rel == p.CredentialSelectionName || f.Rel == p.CredentialSelectionSpoolName) && f.Digest != "" {
 				selDigest = f.Digest
 			}
 		}

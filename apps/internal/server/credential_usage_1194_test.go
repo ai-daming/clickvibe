@@ -62,7 +62,9 @@ func archive1194Launch(t *testing.T, s *Server, job p.Job, sum p.JournalSummary,
 		// with its own OriginalKind event, exactly like the Team spool does.
 		digest, m := stageOriginal(t, adir, string(body))
 		digests[rel] = digest
-		if rel == p.CredentialSelectionName {
+		// Both durable selection names are admin-only slots: the plain name
+		// an earlier build wrote and the version-safe private spool name.
+		if rel == p.CredentialSelectionName || rel == p.CredentialSelectionSpoolName {
 			if err := persistOriginalVisibility(adir, digest, m); err != nil {
 				t.Fatal(err)
 			}

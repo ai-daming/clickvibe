@@ -19,9 +19,26 @@ import (
 
 const (
 	pendingArtifactSuffix = ".artifact"
-	artifactUploaded      = "uploaded"
-	artifactPrivate       = "private"
+	// privatePendingSuffix names a private-ingress pending entry so a
+	// Runner rolled back to a release without the selection extension —
+	// whose legacy filter only matches "pending-*" names ending in
+	// ".json" or ".artifact" — can never enumerate it and submit its
+	// ordinary-kind event bytes to the ordinary ingress, where an old
+	// Server would publish them to ordinary readers. The suffix therefore
+	// must not end in either legacy-accepted suffix. Recovery and the
+	// drain on this Runner match it explicitly (pendingEntry); the entry
+	// is retained under the private retention semantics either way.
+	privatePendingSuffix = ".artifact.private"
+	artifactUploaded     = "uploaded"
+	artifactPrivate      = "private"
 )
+
+// oldPeerKindDiagnostic is the exact pre-write rejection a Server without
+// the selection extension answers for an unknown artifact kind. A private
+// upload that draws it has proven the peer cannot accept the private
+// ingress; nothing narrower (status alone) and nothing broader (any 400)
+// may stand in for it.
+const oldPeerKindDiagnostic = "invalid artifact kind, digest or reference"
 
 // privateTransport reports the pending entry's durable private-ingress
 // marker: an empty regular file, exactly like the uploaded receipt. A
@@ -32,7 +49,18 @@ func privateTransport(entry string) bool {
 }
 
 func pendingEntry(name string) bool {
-	return strings.HasPrefix(name, "pending-") && (strings.HasSuffix(name, ".json") || strings.HasSuffix(name, pendingArtifactSuffix))
+	if !strings.HasPrefix(name, "pending-") {
+		return false
+	}
+	return strings.HasSuffix(name, ".json") ||
+		strings.HasSuffix(name, pendingArtifactSuffix) ||
+		strings.HasSuffix(name, privatePendingSuffix)
+}
+
+// pendingPublish reports whether a pending entry is a managed publish
+// directory: an artifact upload under the ordinary or the private suffix.
+func pendingPublish(name string) bool {
+	return strings.HasSuffix(name, pendingArtifactSuffix) || strings.HasSuffix(name, privatePendingSuffix)
 }
 
 func (c *Client) ArchiveArtifact(ctx context.Context, ev p.Event, src io.Reader, known string) (string, error) {
@@ -129,8 +157,15 @@ func spoolArtifact(ctx context.Context, dir string, ev p.Event, src io.Reader, k
 	if err := store(filepath.Join(entry, "event.json"), ev); err != nil {
 		return "", err
 	}
-	// The temporary name contributes uniqueness even if the wall clock moves.
-	pending := fmt.Sprintf("pending-%020d-%s%s", time.Now().UnixNano(), filepath.Base(tmp), pendingArtifactSuffix)
+	// The temporary name contributes uniqueness even if the wall clock
+	// moves. A private entry carries the private pending suffix, so a
+	// rolled-back Runner's legacy scanner never enumerates it and its
+	// bytes can never ride the ordinary ingress toward an old Server.
+	suffix := pendingArtifactSuffix
+	if ev.Private && ev.Kind == p.OriginalKind {
+		suffix = privatePendingSuffix
+	}
+	pending := fmt.Sprintf("pending-%020d-%s%s", time.Now().UnixNano(), filepath.Base(tmp), suffix)
 	return digest, os.Rename(entry, filepath.Join(dir, pending))
 }
 
@@ -284,7 +319,20 @@ func (c *Client) artifactOnce(ctx context.Context, method string, q url.Values, 
 		}
 		err := fmt.Errorf("artifact transfer: HTTP %d", resp.StatusCode)
 		if method == http.MethodPut && q.Get("kind") == p.OriginalPrivateKind && resp.StatusCode == http.StatusBadRequest {
-			return errPrivateUnsupported{err}
+			// #1194: only a definitive old-peer rejection downgrades the
+			// negotiated capability. A Server without the selection
+			// extension validates the kind strictly and answers this exact
+			// diagnostic before staging any byte; a well-formed private
+			// upload can never draw that diagnostic from a current Server
+			// (it accepts the private kind), so the exact match is the
+			// old-peer fact. Any other 400 — a malformed request, a
+			// different identity diagnostic — stays a plain failure: the
+			// capability is unchanged and the entry keeps its retained
+			// evidence durably pending.
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+			if strings.TrimSpace(string(body)) == oldPeerKindDiagnostic {
+				return errPrivateUnsupported{err}
+			}
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
 			return transferRetry{err}

@@ -25,6 +25,8 @@ package team
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -34,8 +36,30 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/usage"
 )
 
-// selectionName is the spool-relative selection sidecar file.
-const selectionName = protocol.CredentialSelectionName
+// selectionName is the spool-relative durable name of the selection
+// sidecar: the version-safe private spool name (#1194 mixed-version
+// follow-up) that a rolled-back Runner's legacy scanner can never
+// enumerate as ordinary input — see CredentialSelectionSpoolName.
+const selectionName = protocol.CredentialSelectionSpoolName
+
+// spoolSelectionRel reports the durable rel of the spool's existing
+// selection record: the version-safe private name, or the earlier build's
+// "selection.json" when the spool was written before the rename. The
+// returned name is where every further durable write goes; when the record
+// is only at the earlier name, the caller moves it to the private name so
+// the spool never keeps a copy a rolled-back Runner's legacy scanner could
+// enumerate. ok=false reports that no record exists.
+func spoolSelectionRel(dir string) (rel string, ok bool) {
+	if _, err := os.Lstat(filepath.Join(dir, selectionName)); err == nil {
+		return selectionName, true
+	}
+	if _, err := os.Lstat(filepath.Join(dir, protocol.CredentialSelectionName)); err == nil {
+		return protocol.CredentialSelectionName, true
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", false
+	}
+	return "", false
+}
 
 // launchSelection carries one actual launch's configured-selection facts
 // from the member round loop to the journal: the chosen candidate's
@@ -273,7 +297,11 @@ func writeSelectionFacts(spoolDir string, sel launchSelection, attempt int, sw l
 // without a selection record (a journal without the pre-exec writes, a
 // recovery rescan) reports none: nothing is fabricated.
 func spooledSelection(spoolDir string) (launchSelection, bool) {
-	body, err := os.ReadFile(filepath.Join(spoolDir, selectionName))
+	rel, ok := spoolSelectionRel(spoolDir)
+	if !ok {
+		return launchSelection{}, false
+	}
+	body, err := os.ReadFile(filepath.Join(spoolDir, rel))
 	if err != nil {
 		return launchSelection{}, false
 	}
@@ -310,11 +338,12 @@ func spooledSelection(spoolDir string) (launchSelection, bool) {
 // (a journal without the pre-exec write, a recovery-only path) is nothing
 // to bind.
 func bindSelectionCredential(spoolDir string, ev credrecog.Evidence, key []byte) error {
-	body, err := os.ReadFile(filepath.Join(spoolDir, selectionName))
+	rel, ok := spoolSelectionRel(spoolDir)
+	if !ok {
+		return nil
+	}
+	body, err := os.ReadFile(filepath.Join(spoolDir, rel))
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
 		return err
 	}
 	var rec protocol.CredentialSelection
@@ -333,8 +362,7 @@ func bindSelectionCredential(spoolDir string, ev credrecog.Evidence, key []byte)
 	if err != nil {
 		return err
 	}
-	_, err = writeSpoolFile(spoolDir, selectionName, bound)
-	return err
+	return rewriteSpoolSelection(spoolDir, rel, bound)
 }
 
 // bindSelectionLaunchOutcome re-classifies an already-spooled selection
@@ -350,11 +378,12 @@ func bindSelectionLaunchOutcome(dir, outcome string) error {
 	if outcome != LaunchError && outcome != LaunchFailover {
 		return nil
 	}
-	body, err := os.ReadFile(filepath.Join(dir, selectionName))
+	rel, ok := spoolSelectionRel(dir)
+	if !ok {
+		return nil // no selection spooled for this launch: nothing to bind
+	}
+	body, err := os.ReadFile(filepath.Join(dir, rel))
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil // no selection spooled for this launch: nothing to bind
-		}
 		return err
 	}
 	var rec protocol.CredentialSelection
@@ -372,6 +401,23 @@ func bindSelectionLaunchOutcome(dir, outcome string) error {
 	if err != nil {
 		return err
 	}
-	_, err = writeSpoolFile(dir, selectionName, bound)
-	return err
+	return rewriteSpoolSelection(dir, rel, bound)
+}
+
+// rewriteSpoolSelection durably rewrites one already-spooled selection
+// record. A record found at the earlier build's plain name is moved to the
+// version-safe private name first, and the plain-named copy is removed
+// once the private copy is durable: the spool then holds only bytes a
+// rolled-back Runner's legacy scanner can never enumerate, in whatever
+// order a crash between the two steps lands.
+func rewriteSpoolSelection(dir, rel string, b []byte) error {
+	if _, err := writeSpoolFile(dir, selectionName, b); err != nil {
+		return err
+	}
+	if rel != selectionName {
+		if err := os.Remove(filepath.Join(dir, rel)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }

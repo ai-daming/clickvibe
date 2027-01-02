@@ -45,7 +45,7 @@ func (s *Server) publicJournalBody(ctx context.Context, project, issue, kind, te
 		// The known credential-selection slot is private by its spool role
 		// even when its original never landed or was reclaimed; every other
 		// entry answers through the persisted write-time manifest marker.
-		if f.Rel == p.CredentialSelectionName ||
+		if f.Rel == p.CredentialSelectionName || f.Rel == p.CredentialSelectionSpoolName ||
 			(f.Digest != "" && s.originalAdminOnly(adir, f.Digest)) {
 			hidden = true
 			continue
@@ -105,7 +105,8 @@ func (s *Server) publicJournalRowSummary(ctx context.Context, r logIndexRow, sum
 	if r.Kind != p.JournalKind || summary == "" || r.Project == "" || r.Issue == "" {
 		return summary
 	}
-	if !strings.Contains(summary, p.CredentialSelectionName) {
+	if !strings.Contains(summary, p.CredentialSelectionName) &&
+		!strings.Contains(summary, p.CredentialSelectionSpoolName) {
 		return summary
 	}
 	e, err := s.expandLogRow(ctx, r)
