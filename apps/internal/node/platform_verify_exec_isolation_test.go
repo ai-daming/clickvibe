@@ -294,7 +294,9 @@ func TestPlatformVerifyCommandOutsideWriteFails(t *testing.T) {
 // receipt through a launcher stub that reproduces the observed #1131 host
 // behaviour: the sandbox-exec wrapper process itself starts, refuses to
 // apply the isolation ("sandbox_apply: Operation not permitted") and exits
-// before the requested command could start. The receipt stays an all-untested
+// before the runner-owned launch acknowledgement or the requested command
+// could happen. The missing acknowledgement proves the no-start, so the
+// receipt stays an all-untested
 // record with no execution window — never a failed test — naming the
 // refusal phase and cause, and listing the command as an untested gap so an
 // explicit replay of the same request can re-verify it (the Server reopens
@@ -314,11 +316,12 @@ func TestPlatformVerifySandboxApplyRefusalIsUntested(t *testing.T) {
 	origSandbox := verifySandboxArgv
 	origLauncher := verifyCommandLauncher
 	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
-		return append([]string{"/usr/bin/sandbox-exec"}, argv...), nil
+		return append([]string{"/usr/bin/sandbox-exec", "-p", "(version 1)", "--"}, argv...), nil
 	}
 	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
 		// The sandbox wrapper process: it starts, prints its own opening
-		// sandbox_apply diagnostic and exits before exec'ing the command.
+		// sandbox_apply diagnostic and exits before writing the runner-owned
+		// acknowledgement or exec'ing the command.
 		cmd := exec.CommandContext(ctx, "/bin/sh", "-c",
 			"echo 'sandbox-exec: sandbox_apply: Operation not permitted' >&2; exit 71")
 		cmd.Args = append([]string{argv[0]}, cmd.Args[1:]...)
@@ -372,10 +375,10 @@ func TestPlatformVerifySandboxApplyRefusalIsUntested(t *testing.T) {
 }
 
 // TestPlatformVerifyWrapperRefusalDistinguishesCandidateFailure proves the
-// refusal classification never absorbs a command that really ran: a
-// non-sandbox launcher, or a command that ran inside the boundary and
-// printed the diagnostic itself, keeps its executed failure with the real
-// window and exit.
+// acknowledgement-based refusal classification never absorbs a command that
+// really ran: a non-sandbox launcher, or a command that ran inside the
+// boundary after the acknowledgement was written and printed the diagnostic
+// itself, keeps its executed failure with the real window and exit.
 func TestPlatformVerifyWrapperRefusalDistinguishesCandidateFailure(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("sandbox wrapper refusal is unix-only")
@@ -410,19 +413,32 @@ func TestPlatformVerifyWrapperRefusalDistinguishesCandidateFailure(t *testing.T)
 		t.Fatalf("executed failure lost its window: %+v", res)
 	}
 
-	// The command ran inside the boundary and prints the diagnostic itself
-	// after its own output: only the wrapper's own opening diagnostic is a
-	// refusal, so this stays the command's failure too.
+	// The command ran inside the boundary — the wrapper applied it and the
+	// runner-owned acknowledgement was written before the exec — and prints
+	// the diagnostic itself after its own output. The observed
+	// acknowledgement proves the isolation was in force, so the
+	// wrapper-looking output cannot downgrade the executed failure: this
+	// stays the command's failure with its real exit.
 	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
-		return append([]string{"/usr/bin/sandbox-exec"}, argv...), nil
+		return append([]string{"/usr/bin/sandbox-exec", "-p", "(version 1)", "--"}, argv...), nil
 	}
 	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
-		cmd := exec.CommandContext(ctx, "/bin/sh", "-c",
-			"echo candidate-started; echo 'sandbox-exec: sandbox_apply: refused' >&2; exit 4")
-		cmd.Args = append([]string{argv[0]}, cmd.Args[1:]...)
-		return cmd
+		// Emulate a wrapper that applied the boundary and exec'd the
+		// acknowledged inner launch: the inner argv after "--" already
+		// carries the acknowledgement script and inherits the fd 3 pipe.
+		sep := 0
+		for i, a := range argv {
+			if a == "--" {
+				sep = i
+				break
+			}
+		}
+		inner := argv[sep+1:]
+		return exec.CommandContext(ctx, inner[0], inner[1:]...)
 	}
-	res = runVerifyPrepared(t.Context(), work, []string{"/usr/bin/sandbox-exec", "-c", "exit 4"}, env, cmd,
+	res = runVerifyPrepared(t.Context(), work,
+		[]string{"/usr/bin/sandbox-exec", "-p", "(version 1)", "--", "/bin/sh", "-c",
+			"echo candidate-started; echo 'sandbox-exec: sandbox_apply: refused' >&2; exit 4"}, env, cmd,
 		time.Now().Add(30*time.Second), 30*time.Second)
 	if res.Outcome != p.PlatformVerifyFailed || res.ExitCode == nil || *res.ExitCode != 4 {
 		t.Fatalf("candidate-own diagnostic must keep the executed failure: %+v", res)
@@ -453,12 +469,20 @@ func TestPlatformVerifyMixedIsolationRefusalKeepsExecutedFailure(t *testing.T) {
 		if strings.Contains(strings.Join(argv, " "), "refused-marker") {
 			return nil, errors.New("sandbox executable: lstat /usr: operation not permitted")
 		}
-		return append([]string{"/usr/bin/sandbox-exec"}, argv...), nil
+		return append([]string{"/usr/bin/sandbox-exec", "-p", "(version 1)", "--"}, argv...), nil
 	}
 	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
-		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", "exit 3")
-		cmd.Args = append([]string{argv[0]}, cmd.Args[1:]...)
-		return cmd
+		// Emulate a wrapper that applied the boundary and exec'd the
+		// acknowledged inner launch.
+		sep := 0
+		for i, a := range argv {
+			if a == "--" {
+				sep = i
+				break
+			}
+		}
+		inner := argv[sep+1:]
+		return exec.CommandContext(ctx, inner[0], inner[1:]...)
 	}
 	t.Cleanup(func() {
 		verifySandboxArgv = origSandbox

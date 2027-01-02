@@ -251,23 +251,6 @@ func SandboxArgv(argv []string, dir string, writable []string) ([]string, error)
 	return sandboxArgv(argv, dir, writable)
 }
 
-// SandboxApplyRefusal reports whether a failed sandboxed launch is the
-// macOS sandbox-exec wrapper failing to apply its boundary rather than the
-// wrapped command's own failure (#1131): the launch actually went through
-// the wrapper and the captured output opens with the wrapper's own
-// sandbox_apply diagnostic. A command that ran inside the boundary and
-// merely prints "sandbox_apply" anywhere in its output — or any launch on
-// a platform without the wrapper — stays the command's own failure. The
-// same diagnostic structure is already the intake model-launch contract
-// (intake modelstart_sandbox.go); this is the shared check for other
-// sandboxed launchers that must tell a wrapper refusal from a command exit.
-func SandboxApplyRefusal(wrappedArgv0, output string) bool {
-	if filepath.Base(wrappedArgv0) != "sandbox-exec" {
-		return false
-	}
-	return strings.HasPrefix(strings.TrimLeft(output, " \t"), "sandbox-exec: sandbox_apply:")
-}
-
 // SandboxToolUsable reports whether the platform's filesystem isolation
 // tool itself is present and executable — a proved pre-start isolation
 // fact (#1024): the Runner's own preparation probes it before a Team

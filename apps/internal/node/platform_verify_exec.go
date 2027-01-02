@@ -428,30 +428,40 @@ func verifyRestoreEvidence(argv []string, res p.PlatformVerifyCommandResult) *p.
 }
 
 // runVerifyPrepared launches one already isolated command under the shared
-// deadline and reports its real execution window and outcome. A sandbox
-// process that actually started always keeps its real window and exit as
-// failed evidence — including when the runner is shutting down or the bound
-// expired mid-run; only a command whose sandbox process verifiably never
-// launched is untested.
-// runVerifyPrepared launches one already isolated command under the shared
 // deadline and reports its real execution window and outcome. A command that
 // actually started under the boundary keeps its real window and exit as
 // evidence — including when the runner is shutting down or the bound expired
 // mid-run; an executed command is never downgraded to untested. Only a
 // command whose sandbox process verifiably never launched — or whose sandbox
-// wrapper itself refused to apply the isolation before the command could
-// start — is untested with the bounded refusal phase and cause.
+// wrapper verifiably refused to apply the isolation before the command could
+// start, proven by the missing runner-owned launch acknowledgement (#1131) —
+// is untested with the bounded refusal phase and cause.
 func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cmd p.PlatformVerifyCommand, deadline time.Time, bound time.Duration) p.PlatformVerifyCommandResult {
 	cctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	exe := verifyCommandLauncher(cctx, boxed...)
+	launch, ack, ackErr := verifyLaunchAck(boxed)
+	if ackErr != nil {
+		// The launch contract could not be established, so nothing of the
+		// command ran: this stays a pre-start refusal, never a failed test.
+		return refusedBeforeStartVerifyCommand(cmd, verifyLaunchPrefix+"launch acknowledgement unavailable: "+ackErr.Error())
+	}
+	exe := verifyCommandLauncher(cctx, launch...)
 	exe.Dir = work
 	exe.Env = env
+	if ack != nil {
+		// The acknowledgement rides to the wrapped launch on fd 3, a channel
+		// separate from the candidate output.
+		exe.ExtraFiles = append(exe.ExtraFiles, ack.write)
+	}
 	var out boundedBuffer
 	exe.Stdout, exe.Stderr = &out, &out
 	started := time.Now()
 	err := exe.Run()
 	ended := time.Now()
+	ackSeen := false
+	if ack != nil {
+		ackSeen = ack.settled()
+	}
 	if exe.Process == nil {
 		// The sandbox process itself never launched, so there is no
 		// execution window to preserve and no side effect to check.
@@ -467,6 +477,16 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 		EndedAt:   ended.UTC(),
 	}
 	if err == nil {
+		if ack != nil && !ackSeen {
+			// A zero exit without the acknowledgement breaks the launch
+			// contract and cannot happen under it; the conservative outcome
+			// keeps the receipt non-replayable instead of guessing.
+			res.Outcome = p.PlatformVerifyFailed
+			code := 0
+			res.ExitCode = &code
+			res.Cause = verifyLaunchPrefix + "the launch exited zero without the runner-owned isolation acknowledgement"
+			return res
+		}
 		// The process really exited zero; a shutdown racing the end cannot
 		// turn an observed success into a failure or a skip.
 		res.Outcome = p.PlatformVerifyPassed
@@ -477,13 +497,20 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 	// The sandbox wrapper process itself may refuse to apply the isolation
 	// and exit before the wrapped command ever starts (#1131: a nested
 	// sandbox-exec gets sandbox_apply: Operation not permitted). The wrapper
-	// had no candidate side effects — the requested command never ran — so
-	// the result is untested with the refusal diagnostic, never a failed
-	// test and never a pass. The refusal is the wrapper's own opening
-	// diagnostic, matched only when the launch actually went through the
-	// sandbox wrapper; a candidate that ran inside the boundary and merely
-	// prints such text keeps its real failed exit.
-	if len(boxed) > 0 && team.SandboxApplyRefusal(boxed[0], out.String()) {
+	// had no candidate side effects — the requested command never ran — and
+	// the runner-owned launch acknowledgement (written only after the
+	// boundary was applied and before the original argv executed) is
+	// missing, so the no-start is proven from the launch itself: the
+	// candidate cannot have started without the acknowledgement, and it
+	// cannot unwrite it. The result is untested with the bounded refusal
+	// cause, never a failed test and never a pass. An acknowledgement that
+	// was observed keeps every later failure the candidate's own — a
+	// started command that prints a wrapper-looking diagnostic is
+	// indistinguishable by output but can no longer be mistaken for a
+	// refusal. The one case the acknowledgement cannot separate — a boundary
+	// that was applied but whose original argv then failed to exec — stays
+	// the conservative executed failure below.
+	if ack != nil && !ackSeen {
 		return refusedBeforeStartVerifyCommand(cmd, verifyLaunchPrefix+
 			"the sandbox wrapper refused to apply the filesystem isolation; the command never started: "+
 			p.DiagnosticTail(out.String()))
