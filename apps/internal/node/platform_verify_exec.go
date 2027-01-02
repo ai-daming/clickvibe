@@ -183,6 +183,14 @@ const (
 	verifyMissingPrefix    = "pre-start missing prerequisite: "
 	verifyConstraintPrefix = "pre-start constraint conflict: "
 	verifyPrepPrefix       = p.PlatformVerifyPreparationCause
+
+	// The two host-side isolation refusal phases: the filesystem boundary
+	// could not be established, or the sandbox wrapper itself refused to
+	// apply it before the requested command started. Both are environment
+	// gaps, not test failures, so their results stay untested and an
+	// explicit replay may re-verify them once the host can isolate again.
+	verifyIsolationPrefix = "filesystem isolation unavailable: "
+	verifyLaunchPrefix    = "sandboxed launch: "
 )
 
 // verifyPreStartGap splits one typed pre-start cause into its gap label and
@@ -193,6 +201,8 @@ func verifyPreStartGap(cause string) (label, detail string, ok bool) {
 		{verifyMissingPrefix, "missing prerequisite before start"},
 		{verifyConstraintPrefix, "constraint conflict before start"},
 		{verifyPrepPrefix, "preparation failed before start"},
+		{verifyIsolationPrefix, "filesystem isolation unavailable before start"},
+		{verifyLaunchPrefix, "sandboxed launch refused before start"},
 	} {
 		if strings.HasPrefix(cause, k.prefix) {
 			return k.label, strings.TrimPrefix(cause, k.prefix), true
@@ -299,7 +309,14 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	readable := verifyReadGrants(accepted)
 	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, toolPath, readable)
 	if err != nil {
-		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+err.Error())
+		// The boundary could not be established, so nothing of the command
+		// ran: this is a host environment gap (#1131-style managed hosts
+		// refuse sandbox-exec), not a failed test — the result stays
+		// untested with the refusal phase and bounded cause, and an explicit
+		// replay of the same request re-verifies it once the host isolates
+		// again. A policy refusal of the command itself (empty argv, tool
+		// lookup) keeps its explicit failure below.
+		return refusedBeforeStartVerifyCommand(cmd, verifyIsolationPrefix+err.Error())
 	}
 	// A provably authorized npm consumer entry whose current lockfile is
 	// not installed in this fresh candidate plans one locked restore. It
@@ -416,6 +433,14 @@ func verifyRestoreEvidence(argv []string, res p.PlatformVerifyCommandResult) *p.
 // failed evidence — including when the runner is shutting down or the bound
 // expired mid-run; only a command whose sandbox process verifiably never
 // launched is untested.
+// runVerifyPrepared launches one already isolated command under the shared
+// deadline and reports its real execution window and outcome. A command that
+// actually started under the boundary keeps its real window and exit as
+// evidence — including when the runner is shutting down or the bound expired
+// mid-run; an executed command is never downgraded to untested. Only a
+// command whose sandbox process verifiably never launched — or whose sandbox
+// wrapper itself refused to apply the isolation before the command could
+// start — is untested with the bounded refusal phase and cause.
 func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cmd p.PlatformVerifyCommand, deadline time.Time, bound time.Duration) p.PlatformVerifyCommandResult {
 	cctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -433,7 +458,7 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 		if ctx.Err() != nil || cctx.Err() != nil {
 			return untestedVerifyCommand(cmd, "the bound elapsed before the sandbox process could launch")
 		}
-		return failedBeforeStartVerifyCommand(cmd, "sandboxed launch: "+err.Error()+": "+p.DiagnosticTail(out.String()))
+		return refusedBeforeStartVerifyCommand(cmd, verifyLaunchPrefix+err.Error()+": "+p.DiagnosticTail(out.String()))
 	}
 	res := p.PlatformVerifyCommandResult{
 		Name:      cmd.Name,
@@ -448,6 +473,20 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 		code := 0
 		res.ExitCode = &code
 		return res
+	}
+	// The sandbox wrapper process itself may refuse to apply the isolation
+	// and exit before the wrapped command ever starts (#1131: a nested
+	// sandbox-exec gets sandbox_apply: Operation not permitted). The wrapper
+	// had no candidate side effects — the requested command never ran — so
+	// the result is untested with the refusal diagnostic, never a failed
+	// test and never a pass. The refusal is the wrapper's own opening
+	// diagnostic, matched only when the launch actually went through the
+	// sandbox wrapper; a candidate that ran inside the boundary and merely
+	// prints such text keeps its real failed exit.
+	if len(boxed) > 0 && team.SandboxApplyRefusal(boxed[0], out.String()) {
+		return refusedBeforeStartVerifyCommand(cmd, verifyLaunchPrefix+
+			"the sandbox wrapper refused to apply the filesystem isolation; the command never started: "+
+			p.DiagnosticTail(out.String()))
 	}
 	res.Outcome = p.PlatformVerifyFailed
 	var exit *exec.ExitError
@@ -507,11 +546,30 @@ func untestedVerifyCommand(cmd p.PlatformVerifyCommand, cause string) p.Platform
 	}
 }
 
+// refusedBeforeStartVerifyCommand marks one requested command explicitly
+// untested because the host's filesystem isolation refused before the
+// command could start: either the boundary could not be established, or the
+// sandbox wrapper itself exited before starting the command. Nothing of the
+// command ran, so the result records no execution window and is never a
+// failed test — the receipt stays recheckable under the existing replay
+// contract. Policy refusals of the command itself (empty argv, tool lookup,
+// dependency plan) keep failedBeforeStartVerifyCommand below.
+func refusedBeforeStartVerifyCommand(cmd p.PlatformVerifyCommand, cause string) p.PlatformVerifyCommandResult {
+	return p.PlatformVerifyCommandResult{
+		Name:    cmd.Name,
+		Argv:    cmd.Argv,
+		Outcome: p.PlatformVerifyUntested,
+		Cause:   p.ExecutionDiagnosticSummary(cause, 400),
+	}
+}
+
 // failedBeforeStartVerifyCommand reports one requested command that was
-// refused before it started (e.g. no write boundary could be established):
-// it is an explicit failure with its bounded cause, never passed and never
-// untested — the platform WAS available and the command was not allowed to
-// run, so the request cannot be answered as "not tested here" either.
+// refused before it started by an input or policy validation (an empty
+// acceptance argv, an unlisted or non-executable tool, an invalid dependency
+// plan): it is an explicit failure with its bounded cause, never passed and
+// never untested — the platform WAS available and the command was not
+// allowed to run, so the request cannot be answered as "not tested here"
+// either.
 func failedBeforeStartVerifyCommand(cmd p.PlatformVerifyCommand, cause string) p.PlatformVerifyCommandResult {
 	// The wire contract requires an executed failed command to carry an
 	// ordered window; a refused start has zero duration at the refusal.

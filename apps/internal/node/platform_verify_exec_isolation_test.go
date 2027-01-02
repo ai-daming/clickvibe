@@ -162,8 +162,9 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 
 // TestPlatformVerifyIsolationFailureRefusesCommand makes the write-boundary
 // launcher fail and proves the command never starts, that the runner never
-// falls back to the plain launcher, and that the receipt reports an explicit
-// failure with the bounded cause — never passed, never untested.
+// falls back to the plain launcher, and that the receipt reports the refused
+// command explicitly untested with the bounded refusal cause — never passed,
+// never a failed test — while the recovered command still runs and passes.
 //
 // The injected failure leg is pure controlled orchestration and needs no
 // live boundary, so it never skips. The same-entry recovery leg runs
@@ -225,15 +226,25 @@ func TestPlatformVerifyIsolationFailureRefusesCommand(t *testing.T) {
 		t.Fatalf("receipt post attempts: %d, want 1", len(f.postAttempts))
 	}
 	r := f.postAttempts[0]
-	if r.Outcome != p.PlatformVerifyFailed {
-		t.Fatalf("receipt outcome: %s, want failed; receipt %+v", r.Outcome, r)
+	if r.Outcome != p.PlatformVerifyUntested {
+		t.Fatalf("receipt outcome: %s, want untested; receipt %+v", r.Outcome, r)
 	}
 	if len(r.Commands) != 2 {
 		t.Fatalf("command results: %+v", r.Commands)
 	}
-	if r.Commands[0].Outcome != p.PlatformVerifyFailed ||
+	if r.Commands[0].Outcome != p.PlatformVerifyUntested ||
+		!r.Commands[0].StartedAt.IsZero() || !r.Commands[0].EndedAt.IsZero() || r.Commands[0].ExitCode != nil ||
 		!strings.Contains(r.Commands[0].Cause, "filesystem isolation unavailable") {
 		t.Fatalf("first command result: %+v", r.Commands[0])
+	}
+	foundGap := false
+	for _, g := range r.Gaps {
+		if strings.Contains(g, "filesystem isolation unavailable before start: touch-marker") {
+			foundGap = true
+		}
+	}
+	if !foundGap {
+		t.Fatalf("isolation refusal not listed as an untested gap: %+v", r.Gaps)
 	}
 	if r.Commands[1].Outcome != p.PlatformVerifyPassed {
 		t.Fatalf("recovery command result: %+v", r.Commands[1])
@@ -276,5 +287,214 @@ func TestPlatformVerifyCommandOutsideWriteFails(t *testing.T) {
 	}
 	if res.Cause == "" {
 		t.Fatalf("failed result without a cause: %+v", res)
+	}
+}
+
+// TestPlatformVerifySandboxApplyRefusalIsUntested drives the full Runner
+// receipt through a launcher stub that reproduces the observed #1131 host
+// behaviour: the sandbox-exec wrapper process itself starts, refuses to
+// apply the isolation ("sandbox_apply: Operation not permitted") and exits
+// before the requested command could start. The receipt stays an all-untested
+// record with no execution window — never a failed test — naming the
+// refusal phase and cause, and listing the command as an untested gap so an
+// explicit replay of the same request can re-verify it (the Server reopens
+// exactly this shape under its never-launched replay contract).
+func TestPlatformVerifySandboxApplyRefusalIsUntested(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sandbox wrapper refusal is unix-only")
+	}
+	f, req := newVerifyFixture(t, "issue-sandbox-apply")
+	req.Commands = []p.PlatformVerifyCommand{
+		{Name: "smoke", Argv: []string{"sh", "-c", "echo ran"}},
+	}
+	f.mu.Lock()
+	f.claimAck = func() (int, any) { return 200, f.claimResponse(t, req, 1) }
+	f.mu.Unlock()
+
+	origSandbox := verifySandboxArgv
+	origLauncher := verifyCommandLauncher
+	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+		return append([]string{"/usr/bin/sandbox-exec"}, argv...), nil
+	}
+	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
+		// The sandbox wrapper process: it starts, prints its own opening
+		// sandbox_apply diagnostic and exits before exec'ing the command.
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c",
+			"echo 'sandbox-exec: sandbox_apply: Operation not permitted' >&2; exit 71")
+		cmd.Args = append([]string{argv[0]}, cmd.Args[1:]...)
+		return cmd
+	}
+	t.Cleanup(func() {
+		verifySandboxArgv = origSandbox
+		verifyCommandLauncher = origLauncher
+	})
+
+	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime")}
+	got, err := f.client.runPlatformVerify(t.Context(), cfg, mustClaim(t, f, req))
+	if err != nil {
+		t.Fatalf("runPlatformVerify: %v", err)
+	}
+	if got != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("receipt ack: %s", got)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r := f.postAttempts[0]
+	if r.Outcome != p.PlatformVerifyUntested {
+		t.Fatalf("receipt outcome: %s, want untested; receipt %+v", r.Outcome, r)
+	}
+	if !r.StartedAt.IsZero() || !r.EndedAt.IsZero() {
+		t.Fatalf("all-untested receipt must record no execution window: %+v", r)
+	}
+	if len(r.Commands) != 1 {
+		t.Fatalf("command results: %+v", r.Commands)
+	}
+	c := r.Commands[0]
+	if c.Outcome != p.PlatformVerifyUntested || !c.StartedAt.IsZero() || !c.EndedAt.IsZero() || c.ExitCode != nil {
+		t.Fatalf("wrapper refusal must stay untested with no window: %+v", c)
+	}
+	if !strings.Contains(c.Cause, "sandboxed launch: the sandbox wrapper refused") ||
+		!strings.Contains(c.Cause, "sandbox_apply") {
+		t.Fatalf("refusal cause lost its phase or diagnostic: %q", c.Cause)
+	}
+	foundGap := false
+	for _, g := range r.Gaps {
+		if strings.Contains(g, "sandboxed launch refused before start: smoke") {
+			foundGap = true
+		}
+	}
+	if !foundGap {
+		t.Fatalf("wrapper refusal not listed as an untested gap: %+v", r.Gaps)
+	}
+	if !strings.Contains(r.Cause, "sandboxed launch") {
+		t.Fatalf("receipt cause: %q", r.Cause)
+	}
+}
+
+// TestPlatformVerifyWrapperRefusalDistinguishesCandidateFailure proves the
+// refusal classification never absorbs a command that really ran: a
+// non-sandbox launcher, or a command that ran inside the boundary and
+// printed the diagnostic itself, keeps its executed failure with the real
+// window and exit.
+func TestPlatformVerifyWrapperRefusalDistinguishesCandidateFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("sandbox wrapper refusal is unix-only")
+	}
+	origSandbox := verifySandboxArgv
+	origLauncher := verifyCommandLauncher
+	t.Cleanup(func() {
+		verifySandboxArgv = origSandbox
+		verifyCommandLauncher = origLauncher
+	})
+	// A non-sandbox launcher whose output opens with the wrapper diagnostic:
+	// without the wrapper in the launch there is no isolation refusal, so
+	// this stays the command's own failure.
+	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+		return append([]string{"/bin/inner-launcher"}, argv...), nil
+	}
+	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c",
+			"echo 'sandbox-exec: sandbox_apply: Operation not permitted' >&2; exit 3")
+		cmd.Args = append([]string{argv[0]}, cmd.Args[1:]...)
+		return cmd
+	}
+	work := t.TempDir()
+	_, env, _ := verifyTestEnv(t, work)
+	cmd := p.PlatformVerifyCommand{Name: "nonwrapper", Argv: []string{"sh", "-c", "exit 3"}}
+	res := runVerifyPrepared(t.Context(), work, []string{"/bin/inner-launcher", "-c", "exit 3"}, env, cmd,
+		time.Now().Add(30*time.Second), 30*time.Second)
+	if res.Outcome != p.PlatformVerifyFailed || res.ExitCode == nil || *res.ExitCode != 3 {
+		t.Fatalf("non-wrapper launch must keep the executed failure: %+v", res)
+	}
+	if res.StartedAt.IsZero() || res.EndedAt.IsZero() {
+		t.Fatalf("executed failure lost its window: %+v", res)
+	}
+
+	// The command ran inside the boundary and prints the diagnostic itself
+	// after its own output: only the wrapper's own opening diagnostic is a
+	// refusal, so this stays the command's failure too.
+	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+		return append([]string{"/usr/bin/sandbox-exec"}, argv...), nil
+	}
+	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c",
+			"echo candidate-started; echo 'sandbox-exec: sandbox_apply: refused' >&2; exit 4")
+		cmd.Args = append([]string{argv[0]}, cmd.Args[1:]...)
+		return cmd
+	}
+	res = runVerifyPrepared(t.Context(), work, []string{"/usr/bin/sandbox-exec", "-c", "exit 4"}, env, cmd,
+		time.Now().Add(30*time.Second), 30*time.Second)
+	if res.Outcome != p.PlatformVerifyFailed || res.ExitCode == nil || *res.ExitCode != 4 {
+		t.Fatalf("candidate-own diagnostic must keep the executed failure: %+v", res)
+	}
+	if res.StartedAt.IsZero() || res.EndedAt.IsZero() {
+		t.Fatalf("executed failure lost its window: %+v", res)
+	}
+}
+
+// TestPlatformVerifyMixedIsolationRefusalKeepsExecutedFailure proves a
+// receipt where one command was refused by the host isolation and another
+// really ran and failed stays a failed receipt: the refusal is untested,
+// the executed failure keeps its exit, and the overall conclusion is a
+// failed execution — never promotable to untested by the refused sibling.
+func TestPlatformVerifyMixedIsolationRefusalKeepsExecutedFailure(t *testing.T) {
+	f, req := newVerifyFixture(t, "issue-mixed-isolation")
+	req.Commands = []p.PlatformVerifyCommand{
+		{Name: "refused", Argv: []string{"sh", "-c", "echo refused-marker"}},
+		{Name: "realfail", Argv: []string{"sh", "-c", "exit 3"}},
+	}
+	f.mu.Lock()
+	f.claimAck = func() (int, any) { return 200, f.claimResponse(t, req, 1) }
+	f.mu.Unlock()
+
+	origSandbox := verifySandboxArgv
+	origLauncher := verifyCommandLauncher
+	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+		if strings.Contains(strings.Join(argv, " "), "refused-marker") {
+			return nil, errors.New("sandbox executable: lstat /usr: operation not permitted")
+		}
+		return append([]string{"/usr/bin/sandbox-exec"}, argv...), nil
+	}
+	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", "exit 3")
+		cmd.Args = append([]string{argv[0]}, cmd.Args[1:]...)
+		return cmd
+	}
+	t.Cleanup(func() {
+		verifySandboxArgv = origSandbox
+		verifyCommandLauncher = origLauncher
+	})
+
+	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime")}
+	if got, err := f.client.runPlatformVerify(t.Context(), cfg, mustClaim(t, f, req)); err != nil || got != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("runPlatformVerify: %s %v", got, err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r := f.postAttempts[0]
+	if r.Outcome != p.PlatformVerifyFailed {
+		t.Fatalf("receipt outcome: %s, want failed; receipt %+v", r.Outcome, r)
+	}
+	if len(r.Commands) != 2 {
+		t.Fatalf("command results: %+v", r.Commands)
+	}
+	if r.Commands[0].Outcome != p.PlatformVerifyUntested ||
+		!strings.Contains(r.Commands[0].Cause, "filesystem isolation unavailable: sandbox executable") {
+		t.Fatalf("refused command: %+v", r.Commands[0])
+	}
+	if r.Commands[1].Outcome != p.PlatformVerifyFailed || r.Commands[1].ExitCode == nil || *r.Commands[1].ExitCode != 3 {
+		t.Fatalf("executed failure: %+v", r.Commands[1])
+	}
+	if !strings.Contains(r.Cause, "exit status 3") {
+		t.Fatalf("receipt cause must fold the executed failure: %q", r.Cause)
+	}
+	foundRefused := false
+	for _, g := range r.Gaps {
+		if strings.Contains(g, "filesystem isolation unavailable before start: refused") {
+			foundRefused = true
+		}
+	}
+	if !foundRefused {
+		t.Fatalf("refused sibling not listed as an untested gap: %+v", r.Gaps)
 	}
 }
