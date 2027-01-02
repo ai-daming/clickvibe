@@ -534,6 +534,38 @@ func TestMountMasksSubmounts(t *testing.T) {
 	if strings.Join(masks, ",") != "/opt/work/mnt" || len(rebinds) != 0 {
 		t.Fatalf("child outside the masked destination must not be re-applied: %v, %v", masks, rebinds)
 	}
+
+	// Mounts fully covered by an internal runtime mask need no masks of
+	// their own: the /usr/local mask is applied before every grant and
+	// mount mask and hides everything under it, and the extra masks would
+	// only make bubblewrap create their mountpoint directories on the
+	// mask, polluting it (observed live on a host mounting trees under
+	// /usr/local, Issue #1017). A grant bound at or above the mount
+	// replaces the mask content, so its nested mounts keep their masks.
+	internal := map[string]bool{"/usr/local": true}
+	internalHidden := map[string]bool{"/usr/local": true}
+	usrBinds := []bind{{host: "/usr", box: "/usr"}}
+	usrMounts := []string{
+		"/usr/local",                    // the mask path itself
+		"/usr/local/lib/node_modules/x", // submount under the mask
+		"/usr/local/bin/mihomo",         // submount under the mask
+	}
+	masks, rebinds = mountMasks(usrMounts, usrBinds, tmpfs, internalHidden)
+	masks, _ = dedupeMountMasks(masks, rebinds, internalHidden, internal, nil, nil, nil)
+	if len(masks) != 0 || len(rebinds) != 0 {
+		t.Fatalf("mounts under an internal mask must not be masked again: %v, %v", masks, rebinds)
+	}
+	withBin := []bind{{host: "/h/bin", box: "/usr/local/bin"}}
+	masks, rebinds = mountMasks([]string{"/usr/local/lib/node_modules/x", "/usr/local/bin/mihomo"}, append(usrBinds, withBin...), tmpfs, internalHidden)
+	masks, _ = dedupeMountMasks(masks, rebinds, internalHidden, internal, withBin, nil, nil)
+	if strings.Join(masks, ",") != "/usr/local/bin/mihomo" || len(rebinds) != 0 {
+		t.Fatalf("a nested mount under a grant inside the mask keeps its mask; mounts outside the grant stay covered: %v, %v", masks, rebinds)
+	}
+	masks, rebinds = mountMasks([]string{"/usr/local/lib/node_modules/x", "/usr/local/bin/mihomo"}, usrBinds, tmpfs, internalHidden)
+	masks, _ = dedupeMountMasks(masks, rebinds, internalHidden, internal, []bind{{host: "/usr/local", box: "/usr/local"}}, nil, nil)
+	if strings.Join(masks, ",") != "/usr/local/lib/node_modules/x,/usr/local/bin/mihomo" || len(rebinds) != 0 {
+		t.Fatalf("nested mounts under a covering grant keep their masks: %v, %v", masks, rebinds)
+	}
 }
 
 func TestMountinfoTruncatedTableFailsClosed(t *testing.T) {
@@ -871,6 +903,54 @@ func TestArgvSystemRuntimeMaskProjectedOverAliases(t *testing.T) {
 	}
 	if argv[maskIdx-1] != "--tmpfs" || rebindIdx < 0 || rebindIdx < maskIdx {
 		t.Fatalf("/usr/local mask or tool re-bind wrong: %v", argv)
+	}
+}
+
+// TestArgvInternalMaskCoversNestedMounts is the regression for the live
+// /usr/local boundary failure on a host that mounts trees under /usr/local
+// (a tmpfs on /usr/local with submounts below it): the /usr/local mask
+// already hides those mounts completely, so no nested mount masks may be
+// emitted — bubblewrap would create their mountpoint directories on the
+// mask, and the masked /usr/local would stop being empty (a lib/ tree and
+// a bin sibling appeared, Issue #1017).
+func TestArgvInternalMaskCoversNestedMounts(t *testing.T) {
+	dir := t.TempDir()
+	tool := filepath.Join(t.TempDir(), "fsbox-tool")
+	if err := os.WriteFile(tool, []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	table := "1 0 8:1 / / rw - ext4 - rw\n" +
+		"2 1 8:1 /usr /usr ro - ext4 - rw\n" +
+		"3 2 0:42 / /usr/local rw - tmpfs - rw\n" +
+		"4 3 8:1 /pkg /usr/local/lib/node_modules/pkg rw - ext4 - rw\n" +
+		"5 3 8:1 /mihomo /usr/local/bin/mihomo rw - ext4 - rw\n"
+	path := filepath.Join(dir, "mountinfo")
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+	argv, err := Argv([]string{"sh"}, Spec{
+		Dir:           t.TempDir(),
+		SystemRuntime: true,
+		Aliases:       []Alias{{Host: tool, Box: "/usr/local/bin/fsbox-tool"}},
+	})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	joined := strings.Join(argv, "\n")
+	if !strings.Contains(joined, "--tmpfs\n/usr/local") {
+		t.Fatalf("internal /usr/local mask missing: %v", argv)
+	}
+	for _, banned := range []string{"--tmpfs\n/usr/local/lib", "--tmpfs\n/usr/local/bin/mihomo"} {
+		if strings.Contains(joined, banned) {
+			t.Fatalf("redundant nested mount mask %q would pollute the /usr/local mask: %v", banned, argv)
+		}
+	}
+	// The authorized tool grant itself is unaffected.
+	if !strings.Contains(joined, "--ro-bind\n"+tool+"\n/usr/local/bin/fsbox-tool") {
+		t.Fatalf("authorized /usr/local tool grant missing: %v", argv)
 	}
 }
 

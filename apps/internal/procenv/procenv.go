@@ -170,6 +170,17 @@ func BaseEntry(key string) bool {
 	return localeEnv[k] || certEnv[k] || proxyEnv[k] || systemEnv[k]
 }
 
+// RewrittenEntry reports whether a base-environment name BaseEnv rewrites
+// or may drop when it composes the managed environment: proxy entries lose
+// their userinfo, collapse to a canonical spelling across cases and are
+// dropped when nothing usable remains. A caller that reads such a name from
+// its own process environment therefore does not see the value a managed
+// child actually receives and must not report one; every other
+// BaseEntry-allowed family passes through verbatim.
+func RewrittenEntry(key string) bool {
+	return proxyEnv[normalizedKey(key)]
+}
+
 // CredentialEntry reports whether an environment variable name carries a
 // credential or authentication entry point a managed process must not
 // inherit. It covers the Runner's own credentials, the Feishu/GitHub/SSH

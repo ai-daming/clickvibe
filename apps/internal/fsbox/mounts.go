@@ -160,12 +160,23 @@ func unescapeMount(p string) string {
 //
 // A masked destination covered by a re-applied child grant stays: the
 // grant's recursive bind re-exposes that subtree, so the submounts inside
-// it still need their masks. Masks under a caller Hide entry or an
-// internal mask (already exact-deduplicated by the hidden set) are dropped
-// the same way when no re-applied grant covers them. The rebinds are
-// returned unchanged: their deduplication against host/box pairs is
-// independent of which mask emitted them.
-func dedupeMountMasks(masks []string, rebinds []bind, hidden map[string]bool, priorRO, priorRW []bind) ([]string, []bind) {
+// it still need their masks. Masks under a caller Hide entry are dropped
+// the same way when no re-applied grant covers them.
+//
+// The internal runtime masks (hideInternal) are the same class of
+// already-masked destination, one argv position earlier: a tmpfs bubblewrap
+// applies before every grant and every mount mask, so a mount under one
+// needs no mask of its own — the parent mask hides it completely, and an
+// extra mask would only make bubblewrap create its mountpoint directories
+// on the covering mask, polluting it with entries the boundary must keep
+// empty (observed live on a host mounting trees under /usr/local: the
+// nested mount masks grew a lib/ tree and a bin sibling onto the /usr/local
+// mask, Issue #1017). A grant at or above the mount is bound after the
+// internal mask and re-exposes the subtree, so mounts under such a grant
+// keep their dedicated masks alongside the re-applied child grants.
+// The rebinds are returned unchanged: their deduplication against
+// host/box pairs is independent of which mask emitted them.
+func dedupeMountMasks(masks []string, rebinds []bind, hidden, internal map[string]bool, grants, priorRO, priorRW []bind) ([]string, []bind) {
 	covered := func(p string) bool {
 		for _, r := range priorRO {
 			if containsPath(r.box, p) {
@@ -184,22 +195,42 @@ func dedupeMountMasks(masks []string, rebinds []bind, hidden map[string]bool, pr
 		}
 		return false
 	}
-	shadowed := func(p string) bool {
-		for h := range hidden {
-			if containsPath(h, p) {
-				return true
-			}
-		}
-		for _, a := range masks {
-			if a != p && containsPath(a, p) {
+	granted := func(p string) bool {
+		// g.box is p itself or an ancestor: bound after the internal mask,
+		// so the mount enters through the grant's own recursive bind and
+		// keeps a dedicated mask.
+		for _, g := range grants {
+			if containsPath(g.box, p) {
 				return true
 			}
 		}
 		return false
 	}
+	shadowed := func(p string) (masked, byInternal bool) {
+		for h := range hidden {
+			if containsPath(h, p) {
+				masked = true
+				break
+			}
+		}
+		for h := range internal {
+			if containsPath(h, p) {
+				masked, byInternal = true, true
+				break
+			}
+		}
+		for _, a := range masks {
+			if a != p && containsPath(a, p) {
+				masked = true
+				break
+			}
+		}
+		return masked, byInternal
+	}
 	var out []string
 	for _, m := range masks {
-		if shadowed(m) && !covered(m) {
+		sh, underInternal := shadowed(m)
+		if sh && !covered(m) && !(underInternal && granted(m)) {
 			continue
 		}
 		out = append(out, m)

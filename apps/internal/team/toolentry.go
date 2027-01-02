@@ -185,7 +185,8 @@ func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, 
 // returning it with the resolved map populated for callers that map the
 // selection into evidence. No second plan is ever built from the argv.
 func (t *team) planAndResolveToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool) (*toolPlan, []string, []string, func(), error) {
-	plan, err := t.buildToolchainPlanWith(ctx, argv, wt, extra)
+	dirs := t.toolchainDirs()
+	plan, err := buildToolchainPlanWithDirs(ctx, argv, wt, extra, dirs)
 	if err != nil {
 		return nil, nil, nil, func() {}, err
 	}
@@ -196,7 +197,10 @@ func (t *team) planAndResolveToolchain(ctx context.Context, argv []string, wt, t
 		// empty argv.
 		return plan, append([]string(nil), argv...), nil, func() {}, nil
 	}
-	launch, additions, closeFn, err := t.resolveToolchainPlan(ctx, plan, argv, wt, tmp, env, extraWritable)
+	if err := plan.chooseVersions(plan.required); err != nil {
+		return plan, nil, nil, func() {}, err
+	}
+	launch, additions, closeFn, err := t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, dirs, nil, nil)
 	if err != nil {
 		return plan, nil, nil, func() {}, err
 	}
@@ -207,26 +211,20 @@ func (t *team) planAndResolveToolchain(ctx context.Context, argv []string, wt, t
 // environment additions and close function, recording each family's
 // resolved tool on the plan for evidence mapping.
 func (t *team) resolveToolchainPlan(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
-	return t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, nil, nil)
+	return t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, t.toolchainDirs(), nil, nil)
 }
 
 // resolveToolchainPlanWith resolves a plan with optional already-selected
 // shared families (preResolved) and their close functions (preCloses). A
 // pre-resolved family is never resolved a second time; its close runs with
 // every installation acquired here under the same all-or-nothing cleanup.
-func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable []string, preResolved map[toolenv.Tool]*resolvedTool, preCloses []func() error) ([]string, []string, func(), error) {
+func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable, dirs []string, preResolved map[toolenv.Tool]*resolvedTool, preCloses []func() error) ([]string, []string, func(), error) {
 	closes := append([]func() error(nil), preCloses...)
 	closeAll := func() {
 		for i := len(closes) - 1; i >= 0; i-- {
 			_ = closes[i]()
 		}
 	}
-	// One read of the frozen development-tool directories per command
-	// execution (#1198 wave 2): every family of this command selects under
-	// the same effective snapshot, through the team.toolchainDirs()
-	// consumption entry. The live configuration refresh updates the entry's
-	// source between executions; a command never mixes two configurations.
-	dirs := t.toolchainDirs()
 	resolved := map[toolenv.Tool]*resolvedTool{}
 	for tool, res := range preResolved {
 		resolved[tool] = res
@@ -255,13 +253,13 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 	// run under the real boundary records its cause and the next candidate
 	// decides, so a broken first choice never blocks a usable second one.
 	if len(plan.devTools) > 0 {
-		if err := resolveDevTools(ctx, plan.devTools, wt, tmp, env, extraWritable); err != nil {
+		if err := resolveDevTools(ctx, plan.devTools, wt, tmp, env, extraWritable, resolved[toolenv.JDK]); err != nil {
 			closeAll()
 			return nil, nil, func() {}, err
 		}
 	}
-	additions := toolchainAdditions(plan, resolved, tmp, env)
-	additions, derr := devToolAdditions(plan, additions, tmp)
+	additions := toolchainAdditions(plan, resolved, tmp, env, configuredManagedFamilies(dirs))
+	additions, derr := selectedToolPath(plan, resolved, additions, tmp, env)
 	if derr != nil {
 		closeAll()
 		return nil, nil, func() {}, derr
@@ -316,20 +314,32 @@ func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp stri
 	// the same cache/guard/supply seams; Go/Node-only commands keep the
 	// shared execprep preparation above, including its actual tool and
 	// companion npm version evidence.
+	dirs := t.toolchainDirs()
 	if planNeedsTeamFamilies(argv, extra) {
-		return t.preparePlanToolchain(ctx, argv, wt, tmp, env, extraWritable, extra, requirement)
+		return t.preparePlanToolchain(ctx, argv, wt, tmp, env, extraWritable, extra, requirement, dirs)
 	}
-	return execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, extraWritable, extra, requirement))
+	result, err := execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, extraWritable, extra, requirement, dirs))
+	configured := configuredManagedFamilies(dirs)
+	for _, sel := range result.Selections {
+		dir := nodeLauncherBinDir(sel)
+		if configured[sel.Tool] {
+			dir = filepath.Dir(sel.Entry)
+		}
+		if dir != "" && sel.Release == "" {
+			result.Additions = prependDevToolDirs("", []string{dir}, result.Additions, env)
+		}
+	}
+	return result, err
 }
 
 // sharedPrepareRequest builds the shared execution-preparation request for
 // Team with its validated cache, supply, normalization and write-guard seams.
-func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement) execprep.Request {
+func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement, dirs []string) execprep.Request {
 	// The shared candidate strategy's two seams: every managed Go/Node host
 	// selection — formal checks included — enumerates the same ordered
 	// candidates and verifies the accepted one under the same real boundary
 	// as the Team plan flow.
-	candidates, verify := t.toolchainHostCandidateSeams(env, wt, tmp, extraWritable)
+	candidates, verify := toolchainHostCandidateSeams(dirs, env, wt, tmp, extraWritable)
 	return execprep.Request{
 		Argv:           argv,
 		Worktree:       wt,
@@ -337,7 +347,7 @@ func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWri
 		Env:            env,
 		ExtraWritable:  extraWritable,
 		ExtraFamilies:  extra,
-		HostDirs:       t.toolchainDirs(),
+		HostDirs:       dirs,
 		HostCandidates: candidates,
 		VerifyHost:     verify,
 		Cache: func() (path, root, issue string) {

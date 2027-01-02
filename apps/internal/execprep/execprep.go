@@ -169,13 +169,10 @@ type Request struct {
 	// candidate records its phase and cause and the next one decides. nil
 	// keeps the built-in single controlled-PATH lookup (one candidate).
 	HostCandidates func(bin string) []string
-	// VerifyHost verifies one accepted host candidate inside the run's real
-	// sandbox boundary before the selection stands: the exact launch the
-	// command itself will use, with exactly the read grants the selection
-	// travels with. It returns the verified version ("" keeps the probed
-	// one) or the failing phase and bounded cause; a refused candidate
-	// records its cause and the next candidate decides. nil keeps the
-	// unchanged probe-only acceptance.
+	// VerifyHost probes the runtime version inside the run's sandbox, then
+	// verifies the requested companion executable if it differs from the
+	// runtime. A refusal records the phase and cause before trying the next
+	// candidate. Without this hook the host runtime provides the version.
 	VerifyHost func(ctx context.Context, tool toolenv.Tool, entry, bin string) (version, phase, cause string)
 }
 
@@ -185,6 +182,7 @@ type Selection struct {
 	Version       string       // the canonical target release version the choice was made against (Node leading "v" removed)
 	ActualVersion string       // actual version probed from the selected Go/Node binary ("" when it could not be verified)
 	NPMVersion    string       // actual version reported by the selected Node distribution's own companion npm ("" for Go or when unavailable)
+	Companions    []string     // verified companion executables exposed on the member PATH
 	Source        string       // "host" (compatible host binary reused) or "managed" (provisioned release)
 	Entry         string       // the absolute binary that must actually launch
 	Release       string       // the managed release directory, "" for a host entry

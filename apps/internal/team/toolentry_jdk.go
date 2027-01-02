@@ -79,6 +79,12 @@ func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string
 			return
 		}
 		binDir := filepath.Dir(real)
+		javacEntry := filepath.Join(binDir, "javac"+exeSuffix())
+		realJavac, javacErr := filepath.EvalSymlinks(javacEntry)
+		if javacErr == nil && (jdkSystemLauncherPath(realJavac) || filepath.Dir(realJavac) != binDir) {
+			attempts.record("host probe %s: javac at %s resolves outside the selected JDK bin directory", origin, javacEntry)
+			return
+		}
 		javaEntry := real
 		probeEnv := jdkEffectiveProbeEnv(env, home, binDir)
 		// The probe's read grants are exactly the selection's: the resolved
@@ -97,8 +103,7 @@ func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string
 			attempts.record("host probe %s: java version %s does not satisfy the requested %s", origin, javaVersion, req.request)
 			return
 		}
-		javacEntry := filepath.Join(binDir, "javac"+exeSuffix())
-		if _, err := os.Stat(javacEntry); err != nil {
+		if javacErr != nil {
 			attempts.record("host probe %s: javac is missing or did not report a version; only a complete JDK with a working compiler satisfies compilation", origin)
 			return
 		}
@@ -125,7 +130,7 @@ func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string
 		}
 		selected = &resolvedTool{
 			tool:     toolenv.JDK,
-			binDir:   filepath.Join(home, "bin"),
+			binDir:   binDir,
 			entry:    entry,
 			javaHome: home,
 			actual:   javaVersion,

@@ -33,7 +33,7 @@ func TestDevToolFromConfiguredDirIsPreparedAndSelected(t *testing.T) {
 	writeRealScript(t, make, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'GNU Make 4.3'; else exit 0; fi\n")
 	tk, wt, tmp := unitToolchainTeamWithDirs(t, "", []string{dir})
 
-	res, err := tk.preparePlanToolchain(context.Background(), []string{"make", "all"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
+	res, err := tk.prepareToolchain(context.Background(), []string{"make", "all"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("configured make preparation failed: %v", err)
 	}
@@ -41,13 +41,10 @@ func TestDevToolFromConfiguredDirIsPreparedAndSelected(t *testing.T) {
 	if want := make; len(res.Launch) == 0 || res.Launch[0] != want {
 		t.Fatalf("launch = %v, want the configured %q pinned", res.Launch, want)
 	}
-	// A bare pinned entry needs no PATH addition of its own (the same rule
-	// as a pinned host managed family); a shell string resolves through
-	// PATH, so there the configured directory leads.
-	if pathAdd := pathAddition(res.Additions); pathAdd != "" {
-		t.Fatalf("pinned bare entry must not add PATH, got %q", pathAdd)
+	if pathAdd := pathAddition(res.Additions); !strings.HasPrefix(pathAdd, "PATH="+dir+string(os.PathListSeparator)) {
+		t.Fatalf("pinned launch must pass the selected make directory on PATH, got %q", pathAdd)
 	}
-	shellRes, err := tk.preparePlanToolchain(context.Background(), []string{"sh", "-c", "cd . && make all"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
+	shellRes, err := tk.prepareToolchain(context.Background(), []string{"sh", "-c", "cd . && make all"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("shell make preparation failed: %v", err)
 	}
@@ -77,7 +74,7 @@ func TestDevToolOutsideAuthoritativeListOrConfigRunsUntouched(t *testing.T) {
 	tk, wt, tmp := unitToolchainTeamWithDirs(t, "", []string{dir})
 
 	// A command word outside the authoritative list is never prepared.
-	res, err := tk.preparePlanToolchain(context.Background(), []string{"gotool", "run"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
+	res, err := tk.prepareToolchain(context.Background(), []string{"gotool", "run"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("unknown command word must run untouched: %v", err)
 	}
@@ -87,7 +84,7 @@ func TestDevToolOutsideAuthoritativeListOrConfigRunsUntouched(t *testing.T) {
 	}
 
 	// A supported tool no configured directory carries runs untouched too.
-	res2, err := tk.preparePlanToolchain(context.Background(), []string{"cmake", ".."}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
+	res2, err := tk.prepareToolchain(context.Background(), []string{"cmake", ".."}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("unconfigured supported tool must run untouched: %v", err)
 	}
@@ -107,7 +104,7 @@ func TestDevToolUnusableConfiguredCandidateFailsPreStartWithCause(t *testing.T) 
 	dir := filepath.Join(base, "buildtools")
 	writeRealScript(t, filepath.Join(dir, "make"), "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'GNU Make 4.3'; fi\n")
 	tk, wt, tmp := unitToolchainTeamWithDirs(t, "", []string{dir})
-	res, err := tk.preparePlanToolchain(context.Background(), []string{"make", "all"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
+	res, err := tk.prepareToolchain(context.Background(), []string{"make", "all"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
 	defer func() {
 		if res.Close != nil {
 			res.Close()
@@ -171,7 +168,7 @@ func TestDevToolsRealMakeFromConfiguredDir(t *testing.T) {
 	useRealSandboxProbe(t)
 	t.Setenv("PATH", emptyHostPath(t))
 	tk, wt, tmp := unitToolchainTeamWithDirs(t, "", []string{filepath.Dir(real)})
-	res, err := tk.preparePlanToolchain(context.Background(), []string{"make", "--version"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
+	res, err := tk.prepareToolchain(context.Background(), []string{"make", "--version"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("real configured make preparation failed: %v", err)
 	}

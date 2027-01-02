@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // toolchainDirExecutable returns the absolute path of one executable the
@@ -94,4 +95,42 @@ func toolchainDirJavaCandidates(dirs []string) []string {
 		}
 	}
 	return out
+}
+
+// configuredManagedFamilies detects a configured family without treating a
+// companion launcher as a standalone tool or an independent runtime.
+func configuredManagedFamilies(dirs []string) map[toolenv.Tool]bool {
+	families := map[toolenv.Tool]bool{}
+	for _, family := range memberResolutionOrder {
+		names := managedFamilyEntries(family)
+		for _, dir := range dirs {
+			for _, name := range names {
+				if _, found := toolchainDirExecutable(dir, name); found {
+					families[family] = true
+					break
+				}
+			}
+			if families[family] {
+				break
+			}
+		}
+	}
+	return families
+}
+
+func managedFamilyEntries(family toolenv.Tool) []string {
+	if family == toolenv.JDK {
+		return []string{"java", "javac"}
+	}
+	return append([]string{planEntryForFamily(family)}, memberToolCompanions(family)...)
+}
+
+func memberToolCompanions(family toolenv.Tool) []string {
+	switch family {
+	case toolenv.Go:
+		return []string{"gofmt"}
+	case toolenv.Node:
+		return []string{"npm", "npx", "corepack"}
+	}
+	return nil
 }

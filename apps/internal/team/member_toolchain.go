@@ -192,26 +192,6 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 	// through the team.toolchainDirs() consumption entry.
 	dirs := t.toolchainDirs()
 	asm = memberAssembly{close: func() {}}
-	// The configured development tools (#1198): a supported tool the frozen
-	// directories carry is selected through the one shared candidate
-	// strategy — the frozen precedence order and the verified probe — and
-	// its selected directory leads the member PATH, with the exact verified
-	// entry travelling as the read grant. A tool no configured directory
-	// carries resolves through the ambient PATH exactly as before; a
-	// candidate that cannot run under the real boundary records a note and
-	// the member keeps the ambient tool — assembly never blocks the launch.
-	var devResolved []*devToolRequirement
-	for _, spec := range toolenv.DevTools {
-		req := planDevTool(spec.Name, dirs)
-		if req == nil {
-			continue
-		}
-		if err := resolveDevTools(ctx, []*devToolRequirement{req}, wt, tmp, env, nil); err != nil {
-			asm.note(err.Error())
-			continue
-		}
-		devResolved = append(devResolved, req)
-	}
 
 	// Every return path, including a worktree with no declarations, states
 	// the sandbox environment facts once after the per-family diagnostics.
@@ -224,11 +204,6 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 		asm.finishStatesOverflow()
 	}()
 	snap := checkenv.DiscoverDeclarations(ctx, newWorktreeReader(wt))
-	if len(snap.Entries) == 0 && len(snap.Unknowns) == 0 {
-		applyMemberDevTools(&asm, devResolved, tmp)
-		return asm
-	}
-
 	// Conflicts exclude their family outright: the resolver's provable-empty
 	// rule already named every source.
 	skip := map[toolenv.Tool]bool{}
@@ -279,19 +254,21 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 	// collapseGoMinimumConstraints applies before the shared chooser.
 	plan := &toolPlan{byTool: map[toolenv.Tool]*toolRequirement{}}
 	constraints := map[toolenv.Tool][]string{}
+	declared := map[toolenv.Tool][]checkenv.Fact{}
 	for _, e := range snap.Entries {
 		for _, f := range snap.StepFacts(e.Index) {
 			if f.Kind != checkenv.FactHard {
 				continue
 			}
-			fam, entry := familyForFactTool(f.Tool)
+			fam, _ := familyForFactTool(f.Tool)
 			if !fam.Valid() || skip[fam] {
 				continue
 			}
 			if fam == toolenv.Pnpm {
 				plan.add(toolenv.Node, "node", false)
 			}
-			plan.add(fam, entry, false)
+			plan.add(fam, planEntryForFamily(fam), false)
+			declared[fam] = append(declared[fam], f)
 			if versionFactTool(fam) != f.Tool || f.Constraint == "" {
 				continue
 			}
@@ -333,6 +310,16 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 			fam, u.Cause, originFile(u.Origin.File), familyDefaultVersion(fam)))
 	}
 
+	// A configured directory can opt an undeclared family into the same
+	// plan as a declaration. Version choice and fallback stay with the
+	// family. In particular, pnpm still requires an exact declaration.
+	configured := configuredManagedFamilies(dirs)
+	for _, family := range memberResolutionOrder {
+		if configured[family] && !skip[family] && !plan.needs(family) {
+			plan.add(family, planEntryForFamily(family), false)
+		}
+	}
+
 	resolved := map[toolenv.Tool]*resolvedTool{}
 	var closes []func() error
 	var kept []*toolRequirement
@@ -346,26 +333,7 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 		if req == nil || skip[tool] {
 			continue
 		}
-		familyConstraints := constraints[tool]
-		if tool == toolenv.Go {
-			familyConstraints = collapseGoMinimumConstraints(familyConstraints)
-		}
-		request, ranges, err := chooseRequestedVersion(tool, familyConstraints)
-		if err != nil {
-			asm.note(fmt.Sprintf("%s: %s; %s assembly skipped, other families and checks continue",
-				tool, err.Error(), tool))
-			continue
-		}
-		if !(toolenv.Spec{Tool: tool, Version: request}).Valid() {
-			asm.note(fmt.Sprintf("%s: declared version %q is not a usable release request; assembly skipped", tool, request))
-			continue
-		}
-		if tool == toolenv.Pnpm && resolved[toolenv.Node] == nil {
-			asm.note("pnpm: no selected Node.js runtime (its declaration failed or none exists); pnpm assembly skipped")
-			continue
-		}
-		req.request, req.ranges = request, ranges
-		res, rerr := t.resolveCommandTool(ctx, []string{req.entry}, req, resolved, wt, tmp, env, nil, dirs)
+		res, rerr := t.resolveMemberTool(ctx, req, constraints[tool], declared[tool], resolved, wt, tmp, env, dirs)
 		if rerr != nil {
 			asm.note(fmt.Sprintf("%s: %s; assembly skipped, other families and checks continue",
 				tool, rerr.Error()))
@@ -377,13 +345,33 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 		resolved[tool] = res
 		kept = append(kept, req)
 	}
+	for _, req := range kept {
+		if !configured[req.tool] {
+			continue
+		}
+		res := resolved[req.tool]
+		for _, name := range memberToolCompanions(req.tool) {
+			entry, ok := toolchainDirExecutable(res.binDir, name)
+			if !ok {
+				continue
+			}
+			if res.releaseDir == "" {
+				_, phase, cause := verifyHostCandidate(ctx, req.tool, entry, req.entry, env, env, wt, tmp, nil)
+				if cause != "" {
+					asm.note(fmt.Sprintf("%s: %s: %s", entry, phase, cause))
+					continue
+				}
+			}
+			res.companions = append(res.companions, entry)
+		}
+	}
 	if len(kept) > 0 {
 		familyPlan := &toolPlan{byTool: map[toolenv.Tool]*toolRequirement{}, required: kept}
 		for _, req := range kept {
 			familyPlan.byTool[req.tool] = req
 		}
 		asm.close = finish
-		asm.additions = toolchainAdditions(familyPlan, resolved, tmp, env)
+		asm.additions = toolchainAdditions(familyPlan, resolved, tmp, env, configured)
 		for _, req := range kept {
 			res := resolved[req.tool]
 			source := execprep.SourceHost
@@ -397,33 +385,78 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 				Source:        source,
 				Entry:         res.entry,
 				Release:       res.releaseDir,
+				Companions:    res.companions,
 			})
 		}
 	}
-	applyMemberDevTools(&asm, devResolved, tmp)
-	return asm
-}
-
-// applyMemberDevTools maps the resolved configured development tools into
-// the assembly: the exact verified entry as the read grant and the
-// selected-entries staging (when two directories mutually shadow) and
-// selected directories leading the member PATH. A staging failure is a
-// note, not a launch failure: the member keeps the configured directories'
-// PATH and the ambient fallback exactly as before.
-func applyMemberDevTools(asm *memberAssembly, devResolved []*devToolRequirement, tmp string) {
-	if len(devResolved) == 0 {
-		return
+	// Non-managed tools use the same candidate and sandbox probe as checks.
+	// Gradle's launcher receives the JDK already selected for this launch.
+	var devResolved []*devToolRequirement
+	for _, spec := range toolenv.DevTools {
+		req := planDevTool(spec.Name, dirs)
+		if req == nil {
+			continue
+		}
+		if err := resolveDevTools(ctx, []*devToolRequirement{req}, wt, tmp, env, nil, resolved[toolenv.JDK]); err != nil {
+			asm.note(err.Error())
+			continue
+		}
+		devResolved = append(devResolved, req)
 	}
-	asm.selections = append(asm.selections, devToolSelections(devResolved)...)
-	stage, err := stageDevToolBin(devResolved, tmp)
+	additions, err := selectedToolPath(&toolPlan{required: kept, devTools: devResolved}, resolved, asm.additions, tmp, env)
 	if err != nil {
 		asm.note(err.Error())
+		asm.additions = nil
+		asm.selections = nil
+		return asm
 	}
-	asm.additions = prependDevToolDirs(stage, devToolDirs(devResolved), asm.additions)
+	asm.additions = additions
+	asm.selections = append(asm.selections, devToolSelections(devResolved)...)
+	return asm
 }
 
 // memberTmpDir is the member's private temporary directory (the additions'
 // task-private wiring base).
 func memberTmpDir(teamDir, id string) string {
 	return filepath.Join(teamDir, "tmp", id)
+}
+
+// Resolve member declarations through the same preparation used by formal
+// checks, while retaining discovery across the entire member worktree.
+func (t *team) resolveMemberTool(ctx context.Context, req *toolRequirement, constraints []string, facts []checkenv.Fact, resolved map[toolenv.Tool]*resolvedTool, wt, tmp string, env, dirs []string) (*resolvedTool, error) {
+	argv := []string{req.entry}
+	if req.tool == toolenv.Go || req.tool == toolenv.Node {
+		if req.tool == toolenv.Go {
+			minimum := collapseGoMinimumConstraints(constraints)
+			var relevant []checkenv.Fact
+			for _, fact := range facts {
+				if containsString(minimum, fact.Constraint) {
+					relevant = append(relevant, fact)
+				}
+			}
+			facts = relevant
+		}
+		requirement, err := execprep.ResolveFacts(facts, req.entry)
+		if err != nil {
+			return nil, err
+		}
+		prepared, err := execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, nil, nil, requirement, dirs))
+		if err != nil {
+			return nil, err
+		}
+		sel := prepared.Selections[0]
+		req.request = sel.Version
+		res := resolvedSharedTool(sel)
+		res.closeFn = func() error { prepared.Close(); return nil }
+		return res, nil
+	}
+	request, ranges, err := chooseRequestedVersion(req.tool, constraints)
+	if err != nil {
+		return nil, err
+	}
+	if req.tool == toolenv.Pnpm && resolved[toolenv.Node] == nil {
+		return nil, fmt.Errorf("no selected Node.js runtime (its declaration failed or none exists)")
+	}
+	req.request, req.ranges = request, ranges
+	return t.resolveCommandTool(ctx, argv, req, resolved, wt, tmp, env, nil, dirs)
 }

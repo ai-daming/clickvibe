@@ -191,6 +191,17 @@ func (t *team) buildToolchainPlan(ctx context.Context, argv []string, wt string)
 // families (for example a wrapper's statically traced invocations). Extra
 // families are added additively and never rewrite or pin the wrapper argv.
 func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt string, extra []toolenv.Tool) (*toolPlan, error) {
+	plan, err := buildToolchainPlanWithDirs(ctx, argv, wt, extra, t.toolchainDirs())
+	if err == nil && plan != nil {
+		err = plan.chooseVersions(plan.required)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+func buildToolchainPlanWithDirs(ctx context.Context, argv []string, wt string, extra []toolenv.Tool, dirs []string) (*toolPlan, error) {
 	if len(argv) == 0 {
 		return nil, nil
 	}
@@ -230,6 +241,14 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 	var primary *toolRequirement
 	if wrapper {
 		primary = plan.add(toolenv.JDK, "java", true)
+		if base == "gradle" {
+			if req := planDevTool(rawTarget, dirs); req != nil {
+				plan.devTools = []*devToolRequirement{req}
+				if direct {
+					plan.pinDev = req
+				}
+			}
+		}
 	} else if tool, entry := primaryToolForCommand(base); tool != "" {
 		primary = plan.add(tool, entry, true)
 		if tool == toolenv.Pnpm {
@@ -240,7 +259,7 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 		// frozen directories carry is prepared through the one shared
 		// candidate strategy — the frozen precedence order and the verified
 		// probe — anything else runs untouched.
-		if req := planDevTool(rawTarget, t.toolchainDirs()); req != nil {
+		if req := planDevTool(rawTarget, dirs); req != nil {
 			plan.devTools = []*devToolRequirement{req}
 		}
 	}
@@ -307,17 +326,14 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 			plan.pinDev = plan.devTools[0]
 		}
 	}
-	if err := plan.chooseVersions(); err != nil {
-		return nil, err
-	}
 	return plan, nil
 }
 
 // chooseVersions checks conflicts for the required tools and derives each
 // tool's requested release version from the entry's hard facts.
-func (p *toolPlan) chooseVersions() error {
+func (p *toolPlan) chooseVersions(required []*toolRequirement) error {
 	for _, c := range p.snapshot.Conflicts {
-		for _, req := range p.required {
+		for _, req := range required {
 			names := factToolsFor(req.tool)
 			matched := false
 			for _, f := range c.Facts {
@@ -338,7 +354,7 @@ func (p *toolPlan) chooseVersions() error {
 				req.tool, checkCommand(p.argv), strings.Join(details, " vs "), c.Note)
 		}
 	}
-	for _, req := range p.required {
+	for _, req := range required {
 		var constraints []string
 		factTool := versionFactTool(req.tool)
 		for _, f := range p.snapshot.StepFacts(0) {
