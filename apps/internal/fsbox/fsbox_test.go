@@ -496,7 +496,7 @@ func TestMountMasksSubmounts(t *testing.T) {
 		"/h/work/alias",    // recursive alias: masked
 		"/h/work/mnt/deep", // nested mount: masked
 		"/h/other",         // outside the bind: ignored
-	}, binds, tmpfs, hidden, nil, nil)
+	}, binds, tmpfs, hidden)
 	want := []string{"/h/work/alias", "/h/work/mnt/deep"}
 	if strings.Join(masks, ",") != strings.Join(want, ",") || len(rebinds) != 0 {
 		t.Fatalf("mountMasks = %v, %v, want %v, none", masks, rebinds, want)
@@ -505,7 +505,7 @@ func TestMountMasksSubmounts(t *testing.T) {
 	// Only an exact bind of the mount root authorizes the whole mounted
 	// tree: nothing is masked and nothing is re-applied.
 	withRoot := append(append([]bind{}, binds...), bind{host: "/h/work/alias", box: "/h/work/alias"})
-	masks, rebinds = mountMasks([]string{"/h/work/alias"}, withRoot, tmpfs, hidden, nil, nil)
+	masks, rebinds = mountMasks([]string{"/h/work/alias"}, withRoot, tmpfs, hidden)
 	if len(masks) != 0 || len(rebinds) != 0 {
 		t.Fatalf("exact mount-root bind must keep the tree: %v, %v", masks, rebinds)
 	}
@@ -514,7 +514,7 @@ func TestMountMasksSubmounts(t *testing.T) {
 	// parent: the parent destination is masked and the child bind is
 	// re-applied after the mask (Issue #1017 boundary fix).
 	withChild := append(append([]bind{}, binds...), bind{host: "/h/work/alias/data", box: "/h/work/alias/data"})
-	masks, rebinds = mountMasks([]string{"/h/work/alias"}, withChild, tmpfs, hidden, nil, nil)
+	masks, rebinds = mountMasks([]string{"/h/work/alias"}, withChild, tmpfs, hidden)
 	if strings.Join(masks, ",") != "/h/work/alias" {
 		t.Fatalf("mounted parent not masked despite nested child grant: %v", masks)
 	}
@@ -526,11 +526,11 @@ func TestMountMasksSubmounts(t *testing.T) {
 	// aliased bind masks the mount at the aliased path, and a child grant
 	// whose destination the mask does not cover is not re-applied (its own
 	// bind already scoped it to the authorized subtree).
-	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{host: "/h/work", box: "/opt/work"}}, tmpfs, hidden, nil, nil)
+	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{host: "/h/work", box: "/opt/work"}}, tmpfs, hidden)
 	if strings.Join(masks, ",") != "/opt/work/mnt" || len(rebinds) != 0 {
 		t.Fatalf("alias projection mask wrong: %v, %v", masks, rebinds)
 	}
-	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{host: "/h/work", box: "/opt/work"}, {host: "/h/work/mnt/child", box: "/h/work/mnt/child"}}, tmpfs, hidden, nil, nil)
+	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{host: "/h/work", box: "/opt/work"}, {host: "/h/work/mnt/child", box: "/h/work/mnt/child"}}, tmpfs, hidden)
 	if strings.Join(masks, ",") != "/opt/work/mnt" || len(rebinds) != 0 {
 		t.Fatalf("child outside the masked destination must not be re-applied: %v, %v", masks, rebinds)
 	}
@@ -543,21 +543,26 @@ func TestMountMasksSubmounts(t *testing.T) {
 	// /usr/local, Issue #1017). A grant bound at or above the mount
 	// replaces the mask content, so its nested mounts keep their masks.
 	internal := map[string]bool{"/usr/local": true}
+	internalHidden := map[string]bool{"/usr/local": true}
 	usrBinds := []bind{{host: "/usr", box: "/usr"}}
-	masks, rebinds = mountMasks([]string{
+	usrMounts := []string{
 		"/usr/local",                    // the mask path itself
 		"/usr/local/lib/node_modules/x", // submount under the mask
 		"/usr/local/bin/mihomo",         // submount under the mask
-	}, usrBinds, tmpfs, hidden, internal, nil)
+	}
+	masks, rebinds = mountMasks(usrMounts, usrBinds, tmpfs, internalHidden)
+	masks, _ = dedupeMountMasks(masks, rebinds, internalHidden, internal, nil, nil, nil)
 	if len(masks) != 0 || len(rebinds) != 0 {
 		t.Fatalf("mounts under an internal mask must not be masked again: %v, %v", masks, rebinds)
 	}
 	withBin := []bind{{host: "/h/bin", box: "/usr/local/bin"}}
-	masks, rebinds = mountMasks([]string{"/usr/local/lib/node_modules/x", "/usr/local/bin/mihomo"}, append(usrBinds, withBin...), tmpfs, hidden, internal, append([]bind{}, withBin...))
+	masks, rebinds = mountMasks([]string{"/usr/local/lib/node_modules/x", "/usr/local/bin/mihomo"}, append(usrBinds, withBin...), tmpfs, internalHidden)
+	masks, _ = dedupeMountMasks(masks, rebinds, internalHidden, internal, withBin, nil, nil)
 	if strings.Join(masks, ",") != "/usr/local/bin/mihomo" || len(rebinds) != 0 {
 		t.Fatalf("a nested mount under a grant inside the mask keeps its mask; mounts outside the grant stay covered: %v, %v", masks, rebinds)
 	}
-	masks, rebinds = mountMasks([]string{"/usr/local/lib/node_modules/x", "/usr/local/bin/mihomo"}, usrBinds, tmpfs, hidden, internal, []bind{{host: "/usr/local", box: "/usr/local"}})
+	masks, rebinds = mountMasks([]string{"/usr/local/lib/node_modules/x", "/usr/local/bin/mihomo"}, usrBinds, tmpfs, internalHidden)
+	masks, _ = dedupeMountMasks(masks, rebinds, internalHidden, internal, []bind{{host: "/usr/local", box: "/usr/local"}}, nil, nil)
 	if strings.Join(masks, ",") != "/usr/local/lib/node_modules/x,/usr/local/bin/mihomo" || len(rebinds) != 0 {
 		t.Fatalf("nested mounts under a covering grant keep their masks: %v, %v", masks, rebinds)
 	}
@@ -722,6 +727,135 @@ func TestArgvNestedChildGrantMaskedThenReapplied(t *testing.T) {
 	}
 	if !(maskIdx < rebindIdx && workBindIdx < maskIdx) {
 		t.Fatalf("child re-bind must follow the mask, mask after the parent bind: %v", argv)
+	}
+}
+
+// TestArgvNestedMountMasksDeduplicated: when a mount and its submount are
+// both projected under one bind, the submount mask lands strictly inside
+// the already-masked parent destination and must be dropped — bubblewrap
+// creates the destination of every later mount inside the earlier one, so
+// the duplicate mask would re-create an empty directory inside a tree the
+// parent mask must show as completely empty. Shadowing is judged per
+// projected sandbox destination: the same mount under an aliased bind of
+// the same directory keeps its own mask at the aliased path.
+func TestArgvNestedMountMasksDeduplicated(t *testing.T) {
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	deep := filepath.Join(mnt, "deep")
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	table := "1 0 8:1 / / rw - ext4 - rw\n" +
+		"2 1 8:1 /x " + mnt + " rw - ext4 - rw\n" +
+		"3 2 8:1 /y " + deep + " rw - ext4 - rw\n"
+	path := filepath.Join(work, "mountinfo")
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), ReadOnly: []string{work}})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	joined := strings.Join(argv, "\n")
+	if !strings.Contains(joined, "--tmpfs\n"+mnt) {
+		t.Fatalf("mounted parent not masked: %v", argv)
+	}
+	if strings.Contains(joined, deep) {
+		t.Fatalf("submount mask re-created inside the already-masked parent: %v", argv)
+	}
+
+	// An aliased projection of the same directory is masked independently
+	// at its own destination: the parent mask there deduplicates its
+	// submount, the mask itself stays.
+	argv, err = Argv([]string{"sh"}, Spec{
+		Dir:     t.TempDir(),
+		Aliases: []Alias{{Host: work, Box: "/opt/alias"}},
+	})
+	if err != nil {
+		t.Fatalf("Argv alias: %v", err)
+	}
+	joined = strings.Join(argv, "\n")
+	if !strings.Contains(joined, "--tmpfs\n/opt/alias/mnt") {
+		t.Fatalf("aliased mounted parent not masked at its own destination: %v", argv)
+	}
+	if strings.Contains(joined, "/opt/alias/mnt/deep") {
+		t.Fatalf("aliased submount mask duplicated under the aliased parent mask: %v", argv)
+	}
+}
+
+// TestArgvMaskUnderMaskKeptForReappliedChildGrant: a submount mask under
+// another mask must survive when a re-applied child grant re-exposes that
+// subtree — the grant's recursive bind carries its submounts, and the
+// re-applied tree still needs its masks; a submount outside every
+// re-applied grant is still dropped.
+func TestArgvMaskUnderMaskKeptForReappliedChildGrant(t *testing.T) {
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	child := filepath.Join(mnt, "child")
+	sub := filepath.Join(child, "sub")
+	deep := filepath.Join(mnt, "deep")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	table := "1 0 8:1 / / rw - ext4 - rw\n" +
+		"2 1 8:1 /x " + mnt + " rw - ext4 - rw\n" +
+		"3 2 8:1 /y " + sub + " rw - ext4 - rw\n" +
+		"4 2 8:1 /z " + deep + " rw - ext4 - rw\n"
+	path := filepath.Join(work, "mountinfo")
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), ReadOnly: []string{work, child}})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	joined := strings.Join(argv, "\n")
+	for _, want := range []string{"--tmpfs\n" + mnt, "--tmpfs\n" + sub, "--ro-bind\n" + child} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("re-applied child grant lost its submount mask (%q missing): %v", want, argv)
+		}
+	}
+	if strings.Contains(joined, "--tmpfs\n"+deep) {
+		t.Fatalf("submount outside every re-applied grant re-created under the parent mask: %v", argv)
+	}
+	if strings.Contains(joined, "--ro-bind\n"+deep) {
+		t.Fatalf("unauthorized submount re-applied: %v", argv)
+	}
+}
+
+// TestArgvMountTableFailureFailsClosed: a synthetic mount table that cannot
+// be read or parsed makes Argv fail closed with the mount-table diagnostic;
+// the launch must not proceed against an unknown mount state.
+func TestArgvMountTableFailureFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mountinfo")
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+
+	// Missing table.
+	_, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "mount table") {
+		t.Fatalf("unreadable mount table must fail closed: %v", err)
+	}
+
+	// Malformed table.
+	if err := os.WriteFile(path, []byte("garbage line without separator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Argv([]string{"sh"}, Spec{Dir: t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "mount table") || !strings.Contains(err.Error(), "malformed mountinfo") {
+		t.Fatalf("malformed mount table must fail closed through Argv: %v", err)
 	}
 }
 

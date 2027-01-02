@@ -379,6 +379,12 @@ type Job struct {
 	// Runner falls back to its local specialists and Skills paths.
 	IdentitySnapshot *IdentitySnapshot `json:"identity_snapshot,omitempty"`
 	Feedback         string            `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	// ToolchainDirs is the Runner-owned immutable snapshot of the effective
+	// development-tool directories (#1198 wave 1), filled at dispatch time
+	// from the Runner's own path configuration. Servers never send it and
+	// never read it; it crosses the Runner→team process boundary with the
+	// job so the Team reads the latest revision at execution time.
+	ToolchainDirs *ToolchainDirs `json:"toolchain_dirs,omitempty"`
 	// FeedbackHuman is the claim-time digest of the thread's human feedback,
 	// persisted with the lease so a failed round can tell its own progress
 	// conversation apart from late user feedback after a restart. It is a

@@ -45,20 +45,24 @@ func planNeedsTeamFamilies(argv []string, extra []toolenv.Tool) bool {
 	name := toolchainCommandName(argv[0])
 	if (name == "sh" || name == "bash") && len(argv) >= 3 && argv[1] == "-c" {
 		if tokens, _, ok := checkenv.ParseSimpleCommand(argv[2], "."); ok && len(tokens) > 0 {
-			return teamFamilyBase(tokens[0])
+			tool, _ := primaryToolForCommand(toolchainCommandName(tokens[0]))
+			return tool.Valid() || teamFamilyBase(tokens[0])
 		}
 		return false
 	}
 	return teamFamilyBase(argv[0])
 }
 
-// teamFamilyBase reports whether a command word names a Team-plan family.
+// teamFamilyBase reports whether a command word names a Team-plan family:
+// a managed family or a supported development tool (#1198) the frozen
+// directories may carry.
 func teamFamilyBase(word string) bool {
 	switch commandBase(toolchainCommandName(word)) {
 	case "java", "javac", "python", "python3", "pnpm", "gradlew", "gradle":
 		return true
 	}
-	return false
+	_, ok := toolenv.DevToolFor(commandBase(toolchainCommandName(word)))
+	return ok
 }
 
 // preparePlanToolchain resolves one command through the Team plan flow and
@@ -66,15 +70,15 @@ func teamFamilyBase(word string) bool {
 // prepareToolchain record the same selected-tool evidence and explicit
 // read grants for JDK/Python/pnpm/Gradle commands as the shared Go/Node
 // preparation produces.
-func (t *team) preparePlanToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement) (execprep.Result, error) {
+func (t *team) preparePlanToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement, dirs []string) (execprep.Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	plan, err := t.buildToolchainPlanWith(ctx, argv, wt, extra)
+	plan, err := buildToolchainPlanWithDirs(ctx, argv, wt, extra, dirs)
 	if err != nil {
 		return execprep.Result{}, err
 	}
-	if plan == nil || len(plan.required) == 0 {
+	if plan == nil || (len(plan.required) == 0 && len(plan.devTools) == 0) {
 		return execprep.Result{Launch: append([]string(nil), argv...), Close: func() {}}, nil
 	}
 	// Overlapping Go/Node families are selected by the same shared
@@ -83,10 +87,16 @@ func (t *team) preparePlanToolchain(ctx context.Context, argv []string, wt, tmp 
 	// pnpm launcher, a wrapper or a proven extra family. The Team plan
 	// resolves only its own families and consumes the shared selections.
 	var overlap []toolenv.Tool
+	var teamFamilies []*toolRequirement
 	for _, req := range plan.required {
 		if req.tool == toolenv.Go || req.tool == toolenv.Node {
 			overlap = append(overlap, req.tool)
+		} else {
+			teamFamilies = append(teamFamilies, req)
 		}
+	}
+	if err := plan.chooseVersions(teamFamilies); err != nil {
+		return execprep.Result{}, err
 	}
 	var preResolved = map[toolenv.Tool]*resolvedTool{}
 	var preCloses []func() error
@@ -103,23 +113,26 @@ func (t *team) preparePlanToolchain(ctx context.Context, argv []string, wt, tmp 
 			}
 			req = derived
 		}
-		shared, serr := execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, extraWritable, overlap, req))
+		selectionArgv := argv
+		if plan.shell {
+			for _, tool := range overlap {
+				if r := plan.byTool[tool]; r.primary {
+					selectionArgv = []string{r.entry}
+					break
+				}
+			}
+		}
+		shared, serr := execprep.Prepare(ctx, t.sharedPrepareRequest(selectionArgv, wt, tmp, env, extraWritable, overlap, req, dirs))
 		if serr != nil {
 			return execprep.Result{}, serr
 		}
 		preCloses = append(preCloses, func() error { shared.Close(); return nil })
 		for _, sel := range shared.Selections {
 			sharedSelections[sel.Tool] = sel
-			preResolved[sel.Tool] = &resolvedTool{
-				tool:       sel.Tool,
-				releaseDir: sel.Release,
-				binDir:     filepath.Dir(sel.Entry),
-				entry:      sel.Entry,
-				actual:     sel.ActualVersion,
-			}
+			preResolved[sel.Tool] = resolvedSharedTool(sel)
 		}
 	}
-	launch, additions, closeFn, err := t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, preResolved, preCloses)
+	launch, additions, closeFn, err := t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, dirs, preResolved, preCloses)
 	if err != nil {
 		return execprep.Result{}, err
 	}
@@ -147,5 +160,16 @@ func (t *team) preparePlanToolchain(ctx context.Context, argv []string, wt, tmp 
 			Release:       res.releaseDir,
 		})
 	}
+	// The command-named supported development tools (#1198): one host
+	// selection each, with the probed actual version and the exact entry
+	// file as the read grant.
+	selections = append(selections, devToolSelections(plan.devTools)...)
 	return execprep.Result{Launch: launch, Additions: additions, Selections: selections, Close: closeFn}, nil
+}
+
+func resolvedSharedTool(sel execprep.Selection) *resolvedTool {
+	return &resolvedTool{
+		tool: sel.Tool, releaseDir: sel.Release, binDir: filepath.Dir(sel.Entry),
+		entry: sel.Entry, actual: sel.ActualVersion,
+	}
 }

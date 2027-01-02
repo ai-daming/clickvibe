@@ -135,6 +135,12 @@ func Resolve(ctx context.Context, worktree string, entry checkenv.Entry) (Requir
 	// unparsable declarations land in Snapshot.Unknowns and leave the
 	// selection at its defaults.
 	snap := checkenv.Resolve(ctx, checkenv.NewWorktreeReader(worktree), []checkenv.Entry{entry})
+	return ResolveFacts(snap.StepFacts(entry.Index), command)
+}
+
+// ResolveFacts uses the same Go, Node and bundled npm rules for callers
+// that already discovered the relevant declaration facts.
+func ResolveFacts(facts []checkenv.Fact, command string) (Requirement, error) {
 	type familyFacts struct {
 		facts          []checkenv.Fact
 		exact          []string
@@ -152,7 +158,7 @@ func Resolve(ctx context.Context, worktree string, entry checkenv.Entry) (Requir
 		toolenv.Go:   {},
 		toolenv.Node: {},
 	}
-	for _, f := range snap.StepFacts(entry.Index) {
+	for _, f := range facts {
 		if f.Kind != checkenv.FactHard {
 			continue
 		}

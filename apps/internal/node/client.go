@@ -168,6 +168,16 @@ type Client struct {
 	pathsCfg   atomic.Pointer[p.ExpectedPathConfig]
 	pathsProbe atomic.Pointer[pathsProbeResult]
 	pathsMu    sync.Mutex
+	// pathsPublishDirty records that the last Runner→Team live publication
+	// (#1198) failed and the file still holds the previous publication. A
+	// later beat or the resend of the owned revision repairs it, so a
+	// failed write never leaves a since-revoked directory list in effect
+	// indefinitely.
+	pathsPublishDirty atomic.Bool
+	// toolchainPaths is this Runner's local toolchain_paths declarations
+	// (#1198), the second source of the development-tool directory snapshot
+	// published to the active Teams beside the pushed configuration.
+	toolchainPaths []string
 	// pathsRouteUnsupported marks an older Server's definitive refusal of
 	// the heartbeat-paths route (#1082); after the same short backoff the
 	// route is retried, so a Server upgraded mid-lifecycle starts
@@ -361,6 +371,7 @@ func (c *Client) setRunner(cfg Config) {
 	c.runnerName = p.RunnerName(cfg.Name, c.token, c.key)
 	c.goBuildCache = cfg.GoBuildCache
 	c.models = cfg.Models
+	c.toolchainPaths = cfg.ToolchainPaths
 }
 
 // defaultAttemptTimeout is the ordinary request's per-attempt bound in

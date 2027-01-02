@@ -63,8 +63,9 @@ const (
 
 // probeTimeout bounds one host toolchain version/functional probe of the
 // Team families entry (execprep's shared Go/Node probe keeps its own
-// bound).
-const probeTimeout = 10 * time.Second
+// bound). It is a variable only so failure-path tests can bound the
+// launcher-loop recovery; production always uses the 10s bound.
+var probeTimeout = 10 * time.Second
 
 // provisionAcquire is the supply wave's entry. It is a variable only so
 // tests can replace it; production always uses provision.Acquire.
@@ -184,18 +185,22 @@ func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, 
 // returning it with the resolved map populated for callers that map the
 // selection into evidence. No second plan is ever built from the argv.
 func (t *team) planAndResolveToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool) (*toolPlan, []string, []string, func(), error) {
-	plan, err := t.buildToolchainPlanWith(ctx, argv, wt, extra)
+	dirs := t.toolchainDirs()
+	plan, err := buildToolchainPlanWithDirs(ctx, argv, wt, extra, dirs)
 	if err != nil {
 		return nil, nil, nil, func() {}, err
 	}
-	if plan == nil || len(plan.required) == 0 {
+	if plan == nil || (len(plan.required) == 0 && len(plan.devTools) == 0) {
 		// No managed family: the command runs untouched, and the launch
 		// argv must stay the complete original argv (including explicit
 		// path-qualified entries) so the sandbox build never sees an
 		// empty argv.
 		return plan, append([]string(nil), argv...), nil, func() {}, nil
 	}
-	launch, additions, closeFn, err := t.resolveToolchainPlan(ctx, plan, argv, wt, tmp, env, extraWritable)
+	if err := plan.chooseVersions(plan.required); err != nil {
+		return plan, nil, nil, func() {}, err
+	}
+	launch, additions, closeFn, err := t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, dirs, nil, nil)
 	if err != nil {
 		return plan, nil, nil, func() {}, err
 	}
@@ -206,14 +211,14 @@ func (t *team) planAndResolveToolchain(ctx context.Context, argv []string, wt, t
 // environment additions and close function, recording each family's
 // resolved tool on the plan for evidence mapping.
 func (t *team) resolveToolchainPlan(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
-	return t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, nil, nil)
+	return t.resolveToolchainPlanWith(ctx, plan, argv, wt, tmp, env, extraWritable, t.toolchainDirs(), nil, nil)
 }
 
 // resolveToolchainPlanWith resolves a plan with optional already-selected
 // shared families (preResolved) and their close functions (preCloses). A
 // pre-resolved family is never resolved a second time; its close runs with
 // every installation acquired here under the same all-or-nothing cleanup.
-func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable []string, preResolved map[toolenv.Tool]*resolvedTool, preCloses []func() error) ([]string, []string, func(), error) {
+func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, argv []string, wt, tmp string, env, extraWritable, dirs []string, preResolved map[toolenv.Tool]*resolvedTool, preCloses []func() error) ([]string, []string, func(), error) {
 	closes := append([]func() error(nil), preCloses...)
 	closeAll := func() {
 		for i := len(closes) - 1; i >= 0; i-- {
@@ -230,7 +235,7 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 		if _, done := resolved[req.tool]; done {
 			continue
 		}
-		res, rerr := t.resolveCommandTool(ctx, argv, req, resolved, wt, tmp, env, extraWritable)
+		res, rerr := t.resolveCommandTool(ctx, argv, req, resolved, wt, tmp, env, extraWritable, dirs)
 		if rerr != nil {
 			if plan.needs(toolenv.Pnpm) && req.tool == toolenv.Node {
 				rerr = fmt.Errorf("pnpm requires a selected Node.js runtime: %w", rerr)
@@ -243,7 +248,22 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 		}
 		resolved[req.tool] = res
 	}
-	additions := toolchainAdditions(plan, resolved, tmp, env)
+	// The command-named supported development tools (#1198) verify through
+	// the one shared candidate strategy; a configured candidate that cannot
+	// run under the real boundary records its cause and the next candidate
+	// decides, so a broken first choice never blocks a usable second one.
+	if len(plan.devTools) > 0 {
+		if err := resolveDevTools(ctx, plan.devTools, wt, tmp, env, extraWritable, resolved[toolenv.JDK]); err != nil {
+			closeAll()
+			return nil, nil, func() {}, err
+		}
+	}
+	additions := toolchainAdditions(plan, resolved, tmp, env, configuredManagedFamilies(dirs))
+	additions, derr := selectedToolPath(plan, resolved, additions, tmp, env)
+	if derr != nil {
+		closeAll()
+		return nil, nil, func() {}, derr
+	}
 	// Final guard against the real Acquire Dir and the complete normalized
 	// writable set that sandboxPaths derives (including wt and the stage
 	// dir). Any refusal closes every installation acquired for this command.
@@ -273,6 +293,9 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 			launch[0] = res.entry
 		}
 	}
+	if len(launch) > 0 && plan.pinDev != nil && plan.pinDev.entry != "" {
+		launch[0] = plan.pinDev.entry
+	}
 	plan.resolved = resolved
 	return launch, additions, closeAll, nil
 }
@@ -291,22 +314,42 @@ func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp stri
 	// the same cache/guard/supply seams; Go/Node-only commands keep the
 	// shared execprep preparation above, including its actual tool and
 	// companion npm version evidence.
+	dirs := t.toolchainDirs()
 	if planNeedsTeamFamilies(argv, extra) {
-		return t.preparePlanToolchain(ctx, argv, wt, tmp, env, extraWritable, extra, requirement)
+		return t.preparePlanToolchain(ctx, argv, wt, tmp, env, extraWritable, extra, requirement, dirs)
 	}
-	return execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, extraWritable, extra, requirement))
+	result, err := execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, extraWritable, extra, requirement, dirs))
+	configured := configuredManagedFamilies(dirs)
+	for _, sel := range result.Selections {
+		dir := nodeLauncherBinDir(sel)
+		if configured[sel.Tool] {
+			dir = filepath.Dir(sel.Entry)
+		}
+		if dir != "" && sel.Release == "" {
+			result.Additions = prependDevToolDirs("", []string{dir}, result.Additions, env)
+		}
+	}
+	return result, err
 }
 
 // sharedPrepareRequest builds the shared execution-preparation request for
 // Team with its validated cache, supply, normalization and write-guard seams.
-func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement) execprep.Request {
+func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement, dirs []string) execprep.Request {
+	// The shared candidate strategy's two seams: every managed Go/Node host
+	// selection — formal checks included — enumerates the same ordered
+	// candidates and verifies the accepted one under the same real boundary
+	// as the Team plan flow.
+	candidates, verify := toolchainHostCandidateSeams(dirs, env, wt, tmp, extraWritable)
 	return execprep.Request{
-		Argv:          argv,
-		Worktree:      wt,
-		Tmp:           tmp,
-		Env:           env,
-		ExtraWritable: extraWritable,
-		ExtraFamilies: extra,
+		Argv:           argv,
+		Worktree:       wt,
+		Tmp:            tmp,
+		Env:            env,
+		ExtraWritable:  extraWritable,
+		ExtraFamilies:  extra,
+		HostDirs:       dirs,
+		HostCandidates: candidates,
+		VerifyHost:     verify,
 		Cache: func() (path, root, issue string) {
 			if t.cachePath == "" {
 				return "", "", ""

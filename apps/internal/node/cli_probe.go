@@ -40,46 +40,18 @@ import (
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // devToolSpec is one supported development tool a declared toolchain path
-// is probed for: the concrete executable name inside the declared directory
-// and the argv its own version output uses. A toolchain path is never
-// mistaken for an AI CLI identity: this table deliberately excludes
-// claude / codex / pi.
-type devToolSpec struct {
-	name string
-	args []string
-}
+// is probed for. The authoritative list is toolenv.DevTools (#1198): the
+// capability heartbeat and the Team command planner share the same fixed,
+// ordered source, so a name outside it is never probed here nor prepared
+// specially there. This alias keeps the node probe's local vocabulary.
+type devToolSpec = toolenv.DevTool
 
-// supportedDevTools is the fixed, ordered list of development tools a
-// declared toolchain directory is probed for. Order is the report order.
-// Each entry is matched against the concrete `<dir>/<name>` path (os.Stat
-// follows a symlink such as a JDK's `java` link), never against an arbitrary
-// directory listing, and the tool's own version argv is used: `go version`,
-// `java -version` (stderr), `javac -version`, `kubectl version --client`,
-// and `--version` for the rest.
-var supportedDevTools = []devToolSpec{
-	{name: "bazel", args: []string{"--version"}},
-	{name: "cargo", args: []string{"--version"}},
-	{name: "clang", args: []string{"--version"}},
-	{name: "cmake", args: []string{"--version"}},
-	{name: "docker", args: []string{"--version"}},
-	{name: "gcc", args: []string{"--version"}},
-	{name: "git", args: []string{"--version"}},
-	{name: "go", args: []string{"version"}},
-	{name: "gradle", args: []string{"--version"}},
-	{name: "java", args: []string{"-version"}},
-	{name: "javac", args: []string{"-version"}},
-	{name: "kubectl", args: []string{"version", "--client"}},
-	{name: "make", args: []string{"--version"}},
-	{name: "mvn", args: []string{"--version"}},
-	{name: "node", args: []string{"--version"}},
-	{name: "npm", args: []string{"--version"}},
-	{name: "python3", args: []string{"--version"}},
-	{name: "rustc", args: []string{"--version"}},
-	{name: "terraform", args: []string{"--version"}},
-}
+// supportedDevTools is that shared authoritative list, in its report order.
+var supportedDevTools = toolenv.DevTools
 
 const (
 	// cliProbeInterval is how often a fresh pass runs. Slow by design:
@@ -701,7 +673,7 @@ func probeToolchainDecls(ctx context.Context, decls []string, home string, extra
 
 		var found []devToolSpec
 		for _, spec := range supportedDevTools {
-			if isExecutableFile(filepath.Join(resolved, spec.name)) {
+			if isExecutableFile(filepath.Join(resolved, spec.Name)) {
 				found = append(found, spec)
 			}
 		}
@@ -717,7 +689,7 @@ func probeToolchainDecls(ctx context.Context, decls []string, home string, extra
 			out = append(out, obs)
 			continue
 		}
-		env := probeEnvWithDirs(scratch, filepath.Join(resolved, found[0].name), toolPathDirs)
+		env := probeEnvWithDirs(scratch, filepath.Join(resolved, found[0].Name), toolPathDirs)
 		sem := make(chan struct{}, cliProbeParallel)
 		var wg sync.WaitGroup
 		var mu sync.Mutex
@@ -729,8 +701,8 @@ func probeToolchainDecls(ctx context.Context, decls []string, home string, extra
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				exe := filepath.Join(resolved, spec.name)
-				stdout, stderr, err := boundedCommand(ctx, append([]string{exe}, spec.args...), scratch, env)
+				exe := filepath.Join(resolved, spec.Name)
+				stdout, stderr, err := boundedCommand(ctx, append([]string{exe}, spec.Args...), scratch, env)
 				if err != nil {
 					if isDeadline(err) {
 						mu.Lock()
@@ -741,7 +713,7 @@ func probeToolchainDecls(ctx context.Context, decls []string, home string, extra
 				}
 				if v := versionFromOutput(stdout, stderr); v != "" {
 					mu.Lock()
-					versions[spec.name] = v
+					versions[spec.Name] = v
 					mu.Unlock()
 				}
 			}(spec)
@@ -754,7 +726,7 @@ func probeToolchainDecls(ctx context.Context, decls []string, home string, extra
 			continue
 		}
 		for _, spec := range found {
-			obs.Tools = append(obs.Tools, p.PathTool{Name: spec.name, Version: versions[spec.name]})
+			obs.Tools = append(obs.Tools, p.PathTool{Name: spec.Name, Version: versions[spec.Name]})
 		}
 		out = append(out, obs)
 	}

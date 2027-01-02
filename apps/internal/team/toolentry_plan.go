@@ -55,6 +55,12 @@ type toolPlan struct {
 	wrapper  bool
 	shell    bool
 	snapshot checkenv.Snapshot
+	// devTools are the supported development tools (#1198) the command
+	// names and the run's frozen directories carry; they resolve through
+	// the same frozen precedence and sandboxed probe as the managed
+	// families but have no release, cache or version requirement.
+	devTools []*devToolRequirement
+	pinDev   *devToolRequirement // non-nil: launch[0] becomes the resolved entry
 }
 
 func (p *toolPlan) add(tool toolenv.Tool, entry string, primary bool) *toolRequirement {
@@ -185,6 +191,17 @@ func (t *team) buildToolchainPlan(ctx context.Context, argv []string, wt string)
 // families (for example a wrapper's statically traced invocations). Extra
 // families are added additively and never rewrite or pin the wrapper argv.
 func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt string, extra []toolenv.Tool) (*toolPlan, error) {
+	plan, err := buildToolchainPlanWithDirs(ctx, argv, wt, extra, t.toolchainDirs())
+	if err == nil && plan != nil {
+		err = plan.chooseVersions(plan.required)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+func buildToolchainPlanWithDirs(ctx context.Context, argv []string, wt string, extra []toolenv.Tool, dirs []string) (*toolPlan, error) {
 	if len(argv) == 0 {
 		return nil, nil
 	}
@@ -224,10 +241,26 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 	var primary *toolRequirement
 	if wrapper {
 		primary = plan.add(toolenv.JDK, "java", true)
+		if base == "gradle" {
+			if req := planDevTool(rawTarget, dirs); req != nil {
+				plan.devTools = []*devToolRequirement{req}
+				if direct {
+					plan.pinDev = req
+				}
+			}
+		}
 	} else if tool, entry := primaryToolForCommand(base); tool != "" {
 		primary = plan.add(tool, entry, true)
 		if tool == toolenv.Pnpm {
 			plan.add(toolenv.Node, "node", false)
+		}
+	} else {
+		// No managed family: a supported development tool (#1198) the run's
+		// frozen directories carry is prepared through the one shared
+		// candidate strategy — the frozen precedence order and the verified
+		// probe — anything else runs untouched.
+		if req := planDevTool(rawTarget, dirs); req != nil {
+			plan.devTools = []*devToolRequirement{req}
 		}
 	}
 
@@ -272,7 +305,7 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 			plan.add(toolenv.Node, "node", false)
 		}
 	}
-	if len(plan.required) == 0 {
+	if len(plan.required) == 0 && len(plan.devTools) == 0 {
 		return nil, nil
 	}
 	// pnpm always runs under the selected Node.js runtime: when pnpm is
@@ -284,20 +317,23 @@ func (t *team) buildToolchainPlanWith(ctx context.Context, argv []string, wt str
 			nodeReq.entry = "node"
 		}
 	}
-	if direct && !wrapper && primary != nil {
-		plan.pinTool = primary.tool
-	}
-	if err := plan.chooseVersions(); err != nil {
-		return nil, err
+	if direct && !wrapper {
+		if primary != nil {
+			plan.pinTool = primary.tool
+		} else if len(plan.devTools) > 0 {
+			// One requirement per command-named tool: the selected configured
+			// entry is pinned whatever the number of its rejected candidates.
+			plan.pinDev = plan.devTools[0]
+		}
 	}
 	return plan, nil
 }
 
 // chooseVersions checks conflicts for the required tools and derives each
 // tool's requested release version from the entry's hard facts.
-func (p *toolPlan) chooseVersions() error {
+func (p *toolPlan) chooseVersions(required []*toolRequirement) error {
 	for _, c := range p.snapshot.Conflicts {
-		for _, req := range p.required {
+		for _, req := range required {
 			names := factToolsFor(req.tool)
 			matched := false
 			for _, f := range c.Facts {
@@ -318,7 +354,7 @@ func (p *toolPlan) chooseVersions() error {
 				req.tool, checkCommand(p.argv), strings.Join(details, " vs "), c.Note)
 		}
 	}
-	for _, req := range p.required {
+	for _, req := range required {
 		var constraints []string
 		factTool := versionFactTool(req.tool)
 		for _, f := range p.snapshot.StepFacts(0) {

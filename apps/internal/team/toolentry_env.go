@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
@@ -42,6 +43,15 @@ func toolchainEnvWritable(env, additions []string, tmp string, extraWritable []s
 	}
 	out := writableDirs(combined)
 	return append(out, extraWritable...)
+}
+
+// toolchainProbeEnv composes the complete environment a host candidate
+// probe runs under: the run's composed additions applied over the ambient
+// environment — the same environment the launch itself will effectively
+// run under. One composition for every candidate flow (managed families,
+// host JDK and the configured development tools alike).
+func toolchainProbeEnv(env []string) []string {
+	return append(overrideEnv(os.Environ(), env), env...)
 }
 
 // toolEnvPath reports the PATH the additions prepend to: an explicit PATH
@@ -243,11 +253,19 @@ func toolchainProbeVersionEnv(ctx context.Context, path, bin string, tool toolen
 	default:
 		// Go probe must never trigger an implicit toolchain download from
 		// the caller's cwd, go env file or workspace.
-		overrides := []string{"GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GO111MODULE=off"}
-		env = append(overrideEnv(env, overrides), overrides...)
+		env = localGoProbeEnv(env)
 	}
 	cmd := exec.CommandContext(pctx, path, arg)
 	cmd.Env = env
+	setProbeProcessGroup(cmd)
+	// Bounded process-group cleanup (#1198): when the deadline fires, the
+	// whole probe process group is killed, so a launcher that kept
+	// re-executing itself or any child it spawned cannot outlive the probe.
+	cmd.Cancel = func() error {
+		killProbeGroup(cmd)
+		return nil
+	}
+	cmd.WaitDelay = time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return ""
@@ -264,6 +282,11 @@ func toolchainProbeVersionEnv(ctx context.Context, path, bin string, tool toolen
 		return strings.TrimSpace(text)
 	}
 	return toolEnvNormalized(tool, text)
+}
+
+func localGoProbeEnv(env []string) []string {
+	overrides := []string{"GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GO111MODULE=off"}
+	return append(overrideEnv(env, overrides), overrides...)
 }
 
 // parseJDKVersion extracts the version from java -version output such as
@@ -291,14 +314,25 @@ func parseJDKVersion(out string) string {
 
 // jdkHomeFromBinary derives JAVA_HOME from a probed java executable. A
 // symlinked host launcher is resolved first so the real JDK home is used.
+// A macOS system launcher (/usr/bin/java, /usr/bin/javac — hard-linked
+// stubs whose symlink resolution and sibling checks still look like a JDK)
+// is never a JDK home: deriving one from it yields /usr and, under
+// JAVA_HOME=/usr, makes the launcher re-execute itself (#1198), so an
+// empty home is reported instead.
 func jdkHomeFromBinary(binary string) string {
 	real := binary
 	if r, err := filepath.EvalSymlinks(binary); err == nil {
 		real = r
 	}
-	dir := filepath.Dir(real)
-	if filepath.Base(dir) == "bin" {
-		return filepath.Dir(dir)
+	if jdkSystemLauncherPath(real) {
+		return ""
 	}
-	return dir
+	home := filepath.Dir(real)
+	if filepath.Base(home) == "bin" {
+		home = filepath.Dir(home)
+	}
+	if filepath.Dir(home) == home || home == "/usr" || home == "/usr/local" {
+		return ""
+	}
+	return home
 }
