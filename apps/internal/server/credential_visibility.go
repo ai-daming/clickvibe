@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -43,6 +44,19 @@ func persistOriginalVisibility(adir, digest string, m p.OriginalManifest) error 
 // fails closed — its state cannot be proven ordinary, so its bytes are
 // never served to an ordinary caller. Legacy manifests without the field
 // carry ordinary visibility and stay readable.
+// originalReadable is the one read-side boundary of a streamed original
+// (#1194): every byte and detail surface — console download, exec claim
+// GET, export bundle open, journal detail — answers through it, so no
+// surface grows a second classification. A caller passes when it holds
+// management authentication or the digest's manifest does not mark it
+// admin-only; a missing or unreadable manifest fails closed.
+func (s *Server) originalReadable(ctx context.Context, adir, digest string) bool {
+	if _, admin := p.AdminUser(ctx); admin {
+		return true
+	}
+	return !s.originalAdminOnly(adir, digest)
+}
+
 func (s *Server) originalAdminOnly(adir, digest string) bool {
 	info, err := os.Lstat(filepath.Join(adir, p.OriginalsRoot, digest))
 	if err != nil || !info.IsDir() {

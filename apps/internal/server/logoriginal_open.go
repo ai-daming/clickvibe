@@ -65,6 +65,14 @@ func (s *Server) OpenLogOriginal(ctx context.Context, ref p.LogOriginalRef) (p.L
 	}
 	ref.Digest = digest
 	adir := s.artifactDir(ref.Project, ref.Issue)
+	// #1194: the same read boundary the download answers through. A
+	// caller that cannot read the original's bytes gets the not-found
+	// error its callers already map, with the private denial marked so a
+	// bundle can omit the entry instead of failing whole; an unreadable
+	// manifest fails closed.
+	if !s.originalReadable(ctx, adir, digest) {
+		return p.LogOriginalStream{}, fmt.Errorf("%w: %w: original not found", os.ErrNotExist, p.ErrOriginalPrivate)
+	}
 	// 1) Streamed original with manifest/segments.
 	if info, err := os.Lstat(filepath.Join(adir, p.OriginalsRoot, digest)); err == nil {
 		if !info.IsDir() {

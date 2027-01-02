@@ -78,6 +78,15 @@ func (s *Server) execArtifact(w http.ResponseWriter, r *http.Request, claim stri
 			http.Error(w, "artifact downloads use the current claim and an exact reference or digest", http.StatusBadRequest)
 			return
 		}
+		if kind == p.OriginalKind && !s.originalReadable(r.Context(), adir, digest) {
+			// #1194: an admin-only streamed original is closed to an ordinary
+			// claim read too — the exec GET shares the not-found answer, and
+			// an unreadable manifest fails closed. A claim holder never
+			// needs the bytes back: recovery replays the private upload
+			// from its own spool.
+			http.NotFound(w, r)
+			return
+		}
 		if kind == "artifact" {
 			e, err := s.findSharedArtifact(ctx, j, ref, digest)
 			if err != nil {

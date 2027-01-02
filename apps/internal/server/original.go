@@ -180,9 +180,9 @@ func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, adir, dig
 		return
 	}
 	// #1194: defense in depth on the original serve path itself — the
-	// write-time admin marker denies an ordinary caller before any byte
-	// is reassembled, with the missing-artifact answer.
-	if _, admin := p.AdminUser(r.Context()); !admin && m.Visibility == p.OriginalVisibilityAdmin {
+	// single read boundary denies an ordinary caller before any byte is
+	// reassembled, with the missing-artifact answer.
+	if !s.originalReadable(r.Context(), adir, digest) {
 		http.NotFound(w, r)
 		return
 	}
