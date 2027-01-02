@@ -195,6 +195,43 @@ pending 事件改由共享原子写入机制落盘：因 pending 长期保留的
 }
 ```
 
+### 正式检查使用临时容器服务
+
+在 `server.json` 的项目配置中声明 `services`，并把需要这些服务的检查写成
+`["@services", "<检查镜像>", "<程序>", "..."]`。例如，仓库中的
+`scripts/integration.sh` 可以从测试参数读取服务地址 `cache:6379`。
+
+```json
+{
+  "services": {
+    "cache": {
+      "image": "redis:7-alpine",
+      "healthcheck": ["redis-cli", "ping"]
+    }
+  },
+  "checks": [
+    ["@services", "redis:7-alpine", "sh", "scripts/integration.sh", "cache:6379"]
+  ]
+}
+```
+
+- 服务名是同一检查网络中的 DNS 名。可用 `env` 设置测试环境变量、`command`
+  覆盖镜像的 CMD、`healthcheck` 声明容器内的探测命令。未声明探测时，
+  Runner 使用镜像的 HEALTHCHECK，或确认服务容器已启动。
+- 检查镜像提供测试工具、依赖及所需的可写工作路径。程序在候选提交导出的
+  `/clickvibe-source` 中运行，使用镜像内的环境和任务网络内的依赖。
+  检查可混用普通主机命令。容器检查的标准输出、标准错误和退出状态进入
+  现有正式检查证据。该条目暂不支持 `check_evidence` 的结构化计划和结果文件。
+- 常驻 Runner 自动报告本地运行时能力。运行此类项目需要 macOS 或 Linux
+  Runner 能通过本地 Unix socket 使用启用 seccomp 的 Linux Docker Engine 28
+  或更新版本。使用 Docker Desktop 或系统的标准 Docker socket，Linux 也支持
+  `/run/user/<uid>/docker.sock`。镜像由 Runner 拉取，容器网络不发布宿主端口。
+  每条容器检查有独立的网络、容器和镜像声明卷，Runner 在检查结束时回收，
+  并在重启后的周期清理中重试回收已退出任务的残留。
+- Worker 和 Reviewer 通过候选提交的正式检查获取集成结果。成员进程与检查容器
+  都没有任务授予的宿主 Docker API 或路径挂载。配置中应使用测试专用的值。
+  项目原有托管 CI 门禁照常执行。
+
 ## 运行、升级和恢复
 
 在执行协议兼容的版本之间，热升级保留同一次领取、同一个 Team 进程和它的工作区。构建好新程序，原子替换二进制文件。保持 Server 地址、令牌、`data_dir`、`runtime`、项目路径和交付规则不变。

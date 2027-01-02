@@ -89,13 +89,21 @@ func (p Project) ValidateCheckEvidence() error {
 	return nil
 }
 
-// CheckFingerprint binds both the configured argv and its evidence inputs.
-// Projects using only argv keep their existing fingerprint.
+// CheckFingerprint binds the configured argv, its evidence inputs and the
+// declared task services: the marker's check image and program live in the
+// argv while the service set they run against lives beside it, so a changed
+// declaration must invalidate reused results. Projects without services
+// keep their existing fingerprint.
 func (p Project) CheckFingerprint() string {
 	commands := CheckSet(p.Checks)
-	if len(p.CheckEvidence) == 0 {
+	if len(p.CheckEvidence) == 0 && len(p.Services) == 0 {
 		return commands
 	}
 	data, _ := json.Marshal(p.CheckEvidence)
-	return FeedbackDigest(commands + "\n" + string(data))
+	input := commands + "\n" + string(data)
+	if len(p.Services) > 0 {
+		services, _ := json.Marshal(p.Services)
+		input += "\n" + string(services)
+	}
+	return FeedbackDigest(input)
 }

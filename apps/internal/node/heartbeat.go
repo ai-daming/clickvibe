@@ -69,6 +69,9 @@ func reportLoop(ctx context.Context, c *Client, base p.RunnerSnapshot, active *a
 		// never fabricates ready. The probe can never panic its way past a
 		// beat.
 		snap.Capabilities = c.probeCapabilitiesCached(ctx)
+		if state := c.serviceProbe.Load(); state != nil {
+			snap.Capabilities.TaskServices = *state
+		}
 		attempt, cancel := context.WithTimeout(ctx, heartbeatTimeout)
 		err := c.sendHeartbeat(attempt, snap)
 		cancel()

@@ -335,7 +335,11 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 	plat, declared := claimPlatformOf(ctx)
 	runner, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity)
 	obs := claimObservationOf(ctx)
-	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, head.id, base, tip, true), plat, declared); reason != "" {
+	reason := s.taskServicesDispatchBlock(ctx, pr)
+	if reason == "" {
+		reason = platformDispatchBlock(s.claimEnvironment(ctx, pr, head.id, base, tip, true), plat, declared)
+	}
+	if reason != "" {
 		if slot.Stage == laneVerify {
 			// The interrupted round was already charged above; persist that
 			// transition exactly once, in place, before the platform block

@@ -8,9 +8,25 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/taskservices"
 )
 
 var fsboxToolPath = "/usr/bin/sandbox-exec"
+
+// sandboxUnixOutboundDenyRule is the service-project boundary rule (#1221):
+// outbound Unix-domain socket connects are denied for service project
+// launches (managed member checks and model sessions). A macOS file-read
+// deny never stops a daemon-socket connect — the connect is a
+// network-outbound operation, so a socket whose subpath is read-denied
+// still accepts connections (verified against the host Docker Desktop
+// socket: a read-denied ~/.docker subpath kept answering /_ping until this
+// rule was added). A service member has no intentional Unix-socket channel:
+// the managed environment allowlist carries no socket address and native
+// model traffic runs over its configured TCP endpoints, which this rule
+// leaves untouched. Every Team also denies the supported daemon endpoints,
+// since an ordinary project can run on the same Runner as a service group.
+const sandboxUnixOutboundDenyRule = ` (deny network-outbound (remote unix-socket))`
 
 // sandboxSystemReads is the minimal set of macOS system resources every
 // sandboxed process needs to start and run. Directories are granted as
@@ -94,8 +110,11 @@ func sandboxArgvEnvReadOnly(_ context.Context, argv []string, dir string, writab
 // applies the launch's explicit read grants (#1016: the exact selected
 // executable and, only for the trusted native-model entry, the identity
 // configuration entries).
-func sandboxArgvCommandReadGrantReadOnly(_ context.Context, argv []string, dir string, writable, readable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
-	boxed, err := sandboxArgvRead(argv, dir, writable, readable, readOnlyDir)
+func sandboxArgvCommandReadGrantReadOnly(ctx context.Context, argv []string, dir string, writable, readable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
+	// A service project launch (#1221) records its state path in the launch
+	// context; its managed member checks and model sessions run under the
+	// Unix-socket outbound deny. Ordinary launches keep today's profile.
+	boxed, err := sandboxArgvReadDenyUnixOutbound(argv, dir, writable, readable, readOnlyDir, serviceStatePath(ctx) != "")
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -132,6 +151,14 @@ func SandboxArgvReadOnly(argv []string, dir string, writable, readable []string)
 }
 
 func sandboxArgvRead(argv []string, dir string, writable, readable []string, readOnlyDir bool) ([]string, error) {
+	return sandboxArgvReadDenyUnixOutbound(argv, dir, writable, readable, readOnlyDir, false)
+}
+
+// sandboxArgvReadDenyUnixOutbound is the sandboxArgvRead core: the platform
+// read boundary with the optional service-mode Unix-socket outbound deny
+// (#1221). Every launch without a service state context stays on the
+// denyUnixOutbound=false wrapper above.
+func sandboxArgvReadDenyUnixOutbound(argv []string, dir string, writable, readable []string, readOnlyDir, denyUnixOutbound bool) ([]string, error) {
 	paths, err := sandboxPathsReadGrant(argv, dir, writable, readable, readOnlyDir)
 	if err != nil {
 		return nil, err
@@ -141,6 +168,9 @@ func sandboxArgvRead(argv []string, dir string, writable, readable []string, rea
 	}
 	ph, _ := personalHomePath()
 	params, profile := sandboxProfileHomeParams(ph, paths.dir, paths.writable, paths.readable, paths.readFiles)
+	if denyUnixOutbound {
+		profile += sandboxUnixOutboundDenyRule
+	}
 	// Exact link metadata permits traversal, while only the validated
 	// canonical target above is readable.
 	for i, path := range readable {
@@ -241,6 +271,11 @@ func sandboxProfileHomeParams(home string, dir string, writable, readable, readF
 		fmt.Fprintf(&b, ` (subpath (param "W%d"))`, i)
 	}
 	b.WriteString(` (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (subpath "/dev/fd"))`)
+	for i, socket := range taskservices.DarwinDockerSockets(home) {
+		key := fmt.Sprintf("DS%d", i)
+		params = append(params, key+"="+socket)
+		fmt.Fprintf(&b, ` (deny network-outbound (remote unix-socket (literal (param "%s"))))`, key)
+	}
 	return params, b.String()
 }
 

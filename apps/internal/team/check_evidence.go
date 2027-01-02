@@ -59,6 +59,11 @@ type checkEvidenceRun struct {
 	// the preparation as ExtraFamilies and never rewrite the argv.
 	Families []toolenv.Tool
 
+	// Services is the project's declared task service set (issue #1221);
+	// only a formal container check consumes it, passed opaquely to the
+	// trusted backend. A legacy check never widens with it.
+	Services map[string]protocol.Service
+
 	// The human-facing event uses the same pre-exec commit as the report.
 	ObservedCommit *string
 }
@@ -488,9 +493,10 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	}
 	var stdout bytes.Buffer
 
+	serviceArgv, isService := serviceCheckEntry(argv)
 	var commit string
 	var dirty *bool
-	if useJournal || meta.Tests != nil || meta.ObservedCommit != nil {
+	if isService || useJournal || meta.Tests != nil || meta.ObservedCommit != nil {
 		var versionGaps []string
 		commit, dirty, _, versionGaps = t.checkVersionSnapshotWith(build, ctx, wt)
 		if meta.ObservedCommit != nil {
@@ -541,7 +547,7 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	}
 
 	var testRun *checkTestRun
-	finish := func(outcome, cause string, started bool, exitCode *int, signal string, signalNumber *int) {
+	finishCheck := func(outcome, cause string, started *bool, exitCode *int, signal string, signalNumber *int) {
 		if meta.Tests != nil {
 			t.redactCheckTestEvidence(meta.Tests)
 			report.TestEvidence = meta.Tests
@@ -549,7 +555,7 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		endedAt := time.Now()
 		report.Status = "complete"
 		report.Outcome = outcome
-		report.Started = &started
+		report.Started = started
 		report.EndedAt = endedAt.UTC().Format(time.RFC3339Nano)
 		duration := endedAt.Sub(startedAt).Milliseconds()
 		report.DurationMS = &duration
@@ -612,6 +618,20 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		// error, so the named gaps stay the only archive signal and no
 		// archive success is inferred.
 		t.recordExecObservation(observationFromReport(&report))
+	}
+	if isService {
+		result := t.executeServiceCheck(build, ctx, serviceArgv, wt, commit, meta,
+			io.MultiWriter(&stdout, stdoutTap), stderrTap, gaps)
+		cause := ""
+		if result.err != nil {
+			cause = t.checkDiagnostic(result.err.Error())
+			result.err = errors.New(cause)
+		}
+		finishCheck(result.outcome, cause, result.started, result.exitCode, "", nil)
+		return stdout.String(), result.err
+	}
+	finish := func(outcome, cause string, started bool, exitCode *int, signal string, signalNumber *int) {
+		finishCheck(outcome, cause, &started, exitCode, signal, signalNumber)
 	}
 	startFailure := func(err error) {
 		outcome, ctxCause, _ := checkInterruption(ctx)

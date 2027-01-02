@@ -20,6 +20,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // runCmd executes argv in dir with the stdin payload. CV_* and CLICKVIBE_*
@@ -1093,6 +1094,9 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 	if err := project.ValidateCheckEvidence(); err != nil {
 		return err
 	}
+	if err := project.ValidateServices(); err != nil {
+		return err
+	}
 	var passed, scopes []string
 	for i, argv := range project.Checks {
 		desc := fmt.Sprintf("check %d (%s)", i, checkCommand(argv))
@@ -1101,30 +1105,42 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
-		// Environment-fact derivation (issue #1020): re-derived before each
-		// actual check from that step's argv, zero-based index and the current
-		// copy, so a check that changes a declaration (e.g. rewrites
-		// .node-version) is seen by the next step's derivation. Every caller
-		// of t.checks — review, queue-verify, recovery runs and synthesized
-		// candidates — re-derives its own snapshot from its own copy; nothing
-		// is persisted or reused across candidates. Fail-open: any resolution
-		// problem is logged as unknowns and never changes the checks, their
-		// order or their outcome.
-		t.resolveCheckEnv(ctx, wt, newWorktreeReader(wt), checkenvEntry(i, argv))
-		// Toolchain requirement (issue #1021): the shared execution-preparation
-		// requirement for exactly this entry, derived from the current copy's
-		// hard checkenv facts through the shared contract — never re-derived or
-		// cached here. A typed error means the entry's declared facts provably
-		// have no satisfying toolchain; the check then fails before anything
-		// starts instead of silently running a default release. Any other
-		// resolution problem stays fail-open: a nil requirement keeps the
-		// existing default-release behavior.
-		requirement, requirementErr := checkEntryRequirement(ctx, wt, checkenvEntry(i, argv))
-		// Provable wrapper families (issue #1021): the managed families this
-		// entry invokes through a wrapper script or command string, from the
-		// same static trace — prepared additively, argv untouched. Fail-open:
-		// an unprovable wrapper yields none.
-		families := CheckEntryFamilies(ctx, wt, checkenvEntry(i, argv))
+		// Formal container checks (#1221): an entry with the protocol service
+		// marker routes to the task's isolated container group and skips the
+		// host derivations entirely — its image and program are declared in
+		// the entry itself, and its environment belongs to the container, not
+		// to the host dependency facts, toolchains or member environment the
+		// legacy checks resolve here.
+		_, isService := serviceCheckEntry(argv)
+		var requirement execprep.Requirement
+		var requirementErr error
+		var families []toolenv.Tool
+		if !isService {
+			// Environment-fact derivation (issue #1020): re-derived before each
+			// actual check from that step's argv, zero-based index and the current
+			// copy, so a check that changes a declaration (e.g. rewrites
+			// .node-version) is seen by the next step's derivation. Every caller
+			// of t.checks — review, queue-verify, recovery runs and synthesized
+			// candidates — re-derives its own snapshot from its own copy; nothing
+			// is persisted or reused across candidates. Fail-open: any resolution
+			// problem is logged as unknowns and never changes the checks, their
+			// order or their outcome.
+			t.resolveCheckEnv(ctx, wt, newWorktreeReader(wt), checkenvEntry(i, argv))
+			// Toolchain requirement (issue #1021): the shared execution-preparation
+			// requirement for exactly this entry, derived from the current copy's
+			// hard checkenv facts through the shared contract — never re-derived or
+			// cached here. A typed error means the entry's declared facts provably
+			// have no satisfying toolchain; the check then fails before anything
+			// starts instead of silently running a default release. Any other
+			// resolution problem stays fail-open: a nil requirement keeps the
+			// existing default-release behavior.
+			requirement, requirementErr = checkEntryRequirement(ctx, wt, checkenvEntry(i, argv))
+			// Provable wrapper families (issue #1021): the managed families this
+			// entry invokes through a wrapper script or command string, from the
+			// same static trace — prepared additively, argv untouched. Fail-open:
+			// an unprovable wrapper yields none.
+			families = CheckEntryFamilies(ctx, wt, checkenvEntry(i, argv))
+		}
 		// The formal check entry (#642): one attributable evidence record per
 		// configured check, real phase and pinned baseline. Checks run with no
 		// member binding — Worker IDs cannot contain '@', and no reviewer or
@@ -1141,8 +1157,11 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			meta.Config = cfg
 			meta.Tests = &protocol.CheckTestEvidence{}
 		}
+		if isService {
+			meta.Services = project.Services
+		}
 		output, err := t.runCheckEvidence(cctx, argv, wt, journal, ident, meta)
-		if cctx.Err() != nil {
+		if !isService && cctx.Err() != nil {
 			err = cctx.Err()
 		}
 		cancel()

@@ -62,6 +62,8 @@ const (
 	CapabilityKindModelLogin = "model-login"
 	// CapabilityKindEntry: one usable entry point, identified by ID.
 	CapabilityKindEntry = "entry"
+	// TaskServicesEntry identifies the isolated project-check runtime.
+	TaskServicesEntry = "task-services"
 )
 
 // Trusted fixed public identifiers. Provider and entry names are never
@@ -102,7 +104,7 @@ func ValidRequirementID(kind, id string) bool {
 	case CapabilityKindModelLogin:
 		return ValidModelLoginID(id)
 	case CapabilityKindEntry:
-		return ValidEntryID(id)
+		return id == TaskServicesEntry || ValidEntryID(id)
 	default:
 		return false
 	}
@@ -159,6 +161,10 @@ type RunnerCapabilities struct {
 	// reported at all.
 	Entries []EntryCapability `json:"entries,omitempty"`
 
+	// TaskServices is additive because older Servers reject unknown IDs in
+	// Entries. An absent observation is unknown.
+	TaskServices string `json:"task_services,omitempty"`
+
 	// CLITools lists the probed AI CLI observations (#1079): availability,
 	// version, auth/config state and sandbox launchability per trusted CLI
 	// (claude / codex / pi). Absent list reads as not reported. All fields
@@ -180,6 +186,9 @@ type RunnerCapabilities struct {
 // structural problem found; semantics (whether a state is current) stay
 // with the Reporter wave.
 func (c RunnerCapabilities) Validate() error {
+	if c.TaskServices != "" && c.TaskServices != CapabilityReady && c.TaskServices != CapabilityUnavailable {
+		return errCapability("invalid task services state")
+	}
 	if c.Platform != nil {
 		if _, ok := ParseRunnerPlatform(c.Platform.String()); !ok {
 			return errCapability("invalid platform")
@@ -270,6 +279,12 @@ func CapabilityState(cap *RunnerCapabilities, req *CapabilityRequirement) string
 			}
 		}
 	case CapabilityKindEntry:
+		if req.ID == TaskServicesEntry {
+			if cap.TaskServices == CapabilityReady || cap.TaskServices == CapabilityUnavailable {
+				return cap.TaskServices
+			}
+			return CapabilityUnknown
+		}
 		// The entry/platform-verify empty probe is retired (#1187): an old
 		// Runner's reported readiness for it never satisfies a wait.
 		if req.IsLegacyPlatformVerify() {
