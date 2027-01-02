@@ -22,10 +22,7 @@ import (
 	"encoding/json"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
-	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
-	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
 // candidateNodeDir writes one configured directory carrying a fake node
@@ -127,15 +124,15 @@ func TestConfiguredDirsUpdateAndRemovalFollowSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	broken, _ := candidateNodeDir(t, base, "broken-tools", "v20.18.0")
+	broken, _ := candidateNodeDir(t, base, "broken-tools", "")
 
-	cachePath := filepath.Join(t.TempDir(), "tools")
-	root := ensureToolsLayout(t, cachePath)
-	stubProvision(t, func(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		release := fakeRelease(t, root, spec)
-		return &provision.Installation{Dir: release}, nil
-	})
-	tk, wt, tmp := unitToolchainTeam(t, cachePath)
+	// The controlled PATH fallback: a usable host node no configured
+	// directory carries. Host-only preparation (#1222) has no managed
+	// fallback to race against it.
+	fallbackBin := filepath.Join(base, "fallback-bin")
+	fakeHostBin(t, fallbackBin, "node", "v"+execprep.DefaultNodeVersion)
+	t.Setenv("PATH", fallbackBin)
+	tk, wt, tmp := unitToolchainTeam(t, "")
 	publish := func(rev int64, dirs ...string) {
 		t.Helper()
 		body, err := json.Marshal(&p.ToolchainDirs{Revision: rev, Dirs: dirs})
@@ -159,11 +156,14 @@ func TestConfiguredDirsUpdateAndRemovalFollowSnapshot(t *testing.T) {
 		return res.Selections[0]
 	}
 
-	// Unchanged fallback without any configured directory: the managed
-	// release decides.
+	// Unchanged fallback without any configured directory: the controlled
+	// PATH decides.
 	sel := selectEntry("no snapshot")
-	if sel.Source != execprep.SourceManaged || sel.Release == "" {
-		t.Fatalf("no-snapshot selection = %+v, want the managed release fallback", sel)
+	if sel.Source != execprep.SourceHost {
+		t.Fatalf("no-snapshot selection = %+v, want the controlled PATH host fallback", sel)
+	}
+	if want, _ := filepath.Abs(filepath.Join(fallbackBin, "node")); sel.Entry != want {
+		t.Fatalf("no-snapshot entry = %q, want the fallback host node %q", sel.Entry, want)
 	}
 
 	// Publication: the configured directory decides ahead of the managed
@@ -182,11 +182,14 @@ func TestConfiguredDirsUpdateAndRemovalFollowSnapshot(t *testing.T) {
 		t.Fatalf("updated selection = %+v, want the usable configured node %q", sel, configuredNode)
 	}
 
-	// Removal: the unchanged managed fallback decides again.
+	// Removal: the unchanged controlled PATH fallback decides again.
 	publish(3)
 	sel = selectEntry("removed")
-	if sel.Source != execprep.SourceManaged || sel.Release == "" {
-		t.Fatalf("removed selection = %+v, want the managed release fallback", sel)
+	if sel.Source != execprep.SourceHost {
+		t.Fatalf("removed selection = %+v, want the controlled PATH host fallback", sel)
+	}
+	if want, _ := filepath.Abs(filepath.Join(fallbackBin, "node")); sel.Entry != want {
+		t.Fatalf("removed entry = %q, want the fallback host node %q", sel.Entry, want)
 	}
 }
 
@@ -207,14 +210,14 @@ func TestMemberLaunchConfiguredDevToolLeadsPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tm, sink := cv1164Team(t, filepath.Join(t.TempDir(), "tools"))
+	tm, sink := cvSessionTeam(t, nil)
 	tm.job.ToolchainDirs = &p.ToolchainDirs{Revision: 1, Dirs: []string{toolDir}}
-	bin := cv1164ModelCLI(t, "echo \"tool=$(command -v univtool)\"\nunivtool member-build\n")
+	bin := cvSessionModelCLI(t, "echo \"tool=$(command -v univtool)\"\nunivtool member-build\n")
 	wt := t.TempDir()
-	if err := cv1164Run(t, tm, "w1", bin, wt); err != nil {
-		t.Fatalf("real member launch: %v; notes: %v", err, cv1164Notes(sink))
+	if err := cvSessionRun(t, tm, "w1", bin, wt); err != nil {
+		t.Fatalf("real member launch: %v; notes: %v", err, cvSessionNotes(sink))
 	}
-	report := cv1164Report(t, tm, "w1")
+	report := cvSessionReport(t, tm, "w1")
 	if !strings.Contains(report, "tool="+entry) {
 		t.Fatalf("member did not resolve the configured tool: report:\n%s", report)
 	}
@@ -297,13 +300,13 @@ func TestMemberShellUsesConfiguredDirectoryOrder(t *testing.T) {
 	writeRealScript(t, filepath.Join(dirA, "make"), "#!/bin/sh\necho from-first-make\n")
 	writeRealScript(t, filepath.Join(dirB, "make"), "#!/bin/sh\necho from-second-make\n")
 	writeRealScript(t, filepath.Join(dirB, "cmake"), "#!/bin/sh\necho from-second-cmake\n")
-	tm, sink := cv1164Team(t, filepath.Join(t.TempDir(), "tools"))
+	tm, sink := cvSessionTeam(t, nil)
 	tm.job.ToolchainDirs = &p.ToolchainDirs{Revision: 1, Dirs: []string{dirA, dirB}}
-	bin := cv1164ModelCLI(t, "make all\ncmake build")
-	if err := cv1164Run(t, tm, "w1", bin, t.TempDir()); err != nil {
-		t.Fatalf("real member launch: %v; notes: %v", err, cv1164Notes(sink))
+	bin := cvSessionModelCLI(t, "make all\ncmake build")
+	if err := cvSessionRun(t, tm, "w1", bin, t.TempDir()); err != nil {
+		t.Fatalf("real member launch: %v; notes: %v", err, cvSessionNotes(sink))
 	}
-	report := cv1164Report(t, tm, "w1")
+	report := cvSessionReport(t, tm, "w1")
 	if !strings.Contains(report, "from-first-make") || strings.Contains(report, "from-second-make") ||
 		!strings.Contains(report, "from-second-cmake") {
 		t.Fatalf("shell did not follow configured PATH order:\n%s", report)

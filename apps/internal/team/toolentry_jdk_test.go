@@ -513,7 +513,7 @@ func TestEntryLauncherLoopFallbackRetainsCause(t *testing.T) {
 	if err == nil {
 		t.Fatal("a launcher-loop host without a managed cache must fail")
 	}
-	for _, want := range []string{"no usable host java", "signal: killed", "managed tool cache", "go_build_cache"} {
+	for _, want := range []string{"no usable host java", "signal: killed", "toolchain_paths"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("fallback error missing %q: %v", want, err)
 		}

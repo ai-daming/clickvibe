@@ -16,12 +16,9 @@ import (
 
 	"runtime"
 
-	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
-	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
-	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
 func taskGapJob(t *testing.T, repo, base string) protocol.Job {
@@ -270,35 +267,18 @@ func TestRunTaskEnvMissingWaitsAtReviewCheck(t *testing.T) {
 	job.Base = base
 	job.Branch = "clickvibe/envwait"
 	job.Digest = "digest-envwait"
-	job.Project.Checks = [][]string{{"node", "check.js"}}
-	// The run carries the managed shared tool cache through its context,
-	// exactly as the Runner's Execute does: only a configured, validated
-	// cache lets preparation reach acquisition.
-	cacheRoot := ensureToolsLayout(t, filepath.Join(t.TempDir(), "tools"))
-	runCtx := gocache.WithCache(t.Context(), cacheRoot)
-	// Pin the family so preparation must acquire, and let acquisition ship
-	// a release without the requested executable: the typed release-entry
-	// refusal proves the tool is currently absent.
-	stubCheckRequirement(t, func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
-		return func(tool toolenv.Tool, actual string) (execprep.Constraint, bool) {
-			if tool == toolenv.Node && entry.Index == 0 {
-				return execprep.Constraint{Version: "26.9.9", Exact: true}, true
-			}
-			return execprep.Constraint{}, false
-		}, nil
-	})
-	stubProvision(t, func(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		dir := toolenv.HostDir(layout.Path, spec)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Errorf("fixture release: %v", err)
-			return nil, err
-		}
-		if err := toolenv.WriteManifest(dir, toolenv.Manifest{Tool: spec.Tool, Version: spec.Version, OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil {
-			t.Errorf("fixture manifest: %v", err)
-			return nil, err
-		}
-		return &provision.Installation{Dir: dir}, nil
-	})
+	job.Project.Checks = [][]string{{"npm", "test"}}
+	// Host-only preparation (#1222): a complete-looking host Node without
+	// the npm executable the configured check requests fails the concrete
+	// sibling prerequisite — the typed host-entry refusal proves the tool
+	// is currently unusable on this machine. Nothing is downloaded.
+	binDir := filepath.Join(dir, "fake-bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeHostBin(t, binDir, "node", "v"+defaultNodeVersion)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	runCtx := t.Context()
 	res, err := Run(runCtx, job, models, dir, sink)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
@@ -307,13 +287,16 @@ func TestRunTaskEnvMissingWaitsAtReviewCheck(t *testing.T) {
 		t.Fatalf("a proved missing-tool check must pause the lease, got status=%q envmissing=%+v", res.Status, res.EnvMissing)
 	}
 	m := res.EnvMissing
-	if !m.Valid() || m.Scope != protocol.EnvScopeTask || m.Stage != protocol.EnvStageReleaseEntry || m.Tool != "node" {
+	if !m.Valid() || m.Scope != protocol.EnvScopeTask || m.Stage != protocol.EnvStageHostEntry || m.Tool != "node" {
 		t.Fatalf("binding mismatch: %+v", m)
+	}
+	if !strings.Contains(m.Cause, "npm") {
+		t.Fatalf("the typed cause must name the missing sibling executable: %+v", m)
 	}
 	if m.Head != "" || m.Base != base {
 		t.Fatalf("head/base mismatch: base=%q head=%q", m.Base, m.Head)
 	}
-	if m.CheckIndex != 0 || m.ArgvDigest != protocol.EnvMissingArgvDigest([]string{"node", "check.js"}) {
+	if m.CheckIndex != 0 || m.ArgvDigest != protocol.EnvMissingArgvDigest(job.Project.Checks[0]) {
 		t.Fatalf("check binding mismatch: index=%d digest=%q", m.CheckIndex, m.ArgvDigest)
 	}
 	// The reviewer never ran: the environment wait stopped the review.

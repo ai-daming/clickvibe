@@ -23,11 +23,12 @@ package team
 //
 // Requested versions come from the entry's declared facts: nearest
 // .node-version / .python-version / go.mod / package.json and the literal
-// build.gradle declarations recognized by checkenv. When a declaration is
-// absent the existing Go/Node/Python/JDK defaults remain; pnpm has no
-// default and requires an exact project declaration. A provable conflict
-// for a tool the command needs is reported with its files and command
-// instead of silently choosing one side.
+// build.gradle declarations recognized by checkenv. A declaration pins the
+// choice; its absence never invents a default version (#1222) — the actual
+// host tool the probe proves usable is the choice, with any declared
+// comparator constraints still enforced. A provable conflict for a tool
+// the command needs is reported with its files and command instead of
+// silently choosing one side.
 
 import (
 	"context"
@@ -344,8 +345,10 @@ func (p *toolPlan) chooseVersions(required []*toolRequirement) error {
 		if err != nil {
 			return err
 		}
-		if !(toolenv.Spec{Tool: req.tool, Version: request}).Valid() {
-			return fmt.Errorf("%s: declared version %q is not a usable release request", req.tool, request)
+		if request != "" {
+			if !(toolenv.Spec{Tool: req.tool, Version: request}).Valid() {
+				return fmt.Errorf("%s: declared version %q is not a usable release request", req.tool, request)
+			}
 		}
 		req.request = request
 		req.ranges = ranges

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -37,6 +36,26 @@ func (s *toolSession) withWorkspaceHistory(ctx context.Context) context.Context 
 	}
 	return withSandboxReadOnly(ctx, grants...)
 }
+
+// sandboxEnvironmentFacts returns the bounded host-level capability facts
+// of the member sandbox, stated as startup environment facts so the Worker
+// and the Reviewer judge the boundary honestly. These are capabilities
+// outside the trusted toolchain boundary: the member sandbox itself never
+// mounts the host Docker daemon socket or any container runtime, so a
+// member never runs containers ad hoc; the project's container-based
+// integration coverage travels through its declared formal container
+// checks (the @services entries), which the Runner executes in the
+// platform's isolated task containers — never by mounting a container
+// runtime into the sandbox.
+func sandboxEnvironmentFacts() []string {
+	return []string{
+		sandboxEnvironmentFactDocker,
+	}
+}
+
+// sandboxEnvironmentFactDocker is the fixed wording of the Docker boundary
+// environment fact.
+const sandboxEnvironmentFactDocker = "sandbox environment fact: the member sandbox never mounts the host Docker daemon socket or any container runtime, so containers are never run ad hoc inside it; container-based integration coverage runs through the project's declared formal container checks (@services entries), which the platform executes in isolated task containers, and coverage with no declared route still belongs to hosted CI or an authorized environment — never faked or silently skipped"
 
 func (s *toolSession) handler() modeltools.Handler {
 	if s.handoff != nil {
@@ -93,28 +112,19 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	if err != nil {
 		return operation{}, "", err
 	}
-	// Declared-toolchain startup assembly (#1164): the member's worktree
-	// declarations are provisioned per family before anything starts, so
-	// git-only-checks projects still get their JDK/Python/pnpm/Go/Node
-	// through the managed cache. Each family is independent: a failure is a
-	// bounded note, never a launch failure or a silent fallback.
-	var memberSels []execprep.Selection
+	// Member startup states the fixed sandbox environment facts (#1222):
+	// the bounded host capability statements every Worker and Reviewer
+	// must always be able to observe. Repository declaration discovery and
+	// per-family toolchain assembly no longer run at member startup: the
+	// member launch runs on the trusted toolchain PATH composed once above
+	// from the frozen #1220 snapshot, on the #1216 project managed HOME,
+	// and every cv_exec command reloads the live trusted directories
+	// itself before it starts — a stale launch-time PATH can never pin an
+	// outdated directory.
 	if s.handoff == nil && !s.idleBoard && !s.reviewReply {
-		asm := s.team.assembleMemberToolchains(toolCtx, dir, launchTmp, env)
-		defer asm.close()
-		for _, note := range asm.notes {
-			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
+		for _, fact := range sandboxEnvironmentFacts() {
+			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", fact)
 		}
-		if len(asm.additions) > 0 {
-			add := modelToolAdditions(asm.additions)
-			env = append(overrideEnv(env, add), add...)
-		}
-		memberSels = asm.selections
-		// cv_exec inside this member runs under the same assembled
-		// environment and selections; stored before the model process
-		// starts and read-only afterwards, dying with the session.
-		s.memberLaunchEnv = removeConfiguredToolPath(env, trustedToolDirsFromContext(toolCtx))
-		s.memberLaunchSels = memberSels
 	}
 	defer ep.Close()
 	launchCtx := withSandboxReadOnly(s.withWorkspaceHistory(toolCtx), endpointArgGrants(s.team.dir, ep.Args)...)
@@ -273,7 +283,6 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// writable is added, and a native argv[0] entry stays granted exactly
 	// as before by the launch's own executable grant.
 	launchCtx = withToolReadGrants(launchCtx, toolResult.Selections, ep.ReadFile)
-	launchCtx = withToolReadGrants(launchCtx, memberSels)
 	launchCtx, closeHome, err := s.prepareMemberHome(launchCtx, env)
 	if err != nil {
 		s.team.finishLaunch(span, LaunchError, err.Error(), "", false)

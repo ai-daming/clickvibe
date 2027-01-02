@@ -1,11 +1,15 @@
 package team
 
-// Wave-2 wiring tests (issue #1021): the configured-check entry derives a
-// per-entry toolchain requirement through the shared contract, refuses a
-// provably unsatisfiable entry before anything starts, records the actual
-// selected tool facts in the evidence report, and runs the shared planner's
-// locked-dependency restore as a preflight of the same check identity —
-// never as a check result or an exemption.
+// Configured-check wiring tests (issue #1021, #1222): the configured-check
+// entry derives a per-entry toolchain requirement through the shared
+// contract, refuses a provably unsatisfiable entry before anything starts,
+// and records the actual selected tool facts in the evidence report.
+// Dependency preparation is the project's own business: a check that needs
+// installed dependencies names its own install command ahead of the
+// consuming entry in the configured checks, and no platform-planned
+// preflight runs ahead of any entry. Selection is host-only: fixtures are
+// configured development-tool directories published on the Runner→Team
+// boundary — no managed supply and no acquisition seam in these tests.
 
 import (
 	"archive/tar"
@@ -28,9 +32,8 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
-	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
-	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
 // stubCheckRequirement replaces the shared requirement derivation seam.
@@ -39,14 +42,6 @@ func stubCheckRequirement(t *testing.T, fn func(ctx context.Context, wt string, 
 	saved := checkEntryRequirement
 	checkEntryRequirement = fn
 	t.Cleanup(func() { checkEntryRequirement = saved })
-}
-
-// stubNPMPlanner replaces the shared locked-dependency planner seam.
-func stubNPMPlanner(t *testing.T, fn func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error)) {
-	t.Helper()
-	saved := lockedNPMInstallPlanner
-	lockedNPMInstallPlanner = fn
-	t.Cleanup(func() { lockedNPMInstallPlanner = saved })
 }
 
 // recordingBuild records every argv/dir a check run constructs and always
@@ -64,8 +59,8 @@ type builtCall struct {
 
 func (b *recordingBuild) isolated(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
 	// Version-snapshot bookkeeping also travels through the boundary; it is
-	// not a construction of the check or its preflight, so it runs for real
-	// and stays out of the recorded calls.
+	// not a construction of the check, so it runs for real and stays out of
+	// the recorded calls.
 	if len(argv) > 0 && argv[0] == "git" {
 		return exec.CommandContext(ctx, argv[0], argv[1:]...), func() error { return nil }, nil
 	}
@@ -74,7 +69,7 @@ func (b *recordingBuild) isolated(ctx context.Context, argv []string, dir string
 }
 
 // capturingJournal keeps the final report body of each evidence record so a
-// test can assert the recorded tool and preflight facts.
+// test can assert the recorded tool facts.
 type capturingJournal struct {
 	EvidenceJournal
 	reports []checkReport
@@ -96,8 +91,8 @@ func (j *capturingJournal) EvidenceRecord(rec EvidenceRecord) {
 // hermeticHostPath leads PATH with a controlled fake host bin dir whose
 // node reports the built-in default release, so the host-selection path is
 // deterministic: an incompatible or absent host node (as on a hosted CI
-// runner) must never turn these boundary fixtures into a provisioning
-// attempt. Existing system entries stay on PATH so the stub boundary's
+// runner) must never turn these boundary fixtures into a supply attempt.
+// Existing system entries stay on PATH so the stub boundary's
 // placeholders (true/false) still resolve.
 func hermeticHostPath(t *testing.T) string {
 	t.Helper()
@@ -111,9 +106,9 @@ func hermeticHostPath(t *testing.T) string {
 }
 
 // hermeticHostRequirement pins each managed family to the host's probed
-// actual, so the real-run restore fixtures exercise the true planner and
-// the true npm restore with whatever compatible host node is present —
-// without depending on the host matching the built-in default release.
+// actual, so the real-run npm fixtures exercise the true selection and the
+// real npm with whatever compatible host node is present — without
+// depending on the host matching the built-in default release.
 func hermeticHostRequirement(t *testing.T) {
 	t.Helper()
 	// Keep the selected runtime on PATH without inheriting unrelated host
@@ -151,38 +146,73 @@ func wave2Team(base string) (*team, string) {
 	return tk, filepath.Join(base, "work")
 }
 
-// TestCheckEntryRequirementPinsManagedRelease: a hard exact pin from the
-// copy's declared facts selects that exact release through the shared
-// preparation — driven through the production checks loop, the shared phase
+// publishToolchainDirs writes one Runner-published live development-tool
+// directory snapshot beside the team's claim directory — the shared
+// Runner→Team boundary every execution reads — so the run's configured
+// hosts decide toolchain selection.
+func publishToolchainDirs(t *testing.T, tk *team, rev int64, dirs ...string) {
+	t.Helper()
+	body, err := json.Marshal(&p.ToolchainDirs{Revision: rev, Dirs: dirs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(tk.dir), ToolchainDirsFile), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// configuredHostNode builds one configured development-tool directory whose
+// fake node answers the version probe with the given version. The directory
+// is canonicalized so the trusted-directory boundary accepts the spelling.
+func configuredHostNode(t *testing.T, base, name, version string) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v" + version + "; exit 0; fi\n"
+	if err := os.WriteFile(filepath.Join(dir, "node"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestCheckEntryRequirementPinsConfiguredHostRelease: a hard exact pin from
+// the copy's declared facts selects the configured host distribution that
+// satisfies it — driven through the production checks loop, the shared phase
 // also used by merge-queue verification and formal reviews — and the actual
 // selection is recorded as the check's tool evidence.
-func TestCheckEntryRequirementPinsManagedRelease(t *testing.T) {
+func TestCheckEntryRequirementPinsConfiguredHostRelease(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("this fixture drives the Unix sandbox boundary helpers")
 	}
 	clearToolchainTestEnv(t)
 	t.Setenv("PATH", "")
 	base := t.TempDir()
-	cachePath := filepath.Join(base, "go-build")
-	root := ensureToolsLayout(t, cachePath)
-	spec := toolenv.Spec{Tool: toolenv.Node, Version: "26.9.9"}
-	release := writeFakeRelease(t, root, spec, "#!/bin/sh\necho pinned-release-marker\n")
-	stubProvision(t, func(ctx context.Context, layout gocache.Layout, got toolenv.Spec) (*provision.Installation, error) {
-		if got != spec {
-			t.Fatalf("Acquire spec = %+v, want the pinned %+v", got, spec)
+	configured := configuredHostNode(t, base, "configured-tools", "26.9.9")
+	// The configured node answers the version probe and runs the configured
+	// check, so the loop's pass carries the marker as real output.
+	if err := os.WriteFile(filepath.Join(configured, "node"), []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v26.9.9; exit 0; fi\necho pinned-release-marker\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configured, "npm"), []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 11.20.0; fi\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pin := func(tool toolenv.Tool, actual string) (execprep.Constraint, bool) {
+		if tool == toolenv.Node {
+			return execprep.Constraint{Version: "26.9.9", Exact: true}, true
 		}
-		return &provision.Installation{Dir: release}, nil
-	})
+		return execprep.Constraint{}, false
+	}
 	stubCheckRequirement(t, func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
 		if entry.Index != 0 || len(entry.Argv) != 2 || entry.Argv[0] != "node" {
 			t.Fatalf("requirement derivation entry = %+v", entry)
 		}
-		return func(tool toolenv.Tool, actual string) (execprep.Constraint, bool) {
-			if tool == toolenv.Node {
-				return execprep.Constraint{Version: "26.9.9", Exact: true}, true
-			}
-			return execprep.Constraint{}, false
-		}, nil
+		return pin, nil
 	})
 	tk, wt := wave2Team(base)
 	tk.job.Project.Checks = [][]string{{"node", "check.js"}}
@@ -192,14 +222,35 @@ func TestCheckEntryRequirementPinsManagedRelease(t *testing.T) {
 	if err := os.MkdirAll(wt, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	tk.cachePath = cachePath
+	publishToolchainDirs(t, tk, 1, configured)
 	tk.models.TimeoutSeconds = 30
 	defer tk.releaseCacheLease()
 	if err := tk.checks(context.Background(), wt, "queue-verify"); err != nil {
 		t.Fatalf("configured check phase failed: %v", err)
 	}
 	if !strings.Contains(tk.checksDesc, "pinned-release-marker") {
-		t.Fatalf("checks phase did not run the pinned managed release: %q", tk.checksDesc)
+		t.Fatalf("checks phase did not run the pinned configured host: %q", tk.checksDesc)
+	}
+	// Unit level: the same identity's evidence record carries the actual
+	// selected tool facts — the configured host distribution served the
+	// entry, and the record names the absolute entry binary that ran, never
+	// the PATH guess.
+	build := &recordingBuild{cmd: "/usr/bin/true"}
+	journal := &capturingJournal{}
+	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
+	meta := checkEvidenceRun{Index: 0, Phase: "review", Requirement: pin}
+	if _, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"node", "check.js"}, wt, journal, ident, meta); err != nil {
+		t.Fatalf("check evidence run failed: %v", err)
+	}
+	if len(journal.reports) != 1 {
+		t.Fatalf("evidence records = %d, want 1", len(journal.reports))
+	}
+	tools := journal.reports[0].Tools
+	if len(tools) == 0 || tools[0].Tool != "node" || tools[0].Source != execprep.SourceHost || !filepath.IsAbs(tools[0].Entry) {
+		t.Fatalf("recorded tool facts wrong: %+v", tools)
+	}
+	if tools[0].Version != "26.9.9" || tools[0].Actual != "26.9.9" {
+		t.Fatalf("recorded tool facts lost the pinned version facts: %+v", tools[0])
 	}
 }
 
@@ -248,8 +299,9 @@ func TestCheckRequirementConflictRefusesStart(t *testing.T) {
 }
 
 // TestCheckMissingToolchainIsStartFailure: with no host binary and no
-// managed cache the missing prerequisite is a typed pre-start failure —
-// distinct from any real command exit and never an environment pass.
+// configured development-tool directory the missing prerequisite is a typed
+// pre-start failure — distinct from any real command exit and never an
+// environment pass.
 func TestCheckMissingToolchainIsStartFailure(t *testing.T) {
 	clearToolchainTestEnv(t)
 	t.Setenv("PATH", "")
@@ -267,8 +319,8 @@ func TestCheckMissingToolchainIsStartFailure(t *testing.T) {
 	if !errors.As(err, &missing) {
 		t.Fatalf("missing prerequisite must stay typed, got %T: %v", err, err)
 	}
-	if missing.Stage != execprep.StageCache {
-		t.Fatalf("missing stage = %s, want %s", missing.Stage, execprep.StageCache)
+	if missing.Stage != execprep.StageHostEntry && missing.Stage != execprep.StageSpec {
+		t.Fatalf("missing stage = %s, want the host-only lookup stage", missing.Stage)
 	}
 	if len(build.calls) != 0 {
 		t.Fatalf("nothing may start for a missing prerequisite: %+v", build.calls)
@@ -278,169 +330,12 @@ func TestCheckMissingToolchainIsStartFailure(t *testing.T) {
 	}
 }
 
-// TestCheckPreflightRunsRestoreFirst: the planner's locked restore runs as
-// the first boundary construction of the same check identity, in the entry's
-// directory, and its real outcome is recorded before the configured check
-// itself runs.
-func TestCheckPreflightRunsRestoreFirst(t *testing.T) {
-	clearToolchainTestEnv(t)
-	hermeticHostPath(t)
-	base := t.TempDir()
-	tk, wt := wave2Team(base)
-	tk.cachePath = ""
-	defer tk.releaseCacheLease()
-	stubNPMPlanner(t, func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error) {
-		if entry.Index != 0 || entry.Dir != "." {
-			t.Fatalf("planner entry = %+v", entry)
-		}
-		return []string{"npm", "ci", "--ignore-scripts"}, wt, nil
-	})
-	build := &recordingBuild{cmd: "true"}
-	journal := &capturingJournal{}
-	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
-	meta := checkEvidenceRun{Index: 0, Phase: "review"}
-	if _, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta); err != nil {
-		t.Fatalf("check after restore failed: %v", err)
-	}
-	if len(build.calls) != 2 {
-		t.Fatalf("build calls = %d, want restore then check", len(build.calls))
-	}
-	if !sameArgv(build.calls[0].argv[1:], []string{"ci", "--ignore-scripts"}) || filepath.Base(build.calls[0].argv[0]) != "npm" || build.calls[0].dir != wt {
-		t.Fatalf("first construction must be the restore in the entry dir: %+v", build.calls[0])
-	}
-	if !sameArgv(build.calls[1].argv[1:], []string{"test"}) || filepath.Base(build.calls[1].argv[0]) != "npm" {
-		t.Fatalf("second construction must be the configured check: %+v", build.calls[1])
-	}
-	if len(journal.reports) != 1 {
-		t.Fatalf("evidence records = %d, want 1", len(journal.reports))
-	}
-	pf := journal.reports[0].Preflight
-	if pf == nil || pf.Outcome != CheckPassed || pf.ExitCode == nil || *pf.ExitCode != 0 {
-		t.Fatalf("restore outcome not recorded as passed: %+v", pf)
-	}
-	if !strings.Contains(pf.Command, "npm ci --ignore-scripts") {
-		t.Fatalf("restore command not recorded: %+v", pf)
-	}
-	// The actual tool facts are recorded: the host npm served both the
-	// restore and the check, and the evidence names the absolute entry.
-	tools := journal.reports[0].Tools
-	if len(tools) == 0 || tools[0].Tool != "node" || tools[0].Source != execprep.SourceHost || !filepath.IsAbs(tools[0].Entry) {
-		t.Fatalf("recorded tool facts wrong: %+v", tools)
-	}
-}
-
-// TestCheckPreflightPlannedEntrySkipsRestore: when the planner proves the
-// current lock installed it returns the entry unchanged, and no extra
-// construction happens.
-func TestCheckPreflightPlannedEntrySkipsRestore(t *testing.T) {
-	clearToolchainTestEnv(t)
-	hermeticHostPath(t)
-	base := t.TempDir()
-	tk, wt := wave2Team(base)
-	defer tk.releaseCacheLease()
-	stubNPMPlanner(t, func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error) {
-		return append([]string(nil), entry.Argv...), "", nil
-	})
-	build := &recordingBuild{cmd: "true"}
-	journal := &capturingJournal{}
-	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
-	meta := checkEvidenceRun{Index: 0, Phase: "review"}
-	if _, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta); err != nil {
-		t.Fatalf("check failed: %v", err)
-	}
-	if len(build.calls) != 1 || journal.reports[0].Preflight != nil {
-		t.Fatalf("a proved copy must not run a restore: calls=%+v report=%+v", build.calls, journal.reports[0].Preflight)
-	}
-}
-
-// TestCheckPreflightFailureFailsCheck: a real restore exit failure fails the
-// check before it starts, is recorded with its real exit code and command,
-// and never masks into an environment success or a check pass.
-func TestCheckPreflightFailureFailsCheck(t *testing.T) {
-	clearToolchainTestEnv(t)
-	hermeticHostPath(t)
-	base := t.TempDir()
-	tk, wt := wave2Team(base)
-	defer tk.releaseCacheLease()
-	stubNPMPlanner(t, func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error) {
-		return []string{"npm", "ci", "--ignore-scripts"}, wt, nil
-	})
-	build := &recordingBuild{cmd: "false"}
-	journal := &capturingJournal{}
-	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
-	meta := checkEvidenceRun{Index: 0, Phase: "review"}
-	_, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta)
-	if err == nil || !strings.Contains(err.Error(), "preflight") {
-		t.Fatalf("restore failure must fail the check naming the preflight, got %v", err)
-	}
-	if len(build.calls) != 1 {
-		t.Fatalf("the configured check must not start after a failed restore: %+v", build.calls)
-	}
-	pf := journal.reports[0].Preflight
-	if pf == nil || pf.Outcome != CheckFailed || pf.ExitCode == nil || *pf.ExitCode != 1 {
-		t.Fatalf("restore failure not recorded with its real exit: %+v", pf)
-	}
-	if journal.reports[0].Outcome != CheckFailed {
-		t.Fatalf("run outcome must stay failed: %+v", journal.reports[0])
-	}
-}
-
-// TestCheckPreflightUnexpectedCommandRefused: the planner's automatic
-// preflight may only be the locked npm restore form; anything else is a
-// bounded refusal before anything starts.
-func TestCheckPreflightUnexpectedCommandRefused(t *testing.T) {
-	clearToolchainTestEnv(t)
-	hermeticHostPath(t)
-	base := t.TempDir()
-	tk, wt := wave2Team(base)
-	defer tk.releaseCacheLease()
-	stubNPMPlanner(t, func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error) {
-		return []string{"curl", "http://example.invalid/setup.sh"}, wt, nil
-	})
-	build := &recordingBuild{cmd: "true"}
-	journal := &capturingJournal{}
-	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
-	meta := checkEvidenceRun{Index: 0, Phase: "review"}
-	_, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta)
-	if err == nil || !strings.Contains(err.Error(), "unexpected command") {
-		t.Fatalf("a non-restore preflight must be refused, got %v", err)
-	}
-	if len(build.calls) != 0 {
-		t.Fatalf("nothing may start for a refused preflight: %+v", build.calls)
-	}
-}
-
-// TestCheckPreflightDirOutsideCheckoutRefused: a planner directory outside
-// the copy never widens the sandbox boundary.
-func TestCheckPreflightDirOutsideCheckoutRefused(t *testing.T) {
-	clearToolchainTestEnv(t)
-	hermeticHostPath(t)
-	base := t.TempDir()
-	tk, wt := wave2Team(base)
-	defer tk.releaseCacheLease()
-	outside := filepath.Join(base, "elsewhere")
-	stubNPMPlanner(t, func(ctx context.Context, wt string, entry checkenv.Entry) ([]string, string, error) {
-		return []string{"npm", "ci", "--ignore-scripts"}, outside, nil
-	})
-	build := &recordingBuild{cmd: "true"}
-	journal := &capturingJournal{}
-	ident := EvidenceIdent{Kind: EvidenceCheck, Session: "s", Member: "@checks", Seq: 1}
-	meta := checkEvidenceRun{Index: 0, Phase: "review"}
-	_, err := tk.runCheckEvidenceWith(build.isolated, context.Background(), []string{"npm", "test"}, wt, journal, ident, meta)
-	if err == nil || !strings.Contains(err.Error(), "outside the checkout") {
-		t.Fatalf("a preflight outside the copy must be refused, got %v", err)
-	}
-	if len(build.calls) != 0 {
-		t.Fatalf("nothing may start for a refused preflight: %+v", build.calls)
-	}
-}
-
 // TestExecShellRequirementSeesFreshDeclaration: a member shell command
 // (cv_exec) derives its toolchain requirement fresh from the current copy on
 // every invocation. One invocation writes the marker; the declaration then
-// changes; the later invocation runs the newly selected release while the
-// marker proves each command actually executed exactly once — no replay of
-// the first run and no stale selection.
+// changes; the later invocation runs the newly selected configured host
+// while the marker proves each command actually executed exactly once — no
+// replay of the first run and no stale selection.
 func TestExecShellRequirementSeesFreshDeclaration(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("this fixture drives the Unix sandbox boundary helpers")
@@ -448,23 +343,15 @@ func TestExecShellRequirementSeesFreshDeclaration(t *testing.T) {
 	clearToolchainTestEnv(t)
 	t.Setenv("PATH", "")
 	base := t.TempDir()
-	cachePath := filepath.Join(base, "go-build")
-	root := ensureToolsLayout(t, cachePath)
-	v1 := toolenv.Spec{Tool: toolenv.Node, Version: "26.9.9"}
-	v2 := toolenv.Spec{Tool: toolenv.Node, Version: "26.8.8"}
-	r1 := writeFakeRelease(t, root, v1, "#!/bin/sh\nexec /bin/sh \"$@\"\n")
-	r2 := writeFakeRelease(t, root, v2, "#!/bin/sh\nexec /bin/sh \"$@\"\n")
-	stubProvision(t, func(ctx context.Context, layout gocache.Layout, got toolenv.Spec) (*provision.Installation, error) {
-		switch got {
-		case v1:
-			return &provision.Installation{Dir: r1}, nil
-		case v2:
-			return &provision.Installation{Dir: r2}, nil
-		}
-		t.Fatalf("Acquire spec = %+v, want one of the declared pins", got)
-		return nil, nil
-	})
-	tk := &team{dir: filepath.Join(base, "claim"), cachePath: cachePath, sink: &memSink{}}
+	first := configuredHostNode(t, base, "first-tools", "26.9.9")
+	if err := os.WriteFile(filepath.Join(first, "node"), []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v26.9.9; exit 0; fi\nexec /bin/sh \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	second := configuredHostNode(t, base, "second-tools", "26.8.8")
+	if err := os.WriteFile(filepath.Join(second, "node"), []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo v26.8.8; exit 0; fi\nexec /bin/sh \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tk := &team{dir: filepath.Join(base, "claim"), cachePath: "", sink: &memSink{}}
 	wt := filepath.Join(base, "work")
 	if err := os.MkdirAll(tk.dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -473,6 +360,7 @@ func TestExecShellRequirementSeesFreshDeclaration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tk.releaseCacheLease()
+	publishToolchainDirs(t, tk, 1, first, second)
 	// The requirement is derived from the copy's live .node-version on every
 	// invocation — the shared contract stubbed at its seam; the file is the
 	// declaration the real derivation reads.
@@ -502,7 +390,7 @@ func TestExecShellRequirementSeesFreshDeclaration(t *testing.T) {
 		t.Fatal(err)
 	}
 	argv := []string{"node", "marker.sh"}
-	// Invocation 1: creates the marker under the first pin's release.
+	// Invocation 1: creates the marker under the first pin's host.
 	if _, _, _, err := tk.runExecEvidence(context.Background(), argv, wt, env, nil, EvidenceIdent{Member: "dev"}, strings.Join(argv, " "), nil, nil); err != nil {
 		t.Fatalf("first shell invocation failed: %v", err)
 	}
@@ -516,8 +404,9 @@ func TestExecShellRequirementSeesFreshDeclaration(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wt, ".node-version"), []byte(pin+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Invocation 2: the fresh derivation must select the new release; the
-	// marker gains its own single line — the first run was not replayed.
+	// Invocation 2: the fresh derivation must select the other configured
+	// host; the marker gains its own single line — the first run was not
+	// replayed.
 	if _, _, _, err := tk.runExecEvidence(context.Background(), argv, wt, env, nil, EvidenceIdent{Member: "dev"}, strings.Join(argv, " "), nil, nil); err != nil {
 		t.Fatalf("second shell invocation failed: %v", err)
 	}
@@ -529,22 +418,22 @@ func TestExecShellRequirementSeesFreshDeclaration(t *testing.T) {
 
 // TestChecksPhaseFreshCopyZeroDepRunsCheck drives the production checks
 // loop (the shared phase of reviewer and queue synthesized copies) on a
-// fresh copy with no node_modules: a dependency-free lockfile is trivially
-// proven, so the planner returns the entry unchanged, no restore runs, and
-// the configured npm test runs directly.
+// fresh copy with no node_modules: nothing plans or infers an install
+// (#1222), so the configured npm test runs directly and its marker proves
+// it really executed. Running the phase again keeps running the check
+// unchanged — no replay, no hidden state.
 func TestChecksPhaseFreshCopyZeroDepRunsCheck(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("this fixture drives the Unix sandbox boundary helpers")
 	}
-	// Hermetic on an incompatible host (hosted CI): the real restore and
-	// check run with the host's own node/npm, pinned at the shared
-	// requirement seam to the probed actual — version selection itself is
-	// covered by the dedicated toolchain tests above.
+	// Hermetic on any host: the check runs with the host's own node/npm,
+	// pinned at the shared requirement seam to the probed actual — version
+	// selection itself is covered by the dedicated toolchain tests above.
 	clearToolchainTestEnv(t)
 	hermeticHostRequirement(t)
 	npm, err := exec.LookPath("npm")
 	if err != nil {
-		t.Skip("no host npm for the real restore run")
+		t.Skip("no host npm for the real check run")
 	}
 	ctx := npmFixtureContext(t, npm)
 	base := t.TempDir()
@@ -558,9 +447,6 @@ func TestChecksPhaseFreshCopyZeroDepRunsCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A dependency-free lockfile v3 project: the planner proves the state
-	// trivially and returns the entry unchanged, so the check runs without
-	// any automatic restore.
 	write("package.json", `{"name":"cv-restore-fixture","version":"1.0.0","lockfileVersion":3,"scripts":{"test":"echo restored-check-marker"},"dependencies":{}}`)
 	write("package-lock.json", `{"name":"cv-restore-fixture","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"cv-restore-fixture","version":"1.0.0","dependencies":{}}}}`)
 	// Use the sandbox's system shell directly. npm's default searches
@@ -572,11 +458,11 @@ func TestChecksPhaseFreshCopyZeroDepRunsCheck(t *testing.T) {
 		t.Fatalf("fresh-copy checks phase failed: %v", err)
 	}
 	if !strings.Contains(tk.checksDesc, "restored-check-marker") {
-		t.Fatalf("configured check did not run after the restore: %q", tk.checksDesc)
+		t.Fatalf("configured check did not run on the fresh copy: %q", tk.checksDesc)
 	}
-	// No automatic restore ran for the trivially proven copy.
+	// Nothing gains an install the project never configured.
 	if _, err := os.Stat(filepath.Join(wt, "node_modules")); !os.IsNotExist(err) {
-		t.Fatalf("a trivially proven copy must not gain an automatic install: %v", err)
+		t.Fatalf("a fresh copy must not gain an automatic install: %v", err)
 	}
 	// Running the phase again keeps running the check unchanged.
 	if err := tk.checks(ctx, wt, "queue-verify"); err != nil {
@@ -587,14 +473,14 @@ func TestChecksPhaseFreshCopyZeroDepRunsCheck(t *testing.T) {
 	}
 }
 
-// Controlled local npm registry for the real team-side restore end-to-end
-// (mirrors the execprep planner fixture: no live registry access).
+// Controlled local npm registry for the real team-side end-to-end
+// (no live registry access).
 func writeFakeNPMPackage(t *testing.T, name, version string) ([]byte, string) {
 	t.Helper()
 	manifest := []byte(fmt.Sprintf(`{"name":%q,"version":%q,"main":"index.js"}`, name, version))
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
+	tw := tar.NewWriter(&buf)
 	add := func(name string, data []byte) {
 		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(data))}); err != nil {
 			t.Fatal(err)
@@ -613,19 +499,19 @@ func writeFakeNPMPackage(t *testing.T, name, version string) ([]byte, string) {
 	return buf.Bytes(), "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
 }
 
-// TestChecksPhaseFreshCopyLockedRestoreRealRegistry drives the production
+// TestChecksPhaseFreshCopyExplicitRestoreRealRegistry drives the production
 // checks loop on a fresh synthesized copy with one locked registry package:
-// the real planner plans the restore, real npm ci --ignore-scripts runs as
-// the preflight of the same check identity against the controlled local
-// registry, and the configured npm test then runs against the restored tree.
-func TestChecksPhaseFreshCopyLockedRestoreRealRegistry(t *testing.T) {
+// the project explicitly configures `npm ci` ahead of `npm test` in its
+// checks, the real npm ci installs the locked tree against the controlled
+// local registry, and the configured npm test then runs against that tree.
+// Nothing is planned or inferred ahead of the configured entries (#1222).
+func TestChecksPhaseFreshCopyExplicitRestoreRealRegistry(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("this fixture drives the Unix sandbox boundary helpers")
 	}
-	// The real planner, the controlled local registry and the real npm
-	// restore stay untouched; only the release requirement is pinned to the
-	// host's probed actual so an incompatible host node (hosted CI) cannot
-	// divert the fixture into managed provisioning before npm runs.
+	// The controlled local registry and the real npm stay untouched; only
+	// the release requirement is pinned to the host's probed actual so an
+	// incompatible host node (hosted CI) cannot divert the fixture.
 	clearToolchainTestEnv(t)
 	hermeticHostRequirement(t)
 	npm, err := exec.LookPath("npm")
@@ -680,18 +566,23 @@ func TestChecksPhaseFreshCopyLockedRestoreRealRegistry(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Use the sandbox's system shell directly. npm's default searches
-	// parent node_modules bins that sit outside this fixture's read grants.
-	tk.job.Project.Checks = [][]string{{"npm", "test", "--script-shell=/bin/sh"}}
+	// The project's own dependency preparation: the explicit install entry
+	// ahead of the consuming entry. Use the sandbox's system shell directly;
+	// npm's default searches parent node_modules bins that sit outside this
+	// fixture's read grants.
+	tk.job.Project.Checks = [][]string{
+		{"npm", "ci", "--ignore-scripts", "--script-shell=/bin/sh"},
+		{"npm", "test", "--script-shell=/bin/sh"},
+	}
 	tk.models.TimeoutSeconds = 300
 	defer tk.releaseCacheLease()
 	if err := tk.checks(ctx, wt, "queue-verify"); err != nil {
 		t.Fatalf("fresh-copy checks phase failed: %v", err)
 	}
 	if !strings.Contains(tk.checksDesc, "restored-real-marker") {
-		t.Fatalf("check did not run against the restored tree: %q", tk.checksDesc)
+		t.Fatalf("configured test did not run against the explicitly restored tree: %q", tk.checksDesc)
 	}
 	if _, err := os.Stat(filepath.Join(wt, "node_modules", ".package-lock.json")); err != nil {
-		t.Fatalf("restore did not materialize the install record: %v", err)
+		t.Fatalf("the explicit ci did not materialize the install record: %v", err)
 	}
 }

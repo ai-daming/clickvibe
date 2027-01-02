@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
@@ -113,10 +114,6 @@ type checkReport struct {
 	// provisioned managed release served it, and the absolute entry binary
 	// that actually launched. Empty when the command names no managed family.
 	Tools []checkToolFact `json:"tools,omitempty"`
-	// Preflight records the locked-dependency restore this run executed
-	// before the check itself (issue #1021), when the shared planner named
-	// one for this entry. Absent when no preflight ran.
-	Preflight *checkPreflight `json:"preflight,omitempty"`
 
 	TestEvidence *protocol.CheckTestEvidence `json:"test_evidence,omitempty"`
 }
@@ -716,6 +713,12 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	}
 	toolResult, terr := t.prepareToolchain(ctx, argv, wt, tmp, env, stageWritable, meta.Families, meta.Requirement)
 	if terr != nil {
+		var missing *execprep.MissingError
+		if errors.As(terr, &missing) {
+			terr = fmt.Errorf("projects[].checks[%d]: %w", meta.Index, terr)
+		} else {
+			terr = fmt.Errorf("projects[].checks[%d]: %s", meta.Index, t.checkDiagnostic(terr.Error()))
+		}
 		startFailure(terr)
 		return "", terr
 	}
@@ -733,30 +736,23 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	if stageDir != "" {
 		writable = append(writable, stageDir)
 	}
-	// Locked-dependency preflight (#1021): when the shared planner names an
-	// authorized locked restore for this dependent entry, it runs first under
-	// the same check identity, worktree and sandbox boundary, and its real
-	// outcome — command, exit status, tool facts — is recorded in this run's
-	// evidence. A failed preflight fails the check before it starts; the
-	// install's own exit failure is never reported as an environment success.
-	// The selected tools' validated release directories / exact host entry
-	// files travel as explicit read grants to the boundary (#1021), for the
-	// preflight and the check alike; nothing writable is added.
+	// Locked-dependency preflight retired (#1222): dependency preparation is
+	// the project's own business — a check that needs installed dependencies
+	// names its own install command ahead of the consuming entry in the
+	// configured checks. No platform-planned install runs ahead of any
+	// entry. The selected tools' validated release directories / exact host
+	// entry files travel as explicit read grants to the boundary (#1021);
+	// nothing writable is added.
 	checkCtx := withToolReadGrants(ctx, toolResult.Selections)
-	if err := t.runLockedInstallPreflight(build, checkCtx, checkenvEntry(meta.Index, argv), wt, tmp, env, stageWritable, writable, stageEnv, meta.Requirement, &report); err != nil {
-		if meta.Tests != nil {
-			meta.Tests.Gaps = append(meta.Tests.Gaps, "check did not start: "+t.checkDiagnostic(err.Error()))
-		}
-		gaps.add("no exit status: the check did not start: " + t.checkDiagnostic(err.Error()))
-		finish(CheckFailed, t.checkDiagnostic("locked dependency preflight failed before the check started: "+err.Error()), false, nil, "", nil)
-		return "", errors.New(t.checkDiagnostic("locked dependency preflight failed: " + err.Error()))
-	}
 	if testRun != nil && testRun.planFile != "" {
 		// The validated plan is a read-only input outside the check's writable roots.
 		checkCtx = withToolReadGrants(ctx, toolResult.Selections, testRun.planFile)
 	}
 	cmd, waitStarted, err := build(checkCtx, launchArgv, wt, writable, append(overrideEnv(checkBaseEnv(), toolEnv), append(env, stageEnv...)...), false)
 	if err != nil {
+		if errors.Is(err, procenv.ErrToolNotFound) {
+			err = fmt.Errorf("projects[].checks[%d]: %s. Install the command in a Runner toolchain_paths directory or declare its setup in the project checks", meta.Index, t.checkDiagnostic(err.Error()))
+		}
 		startFailure(err)
 		return "", err
 	}

@@ -52,7 +52,7 @@ func TestSnapshotKeepsProvenanceAndSeparatesKinds(t *testing.T) {
 			{Kind: FactRecommended, Tool: "pnpm", Constraint: "12.4.1", Origin: Origin{File: "package.json", Entry: -1}},
 			{Kind: FactCIExample, Tool: "node", Constraint: "22", Origin: Origin{File: ".github/workflows/ci.yml", Entry: 0}},
 		},
-		Unknowns:  []Unknown{{Tool: "npm", Cause: UnknownMissing, Origin: Origin{File: "apps/web/package-lock.json", Entry: 0}}},
+		Unknowns:  []Unknown{{Tool: "npm", Cause: UnknownTruncated, Origin: Origin{File: "apps/web/package-lock.json", Entry: 0}}},
 		Conflicts: []Conflict{{Facts: []Fact{{Tool: "node", Constraint: "26.13.0"}, {Tool: "node", Constraint: "22"}}, Note: "root file vs CI job"}},
 	}
 
@@ -63,7 +63,7 @@ func TestSnapshotKeepsProvenanceAndSeparatesKinds(t *testing.T) {
 	if len(s.Conflicts) != 1 || len(s.Conflicts[0].Facts) != 2 {
 		t.Fatalf("conflicts: got %+v", s.Conflicts)
 	}
-	if s.Unknowns[0].Cause != UnknownMissing {
+	if s.Unknowns[0].Cause != UnknownTruncated {
 		t.Fatalf("unknown cause: got %+v", s.Unknowns[0])
 	}
 }

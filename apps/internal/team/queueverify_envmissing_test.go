@@ -11,6 +11,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -18,15 +20,11 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
-	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
-	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
-// pinNodeRequirement pins every Node entry to an exact exotic release no
-// host can satisfy, so the real check phase goes down the managed-cache
-// path deterministically. Restored by cleanup.
+// pinNodeRequirement supplies a specific requested version for Node checks.
 func pinNodeRequirement(t *testing.T) {
 	t.Helper()
 	old := checkEntryRequirement
@@ -58,11 +56,17 @@ func TestQueueVerifyMissingToolWaitsWithEnvMissing(t *testing.T) {
 	tip := commitFile(t, repo, "main", "par.txt", "parallel\n", "parallel")
 	j := missingNodeQueueJob(t, repo, "clickvibe/tq", cand, candBase, tip)
 	pinNodeRequirement(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onlyGit := t.TempDir()
+	if err := os.Symlink(git, filepath.Join(onlyGit, "git")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", onlyGit)
 
 	sink := &memSink{repo: repo, artifactRoot: t.TempDir()}
-	// No managed cache in the context: the real preparation finds no usable
-	// host (exact pin) and no configured cache — the deterministic
-	// currently-missing fact.
 	res, err := QueueVerify(t.Context(), j, protocol.Models{}, t.TempDir(), sink)
 	if err != nil {
 		t.Fatalf("queue verify must return the wait result, not an error: %v", err)
@@ -80,14 +84,11 @@ func TestQueueVerifyMissingToolWaitsWithEnvMissing(t *testing.T) {
 	if m.CheckIndex != 0 || m.ArgvDigest != protocol.EnvMissingArgvDigest([]string{"node", "--version"}) {
 		t.Fatalf("report does not name the exact configured check: %+v", m)
 	}
-	if m.Tool != "node" || m.Version != "99.99.99" || m.Stage != protocol.EnvStageCache {
+	if m.Tool != "node" || m.Version != "99.99.99" || m.Stage != protocol.EnvStageHostEntry {
 		t.Fatalf("typed fact lost on the wire: %+v", m)
 	}
-	// The real typed cache-unconfigured failure carries the positive
-	// marker; it is never inferred, so a non-cache stage must leave it
-	// false (asserted in the other producer cases below).
-	if !m.CacheUnconfigured {
-		t.Fatalf("typed cache-unconfigured gap lost the positive marker: %+v", m)
+	if m.CacheUnconfigured {
+		t.Fatalf("missing host tool says nothing about cache configuration: %+v", m)
 	}
 	if m.Cause == "" || strings.ContainsAny(m.Cause, "\n\r") {
 		t.Fatalf("cause must be a bounded single line: %q", m.Cause)
@@ -148,30 +149,47 @@ func TestQueueVerifyMissingToolWaitsWithEnvMissing(t *testing.T) {
 
 // A generic acquisition failure is never an environment fact: the queue
 // job keeps the ordinary failure path, with no EnvMissing report.
-func TestQueueVerifyGenericAcquisitionFailureStaysFailed(t *testing.T) {
+// A host Node that exists but cannot prove its bundled npm is not a
+// deterministic "tool absent" fact: the refusal stays on the ordinary
+// failure path, with no EnvMissing report (#1222: no acquisition exists
+// behind the command, so the only generic refusal left is the unprovable
+// companion).
+func TestQueueVerifyGenericHostRefusalStaysFailed(t *testing.T) {
 	repo := initRepo(t)
 	candBase := gitOut2(t, repo, "rev-parse", "main")
 	newCandidateBranch(t, repo, "clickvibe/tq")
 	cand := commitFile(t, repo, "clickvibe/tq", "cand.txt", "candidate\n", "candidate")
 	tip := commitFile(t, repo, "main", "par.txt", "parallel\n", "parallel")
 	j := missingNodeQueueJob(t, repo, "clickvibe/tq", cand, candBase, tip)
-	pinNodeRequirement(t)
+	// Pin the family and constrain the bundled npm so the candidate probe
+	// must verify npm beside the probed host Node.
+	old := checkEntryRequirement
+	checkEntryRequirement = func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
+		return func(tool toolenv.Tool, hostVersion string) (execprep.Constraint, bool) {
+			if tool == toolenv.Node {
+				return execprep.Constraint{Version: defaultNodeVersion, Exact: true, NPMConstraints: []string{">=99"}}, true
+			}
+			return execprep.Constraint{}, false
+		}, nil
+	}
+	t.Cleanup(func() { checkEntryRequirement = old })
 
-	cache := filepath.Join(t.TempDir(), "go-cache")
-	l := gocache.Layout{Path: cache, Managed: true}
-	if err := l.Ensure(); err != nil {
+	// A complete-looking host Node whose npm prints garbage: the bundled
+	// npm cannot be verified, which is not a "tool absent" fact.
+	binDir := filepath.Join(t.TempDir(), "fake-bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	oldAcquire := provisionAcquire
-	provisionAcquire = func(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		return nil, context.DeadlineExceeded
+	fakeHostBin(t, binDir, "node", "v"+defaultNodeVersion)
+	if err := os.WriteFile(filepath.Join(binDir, "npm"), []byte("#!/bin/sh\necho not-a-version\n"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { provisionAcquire = oldAcquire })
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	sink := &memSink{repo: repo, artifactRoot: t.TempDir()}
-	res, err := QueueVerify(gocache.WithCache(t.Context(), cache), j, protocol.Models{}, t.TempDir(), sink)
+	res, err := QueueVerify(t.Context(), j, protocol.Models{}, t.TempDir(), sink)
 	if err == nil {
-		t.Fatalf("a generic acquisition failure must keep the failure path: %+v", res)
+		t.Fatalf("an unprovable host companion must keep the failure path: %+v", res)
 	}
 	if res.Status == "wait" || res.EnvMissing != nil {
 		t.Fatalf("an unproved refusal must never carry an EnvMissing report: %+v", res)

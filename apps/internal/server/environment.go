@@ -140,13 +140,14 @@ func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue, base
 			"cause", p.Diagnostic(Safe(err)))
 		return checkenv.Snapshot{}
 	}
-	// Resolve never fails a claim: read failures land in the snapshot's
-	// unknowns (missing/truncated/error causes) and the caller stays
-	// fail-open. The bounded redacted diagnostic is the only consumption.
+	// Keep bounded read failures advisory and log only facts discovered
+	// from this snapshot or concrete read diagnostics.
 	snapshot := checkenv.Resolve(ctx, claimEnvReader{snap}, entries)
-	slog.Info("claim environment facts",
-		"project", pr.Name, "issue", issue, "tree", tree,
-		"diagnostic", p.Diagnostic(renderEnvSnapshot(snapshot)))
+	if diagnostic := renderEnvSnapshot(snapshot); diagnostic != "" {
+		slog.Info("claim environment facts",
+			"project", pr.Name, "issue", issue, "tree", tree,
+			"diagnostic", p.Diagnostic(diagnostic))
+	}
 	// Each conflict travels as its own bounded redacted line, independent
 	// of the facts output: a long facts line can never truncate away the
 	// file and entry a conflict needs in order to be located.

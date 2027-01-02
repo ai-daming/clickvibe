@@ -95,6 +95,27 @@ func writeVerifyFakeRelease(t *testing.T, root string, spec toolenv.Spec, nodeSc
 	return dir
 }
 
+// publishVerifyConfiguredHostBin writes a fake node distribution into a
+// fresh configured development-tool directory and publishes it as the
+// fixture run's trusted toolchain directory: it joins the attempt's
+// controlled PATH ahead of the ambient host and travels to the sandbox as a
+// trusted read grant. It returns the canonical bin directory.
+func publishVerifyConfiguredHostBin(t *testing.T, f *verifyFixture, nodeScript string) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "configured-bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(bin, "node"), nodeScript)
+	writeExecutable(t, filepath.Join(bin, "npm"), verifyFakeNPMVersionOnly)
+	f.client.toolchainPaths = []string{bin}
+	return bin
+}
+
 func runVerifyFixture(t *testing.T, f *verifyFixture, req p.PlatformVerifyRequest, cfg Config) *p.PlatformVerifyReceipt {
 	t.Helper()
 	f.mu.Lock()
@@ -112,10 +133,10 @@ func runVerifyFixture(t *testing.T, f *verifyFixture, req p.PlatformVerifyReques
 }
 
 // Scenario A: the candidate's exact .node-version requires a release the
-// incompatible host cannot supply, preparation attempts the authorized
-// cache/provision path, and the provision failure becomes an explicit
-// pre-start untested receipt bound to the exact candidate/platform/command —
-// not a command exit and not a pass.
+// incompatible host cannot supply. Host-only preparation (#1222) has no
+// acquisition source, so the unmet requirement is an explicit pre-start
+// untested receipt bound to the exact candidate/platform/command — not a
+// command exit, not a pass, and nothing is downloaded or acquired.
 func TestPlatformVerifyMissingPrerequisiteIsUntestedPerCandidate(t *testing.T) {
 	f, req := newVerifyFixtureFiles(t, "issue-missing-tool", map[string]string{
 		".node-version": "22.14.0\n",
@@ -124,15 +145,11 @@ func TestPlatformVerifyMissingPrerequisiteIsUntestedPerCandidate(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "host-ran")
 	prefixVerifyHostNode(t, "v20.0.0", marker)
 	var calls int
-	var gotSpec toolenv.Spec
-	var gotLayout gocache.Layout
-	stubVerifyProvision(t, func(_ context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
+	stubVerifyProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
 		calls++
-		gotSpec, gotLayout = spec, layout
-		return nil, errors.New("dependency source unreachable")
+		return nil, errors.New("must not acquire: host-only preparation has no acquisition source")
 	})
-	cachePath := filepath.Join(t.TempDir(), "go-build")
-	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime"), GoBuildCache: cachePath}
+	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime")}
 
 	r := runVerifyFixture(t, f, req, cfg)
 	if err := r.ValidateFor(req, 1); err != nil {
@@ -152,7 +169,7 @@ func TestPlatformVerifyMissingPrerequisiteIsUntestedPerCandidate(t *testing.T) {
 	if res.Outcome != p.PlatformVerifyUntested || !res.StartedAt.IsZero() || !res.EndedAt.IsZero() || res.ExitCode != nil {
 		t.Fatalf("missing prerequisite must stay unexecuted untested: %+v", res)
 	}
-	for _, want := range []string{verifyMissingPrefix, "node", "22.14.0", "provision stage", `command "node"`, "dependency source unreachable"} {
+	for _, want := range []string{verifyMissingPrefix, "node", "22.14.0", "no managed tool cache configured", `command "node"`, "does not satisfy the requested 22.14.0"} {
 		if !strings.Contains(res.Cause, want) {
 			t.Fatalf("command cause %q misses %q", res.Cause, want)
 		}
@@ -160,7 +177,7 @@ func TestPlatformVerifyMissingPrerequisiteIsUntestedPerCandidate(t *testing.T) {
 	if len(r.Gaps) != 1 {
 		t.Fatalf("gaps = %v, want one typed pre-start gap", r.Gaps)
 	}
-	for _, want := range []string{"missing prerequisite before start", "node-check", "node", "22.14.0", "provision stage", "dependency source unreachable"} {
+	for _, want := range []string{"missing prerequisite before start", "node-check", "node", "22.14.0", "does not satisfy"} {
 		if !strings.Contains(r.Gaps[0], want) {
 			t.Fatalf("gap %q misses %q", r.Gaps[0], want)
 		}
@@ -168,14 +185,8 @@ func TestPlatformVerifyMissingPrerequisiteIsUntestedPerCandidate(t *testing.T) {
 	if !strings.Contains(r.Cause, "missing prerequisite") || !strings.Contains(r.Cause, "22.14.0") {
 		t.Fatalf("receipt cause does not name the missing prerequisite: %q", r.Cause)
 	}
-	if calls != 1 {
-		t.Fatalf("Acquire attempts = %d, want 1", calls)
-	}
-	if gotSpec.Tool != toolenv.Node || gotSpec.Version != "22.14.0" {
-		t.Fatalf("Acquire spec = %+v, want node 22.14.0 from .node-version", gotSpec)
-	}
-	if gotLayout.Path != gocache.ToolsLayout(cachePath).Path {
-		t.Fatalf("Acquire layout = %q, want validated shared layout %q", gotLayout.Path, gocache.ToolsLayout(cachePath).Path)
+	if calls != 0 {
+		t.Fatalf("Acquire attempts = %d, want 0: host-only preparation never acquires", calls)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("the acceptance command executed despite the missing prerequisite: %v", err)
@@ -197,11 +208,7 @@ func TestPlatformVerifyPartialMissingKeepsPassedEvidence(t *testing.T) {
 		{Name: "node-check", Argv: []string{"node", "probe.js"}},
 	}
 	prefixVerifyHostNode(t, "v20.0.0", "")
-	stubVerifyProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
-		return nil, errors.New("dependency source unreachable")
-	})
-	cachePath := filepath.Join(t.TempDir(), "go-build")
-	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime"), GoBuildCache: cachePath}
+	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime")}
 	r := runVerifyFixture(t, f, req, cfg)
 	if err := r.ValidateFor(req, 1); err != nil {
 		t.Fatalf("receipt does not answer the bound request: %v", err)
@@ -220,7 +227,7 @@ func TestPlatformVerifyPartialMissingKeepsPassedEvidence(t *testing.T) {
 	if missing.Outcome != p.PlatformVerifyUntested || !missing.StartedAt.IsZero() || !missing.EndedAt.IsZero() || missing.ExitCode != nil {
 		t.Fatalf("missing-prerequisite command must stay unexecuted untested: %+v", missing)
 	}
-	for _, want := range []string{verifyMissingPrefix, "node", "22.14.0", "provision stage", "dependency source unreachable"} {
+	for _, want := range []string{verifyMissingPrefix, "node", "22.14.0", "no usable host node", "does not satisfy"} {
 		if !strings.Contains(missing.Cause, want) {
 			t.Fatalf("missing cause %q misses %q", missing.Cause, want)
 		}
@@ -233,21 +240,22 @@ func TestPlatformVerifyPartialMissingKeepsPassedEvidence(t *testing.T) {
 	}
 }
 
-// Scenario B: after preparation the provisioned Node release really runs the
-// command in the exact fetched candidate checkout under the attempt's
-// private home and isolation, pinned to the release's own executable — the
-// receipt carries the executing platform, candidate binding, command and
-// real success window.
-func TestPlatformVerifyProvisionedNodeRunsInCheckout(t *testing.T) {
+// Scenario B: after preparation the configured host Node distribution
+// really runs the command in the exact fetched candidate checkout under the
+// attempt's private home and isolation, pinned to the configured
+// distribution's own executable — the receipt carries the executing
+// platform, candidate binding, command and real success window.
+func TestPlatformVerifyConfiguredNodeRunsInCheckout(t *testing.T) {
 	requireRealVerifySandbox(t)
-	f, req := newVerifyFixtureFiles(t, "issue-provisioned-node", map[string]string{
+	f, req := newVerifyFixtureFiles(t, "issue-configured-node", map[string]string{
 		".node-version": "22.14.0\n",
 		"probe.js":      "// checkout-local probe file\n",
 	})
 	req.Commands = []p.PlatformVerifyCommand{{Name: "node-probe", Argv: []string{"node", "probe.js"}}}
+	// The ambient host node is incompatible and must lose to the configured
+	// distribution that satisfies the candidate's exact declaration.
 	prefixVerifyHostNode(t, "v20.0.0", "")
-	cachePath := filepath.Join(t.TempDir(), "go-build")
-	cfg := Config{Runtime: filepath.Join(realPath(t, t.TempDir()), "runtime"), GoBuildCache: cachePath}
+	cfg := Config{Runtime: filepath.Join(realPath(t, t.TempDir()), "runtime")}
 	work := filepath.Join(cfg.Runtime, verifyDirName, req.RequestID+"-1", "work")
 	hostHome := os.Getenv("HOME")
 	script := "#!/bin/sh\n" +
@@ -260,11 +268,7 @@ func TestPlatformVerifyProvisionedNodeRunsInCheckout(t *testing.T) {
 		"  exit 0\n" +
 		"fi\n" +
 		"exit 15\n"
-	var acquired int
-	stubVerifyProvision(t, func(_ context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		acquired++
-		return &provision.Installation{Dir: writeVerifyFakeRelease(t, layout.Path, spec, script, verifyFakeNPMVersionOnly)}, nil
-	})
+	publishVerifyConfiguredHostBin(t, f, script)
 	r := runVerifyFixture(t, f, req, cfg)
 	if err := r.ValidateFor(req, 1); err != nil {
 		t.Fatalf("receipt does not answer the bound request: %v", err)
@@ -284,9 +288,6 @@ func TestPlatformVerifyProvisionedNodeRunsInCheckout(t *testing.T) {
 	}
 	if strings.Join(res.Argv, "\x00") != strings.Join(req.Commands[0].Argv, "\x00") {
 		t.Fatalf("receipt argv changed from the request: %v vs %v", res.Argv, req.Commands[0].Argv)
-	}
-	if acquired != 1 {
-		t.Fatalf("acquire count = %d, want 1", acquired)
 	}
 	if len(r.Gaps) != 0 {
 		t.Fatalf("unexpected gaps on a fully executed pass: %v", r.Gaps)
@@ -371,7 +372,8 @@ func TestVerifyCommandManagedRunUsesCheckoutCwdAndPrivateHome(t *testing.T) {
 
 // A genuinely executed acceptance failure keeps its real window, exit code
 // and output, both for the command and the receipt — never downgraded to
-// untested.
+// untested. The command's node family is served by the run's configured
+// development-tool directory.
 func TestPlatformVerifyManagedCommandFailureKeepsExecutedFailure(t *testing.T) {
 	requireRealVerifySandbox(t)
 	f, req := newVerifyFixtureFiles(t, "issue-managed-failure", map[string]string{
@@ -380,15 +382,12 @@ func TestPlatformVerifyManagedCommandFailureKeepsExecutedFailure(t *testing.T) {
 	})
 	req.Commands = []p.PlatformVerifyCommand{{Name: "node-fail", Argv: []string{"node", "fail.js"}}}
 	prefixVerifyHostNode(t, "v20.0.0", "")
-	cachePath := filepath.Join(t.TempDir(), "go-build")
-	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime"), GoBuildCache: cachePath}
+	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime")}
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"--version\" ]; then echo v22.14.0; exit 0; fi\n" +
 		"echo 'assertion failed: expected 2' >&2\n" +
 		"exit 5\n"
-	stubVerifyProvision(t, func(_ context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		return &provision.Installation{Dir: writeVerifyFakeRelease(t, layout.Path, spec, script, verifyFakeNPMVersionOnly)}, nil
-	})
+	publishVerifyConfiguredHostBin(t, f, script)
 	r := runVerifyFixture(t, f, req, cfg)
 	if err := r.ValidateFor(req, 1); err != nil {
 		t.Fatalf("receipt does not answer the bound request: %v", err)

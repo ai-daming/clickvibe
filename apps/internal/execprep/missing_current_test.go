@@ -56,6 +56,7 @@ func TestPrepareClassifiesMissingCacheShapes(t *testing.T) {
 	base := Request{
 		Argv:        []string{"node", "--version"},
 		Requirement: pin,
+		Acquire:     provision.Acquire,
 	}
 	t.Run("no managed cache configured", func(t *testing.T) {
 		req := base

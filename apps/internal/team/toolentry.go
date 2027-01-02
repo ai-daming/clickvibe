@@ -9,31 +9,34 @@ package team
 // cache/lease handling or supply.
 //
 // Team supplies the three entry-specific pieces of the contract:
-//   - the managed shared tool cache resolved and leased once per team
-//     (resolveSharedToolCache / toolCacheIssueText);
+//   - the run's frozen development-tool directories (Job.ToolchainDirs,
+//     the console's pushed entries first, then the Runner's local
+//     toolchain_paths declarations) as the trusted host selection order;
 //   - the environment additions already composed for this check run plus
 //     the evidence stage dir;
 //   - the existing sandbox read/write guard (normalizeSandboxDir and
 //     checkReleaseWritable over the fully normalized sandboxPaths set).
 //
+// Preparation is host-only (#1222): no execution path downloads. A family
+// with no usable host toolchain is a typed missing-tool gap naming the
+// Runner's toolchain_paths configuration and the project's declared
+// checks as the repair path. The one explicit cached-supply compatibility
+// that remains is the bootstrap Node the standalone initialization entry
+// already placed on the Runner PATH inside the managed cache: when a host
+// selection resolves into that validated cache layout, the entry keeps
+// the release-directory read grant and managed-source evidence it always
+// had (#1023).
+//
 // The selected entry is what actually launches: the resolved absolute
 // binary path (host or release) replaces argv[0], so PATH differences
 // between the Runner process and the sandbox, relative PATH entries, or a
 // Windows go.exe name can never make the probe see one binary while the
-// task executes another. A provisioned release contributes: the release
-// bin/ prepended to PATH, a task-private HOME, config/cache/state/temp
-// directories and tool config files under the member tmp (ambient
-// XDG/GOENV/NPM_CONFIG_USERCONFIG overrides cannot send configuration
-// outside it), and GOTOOLCHAIN=local for Go so a build can never silently
-// download a toolchain past the selected one. Existing dependency caches
-// and the worktree install remain the caller's (memberEnv) variables. The
-// release directory stays outside the sandbox's writable set: before any
-// bind, the real Acquire release Dir is compared with the fully normalized
-// writable set that sandboxPaths computes (including the checkout
-// worktree). If any writable directory covers the release or any renameable
-// ancestor of it (including the whole shared cache root turning writable by
-// accident), the entry refuses to run instead of exposing the shared
-// release to task writes.
+// task executes another. A selected release directory stays outside the
+// sandbox's writable set: before any bind, the real release directory is
+// compared with the fully normalized writable set that sandboxPaths
+// computes (including the checkout worktree). If any writable directory
+// covers the release or any renameable ancestor of it, the entry refuses
+// to run instead of exposing the shared release to task writes.
 
 import (
 	"context"
@@ -46,7 +49,6 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
-	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
 // Default release versions used when the host has no compatible binary
@@ -66,10 +68,6 @@ const (
 // bound). It is a variable only so failure-path tests can bound the
 // launcher-loop recovery; production always uses the 10s bound.
 var probeTimeout = 10 * time.Second
-
-// provisionAcquire is the supply wave's entry. It is a variable only so
-// tests can replace it; production always uses provision.Acquire.
-var provisionAcquire = provision.Acquire
 
 // toolchainCommandName normalizes an argv[0] command name for family
 // matching: on Windows the trailing .exe is dropped case-insensitively;
@@ -108,7 +106,7 @@ func hostFamilyEntry(host, req string) (string, error) {
 	if err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 {
 		return sibling, nil
 	}
-	return "", fmt.Errorf("host %s at %s has no executable %s beside it; install a complete host toolchain distribution or configure the Runner's go_build_cache", filepath.Base(host), host, req)
+	return "", fmt.Errorf("host %s at %s has no executable %s beside it; install a complete host toolchain distribution in a Runner toolchain_paths directory", filepath.Base(host), host, req)
 }
 
 // exeSuffix is the executable filename suffix of the host platform.
@@ -334,7 +332,11 @@ func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp stri
 }
 
 // sharedPrepareRequest builds the shared execution-preparation request for
-// Team with its validated cache, supply, normalization and write-guard seams.
+// Team: host-only (no Acquire seam — #1222 keeps every download out of the
+// execution paths), with the run's trusted directories, the shared
+// candidate strategy's two seams, the validated managed-cache layout the
+// bootstrap-cached Node releases live in, and the caller's normalization
+// and write-guard boundaries.
 func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool, requirement execprep.Requirement, dirs []string) execprep.Request {
 	// The shared candidate strategy's two seams: every managed Go/Node host
 	// selection — formal checks included — enumerates the same ordered
@@ -362,7 +364,6 @@ func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWri
 			}
 			return t.cachePath, root, issue
 		},
-		Acquire:   provisionAcquire,
 		Normalize: normalizeSandboxDir,
 		Guard: func(additions []string, release string) error {
 			return checkReleaseWritable(argv, wt, toolchainEnvWritable(env, additions, tmp, extraWritable), release)

@@ -28,8 +28,8 @@ import (
 // the snapshot itself. A returned error means the entry's hard facts provably
 // have no satisfying toolchain (for example two conflicting exact pins): the
 // caller refuses the start as a typed pre-start gap instead of silently
-// running the default release. A nil requirement (no constraining fact) keeps
-// the built-in default-release behavior unchanged.
+// choosing a different runtime. With no constraining fact the entry uses
+// the configured tools and controlled PATH.
 var checkEntryRequirement = func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
 	return execprep.Resolve(ctx, wt, entry)
 }
@@ -46,9 +46,7 @@ func (t *team) resolveCheckEnv(ctx context.Context, wt string, r checkenv.Reader
 	if t.sink == nil {
 		return // test or unlaunched team: nothing to make visible to
 	}
-	// Resolve never fails: unreadable, truncated or unparsable leads land in
-	// Snapshot.Unknowns with their cause, so the formal checks always
-	// proceed unchanged.
+	// Incomplete or failed reads remain advisory.
 	t.logCheckEnvSnapshot(wt, checkenv.Resolve(ctx, r, []checkenv.Entry{entry}))
 }
 

@@ -48,6 +48,9 @@ func TestResolveFamilyCandidateFallthroughToNextCandidate(t *testing.T) {
 	goodBin := writeFakeGo(t, compatible, DefaultGoVersion)
 
 	req := candidatePrepareRequest(t, []string{badBin, goodBin}, nil)
+	req.Requirement = func(toolenv.Tool, string) (Constraint, bool) {
+		return Constraint{Version: DefaultGoVersion, Exact: true}, true
+	}
 	sel, closeFn, err := resolveFamily(context.Background(), req, toolenv.Go, nil)
 	if err != nil {
 		t.Fatalf("the compatible second candidate must win after the incompatible first: %v", err)

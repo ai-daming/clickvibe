@@ -45,10 +45,10 @@ func nodeFixtureSource(t *testing.T, version string) distSource {
 // after the last holder closes.
 func TestSharedLeaseHeldUntilLastCloseBlocksTrimToolchains(t *testing.T) {
 	const v = "1.27.4"
-	src, _ := fixtureSource(t, v, goHosts)
+	src, _ := fixtureSource(t, v, nodeHosts)
 	pinSource(t, src)
 	layout := newToolsLayout(t)
-	spec := toolenv.Spec{Tool: toolenv.Go, Version: v}
+	spec := toolenv.Spec{Tool: toolenv.Node, Version: v}
 
 	i1, fresh1, err := acquire(context.Background(), layout, spec)
 	if err != nil || !fresh1 {
@@ -131,7 +131,7 @@ func fixtureSourceNamed(t *testing.T, tag, launcherPath, launcher string, artifa
 	sum := sha256.Sum256(buf.Bytes())
 	artifact := artifactName(fixtureTagVersion(tag), runtime.GOOS, runtime.GOARCH)
 	return distSource{
-		hosts: goHosts,
+		hosts: nodeHosts,
 		artifactName: func(v, goos, goarch string) string {
 			return artifactName(v, goos, goarch)
 		},
@@ -189,10 +189,10 @@ func TestNodeVersionAliasesShareOneRelease(t *testing.T) {
 // the rename race while we probe, our staging copy must be fully removed.
 func TestErrAlreadyPublishedDiscardsOwnStaged(t *testing.T) {
 	const v = "1.27.4"
-	src, _ := fixtureSource(t, v, goHosts)
+	src, _ := fixtureSource(t, v, nodeHosts)
 	pinSource(t, src)
 	layout := newToolsLayout(t)
-	spec := toolenv.Spec{Tool: toolenv.Go, Version: v}
+	spec := toolenv.Spec{Tool: toolenv.Node, Version: v}
 	releaseDir := toolenv.HostDir(layout.Path, spec)
 
 	// Simulate a concurrent publisher winning the rename race during our
@@ -235,10 +235,10 @@ func TestErrAlreadyPublishedDiscardsOwnStaged(t *testing.T) {
 // carrying lock/staging files outside the managed cache.
 func TestAcquireRefusesSymlinkedAncestor(t *testing.T) {
 	const v = "1.27.4"
-	src, _ := fixtureSource(t, v, goHosts)
+	src, _ := fixtureSource(t, v, nodeHosts)
 	pinSource(t, src)
 	layout := newToolsLayout(t)
-	hostDir := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	hostDir := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err := os.MkdirAll(hostDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func TestAcquireRefusesSymlinkedAncestor(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Dir(hostDir)); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	_, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err == nil || !strings.Contains(err.Error(), "not a real directory") {
 		t.Fatalf("acquire must refuse a symlinked managed ancestor, got %v", err)
 	}
@@ -261,7 +261,7 @@ func TestAcquireRefusesSymlinkedAncestor(t *testing.T) {
 func TestLockAndReuseRefuseAbnormalShapes(t *testing.T) {
 	const v = "1.27.4"
 	layout := newToolsLayout(t)
-	spec := toolenv.Spec{Tool: toolenv.Go, Version: v}
+	spec := toolenv.Spec{Tool: toolenv.Node, Version: v}
 	hostDir := toolenv.HostDir(layout.Path, spec)
 	if err := os.MkdirAll(hostDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -302,7 +302,7 @@ func TestLockAndReuseRefuseAbnormalShapes(t *testing.T) {
 	if err := os.MkdirAll(good, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	manifest, err := json.Marshal(toolenv.Manifest{Tool: toolenv.Go, Version: v, OS: runtime.GOOS, Arch: runtime.GOARCH})
+	manifest, err := json.Marshal(toolenv.Manifest{Tool: toolenv.Node, Version: v, OS: runtime.GOOS, Arch: runtime.GOARCH})
 	if err != nil {
 		t.Fatal(err)
 	}

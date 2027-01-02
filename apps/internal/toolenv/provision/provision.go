@@ -5,30 +5,25 @@
 // Installation whose Dir holds a published, verified toolchain release,
 // holding the cache's shared lease until Close.
 //
-// Managed families (#1019/#1030): Go, Node.js, JDK, Python and pnpm all
-// share the same Acquire entry, manifest/lock/lease/staging/publish flow
-// and read-only published layout. A published release is keyed by one
-// exact published version token. Go/Node keep their exact versions; pnpm
-// is requested at an exact version; JDK and Python accept a compatibility
-// line ("21", "3", "3.12") as well as an exact token: an already
-// published release accepted by toolenv.Satisfies is reused first, and
-// otherwise the pinned official release metadata resolves the request to
-// one exact stable release that is stored under that exact version.
+// Consented bootstrap supply (#1222): only the platform lifecycle's
+// independently consented installs flow through here — Node.js (the model
+// CLI runtime), Git for Windows and gh. Runtime project checks never
+// download: language toolchains (Go, JDK, Python, pnpm) are resolved
+// host-only through the trusted tool directories and the controlled PATH
+// by the execution preparation (internal/execprep, team toolentry).
 //
-// Provisioning guarantees, per issues #1019/#1030 and the runner
-// environments design (section 4):
+// Managed cache contract: a published release is keyed by one exact
+// published version token; Node.js keeps its exact versions. A published
+// release is prepared, probed and published under the same guarantees as
+// before:
 //
-//   - Official HTTPS sources only: Go from go.dev (controlled redirects
-//     to dl.google.com), Node.js from nodejs.org, JDK from Adoptium
-//     Temurin's official metadata and GitHub release assets, Python from
-//     python-build-standalone's official GitHub release assets, and pnpm
-//     from registry.npmjs.org. No mirrors, no install scripts, no
-//     system-component installation, and no repository- or caller-
-//     controlled URLs.
+//   - Official HTTPS sources only: Node.js from nodejs.org, Git for
+//     Windows and gh from their official GitHub release assets. No
+//     mirrors, no install scripts, no system-component installation, and
+//     no repository- or caller-controlled URLs.
 //   - The official checksum/integrity is verified before anything is
 //     extracted, and the running tool is functionally probed before
-//     publication (Go/Node version+platform, JDK full javac compile+java
-//     run, Python script execution, pnpm executed under a Node.js runtime).
+//     publication (Node version+platform, git --version, gh --version).
 //     A failed or interrupted preparation never publishes partial content
 //     and never touches an existing release.
 //   - Publishers of the same tool/version serialise on a per-release
@@ -114,13 +109,14 @@ func (i *Installation) Close() error {
 // tool-cache lease until Close, so the recycle wave's exclusive lease can
 // never reclaim the release while it is in use.
 //
+// Only the consented bootstrap families (node, git, gh) are supplied;
+// any other family — in particular the language toolchains Go, JDK,
+// Python and pnpm — is refused before any cache or network work: runtime
+// project checks resolve those host-only and never download (#1222).
+//
 // spec.Version names one release to store and validate; Node.js accepts an
 // optional leading "v" and is canonicalized before the directory, lock and
-// manifest are chosen. pnpm requires an exact version. JDK and Python
-// accept a compatibility line or exact version and return an Installation
-// whose Dir/manifest name the exact published release token (callers read
-// the manifest and validate that exact token, then check Satisfies against
-// their requested line). Calls for the same exact release serialize on a
+// manifest are chosen. Calls for the same exact release serialize on a
 // per-release lock and reuse one published copy; different versions never
 // block or overwrite each other.
 //
@@ -153,16 +149,9 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 	if !layout.Managed {
 		return nil, false, errors.New("acquire requires the managed tool cache layout (gocache.ResolveTools), an unmanaged layout has no lease or ownership marker")
 	}
-	if runtime.GOOS == "windows" {
-		switch spec.Tool {
-		case toolenv.Go:
-			return nil, false, fmt.Errorf("acquire %s %s: Go is not provisioned on Windows in this wave; Node.js, Git and gh official Windows releases are supported", spec.Tool, spec.Version)
-		case toolenv.JDK, toolenv.Python, toolenv.Pnpm:
-			return nil, false, fmt.Errorf("acquire %s %s on %s/%s: windows hosts are not provisioned; supported hosts are linux and darwin on amd64/arm64", spec.Tool, spec.Version, runtime.GOOS, runtime.GOARCH)
-		}
-	}
-	if spec.Tool == toolenv.Pnpm && !exactPnpmVersion(spec.Version) {
-		return nil, false, exactPnpmError(spec, runtime.GOOS, runtime.GOARCH)
+	switch spec.Tool {
+	case toolenv.Go, toolenv.JDK, toolenv.Python, toolenv.Pnpm:
+		return nil, false, fmt.Errorf("acquire %s %s: %s is not a provisioned family; runtime project checks resolve language toolchains host-only — install a compatible host toolchain and add its directory to the Runner's toolchain_paths (#1222)", spec.Tool, spec.Version, spec.Tool)
 	}
 
 	// The shared lease is held for the whole Acquire (and, via the
@@ -195,11 +184,11 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 	if err := verifyRealDirPath(layout.Path, parent); err != nil {
 		return nil, false, fmt.Errorf("acquire %s %s: %w", spec.Tool, spec.Version, err)
 	}
-	// Language toolchains accept compatibility lines ("21", "3", "3.12"),
-	// and so do short Go/Node declarations ("1.27", "22", "22.14"). Reuse
-	// the highest already published compatible release first with no
-	// network; otherwise resolve the line against pinned official metadata
-	// and store under the exact published token.
+	// Language toolchains are no longer provisioned, so the compatibility-
+	// line reuse below serves only Node.js short declarations ("22",
+	// "22.14"): reuse the highest already published compatible release first
+	// with no network; otherwise resolve the line against the pinned official
+	// metadata and store under the exact published token.
 	if compatibilityLineRequest(spec) {
 		requested := spec
 		if cached, ok, err := findCompatibleRelease(ctx, parent, requested, runtime.GOOS, runtime.GOARCH); err != nil {
@@ -235,19 +224,6 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 		return nil, false, fmt.Errorf("acquire %s %s: inspect release directory %s: %w", spec.Tool, spec.Version, inst.Dir, lerr)
 	}
 	if err := toolenv.Validate(inst.Dir, spec, runtime.GOOS, runtime.GOARCH); err == nil {
-		// pnpm is not self-contained: it only runs under a Node.js runtime.
-		// Manifest validation cannot prove that pairing, so a reused pnpm
-		// release is probed exactly like a freshly fetched one — under the
-		// explicitly selected Node when the caller pinned one (WithNodeRuntime),
-		// otherwise the deterministic managed-cache/PATH fallback. A cache
-		// published under a different Node must not be fast-path accepted
-		// when the selected Node cannot run it. The probe never modifies the
-		// release, so a failure leaves the published copy intact for retry.
-		if spec.Tool == toolenv.Pnpm {
-			if perr := probeRelease(ctx, inst.Dir, spec, runtime.GOOS, runtime.GOARCH); perr != nil {
-				return nil, false, fmt.Errorf("acquire %s %s on %s/%s: cached release cannot run under the selected Node.js runtime: %w; the existing release is preserved, select a compatible Node.js release and retry", spec.Tool, spec.Version, runtime.GOOS, runtime.GOARCH, perr)
-			}
-		}
 		// Published release: touch its mtime for the recycle LRU and hand
 		// it out. Content is never modified, so an active version is never
 		// disturbed.

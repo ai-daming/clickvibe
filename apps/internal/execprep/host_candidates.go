@@ -121,9 +121,11 @@ func tryHostCandidate(ctx context.Context, req Request, tool toolenv.Tool, bin, 
 		return nil, nil
 	}
 	target, exact, line := DefaultVersion(tool), false, false
+	declared := false
 	var versionConstraints, npmConstraints []string
 	if req.Requirement != nil {
 		if c, ok := req.Requirement(tool, version); ok {
+			declared = true
 			if c.Version != "" {
 				target, exact, line = c.Version, c.Exact, c.Line
 			}
@@ -131,26 +133,38 @@ func tryHostCandidate(ctx context.Context, req Request, tool toolenv.Tool, bin, 
 			npmConstraints = append([]string(nil), c.NPMConstraints...)
 		}
 	}
-	target = canonicalVersion(tool, target)
-	spec := toolenv.Spec{Tool: tool, Version: target}
-	if !spec.Valid() {
-		return nil, &MissingError{Tool: tool, Version: target, Stage: StageSpec, Command: command, Err: fmt.Errorf("%s: release version %q is not usable", tool, target)}
-	}
-	// An exact constraint keeps the host only when its probed actual is
-	// the requested release itself; a compatibility line keeps a stable
-	// host on that same line that satisfies every declared constraint;
-	// otherwise the shared default compatibility rule applies (same
-	// major, not lower than the target).
 	compatible := false
-	switch {
-	case line:
-		hv := normalizeVersion(tool, version)
-		_, stable := checkenv.ParseStableVersion(hv)
-		compatible = stable && version != "" && toolenv.Satisfies(target, hv) &&
-			constraintsAccept(tool, hv, versionConstraints)
-	case exact:
-		compatible = version != "" && normalizeVersion(tool, version) == target
-	default:
+	if declared {
+		target = canonicalVersion(tool, target)
+		spec := toolenv.Spec{Tool: tool, Version: target}
+		if !spec.Valid() {
+			return nil, &MissingError{Tool: tool, Version: target, Stage: StageSpec, Command: command, Err: fmt.Errorf("%s: release version %q is not usable", tool, target)}
+		}
+		// An exact constraint keeps the host only when its probed actual is
+		// the requested release itself; a compatibility line keeps a stable
+		// host on that same line that satisfies every declared constraint;
+		// otherwise the shared default compatibility rule applies (same
+		// major, not lower than the target).
+		switch {
+		case line:
+			hv := normalizeVersion(tool, version)
+			_, stable := checkenv.ParseStableVersion(hv)
+			compatible = stable && version != "" && toolenv.Satisfies(target, hv) &&
+				constraintsAccept(tool, hv, versionConstraints)
+		case exact:
+			compatible = version != "" && normalizeVersion(tool, version) == target
+		default:
+			compatible = DefaultCompatible(version, target)
+		}
+	} else if req.Acquire == nil {
+		// Host-only preparation with no project declaration (#1222): the
+		// actual host tool is the choice — no default release is required
+		// merely because nothing is declared, and the probed version is the
+		// selection's recorded target. The probe above already proved the
+		// binary runs and reports a version.
+		target = normalizeVersion(tool, version)
+		compatible = true
+	} else {
 		compatible = DefaultCompatible(version, target)
 	}
 	if !compatible {

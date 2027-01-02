@@ -32,11 +32,8 @@ type MissingError struct {
 	Command string       // the requested command name (argv[0])
 	Err     error        // the actual gap
 
-	// cacheUnconfigured marks the cache-stage refusal that means no
-	// managed tool cache is configured at all (after the host probe
-	// already found no usable toolchain): a deterministic machine fact,
-	// unlike an unavailable, mismatched or refused cache which may be
-	// transient.
+	// cacheUnconfigured marks a cache-stage refusal backed by an actual
+	// absence of managed cache configuration.
 	cacheUnconfigured bool
 }
 
@@ -82,11 +79,12 @@ func (e *MissingError) Unwrap() error { return e.Err }
 
 // CurrentlyMissingTool reports whether the typed gap deterministically
 // proves that the requested tool is currently absent from this machine,
-// after the shared preparation has already run its host probe, cache
-// resolution and acquisition attempt for this exact command:
+// after the shared preparation has already run its host probe — and, when
+// the caller enabled managed supply, its cache resolution and acquisition
+// attempt — for this exact command:
 //
-//   - host-entry: a compatible host family provably lacks the requested
-//     sibling executable;
+//   - host-entry: trusted host lookup found no tool, or a compatible host
+//     family provably lacks the requested sibling executable;
 //   - release-entry: the provisioned release provably ships no executable
 //     for the requested command;
 //   - cache in its unconfigured form: the host probe already found no
@@ -198,7 +196,7 @@ func hostFamilyEntry(host, req string) (string, error) {
 	if err == nil {
 		return resolved, nil
 	}
-	return "", fmt.Errorf("host %s at %s has no executable %s beside it; install a complete host toolchain distribution or configure the Runner's go_build_cache", filepath.Base(host), host, req)
+	return "", fmt.Errorf("host %s at %s has no executable %s beside it; install a complete host toolchain distribution in a Runner toolchain_paths directory", filepath.Base(host), host, req)
 }
 
 // firstArg is the requested command name of an argv ("" when empty).

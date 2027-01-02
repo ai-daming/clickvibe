@@ -21,6 +21,16 @@ import (
 // under a separate temporary directory: the Team resolves this GOCACHE for
 // its sandbox and refuses a cache that overlaps the repo, so the repo must
 // never live inside the cache.
+func writeTextFile(t *testing.T, path, body string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func initRepo(t *testing.T) string {
 	t.Helper()
 	t.Setenv("GOCACHE", t.TempDir())

@@ -67,7 +67,7 @@ import (
 // Server side of the contract.
 const (
 	EnvStageSpec         = "spec"          // the requested version is not a usable release
-	EnvStageHostEntry    = "host-entry"    // a compatible host family binary lacks the requested sibling
+	EnvStageHostEntry    = "host-entry"    // trusted host lookup found no tool or a compatible family lacks the requested entry
 	EnvStageCache        = "cache"         // the managed tool cache is unconfigured or was refused
 	EnvStageReleasePath  = "release-path"  // the planned or acquired release path could not be inspected
 	EnvStageWriteGuard   = "write-guard"   // the caller's sandbox guard refused a release directory

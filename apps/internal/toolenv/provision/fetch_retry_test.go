@@ -83,14 +83,14 @@ func TestFetchRetriesTransientFailuresWithinSharedDeadline(t *testing.T) {
 }
 
 // retryClientFetch runs the artifact fetch path (distSource.fetchHTTP)
-// against the go.dev pinned source with the stub client.
+// against the nodejs.org pinned source with the stub client.
 func retryClientFetch(t *testing.T, dest string) error {
 	t.Helper()
-	src, err := officialSource(mustSpec("go", "1.27.4"))
+	src, err := officialSource(mustSpec("node", "26.13.0"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return src.fetchHTTP(context.Background(), "https://go.dev/dl/go1.27.4.src.tar.gz", dest, maxArtifactBytes)
+	return src.fetchHTTP(context.Background(), "https://nodejs.org/dist/v26.13.0/node-v26.13.0.tar.gz", dest, maxArtifactBytes)
 }
 
 func mustSpec(tool, version string) toolenv.Spec {
@@ -143,11 +143,11 @@ func TestFetchDoesNotRetryAfterCancellation(t *testing.T) {
 	stubClient(t, tr)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // caller cancellation ends everything, including retries
-	src, err := officialSource(mustSpec("go", "1.27.4"))
+	src, err := officialSource(mustSpec("node", "26.13.0"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = src.fetchHTTP(ctx, "https://go.dev/dl/go1.27.4.src.tar.gz", filepath.Join(t.TempDir(), "a.tar.gz"), maxArtifactBytes)
+	err = src.fetchHTTP(ctx, "https://nodejs.org/dist/v26.13.0/node-v26.13.0.tar.gz", filepath.Join(t.TempDir(), "a.tar.gz"), maxArtifactBytes)
 	if err == nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled fetch must report context.Canceled, got %v", err)
 	}
@@ -162,11 +162,11 @@ func TestFetchDoesNotRetryDiskErrors(t *testing.T) {
 	// dest is a directory: the staging file open fails for the whole
 	// workflow and no attempt may be retried for it.
 	dest := t.TempDir()
-	src, err := officialSource(mustSpec("go", "1.27.4"))
+	src, err := officialSource(mustSpec("node", "26.13.0"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ferr := src.fetchHTTP(context.Background(), "https://go.dev/dl/go1.27.4.src.tar.gz", dest, maxArtifactBytes)
+	ferr := src.fetchHTTP(context.Background(), "https://nodejs.org/dist/v26.13.0/node-v26.13.0.tar.gz", dest, maxArtifactBytes)
 	if ferr == nil || !strings.Contains(ferr.Error(), "stage downloaded archive") {
 		t.Fatalf("disk staging failure must be named, got %v", ferr)
 	}
@@ -178,7 +178,7 @@ func TestFetchDoesNotRetryDiskErrors(t *testing.T) {
 func TestFetchRejectsNonOfficialSourceBeforeAnyAttempt(t *testing.T) {
 	tr := &stubTransport{mode: "ok", body: "x"}
 	stubClient(t, tr)
-	src, err := officialSource(mustSpec("go", "1.27.4"))
+	src, err := officialSource(mustSpec("node", "26.13.0"))
 	if err != nil {
 		t.Fatal(err)
 	}

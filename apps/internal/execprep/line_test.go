@@ -170,6 +170,7 @@ func TestPrepareNodeLineAppliesEnginesFilterThroughProvision(t *testing.T) {
 		Argv: []string{"node", "x.js"}, Worktree: wt, Tmp: tmp,
 		Env:         []string{"PATH=" + host, "TMPDIR=" + tmp},
 		Cache:       func() (string, string, string) { return cachePath, root, "" },
+		Acquire:     provision.Acquire,
 		Normalize:   normalizeExisting(t),
 		Guard:       func([]string, string) error { return nil },
 		Requirement: req,

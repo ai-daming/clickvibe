@@ -1,14 +1,9 @@
 package node
 
-// Platform-verify managed tool cache and execution preparation seams (#1021):
-// the acceptance commands may name a managed tool family (go, node, npm,
-// ...), and preparation then resolves the current candidate's declared
-// requirements and provisions a compatible release through this
-// installation's shared managed tool cache. The cache is validated, owned
-// and leased shared once per attempt when preparation actually needs it —
-// the same ownership and shared/read lease semantics the team uses — and
-// the lease lives for the attempt, released when every command of the
-// attempt has ended. A refused or unconfigured cache never downloads.
+// Verification selects installed tools through the trusted directories and
+// controlled PATH. Runner prestart can also recognize an existing verified
+// CLI runtime under the managed cache. It validates and leases the cache
+// before granting that runtime's files to an isolated command.
 
 import (
 	"context"
@@ -28,10 +23,16 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
-// verifyProvisionAcquire is the supply entry. It is a variable only so tests
-// can publish fixture releases without network access; production always
-// uses provision.Acquire.
-var verifyProvisionAcquire = provision.Acquire
+// verifyProvisionAcquire is a fixture seam. Project commands have no
+// acquisition source.
+var verifyProvisionAcquire func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error)
+
+type verifyTrustedToolDirsKey struct{}
+
+func verifyTrustedToolDirs(ctx context.Context) []string {
+	dirs, _ := ctx.Value(verifyTrustedToolDirsKey{}).([]string)
+	return dirs
+}
 
 // verifyToolCache validates the runner's managed shared tool cache once per
 // verification attempt and leases it shared for the attempt's lifetime.
@@ -181,11 +182,9 @@ func verifyContains(root, path string) bool {
 	return rel == "." || (!filepath.IsAbs(rel) && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-// prepareVerifyCommand prepares one command's managed toolchain through the
-// shared execprep contract, using the candidate's freshly resolved
-// requirement and the attempt-scoped shared cache. A managed release is
-// behind the same sandbox write guard as the command's actual worktree and
-// scratch writable set.
+// prepareVerifyCommand applies the shared host selection, tool grants and
+// write guard to one command. A supplied cache identifies previously
+// verified runtime files.
 func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv []string, requirement execprep.Requirement, extra []toolenv.Tool, cache execprep.CacheSource) (execprep.Result, error) {
 	return execprep.Prepare(ctx, execprep.Request{
 		Argv:          append([]string(nil), argv...),
@@ -193,6 +192,7 @@ func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv [
 		Tmp:           scratch,
 		Home:          filepath.Join(scratch, "home"),
 		Env:           env,
+		HostDirs:      verifyTrustedToolDirs(ctx),
 		ExtraWritable: []string{scratch},
 		ExtraFamilies: extra,
 		Cache:         cache,

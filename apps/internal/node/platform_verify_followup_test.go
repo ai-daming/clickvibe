@@ -1,12 +1,11 @@
 package node
 
-// Focused follow-up evidence/deadline tests (#1021): one absolute bound
-// starts at the beginning of preparation and covers requirement resolution,
-// acquisition, the locked restore and the original command together; a
-// sandbox process that actually started keeps its real failure window even
-// when the runner is cancelled; the selected toolchain facts and the real
-// locked-restore outcome ride in the per-command receipt as optional
-// evidence.
+// Focused follow-up evidence/deadline tests (#1021, #1222): one absolute
+// bound starts at the beginning of preparation and covers requirement
+// resolution, acquisition and the original command together; a sandbox
+// process that actually started keeps its real failure window even when the
+// runner is cancelled; the selected toolchain facts ride in the per-command
+// receipt as optional evidence.
 
 import (
 	"context"
@@ -181,85 +180,5 @@ func TestVerifyCommandRecordsSelectedToolEvidence(t *testing.T) {
 	}
 	if err := (p.PlatformVerifyReceipt{Commands: []p.PlatformVerifyCommandResult{res}, Outcome: p.PlatformVerifyPassed}).Validate(); err == nil {
 		t.Fatal("incomplete receipt must still fail validation; construction check only")
-	}
-}
-
-// A locked restore that ran and failed carries its real outcome as separate
-// restore evidence on the untested command result: argv, window, exit code
-// and cause — distinct from the command's own (absent) execution.
-func TestVerifyCommandRestoreFailureCarriesSeparateEvidence(t *testing.T) {
-	requireRealVerifySandbox(t)
-	f, req := newVerifyFixtureFiles(t, "issue-restore-evidence", map[string]string{
-		"package.json":      verifyNPMTestPackageJSON,
-		"package-lock.json": verifyNPMTestLockJSON,
-	})
-	req.Commands = []p.PlatformVerifyCommand{{Name: "npm-test", Argv: []string{"npm", "test"}}}
-	npmScript := "#!/bin/sh\n" +
-		"if [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-v\" ]; then echo 11.20.0; exit 0; fi\n" +
-		"if [ \"$1\" = \"ci\" ]; then echo 'lock source unavailable' >&2; exit 18; fi\n" +
-		"exit 34\n"
-	prefixVerifyHostNPM(t, npmScript)
-	cachePath := filepath.Join(t.TempDir(), "go-build")
-	r, _ := runVerifyAttemptDirect(t, f, req, cachePath)
-	if r.Outcome != p.PlatformVerifyUntested {
-		t.Fatalf("outcome = %s, want untested: %+v", r.Outcome, r)
-	}
-	res := r.Commands[0]
-	if res.Restore == nil {
-		t.Fatalf("a failed restore must carry separate restore evidence: %+v", res)
-	}
-	restore := res.Restore
-	if strings.Join(restore.Argv, "\x00") != "npm\x00ci\x00--ignore-scripts" {
-		t.Fatalf("restore evidence argv = %v", restore.Argv)
-	}
-	if restore.Outcome != p.PlatformVerifyFailed || restore.ExitCode == nil || *restore.ExitCode != 18 ||
-		restore.StartedAt.IsZero() || restore.EndedAt.Before(restore.StartedAt) {
-		t.Fatalf("restore evidence lost its real outcome/window: %+v", restore)
-	}
-	if !strings.Contains(restore.Cause, "lock source unavailable") {
-		t.Fatalf("restore evidence lost its cause: %q", restore.Cause)
-	}
-	if !res.StartedAt.IsZero() || !res.EndedAt.IsZero() || res.ExitCode != nil || res.Outcome != p.PlatformVerifyUntested {
-		t.Fatalf("the original command itself must stay unstarted: %+v", res)
-	}
-	if err := r.Validate(); err != nil {
-		t.Fatalf("receipt with restore evidence does not validate: %v", err)
-	}
-}
-
-// A successful restore also stays visible as separate evidence on the
-// original command's passed result, so preparation and command outcomes are
-// traceable independently.
-func TestVerifyCommandRestoreSuccessCarriesEvidence(t *testing.T) {
-	requireRealVerifySandbox(t)
-	f, req := newVerifyFixtureFiles(t, "issue-restore-evidence-ok", map[string]string{
-		"package.json":      verifyNPMTestPackageJSON,
-		"package-lock.json": verifyNPMTestLockJSON,
-	})
-	req.Commands = []p.PlatformVerifyCommand{{Name: "npm-test", Argv: []string{"npm", "test"}}}
-	npmScript := "#!/bin/sh\n" +
-		"if [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-v\" ]; then echo 11.20.0; exit 0; fi\n" +
-		"if [ \"$1\" = \"ci\" ]; then mkdir -p node_modules/ms; exit 0; fi\n" +
-		"if [ \"$1\" = \"test\" ]; then exit 0; fi\n" +
-		"exit 34\n"
-	prefixVerifyHostNPM(t, npmScript)
-	cachePath := filepath.Join(t.TempDir(), "go-build")
-	r, _ := runVerifyAttemptDirect(t, f, req, cachePath)
-	if r.Outcome != p.PlatformVerifyPassed {
-		t.Fatalf("outcome = %s, want passed: %+v", r.Outcome, r)
-	}
-	res := r.Commands[0]
-	if res.Restore == nil || res.Restore.Outcome != p.PlatformVerifyPassed ||
-		res.Restore.ExitCode == nil || *res.Restore.ExitCode != 0 {
-		t.Fatalf("passed result must carry the passed restore evidence: %+v", res)
-	}
-	if !res.Restore.StartedAt.Before(res.StartedAt) {
-		t.Fatalf("restore evidence window is not before the command window: restore %v command %v", res.Restore.EndedAt, res.StartedAt)
-	}
-	if len(res.Tools) != 1 || res.Tools[0].Tool != "node" {
-		t.Fatalf("npm command lost its selected toolchain evidence: %+v", res.Tools)
-	}
-	if err := r.Validate(); err != nil {
-		t.Fatalf("receipt does not validate: %v", err)
 	}
 }

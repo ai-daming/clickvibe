@@ -17,8 +17,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 func TestHostDirsRealNodeFromConfiguredDir(t *testing.T) {
@@ -77,28 +75,27 @@ func TestHostDirsRealNodeFromConfiguredDir(t *testing.T) {
 		t.Fatalf("check output missing node-ok=%s exec=%s:\n%s", version, real, res)
 	}
 
-	// The shared member entry every role launches through (Lead, Worker,
-	// Reviewer and any custom member run assembleMemberToolchains over the
-	// same frozen snapshot): the declared Node.js family resolves to the
-	// same configured real node, with its directory leading PATH.
-	writeTextFile(t, filepath.Join(wt, ".node-version"), version+"\n", 0o644)
-	asm := tk.assembleMemberToolchains(context.Background(), wt, tmp, []string{"TMPDIR=" + tmp})
-	defer asm.close()
-	if len(asm.selections) != 1 {
-		t.Fatalf("member assembly selections = %+v, want exactly the declared Node.js family", asm.selections)
+	// The member startup env composition every role launches with
+	// (#1220): no per-family assembly runs at member startup — the launch
+	// environment composes once from the same frozen snapshot, so the
+	// configured real node leads PATH before anything starts, and the
+	// snapshot travels in the launch context for the identity/model
+	// launcher routing.
+	ctx, memberEnv, err := tk.prepareToolchainEnv(context.Background(), wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	sel := asm.selections[0]
-	if sel.Tool != toolenv.Node || sel.Source != "host" || sel.Entry != real {
-		t.Fatalf("member selection = %+v, want host node %q", sel, real)
-	}
-	pathAdd := ""
-	for _, a := range asm.additions {
-		if strings.HasPrefix(a, "PATH=") {
-			pathAdd = a
+	pathValue := ""
+	for _, kv := range memberEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == "PATH" {
+			pathValue = v
 		}
 	}
-	if !strings.HasPrefix(pathAdd, "PATH="+nodeDir+string(os.PathListSeparator)) {
-		t.Fatalf("member additions PATH = %q, want the configured directory leading", pathAdd)
+	if !strings.HasPrefix(pathValue, nodeDir+string(os.PathListSeparator)) {
+		t.Fatalf("member launch PATH = %q, want the configured directory leading", pathValue)
 	}
-	t.Logf("real configured-directory node evidence (check, then shared member entry):\n%s\nselections=%+v additions=%v", res, asm.selections, asm.additions)
+	if got := trustedToolDirsFromContext(ctx); len(got) != 1 || got[0] != nodeDir {
+		t.Fatalf("launch context snapshot = %v, want exactly the configured directory %q", got, nodeDir)
+	}
+	t.Logf("real configured-directory node evidence (check, then the member startup PATH):\n%s\nPATH=%s", res, pathValue)
 }
