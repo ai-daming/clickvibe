@@ -1,0 +1,23 @@
+# Minimal relative reusable workflow invoked by ci.yml (#1211).
+#
+# Purpose: give every ci.yml run a platform-anchored entry in its
+# referenced_workflows. GitHub computes that entry from the caller file's
+# actual `uses:` at the event commit, so a push-time consumer can bind a
+# historical PR run to the exact PR (refs/pull/N/merge) and the exact
+# synthetic merge commit (path@sha) without any inference. The callee
+# carries no logic and no permissions: it exists only as the anchor.
+name: CI reuse anchor
+
+on:
+  workflow_call: {}
+
+permissions: {}
+
+jobs:
+  witness:
+    name: Reuse anchor witness
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record anchor witness
+        run: |
+          echo 'Platform anchor: referenced_workflows pins ./.github/workflows/witness.yml at the event commit of this run.'

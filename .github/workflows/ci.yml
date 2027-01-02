@@ -13,6 +13,7 @@ on:
       - 'apps/internal/team/reviewer_default.md'
       - 'docs/issue-contract.md'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/witness.yml'
       - '.node-version'
       - 'scripts/sync-embedded-protocols.sh'
       - 'scripts/go-test-shard.sh'
@@ -24,6 +25,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Platform anchor for CI reuse (#1211): a minimal local relative reusable
+  # workflow. GitHub records its path@<synthetic merge commit> and
+  # refs/pull/N/merge in every run's referenced_workflows, computed from the
+  # caller file's actual uses: at the event commit — the push-time reuse
+  # decision (ci-reuse.sh) consumes that entry as the trust anchor and
+  # verifies the synthetic commit through the commits API. No logic, no
+  # permissions.
+  reuse-anchor:
+    name: Reuse anchor witness
+    uses: ./.github/workflows/witness.yml
+    permissions: {}
+
   web-and-build:
     name: Web, Vet, and Build
     runs-on: ubuntu-latest
@@ -124,14 +137,25 @@ jobs:
           echo 'stage=runner-isolation-probe layer=nested'
           /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- \
             /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
+      # Probe is measured after all environment-mutating setup (including
+      # the bwrap isolation step) so the recorded environment is the one the
+      # heavy steps would actually run in.
+      - name: Record CI reuse probe
+        run: ../scripts/ci-probe.sh "$RUNNER_TEMP/ci-reuse-probe.txt"
+      - id: reuse
+        name: Decide CI reuse
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ../scripts/ci-reuse.sh 'Go Core & Host' "$RUNNER_TEMP/ci-reuse-probe.txt"
       - name: Test core packages with race detector
+        if: ${{ steps.reuse.outputs.skip != 'true' }}
         shell: bash
         run: |
           go list ./cmd/... ./internal/... \
             | grep -vE '/internal/host|/internal/(server|team)$' \
             | xargs -r go test -race -timeout 240s
       - name: Test Host packages
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.reuse.outputs.skip != 'true' }}
         run: go test -timeout 240s ./internal/host/...
 
   go-server:
@@ -153,7 +177,15 @@ jobs:
           go-version-file: apps/go.mod
           cache: true
           cache-dependency-path: apps/go.sum
+      - name: Record CI reuse probe
+        run: ../scripts/ci-probe.sh "$RUNNER_TEMP/ci-reuse-probe.txt"
+      - id: reuse
+        name: Decide CI reuse
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ../scripts/ci-reuse.sh 'Go Server (${{ matrix.shard }}/2)' "$RUNNER_TEMP/ci-reuse-probe.txt"
       - name: Test Server with race detector
+        if: ${{ steps.reuse.outputs.skip != 'true' }}
         shell: bash
         run: ../scripts/go-test-shard.sh ${{ matrix.shard }} 2 ./internal/server -race -timeout 10m
 
@@ -183,7 +215,15 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
           /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
+      - name: Record CI reuse probe
+        run: ../scripts/ci-probe.sh "$RUNNER_TEMP/ci-reuse-probe.txt"
+      - id: reuse
+        name: Decide CI reuse
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ../scripts/ci-reuse.sh 'Go Team (${{ matrix.shard }}/3)' "$RUNNER_TEMP/ci-reuse-probe.txt"
       - name: Test Team with race detector
+        if: ${{ steps.reuse.outputs.skip != 'true' }}
         shell: bash
         run: ../scripts/go-test-shard.sh ${{ matrix.shard }} 3 ./internal/team -race -timeout 10m
 
@@ -213,7 +253,15 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
           /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
+      - name: Record CI reuse probe
+        run: ../scripts/ci-probe.sh "$RUNNER_TEMP/ci-reuse-probe.txt"
+      - id: reuse
+        name: Decide CI reuse
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ../scripts/ci-reuse.sh 'Go Integration (${{ matrix.shard }}/3)' "$RUNNER_TEMP/ci-reuse-probe.txt"
       - name: Test integration
+        if: ${{ steps.reuse.outputs.skip != 'true' }}
         shell: bash
         run: ../scripts/go-test-shard.sh ${{ matrix.shard }} 3 ./integration -timeout 240s
 
