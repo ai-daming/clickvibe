@@ -49,3 +49,22 @@ func digest64(seed string) string {
 	}
 	return h[:64]
 }
+
+func TestOriginalManifestVisibilityValid(t *testing.T) {
+	ok := OriginalManifest{Version: 1, Compression: OriginalCompressionZstd,
+		Visibility: OriginalVisibilityAdmin, Digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Size: 1, Segments: []OriginalSegment{{Index: 0, Offset: 0, Size: 1, Stored: 1, Digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}
+	if err := ok.Valid(); err != nil {
+		t.Fatalf("admin visibility rejected: %v", err)
+	}
+	legacy := ok
+	legacy.Visibility = ""
+	if err := legacy.Valid(); err != nil {
+		t.Fatalf("legacy manifest rejected: %v", err)
+	}
+	bad := ok
+	bad.Visibility = "public"
+	if err := bad.Valid(); err == nil {
+		t.Fatal("unknown visibility accepted")
+	}
+}

@@ -20,7 +20,16 @@ import (
 const (
 	pendingArtifactSuffix = ".artifact"
 	artifactUploaded      = "uploaded"
+	artifactPrivate       = "private"
 )
+
+// privateTransport reports the pending entry's durable private-ingress
+// marker: an empty regular file, exactly like the uploaded receipt. A
+// foreign or unreadable shape is never a private transfer.
+func privateTransport(entry string) bool {
+	fi, err := os.Lstat(filepath.Join(entry, artifactPrivate))
+	return err == nil && fi.Mode().IsRegular() && fi.Size() == 0
+}
 
 func pendingEntry(name string) bool {
 	return strings.HasPrefix(name, "pending-") && (strings.HasSuffix(name, ".json") || strings.HasSuffix(name, pendingArtifactSuffix))
@@ -99,6 +108,15 @@ func spoolArtifact(ctx context.Context, dir string, ev p.Event, src io.Reader, k
 	if ev.Kind == p.OriginalKind {
 		ev.Text = p.OriginalRel(digest)
 	}
+	if ev.Private && ev.Kind == p.OriginalKind {
+		// #1194: a durable transport marker inside the pending entry. The
+		// event JSON never carries the hint (Private is json:"-"), so the
+		// marker is what survives a crash and lets recovery replay the
+		// same private ingress instead of downgrading to the public one.
+		if err := os.WriteFile(filepath.Join(entry, artifactPrivate), nil, 0600); err != nil {
+			return "", err
+		}
+	}
 	if ev.Time == "" {
 		ev.Time = time.Now().UTC().Format(time.RFC3339Nano)
 	}
@@ -134,7 +152,15 @@ func (c *Client) uploadArtifact(ctx context.Context, ev p.Event, entry string, w
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	q := url.Values{"kind": {ev.Kind}, "digest": {ev.To}, "event": {ev.ID}, "path": {ev.Text}}
+	kind := ev.Kind
+	if privateTransport(entry) {
+		// #1194: the durable pending-entry marker (written from the
+		// producer's Private hint at spool time) selects the private
+		// ingress kind on the wire. The logged event keeps its ordinary
+		// original kind; an old Server rejects this kind before writing.
+		kind = p.OriginalPrivateKind
+	}
+	q := url.Values{"kind": {kind}, "digest": {ev.To}, "event": {ev.ID}, "path": {ev.Text}}
 	if err := c.transferArtifact(ctx, http.MethodPut, q, filepath.Join(entry, "content"), nil, wait); err != nil {
 		return err
 	}

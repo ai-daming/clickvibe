@@ -604,6 +604,17 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// #1194: a credential-selection original's exact bytes are admin-only
+	// by its write-time manifest marker. An ordinary caller shares the
+	// missing-artifact answer — the denial reveals neither the bytes nor
+	// the classification — and an unreadable manifest fails closed. The
+	// producer marks the selection at write time; nothing re-classifies
+	// from content here.
+	adir := s.artifactDir(project, issue)
+	if _, admin := p.AdminUser(r.Context()); !admin && s.originalAdminOnly(adir, digest) {
+		http.NotFound(w, r)
+		return
+	}
 	s.serveArtifact(w, r, project, issue, digest)
 }
 

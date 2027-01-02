@@ -179,6 +179,13 @@ func (s *Server) serveOriginal(w http.ResponseWriter, r *http.Request, adir, dig
 		artifactServeNote(w, "original manifest", err)
 		return
 	}
+	// #1194: defense in depth on the original serve path itself — the
+	// write-time admin marker denies an ordinary caller before any byte
+	// is reassembled, with the missing-artifact answer.
+	if _, admin := p.AdminUser(r.Context()); !admin && m.Visibility == p.OriginalVisibilityAdmin {
+		http.NotFound(w, r)
+		return
+	}
 	tmp, err := s.verifyAndStageOriginal(adir, m)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {

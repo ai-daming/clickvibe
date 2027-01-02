@@ -446,6 +446,13 @@ func (c *journalCore) handoff(ctx context.Context, dir string, files []protocol.
 		}
 		evID := evidenceEventID(kind, ident, en.Rel)
 		ev := protocol.Event{Kind: protocol.OriginalKind, ID: evID, Session: c.session}
+		// #1194: the launch's credential-selection sidecar is admin-only at
+		// the archive boundary. The marking comes from the known spool role
+		// of the file — never from its content — and travels as the
+		// private ingress kind the old Servers reject before writing.
+		if en.Rel == protocol.CredentialSelectionName {
+			ev.Private = true
+		}
 		if ident.Member != "" {
 			ev.Agent, ev.Role, ev.Delegation = ident.Member, role, ident.Deleg
 		}

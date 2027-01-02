@@ -542,6 +542,14 @@ type Event struct {
 	Kind    string   `json:"kind"`
 	To      string   `json:"to,omitempty"`
 	Text    string   `json:"text"`
+	// Private is a transport-only hint on an original publish (#1194): the
+	// producer sets it from known selection semantics (never content
+	// inspection) and the upload turns it into the OriginalPrivateKind
+	// ingress the old Servers reject before writing. It is deliberately
+	// never serialized — the logged event stays an ordinary Kind=original
+	// event with no visibility trace, and recovery re-derives the hint from
+	// the durable pending-entry marker the transport writes from it.
+	Private bool `json:"-"`
 	// Collaboration facts the Team adds so a Server-side projection can
 	// show who did what without parsing log wording. All are optional and
 	// additive: older events leave them empty, and kinds outside the

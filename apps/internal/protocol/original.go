@@ -26,6 +26,23 @@ const (
 	// category — a permanent original is never reclaimed by age.
 	OriginalKind = "original"
 
+	// OriginalPrivateKind is the transport-only ingress kind of a private
+	// streamed original (#1194): the same bytes, staging and rel rules as
+	// OriginalKind, but the receiver persists Visibility=admin in the
+	// manifest atomically at write time. It is a PUT transport marker only —
+	// the logged event keeps Kind=OriginalKind. A Server that predates the
+	// field validates kind strictly and rejects the upload with 400 before
+	// a single byte is written, so a private transfer can never silently
+	// degrade into a public original on an old Server.
+	OriginalPrivateKind = "original-admin"
+
+	// OriginalVisibilityAdmin marks an original whose exact bytes answer
+	// only to a management-authenticated caller. The producer sets it from
+	// known selection semantics — never from content inspection; an absent
+	// or empty field is the ordinary visibility every legacy manifest
+	// already carries.
+	OriginalVisibilityAdmin = "admin"
+
 	// OriginalSegmentSize is the original-bytes target per segment: the
 	// trial starting point for long-task segmentation. A segment holds at
 	// most this many bytes of the original; the last one holds the rest.
@@ -63,6 +80,7 @@ type OriginalSegment struct {
 type OriginalManifest struct {
 	Version     int               `json:"version"`               // 1
 	Compression string            `json:"compression,omitempty"` // "" = raw (legacy), OriginalCompressionZstd
+	Visibility  string            `json:"visibility,omitempty"`  // "" = ordinary, OriginalVisibilityAdmin
 	Digest      string            `json:"digest"`
 	Size        int64             `json:"size"`
 	Segments    []OriginalSegment `json:"segments"`
@@ -102,6 +120,9 @@ func (m *OriginalManifest) Valid() error {
 	}
 	if m.Compression != "" && m.Compression != OriginalCompressionZstd {
 		return fmt.Errorf("unsupported original compression %q", m.Compression)
+	}
+	if m.Visibility != "" && m.Visibility != OriginalVisibilityAdmin {
+		return fmt.Errorf("unsupported original visibility %q", m.Visibility)
 	}
 	if !ArtifactDigest(m.Digest) {
 		return fmt.Errorf("original digest is not a lowercase 64-hex digest")
