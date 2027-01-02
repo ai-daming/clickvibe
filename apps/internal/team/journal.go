@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -58,6 +59,68 @@ func newDurableJournal(t *team) LaunchJournal {
 	j := &durableJournal{t: t, inst: hexID(8)}
 	j.recover()
 	return j
+}
+
+// SpoolSelection receives one actual launch's configured-selection facts
+// (#1194) before exec, so a crash mid-launch still leaves the spool's
+// selection record joinable to the launch identity when recovery salvages
+// it. The proven facts bind durably here: the configured position, the
+// skipped candidates and the start time land in the spool's selection.json
+// the moment they exist, with the credential unknown (recognition has not
+// run — nothing is provable about provisioning before the CLI starts) and
+// the outcome unknown with no request count. BindLaunchCredential then
+// binds the recognized credential over the same durable file immediately
+// before exec, and SpoolNative carries the request evidence over it; a
+// recovery rescan preserves the pre-exec record's proven facts as they
+// are. The durable file is the selection's only state: the journal keeps
+// no in-memory copy of it. It lives under the version-safe private spool
+// name (CredentialSelectionSpoolName) so a rolled-back Runner's legacy
+// scanner can never enumerate it as ordinary input.
+func (j *durableJournal) SpoolSelection(id LaunchIdent, sel launchSelection, sw launchSwitch) error {
+	sel.Ident = id
+	sel.Project, sel.Issue = j.t.job.Project.Name, j.t.job.Issue.ID
+	sel.Session = j.t.session
+	sel.Device = j.t.device
+	// The credential is not yet observable here: recognition binds at
+	// BindLaunchCredential time, immediately before exec. The zero
+	// evidence derives the fixed unknown reference — never a guess.
+	sel.Ref = sel.Recognized.Ref(j.t.credKey)
+	if j.t.dir == "" {
+		return nil
+	}
+	rec := selectionRecord(sel, id.Attempt, sw, usageCounts{}, nil)
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	body, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = writeSpoolFile(j.spoolDir(id), selectionName, body)
+	return err
+}
+
+// BindLaunchCredential recognizes the credential actually in effect for
+// one launch (#1194) and binds it durably before exec. It runs immediately
+// before the CLI process starts — after provisioning (privateCLI's env
+// login mapping), Codex auth refresh and every launch preparation that can
+// change the credential inputs — against the launch's own post-provisioning
+// private CLI state and the effective exec argv. Recognition here reads the
+// state exactly as provisioned, never the ambient configuration: whatever
+// identity is provable at this moment is what the record names, and an
+// identity that cannot be proven stays unknown with its fixed reason.
+//
+// The bound credential is written into the spool's selection.json at once,
+// so a crash mid-launch leaves the confirmed launch identifier durable —
+// with the outcome still unknown and no request claimed. Harvest and
+// recovery never re-recognize: a credential the CLI or another writer
+// changed during the run stays the one bound at launch.
+func (j *durableJournal) BindLaunchCredential(id LaunchIdent, argv []string, stateDir string) error {
+	if stateDir == "" || j.t.dir == "" {
+		return nil // no private state or spool: the record stays unknown
+	}
+	ev := credrecog.RecognizeIn(argv, stateDir)
+	return bindSelectionCredential(j.spoolDir(id), ev, j.t.credKey)
 }
 
 // recover re-attempts the handoff of every spool a previous crash of this
@@ -249,6 +312,20 @@ func (j *durableJournal) SpoolNative(id LaunchIdent, argv []string, stateDir str
 		plan.PreviousModel = sw[0].PreviousModel
 		plan.SwitchReason = sw[0].SwitchReason
 	}
+	// The selection facts (#1194): the round loop delivered them before
+	// exec and the credential was bound durably at BindLaunchCredential
+	// time, immediately before the CLI started — against the launch's own
+	// post-provisioning state and the effective exec argv. The spool's
+	// own selection.json is the selection's only state: harvest carries
+	// the request evidence over that durable record and never
+	// re-recognizes, so a credential the CLI or another writer changed
+	// during the run stays the one bound at launch. A spool without a
+	// selection record (a journal without the pre-exec writes, a recovery
+	// rescan) never fabricates one.
+	if sel, ok := spooledSelection(dir); ok {
+		sel.Ident = id
+		plan.Sel = &sel
+	}
 	_, err := spoolNativeCapture(dir, plan, rawStdout)
 	return err
 }
@@ -319,6 +396,13 @@ func (j *durableJournal) Record(rec LaunchRecord) {
 	if rec.SpoolErr != "" {
 		gaps = append(gaps, "native session spool: "+rec.SpoolErr)
 	}
+	// The launch's own lifecycle (#1194): a known CLI/startup failure with
+	// no request evidence re-classifies the spooled selection from unknown
+	// to failed. It runs before the metadata listing so the archived Files
+	// entry digests exactly the bound bytes.
+	if err := bindSelectionLaunchOutcome(dir, rec.Outcome); err != nil {
+		gaps = append(gaps, "selection outcome: "+protocol.Diagnostic(err.Error()))
+	}
 	// A disabled-persistence launch is already noted by the launch span;
 	// its absence of native files is recorded by SpoolNative's error, so
 	// the metadata never has to guess from an argv it does not hold.
@@ -364,10 +448,14 @@ func (j *durableJournal) Record(rec LaunchRecord) {
 }
 
 // spoolFileEntries lists every captured file in a spool directory — the
-// bodies, the native session files and the metadata — with digests taken
-// from the bytes on disk. Bookkeeping files (markers, ledger) are never
-// listed; an unreadable file becomes no entry, so a torn file cannot sneak
-// a wrong digest into the record.
+// bodies, the native session files, the metadata and the credential-
+// selection sidecar — with digests taken from the bytes on disk.
+// Bookkeeping files (markers, ledger) are never listed; an unreadable file
+// becomes no entry, so a torn file cannot sneak a wrong digest into the
+// record. The selection sidecar's durable name ends in ".tmp" so a
+// rolled-back Runner's legacy scanner never enumerates it; this scanner
+// names it explicitly, and its handoff marks the entry admin-private —
+// never an ordinary original.
 func spoolFileEntries(dir string) []protocol.JournalEntry {
 	var out []protocol.JournalEntry
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -377,7 +465,7 @@ func spoolFileEntries(dir string) []protocol.JournalEntry {
 		rel, rerr := filepath.Rel(dir, path)
 		if rerr != nil || rel == protocol.JournalOpenName ||
 			rel == protocol.JournalLedgerName || rel == protocol.JournalArchivedName ||
-			strings.HasSuffix(rel, ".tmp") {
+			(strings.HasSuffix(rel, ".tmp") && rel != protocol.CredentialSelectionSpoolName) {
 			return nil
 		}
 		b, rerr := os.ReadFile(path)

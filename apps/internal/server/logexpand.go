@@ -194,8 +194,11 @@ func (s *Server) readAuditEventFile(file string) (p.Event, error) {
 }
 
 // projectLogEvent attaches the same read-only projections the legacy
-// query sets (archive phase, artifact/original content status).
-func (s *Server) projectLogEvent(e p.Event, phase string) p.Event {
+// query sets (archive phase, artifact/original content status). A journal
+// summary's own body is further projected to the caller's visibility (#1194):
+// an ordinary caller never receives the admin-only credential-selection
+// citation an admin caller and the stored event keep.
+func (s *Server) projectLogEvent(ctx context.Context, e p.Event, phase string) p.Event {
 	e.ArchivePhase = phase
 	if e.Kind == "artifact" && len(e.To) == 64 && e.Project != "" && e.Issue != "" {
 		e.ArtifactStatus, e.ArtifactPinned = artifactProjection(s.artifactDir(e.Project, e.Issue), e.To)
@@ -203,6 +206,8 @@ func (s *Server) projectLogEvent(e p.Event, phase string) p.Event {
 	if e.Kind == p.OriginalKind && len(e.To) == 64 && e.Project != "" && e.Issue != "" {
 		e.ArtifactStatus = originalStatus(s.artifactDir(e.Project, e.Issue), e.To)
 	}
+	e = s.publicEventReferences(ctx, e)
+	e.Text = s.publicJournalBody(ctx, e.Project, e.Issue, e.Kind, e.Text)
 	return e
 }
 
@@ -230,7 +235,7 @@ func (s *Server) expandLogRowLocked(ctx context.Context, r logIndexRow) (p.Event
 			if r.Fingerprint != "" && eventFingerprint(e) != r.Fingerprint {
 				return p.Event{}, fmt.Errorf("event ID conflict: %s", r.ID)
 			}
-			return s.projectLogEvent(e, "online"), nil
+			return s.projectLogEvent(ctx, e, "online"), nil
 		}
 		if !os.IsNotExist(err) {
 			return p.Event{}, err
@@ -247,7 +252,7 @@ func (s *Server) expandLogRowLocked(ctx context.Context, r logIndexRow) (p.Event
 		if r.Reduced || (a.Phase == "compacted" && len(a.Reduced) == 0) {
 			phase = "compacted"
 		}
-		return s.projectLogEvent(e, phase), nil
+		return s.projectLogEvent(ctx, e, phase), nil
 	case "auditlog":
 		e, err := s.readAuditEventFile(r.SourceFile)
 		if err != nil {
@@ -256,7 +261,7 @@ func (s *Server) expandLogRowLocked(ctx context.Context, r logIndexRow) (p.Event
 		if r.Fingerprint != "" && eventFingerprint(e) != r.Fingerprint {
 			return p.Event{}, fmt.Errorf("event ID conflict: %s", r.ID)
 		}
-		return s.projectLogEvent(e, "online"), nil
+		return s.projectLogEvent(ctx, e, "online"), nil
 	default:
 		return p.Event{}, fmt.Errorf("unknown log source %q for event %s", p.Diagnostic(r.Source), p.Diagnostic(r.ID))
 	}

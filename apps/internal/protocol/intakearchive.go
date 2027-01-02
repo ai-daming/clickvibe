@@ -151,6 +151,14 @@ type IntakeCall struct {
 	// without facts stay valid: the aggregate Usage remains authoritative
 	// for compatibility and Facts are additive detail.
 	Facts []usage.Fact `json:"facts,omitempty"`
+	// CredentialSelection (#1194, additive): the redacted record of which
+	// credential THIS call actually used, recognized from the launch's real
+	// private CLI state (the per-call copy or the conversation's durable
+	// generation) right before the CLI started — never from the ambient
+	// configuration-credential report. A call without recognized credential
+	// evidence carries no selection at all: an unprovable attribution is
+	// omitted, never guessed. Old records without the field stay valid.
+	CredentialSelection *CredentialSelection `json:"credential_selection,omitempty"`
 	// DraftVersion and Issue tie the judgment to the draft version it
 	// produced and the Issue it led to (empty when none). They are
 	// provenance only: they never widen read access.

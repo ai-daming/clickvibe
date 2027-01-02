@@ -255,7 +255,7 @@ func (s *Server) searchLogsIndexed(ctx context.Context, lq logQuery) (p.LogPage,
 				canceled = true
 				break
 			}
-			page.Events = s.hitsToItems(hits)
+			page.Events = s.hitsToItems(ctx, hits)
 			page.Complete = false
 			reason := p.Diagnostic(err.Error())
 			if len(reason) > 240 {
@@ -268,6 +268,17 @@ func (s *Server) searchLogsIndexed(ctx context.Context, lq logQuery) (p.LogPage,
 			page.Incomplete = append(page.Incomplete, p.LogGap{Scope: scope, Reason: "搜索读取原文失败: " + reason})
 			return page, err
 		}
+		// #1194: an ordinary caller's search matches and excerpts the
+		// projected view — a private original's path body and a journal
+		// summary's citation are neither matched nor echoed back. An admin
+		// caller's body is raw.
+		if r.OrigDigest != "" {
+			if _, admin := p.AdminUser(ctx); !admin &&
+				s.originalAdminOnly(s.artifactDir(r.Project, r.Issue), r.OrigDigest) {
+				continue
+			}
+		}
+		body = s.publicJournalBody(ctx, r.Project, r.Issue, r.Kind, body)
 		excerpt, truncated := matchExcerpt(body, lq.Text)
 		if excerpt == "" || !strings.Contains(body, lq.Text) {
 			continue
@@ -281,7 +292,7 @@ func (s *Server) searchLogsIndexed(ctx context.Context, lq logQuery) (p.LogPage,
 		for i, j := 0, len(hits)-1; i < j; i, j = i+1, j-1 {
 			hits[i], hits[j] = hits[j], hits[i]
 		}
-		page.Events = s.hitsToItems(hits)
+		page.Events = s.hitsToItems(ctx, hits)
 		page.Complete = false
 		page.Incomplete = append(page.Incomplete, p.LogGap{Scope: "search", Reason: "搜索已取消"})
 		return page, nil
@@ -289,7 +300,7 @@ func (s *Server) searchLogsIndexed(ctx context.Context, lq logQuery) (p.LogPage,
 	for i, j := 0, len(hits)-1; i < j; i, j = i+1, j-1 {
 		hits[i], hits[j] = hits[j], hits[i]
 	}
-	page.Events = s.hitsToItems(hits)
+	page.Events = s.hitsToItems(ctx, hits)
 	if lq.Limit > 0 && len(hits) == lq.Limit {
 		oldestHit := hits[0].row
 		found := false
@@ -306,11 +317,11 @@ func (s *Server) searchLogsIndexed(ctx context.Context, lq logQuery) (p.LogPage,
 	return page, nil
 }
 
-func (s *Server) hitsToItems(hits []searchHit) []p.LogItem {
+func (s *Server) hitsToItems(ctx context.Context, hits []searchHit) []p.LogItem {
 	out := make([]p.LogItem, 0, len(hits))
 	for i := range hits {
 		r := hits[i].row
-		out = append(out, s.logItemForRow(r, hits[i].text))
+		out = append(out, s.logItemForRow(ctx, r, hits[i].text))
 	}
 	return out
 }

@@ -45,6 +45,14 @@ func (c *Client) Archive(ctx context.Context, rec p.IntakeRecord) error {
 	if err != nil {
 		return errFailed
 	}
+	if len(body) > ArchiveBodyLimit {
+		// #1194: enforce the archive body bound at the caller. A record
+		// above it would draw the endpoint's uniform decode-failure 400 —
+		// the same answer as the old-peer strict-decode rejection — so it
+		// must fail locally, keeping the original error and the spooled
+		// evidence, instead of masquerading as an unsupported peer.
+		return errFailed
+	}
 	req, err := c.archiveRequest(ctx, http.MethodPost, path, "", bytes.NewReader(body), "application/json")
 	if err != nil {
 		return requestFailure(path, err)

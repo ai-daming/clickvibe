@@ -271,6 +271,47 @@ func Recognize(argv []string) Evidence {
 	return Evidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnsupported}
 }
 
+// RecognizeIn recognizes the actual credential in effect for one real
+// launch or call against ITS OWN private CLI state directory — the copy the
+// launcher provisioned (Team member state, Intake per-call cli-state copy or
+// durable conversation generation) — instead of the ambient host source
+// PrivateCLISourceDir resolves. It runs after provisioning, so the provisioned
+// file login is what gets recognized. The evidence rules are exactly
+// Recognize's: the same argv selector parse, the same bounded reads against
+// the given directory (its layout mirrors the source: auth.json, settings.json
+// and the rest sit directly inside), the same conservative conclusions — a
+// directory that cannot serve the CLI's configuration sources reads as
+// read-failed, a credential that cannot be confirmed stays unknown with a
+// fixed reason, and no credential material ever leaves as a label. Read-only;
+// never launches anything.
+func RecognizeIn(argv []string, stateDir string) Evidence {
+	cli := NativeCLIFor(argv)
+	if cli == "" {
+		return Evidence{State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnsupported}
+	}
+	if _, ok := PrivateCLIStateNamesFor(cli); !ok {
+		return Evidence{State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnsupported}
+	}
+	if stateDir == "" {
+		// The launch never recorded where its own private state lives: no
+		// recognition ran, and nothing about it is guessed.
+		return Evidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonReadFailed}
+	}
+	if !filepath.IsAbs(stateDir) {
+		return Evidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonReadFailed}
+	}
+	sel := parseIntakeSelector(cli, argv)
+	switch cli {
+	case NativePi:
+		return recognizePiCredential(sel, stateDir)
+	case NativeCodex:
+		return recognizeCodexCredential(sel, stateDir)
+	case NativeClaude:
+		return recognizeClaudeCredential(sel, stateDir)
+	}
+	return Evidence{CLI: cli, State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnsupported}
+}
+
 // credentialEvidenceWith fills the CLI/model facts shared by every CLI and
 // applies the fixed label shapes: a configured provider whose label does
 // not pass the wire shape stays unknown rather than being transformed, and

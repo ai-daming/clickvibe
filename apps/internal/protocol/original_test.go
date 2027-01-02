@@ -11,8 +11,14 @@ func TestOriginalManifestValid(t *testing.T) {
 		t.Fatalf("valid manifest rejected: %v", err)
 	}
 	bad := []OriginalManifest{
-		{Version: 2},
+		{Version: 3},
 		{Version: 1, Digest: "SHORT", Size: 0},
+		{Version: 1, Visibility: OriginalVisibilityAdmin, Digest: digest64("ab"), Size: 5,
+			Segments: []OriginalSegment{{Index: 0, Offset: 0, Size: 5, Digest: digest64("cd")}}},
+		{Version: 2, Digest: digest64("ab"), Size: 5,
+			Segments: []OriginalSegment{{Index: 0, Offset: 0, Size: 5, Digest: digest64("cd")}}},
+		{Version: 2, Visibility: "public", Digest: digest64("ab"), Size: 5,
+			Segments: []OriginalSegment{{Index: 0, Offset: 0, Size: 5, Digest: digest64("cd")}}},
 		{Version: 1, Digest: digest64("ab"), Size: 5, Segments: []OriginalSegment{{Index: 1, Offset: 0, Size: 5, Digest: digest64("cd")}}},
 		{Version: 1, Digest: digest64("ab"), Size: 5, Segments: []OriginalSegment{{Index: 0, Offset: 1, Size: 5, Digest: digest64("cd")}}},
 		{Version: 1, Digest: digest64("ab"), Size: 5, Segments: []OriginalSegment{{Index: 0, Offset: 0, Size: 4, Digest: digest64("cd")}}},
@@ -48,4 +54,33 @@ func digest64(seed string) string {
 		h += seed
 	}
 	return h[:64]
+}
+
+func TestOriginalManifestVisibilityValid(t *testing.T) {
+	// The private form rides version 2: the marker is never a
+	// free-standing field a permissive older reader could ignore.
+	admin := OriginalManifest{Version: 2, Compression: OriginalCompressionZstd,
+		Visibility: OriginalVisibilityAdmin, Digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		Size: 1, Segments: []OriginalSegment{{Index: 0, Offset: 0, Size: 1, Stored: 1, Digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}}
+	if err := admin.Valid(); err != nil {
+		t.Fatalf("admin visibility rejected: %v", err)
+	}
+	ordinary := admin
+	ordinary.Version = 1
+	ordinary.Visibility = ""
+	if err := ordinary.Valid(); err != nil {
+		t.Fatalf("ordinary manifest rejected: %v", err)
+	}
+	for _, bad := range []OriginalManifest{
+		// Version 1 carries no visibility fact: if a marker were persisted
+		// on the legacy version, an old reader would silently ignore it.
+		{Version: 1, Visibility: OriginalVisibilityAdmin},
+		// Version 2 is the private form and only the private form.
+		{Version: 2},
+		{Version: 2, Visibility: "public"},
+	} {
+		if err := bad.Valid(); err == nil {
+			t.Fatalf("accepted version/visibility pairing %+v", bad)
+		}
+	}
 }

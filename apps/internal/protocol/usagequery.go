@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -52,10 +53,15 @@ type UsageQuery struct {
 	CLI      string `json:"cli,omitempty"`
 	Provider string `json:"provider,omitempty"`
 	Model    string `json:"model,omitempty"`
-	State    string `json:"state,omitempty"` // reported, true-zero, missing
-	Date     string `json:"date,omitempty"`  // YYYY-MM-DD in TimeZone
-	TimeZone string `json:"time_zone,omitempty"`
-	Limit    int    `json:"limit,omitempty"`
+	// Credential narrows to one derived credential ID (the #1193
+	// CredentialIDPrefix form, admin-restricted). Shape-checked only; the
+	// Server matches exact archived IDs. Additive #1194 field; empty
+	// filters nothing and old behaviour is unchanged.
+	Credential string `json:"credential,omitempty"`
+	State      string `json:"state,omitempty"` // reported, true-zero, missing
+	Date       string `json:"date,omitempty"`  // YYYY-MM-DD in TimeZone
+	TimeZone   string `json:"time_zone,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
 }
 
 // Validate reports whether the query is well-formed. The diagnostic says
@@ -80,6 +86,9 @@ func (q UsageQuery) Validate() error {
 	}
 	if q.Limit < 0 {
 		return errors.New("limit 需要非负整数")
+	}
+	if q.Credential != "" && !validCredentialIDShape(q.Credential) {
+		return errors.New("credential 需要派生凭据 ID（cvv1- 前缀）")
 	}
 	return nil
 }
@@ -194,16 +203,64 @@ type UsageDetail struct {
 	RecordAttempt int    `json:"record_attempt,omitempty"`
 	// The deduplicated per-request fact.
 	Fact usage.Fact `json:"fact"`
+
+	// Admin credential-attribution sidecar (#1194, additive; empty on
+	// every non-admin surface). CredentialSelection cites the archived
+	// selection record's ID (CredentialSelection.ID) when this request's
+	// credential is provably that selection's; CredentialAttribution
+	// states known/unknown for THIS request alone, with exactly one fixed
+	// reason when unknown — one native session reused across rounds can
+	// carry a launch whose requests are partly proven and partly unknown,
+	// so attribution is per request and never inferred from the whole
+	// launch. Empty fields mean unproven, never a filled-in answer.
+	CredentialSelection         string `json:"credential_selection,omitempty"`
+	CredentialAttribution       string `json:"credential_attribution,omitempty"`
+	CredentialAttributionReason string `json:"credential_attribution_reason,omitempty"`
 }
 
 // UsageReport is one usage read: the full aggregation over the matching
 // requests, up to Limit drill-down details (newest first), and the bounded
 // gaps — scopes that could not be read. A report with gaps is not a
 // complete answer and says so; an unread period is never served as zero.
+//
+// Admin credential sidecar (#1194, additive): Selections carries the
+// launch-level credential-selection records behind the matching requests,
+// and Unattributed counts matching requests whose credential attribution
+// is not provable (old archives, unlinked requests, session rotation).
+// They are counted and labelled, never guessed into a selection. The
+// original aggregation and every existing field are unchanged — the same
+// report serves both surfaces; there is no parallel report type.
 type UsageReport struct {
 	Generated string        `json:"generated"`
 	TimeZone  string        `json:"time_zone"`
 	Rows      []UsageRow    `json:"rows"`
 	Details   []UsageDetail `json:"details,omitempty"`
 	Gaps      []LogGap      `json:"gaps,omitempty"`
+
+	Selections   []CredentialSelection `json:"selections,omitempty"`
+	Unattributed int                   `json:"unattributed,omitempty"`
+}
+
+// Validate enforces the additive admin sidecar: every selection record
+// and every per-request attribution citation must be well-formed, and the
+// unattributed count is non-negative. Existing fields carry no new
+// constraints, so previously valid reports stay valid.
+func (r UsageReport) Validate() error {
+	if r.Unattributed < 0 {
+		return fmt.Errorf("unattributed must be non-negative")
+	}
+	for i, s := range r.Selections {
+		if err := s.Validate(); err != nil {
+			return fmt.Errorf("selections[%d]: %v", i, err)
+		}
+	}
+	for i, d := range r.Details {
+		if err := ValidateCredentialAttribution(d.CredentialAttribution, d.CredentialAttributionReason); err != nil {
+			return fmt.Errorf("details[%d]: %v", i, err)
+		}
+		if d.CredentialSelection != "" && d.CredentialAttribution == "" {
+			return fmt.Errorf("details[%d]: cites a selection without an attribution state", i)
+		}
+	}
+	return nil
 }
