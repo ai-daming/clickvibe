@@ -252,6 +252,12 @@ type CredentialSelection struct {
 	Reported int  `json:"reported,omitempty"`
 	TrueZero int  `json:"true_zero,omitempty"`
 	Missing  int  `json:"missing,omitempty"`
+	// TEMPORARY LOCAL SHIM (#1194 wave 2): RequestKeys is the Runner-owned
+	// additive field agreed with runner-selection/usage-server; this local
+	// same-shape copy exists only so Intake wiring compiles before the
+	// Runner commit lands via cv_sync. EXCLUDED from the intake-selection
+	// commit — see handoff notes.
+	RequestKeys []string `json:"request_keys,omitempty"`
 	// OccurredAt is when the launch/call actually started, RFC 3339 with
 	// offset; empty means the source did not date it (unknown, never
 	// reassigned).
@@ -320,6 +326,22 @@ func (s CredentialSelection) Validate() error {
 	}
 	if s.Requests != nil && s.Reported+s.TrueZero+s.Missing > *s.Requests {
 		return fmt.Errorf("classified request counts exceed the launch total")
+	}
+	// TEMPORARY LOCAL SHIM (#1194): Runner-owned RequestKeys validation —
+	// non-empty unique entries, cited only with a launch total, never more
+	// than the total. Excluded from the intake-selection commit.
+	seenKeys := map[string]bool{}
+	for i, k := range s.RequestKeys {
+		if k == "" {
+			return fmt.Errorf("request_keys[%d] is empty", i)
+		}
+		if seenKeys[k] {
+			return fmt.Errorf("request_keys[%d] duplicates an earlier request key", i)
+		}
+		seenKeys[k] = true
+	}
+	if len(s.RequestKeys) > 0 && (s.Requests == nil || len(s.RequestKeys) > *s.Requests) {
+		return fmt.Errorf("request keys need the launch total and cannot exceed it")
 	}
 	if s.CLI != "" && !validCLIToolName(s.CLI) {
 		return fmt.Errorf("cli is not a trusted identifier")
