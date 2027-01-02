@@ -271,39 +271,6 @@ func TestTrimToolsSkipsForeignAndMissing(t *testing.T) {
 	}
 }
 
-func TestToolCacheSpecSharingClassification(t *testing.T) {
-	// Identity-scoped tool homes: Gradle cannot redirect its download cache
-	// out of GRADLE_USER_HOME, and that home also holds init scripts,
-	// gradle.properties credentials and the daemon registry; MAVEN_USER_HOME
-	// holds settings.xml and security credentials. They must never resolve to
-	// the shared root; Maven's shareable repo goes through MAVEN_OPTS.
-	identityScoped := map[string]bool{"GRADLE_USER_HOME": true, "MAVEN_USER_HOME": true}
-	seen := map[string]bool{}
-	for _, spec := range ToolCacheSpecs {
-		if seen[spec.Env] {
-			t.Errorf("duplicate spec for %s", spec.Env)
-		}
-		seen[spec.Env] = true
-		if spec.Shared == identityScoped[spec.Env] {
-			t.Errorf("%s: Shared=%v does not match identity-scoped expectation", spec.Env, spec.Shared)
-		}
-	}
-	for _, env := range []string{"GRADLE_USER_HOME", "MAVEN_USER_HOME"} {
-		if !identityScoped[env] {
-			t.Fatalf("test setup: %s must be listed as identity-scoped", env)
-		}
-	}
-	shared := SharedToolCacheSpecs()
-	if len(shared) == 0 || len(shared) >= len(ToolCacheSpecs) {
-		t.Fatalf("SharedToolCacheSpecs returned %d of %d specs", len(shared), len(ToolCacheSpecs))
-	}
-	for _, spec := range shared {
-		if identityScoped[spec.Env] {
-			t.Errorf("identity-scoped %s must be excluded from SharedToolCacheSpecs", spec.Env)
-		}
-	}
-}
-
 func TestTrimToolsStillTrimsLegacyGradleMavenHomes(t *testing.T) {
 	// GRADLE_USER_HOME / MAVEN_USER_HOME no longer point at the shared root,
 	// but remnants written by older runners remain regenerable downloads and

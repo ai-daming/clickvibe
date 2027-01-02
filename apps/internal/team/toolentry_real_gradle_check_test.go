@@ -10,100 +10,11 @@ package team
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
-
-// fixtureJDK is the expected real JDK the fixture discovered from an
-// independent trusted complete-JDK entry, verified by bounded real runs of
-// java and javac. The fixture never derives a home from LookPath("java"):
-// on macOS /usr/bin/java is the system launcher and deriving a home from it
-// yields /usr — the exact #1198 defect. The launcher default candidate
-// /usr/bin stays in the configured directories as a candidate and the
-// fixture never launches it; the shared strategy must skip it without
-// executing it and select the real home instead.
-type fixtureJDK struct {
-	home    string // resolved real installation home
-	version string // the version bin/java reported
-}
-
-// boundedHostRun runs one bounded host command with a process group that is
-// killed on deadline, returning its combined output.
-func boundedHostRun(t *testing.T, argv []string, dir string, env []string, bound time.Duration) (string, error) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), bound)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir = dir
-	if env != nil {
-		cmd.Env = env
-	}
-	setProbeProcessGroup(cmd)
-	cmd.Cancel = func() error {
-		killProbeGroup(cmd)
-		return nil
-	}
-	cmd.WaitDelay = time.Second
-	out, err := cmd.CombinedOutput()
-	return string(out), err
-}
-
-// verifyFixtureJDK proves one candidate home is a complete working JDK by
-// running its own java and javac bounded, and records their versions.
-func verifyFixtureJDK(t *testing.T, home string) (fixtureJDK, bool) {
-	t.Helper()
-	bin := filepath.Join(home, "bin")
-	javaPath := filepath.Join(bin, "java"+exeSuffix())
-	javacPath := filepath.Join(bin, "javac"+exeSuffix())
-	if _, err := os.Stat(javaPath); err != nil {
-		return fixtureJDK{}, false
-	}
-	if _, err := os.Stat(javacPath); err != nil {
-		return fixtureJDK{}, false
-	}
-	env := []string{"JAVA_HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin"}
-	javaOut, err := boundedHostRun(t, []string{javaPath, "-version"}, t.TempDir(), env, 10*time.Second)
-	if err != nil {
-		t.Logf("JDK java probe for %s: %v\n%s", home, err, javaOut)
-		return fixtureJDK{}, false
-	}
-	javaVersion := parseJDKProbe(javaOut)
-	major, _ := strconv.Atoi(strings.SplitN(javaVersion, ".", 2)[0])
-	// The fixture uses a modern JDK supported by its pinned Gradle 8.11.1.
-	// https://docs.gradle.org/8.11.1/userguide/compatibility.html#java_runtime
-	if major < 17 || major > 23 {
-		return fixtureJDK{}, false
-	}
-	javacOut, err := boundedHostRun(t, []string{javacPath, "-version"}, t.TempDir(), env, 10*time.Second)
-	if err != nil || parseJDKProbe(javacOut) != javaVersion {
-		t.Logf("JDK javac probe for %s: %v\n%s", home, err, javacOut)
-		return fixtureJDK{}, false
-	}
-	return fixtureJDK{home: home, version: javaVersion}, true
-}
-
-// discoverFixtureJDK finds the expected real JDK through the standard macOS
-// installation discovery (the production trusted source, which also covers
-// symlinked and IDE-managed installs). A host without a working complete
-// JDK is the fixture's one genuine missing prerequisite: it skips and names
-// the unexecuted scope instead of failing.
-func discoverFixtureJDK(t *testing.T) fixtureJDK {
-	t.Helper()
-	homes := jdkHostHomes()
-	var seen []string
-	for _, h := range homes {
-		if jdk, ok := verifyFixtureJDK(t, h.Real); ok {
-			return jdk
-		}
-		seen = append(seen, h.Real)
-	}
-	t.Skipf("real macOS Gradle Wrapper regression requires a complete JDK 17–23 in the standard installation locations (found %v)", seen)
-	return fixtureJDK{}
-}
 
 func copyPinnedWrapper(t *testing.T, work string) {
 	t.Helper()
@@ -413,8 +324,8 @@ func TestRealGradleWrapperCompileCheckFromConfiguredJDKDir(t *testing.T) {
 		t.Fatalf("macOS member task preparation failed: %v", err)
 	}
 	memberTmp := envEntryValue(memberEnvAdd, "TMPDIR")
-	checkDists := filepath.Join(envEntryValue(env, "GRADLE_USER_HOME"), "wrapper", "dists")
-	memberDists := filepath.Join(envEntryValue(memberEnvAdd, "GRADLE_USER_HOME"), "wrapper", "dists")
+	checkDists := filepath.Join(envEntryValue(env, "HOME"), ".gradle", "wrapper", "dists")
+	memberDists := filepath.Join(envEntryValue(memberEnvAdd, "HOME"), ".gradle", "wrapper", "dists")
 	if err := os.CopyFS(memberDists, os.DirFS(checkDists)); err != nil {
 		t.Fatalf("copy verified Gradle distribution into the member's private cache: %v", err)
 	}

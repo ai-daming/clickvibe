@@ -124,10 +124,10 @@ type Request struct {
 	ExtraFamilies []toolenv.Tool
 	// Worktree is the checkout the command will run in.
 	Worktree string
-	// Tmp is the task's private temporary directory: a provisioned run's
-	// private HOME/config/temp tree lives under it, and companion npm
-	// probes run in a neutral directory under it.
+	// Tmp is the private temporary directory and the location of neutral probes.
 	Tmp string
+	// Home is the caller's prepared private HOME, if it has one.
+	Home string
 	// Env is the environment additions already composed for this run; the
 	// prepared additions are appended after it.
 	Env []string
@@ -529,7 +529,7 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 			}
 		}
 	}
-	_, private := privateEnv(tool, req.Tmp)
+	private := privateEnv(tool, req.Home, req.Tmp)
 	basePath := managedEnvPath(req, priorAdditions)
 	add := []string{
 		"PATH=" + prependPath(binDir, basePath),

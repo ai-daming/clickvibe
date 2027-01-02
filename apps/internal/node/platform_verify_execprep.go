@@ -189,6 +189,7 @@ func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv [
 		Argv:          append([]string(nil), argv...),
 		Worktree:      work,
 		Tmp:           scratch,
+		Home:          filepath.Join(scratch, "home"),
 		Env:           env,
 		ExtraWritable: []string{scratch},
 		ExtraFamilies: extra,
@@ -202,19 +203,14 @@ func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv [
 	})
 }
 
-// verifyReadGrants returns the managed release directories the selected
-// toolchain needs read access to inside a read-denying sandbox (macOS). A
-// host entry needs only its exact executable grant, which the sandbox helper
-// derives itself; a provisioned release may hold runtime libraries, standard
-// libraries and package-manager files, so its whole release directory is
-// granted read-only, never writable.
+// verifyReadGrants bounds read access to the selected toolchain runtime.
 func verifyReadGrants(prepared execprep.Result) []string {
 	var out []string
-	seen := map[string]bool{}
 	for _, sel := range prepared.Selections {
-		if sel.Release != "" && !seen[sel.Release] {
-			seen[sel.Release] = true
+		if sel.Release != "" {
 			out = append(out, sel.Release)
+		} else {
+			out = append(out, team.SandboxHostToolReads(sel)...)
 		}
 	}
 	return out

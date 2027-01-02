@@ -101,14 +101,15 @@ func TestResolveFamilyRefusedEveryCandidateRecordsCauses(t *testing.T) {
 	refusedBin := writeFakeGo(t, first, DefaultGoVersion)
 	refusedBin2 := writeFakeGo(t, second, DefaultGoVersion)
 	verify := func(ctx context.Context, tool toolenv.Tool, entry, bin string) (string, string, string) {
-		return "", "sandbox launch", "boundary refused " + entry
+		// The resolver already includes the executable's absolute path.
+		return "", "sandbox launch", "boundary refused " + filepath.Base(filepath.Dir(entry))
 	}
 	req := candidatePrepareRequest(t, []string{refusedBin, refusedBin2}, verify)
 	_, _, err := resolveFamily(context.Background(), req, toolenv.Go, nil)
 	if err == nil {
 		t.Fatal("no usable candidate must fall through to the managed fallback's error")
 	}
-	for _, want := range []string{"sandbox launch", "boundary refused"} {
+	for _, want := range []string{"sandbox launch", "boundary refused refused-tools", "boundary refused refused-too"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("refusal must record %q, got: %v", want, err)
 		}

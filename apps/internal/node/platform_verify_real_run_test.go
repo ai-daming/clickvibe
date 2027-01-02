@@ -118,6 +118,11 @@ func realRegistryTar(t *testing.T) ([]byte, string) {
 
 func TestPlatformVerifyRealNPMRestoreAndTestFromLocalRegistry(t *testing.T) {
 	requireRealVerifySandbox(t)
+	// Leave the selected runtime visible to npm's package script while
+	// keeping unrelated ambient directories out of libuv's shell lookup.
+	if node, err := exec.LookPath("node"); err == nil {
+		t.Setenv("PATH", strings.Join([]string{filepath.Dir(node), "/usr/bin", "/bin"}, string(os.PathListSeparator)))
+	}
 	tarball, integrity := realRegistryTar(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/realreg/-/realreg-1.0.0.tgz" {

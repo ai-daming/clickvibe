@@ -3,6 +3,8 @@
 package node
 
 import (
+	"context"
+
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
@@ -15,7 +17,7 @@ import (
 // granted file is the real file the exec runs, including through a
 // symlinked install. The managed release directories selected for this
 // command (#1021) are granted read-only behind the same boundary.
-var verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+var verifySandboxArgv = func(_ context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 	exe, err := team.SandboxExecutable(argv[0], nil)
 	if err != nil {
 		return nil, err

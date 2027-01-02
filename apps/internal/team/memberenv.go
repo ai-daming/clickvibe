@@ -10,23 +10,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
-// memberEnv builds the environment additions for one member's model
-// invocation on top of the scrubbed base environment runCommand applies.
-// Each member gets a private writable TMPDIR and CV_ARTIFACT_DIR under the
-// team directory. GOCACHE is carried over when explicitly set; otherwise
-// the Runner's managed cache (or team-local fallback) is used. Tool caches
-// (Go modules, npm, pip, Playwright browsers, pnpm, Yarn, Gradle and
-// Maven) share the Runner's managed sibling tool cache when configured and
-// healthy, fall back to task-private paths under TMPDIR on failure, and
-// always resolve explicitly to a managed directory: ambient host cache
-// variables never reach a managed child (procBaseEnv), so none is adopted
-// or carried over — the host cache stays untouched in its own right, and
-// GOCACHE keeps its explicit authorization rule in buildCache (#1015).
-// The managed home and the JVM user.home pin come from procenv.Prepare,
-// the shared preparation every managed process uses (#1015): the JVM
-// derives user.home from the account database, never from HOME, so the
-// pin keeps a Maven, Gradle or plain java child inside the managed
-// identity home.
+// memberEnv prepares a private writable HOME, temporary directory and artifact
+// directory for one member. The managed Go build cache retains its own lease.
 func (t *team) memberEnv(m *member) ([]string, error) {
 	tmp := filepath.Join(t.dir, "tmp", m.id)
 	art := filepath.Join(t.dir, "artifacts", m.id)
@@ -34,11 +19,14 @@ func (t *team) memberEnv(m *member) ([]string, error) {
 }
 
 func (t *team) envDirs(id, tmp, art string) ([]string, error) {
-	// Managed identity home: the model CLI, the check and the queue
-	// re-verification never see or write the personal home (#1015). A
-	// preparation failure names the entry point and the cause and never
-	// falls back to the personal HOME.
 	home := filepath.Join(t.dir, "home", id)
+	if err := t.seedMemberHome(home); err != nil {
+		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(err.Error())))
+	}
+	return t.prepareHomeEnv(id, home, tmp, art)
+}
+
+func (t *team) prepareHomeEnv(id, home, tmp, art string) ([]string, error) {
 	managed, err := procenv.Prepare(home, tmp)
 	if err != nil {
 		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(err.Error())))
@@ -53,7 +41,7 @@ func (t *team) envDirs(id, tmp, art string) ([]string, error) {
 		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(err.Error())))
 	}
 	env = append(env, "GOCACHE="+cache)
-	return append(env, t.toolCacheEnv(tmp)...), nil
+	return env, nil
 }
 
 // boxHomeName reduces a home base name to a safe single path element: only
@@ -105,9 +93,7 @@ func writableDirs(env []string) []string {
 		if seen[clean] {
 			return
 		}
-		// Skip tool cache paths nested inside TMPDIR: TMPDIR itself is
-		// already granted writable and task-private fallback subdirs do
-		// not need to be pre-created just to satisfy sandbox validation.
+		// TMPDIR already grants access to its private descendants.
 		if tmpDir != "" && clean != tmpDir && containsPath(tmpDir, clean) {
 			return
 		}
@@ -122,12 +108,6 @@ func writableDirs(env []string) []string {
 		switch {
 		case k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "HOME" || k == "PI_CODING_AGENT_DIR" || k == "CODEX_HOME" || k == "CLAUDE_CONFIG_DIR":
 			add(v)
-		case isToolCacheEnvKey(k):
-			add(v)
-		case k == "MAVEN_OPTS":
-			if repo := mavenRepoFromOpts(v); repo != "" {
-				add(repo)
-			}
 		}
 	}
 	return dirs

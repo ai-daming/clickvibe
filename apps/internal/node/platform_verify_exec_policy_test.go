@@ -9,6 +9,7 @@ package node
 // human error text.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -36,7 +37,7 @@ func TestVerifySandboxArgvToolPolicyRefusalIsFailedNotUntested(t *testing.T) {
 	if err := os.WriteFile(private, []byte("#!/bin/sh\necho pwned\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+	verifySandboxArgv = func(_ context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 		return nil, &procenv.ToolPolicyError{Msg: fmt.Sprintf("linux tool selected %q is outside the trusted tool directories, worktree and authorized roots", private)}
 	}
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
@@ -68,7 +69,7 @@ func TestVerifySandboxArgvBoundaryUnavailabilityStaysUntested(t *testing.T) {
 	}
 	origSandbox := verifySandboxArgv
 	t.Cleanup(func() { verifySandboxArgv = origSandbox })
-	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+	verifySandboxArgv = func(_ context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 		return nil, errors.New("verify sandbox filesystem isolation unavailable: injected boundary failure")
 	}
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
