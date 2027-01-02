@@ -40,10 +40,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"sync"
+
+	"github.com/ai-daming/clickvibe/apps/internal/fileopen"
 )
 
 // modelQuotaPlanMu serializes the confirmed-plan store. Lock order:
@@ -76,14 +82,61 @@ type modelQuotaPlanStoreState struct {
 	Plans []modelQuotaPlanStored `json:"plans"`
 }
 
-// readModelQuotaPlanState reads the durable document. A missing file is
-// the honest empty store (revision 0); a damaged document is an error —
-// both reads and writes refuse rather than pretend the confirmations are
-// gone (a silent empty view could invite a write that overwrites real
-// state the file still holds).
+// readModelQuotaStateDocument reads the one bounded state document.
+// Genuine absence — the leaf file or some directory component does not
+// exist — reads as (nil, true, nil); everything else that cannot be
+// trusted fails closed with an error: a non-directory component on the
+// path, a leaf that is a symlink or special file, an unreadable file and
+// a file beyond the read bound (the same bound the write path enforces,
+// so a successful update is always readable). The read never follows a
+// final link and stops at the bound.
+func readModelQuotaStateDocument(path string) (data []byte, absent bool, err error) {
+	missing, err := plainDirChainMissing(filepath.Dir(path))
+	if err != nil || missing {
+		return nil, missing, err
+	}
+	f, err := fileopen.ReadNoFollow(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, false, errors.New("state document is not a regular file")
+	}
+	if fi.Size() > storageMaxFactBytes {
+		return nil, false, errors.New("state document exceeds the read bound")
+	}
+	data, err = io.ReadAll(io.LimitReader(f, storageMaxFactBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if len(data) > storageMaxFactBytes {
+		return nil, false, errors.New("state document exceeds the read bound")
+	}
+	return data, false, nil
+}
+
+// readModelQuotaPlanState reads the durable document. Only genuine
+// absence — nothing has ever been written — yields the honest empty store
+// (revision 0). Anything stored but untrustworthy is an error — both
+// reads and writes refuse rather than pretend the confirmations are gone
+// or absent (a silent empty view could invite a write that overwrites
+// real state the file still holds): a damaged document, a path planted
+// with a symlink or special file, an unreadable file and an oversized
+// document all fail closed with the same refusal.
 func (s *Server) readModelQuotaPlanState() (modelQuotaPlanStoreState, error) {
-	data, ok := readFactFile(modelQuotaPlanStatePath(s.root))
-	if !ok {
+	data, absent, err := readModelQuotaStateDocument(modelQuotaPlanStatePath(s.root))
+	if err != nil {
+		return modelQuotaPlanStoreState{}, fmt.Errorf("套餐确认状态不可读取: %v", err)
+	}
+	if absent {
 		return modelQuotaPlanStoreState{Plans: []modelQuotaPlanStored{}}, nil
 	}
 	var st modelQuotaPlanStoreState
@@ -93,16 +146,56 @@ func (s *Server) readModelQuotaPlanState() (modelQuotaPlanStoreState, error) {
 	if st.Plans == nil {
 		st.Plans = []modelQuotaPlanStored{}
 	}
-	for _, pl := range st.Plans {
-		if !modelQuotaPlanIDPattern.MatchString(pl.ID) {
-			return modelQuotaPlanStoreState{}, fmt.Errorf("套餐确认状态损坏: plan ID 不合法")
-		}
+	if err := validateStoredModelQuotaPlans(st.Plans); err != nil {
+		return modelQuotaPlanStoreState{}, fmt.Errorf("套餐确认状态损坏: %v", err)
 	}
 	return st, nil
 }
 
+// validateStoredModelQuotaPlans enforces the stored grouping invariants:
+// well-formed plan IDs, no duplicated plan ID, no empty confirmed plan,
+// and well-formed member credential IDs with no duplicate — not within a
+// plan and not across plans. A document violating any of them is not a
+// grouping this store ever wrote or would accept.
+func validateStoredModelQuotaPlans(plans []modelQuotaPlanStored) error {
+	planIDs := make(map[string]bool, len(plans))
+	members := make(map[string]bool)
+	for _, pl := range plans {
+		if !modelQuotaPlanIDPattern.MatchString(pl.ID) {
+			return errors.New("plan ID 不合法")
+		}
+		if planIDs[pl.ID] {
+			return errors.New("plan ID 重复")
+		}
+		planIDs[pl.ID] = true
+		if len(pl.CredentialIDs) == 0 {
+			return errors.New("已确认计划没有成员")
+		}
+		for _, id := range pl.CredentialIDs {
+			if !credentialIDPattern.MatchString(id) {
+				return errors.New("credential ID 不合法")
+			}
+			if members[id] {
+				return errors.New("credential ID 重复确认")
+			}
+			members[id] = true
+		}
+	}
+	return nil
+}
+
 // writeModelQuotaPlanState atomically replaces the durable document.
+// The serialized document is bounded by the read path's bound before any
+// bytes are written: a successful update is therefore always readable
+// back, and an oversized one fails without touching the stored state.
 func (s *Server) writeModelQuotaPlanState(st modelQuotaPlanStoreState) error {
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	if len(data)+1 > storageMaxFactBytes { // atomicWrite's encoder adds the trailing newline
+		return errors.New("套餐确认状态超过读取上限")
+	}
 	dir := s.root + "/model-quota-plans"
 	if err := ensureManagedDirUnder(s.root, dir); err != nil {
 		return err
@@ -195,7 +288,7 @@ func (s *Server) applyModelQuotaPlanCommand(cmd ModelQuotaPlanCommand) (view Mod
 	defer modelQuotaPlanMu.Unlock()
 	st, err := s.readModelQuotaPlanState()
 	if err != nil {
-		return ModelQuotaPlanView{}, 500, "套餐确认状态读取失败：" + err.Error(), 0
+		return ModelQuotaPlanView{}, 500, err.Error(), 0
 	}
 	if cmd.Revision != st.Revision {
 		return ModelQuotaPlanView{}, 409, "套餐确认状态已被他人更新：请重新读取最新状态后再提交", st.Revision

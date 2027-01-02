@@ -10,6 +10,8 @@ package server
 // simultaneous writes, and an injected real filesystem failure.
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -638,9 +640,13 @@ func TestModelQuotaPlanConcurrent1196(t *testing.T) {
 	}
 }
 
-// TestModelQuotaPlanFilesystemFailure1196 injects a real filesystem
-// failure: the store directory cannot be created, so the write fails with
-// 500, nothing is reported as success, and the read-back stays honest.
+// TestModelQuotaPlanFilesystemFailure1196 injects real filesystem
+// failures, separated by where they bite. A parent path planted with a
+// regular file is not genuine absence: the write fails AND the read now
+// fails closed instead of collapsing into an empty store. A write failure
+// with a genuinely absent state (the Server's temp root blocked, so the
+// committing write cannot stage) answers 500 with nothing reported as
+// success and leaves the read honest: revision 0, one unconfirmed group.
 func TestModelQuotaPlanFilesystemFailure1196(t *testing.T) {
 	t.Parallel()
 	_, h, root, _, _ := planEnvAt(t, "")
@@ -651,8 +657,9 @@ func TestModelQuotaPlanFilesystemFailure1196(t *testing.T) {
 		[]p.CredentialQuotaObservation{
 			quotaObs(k1, p.CredentialQuotaStateFresh, "", recent, quotaSnapshot(recent, "pro")),
 		})
-	// Block the store directory with a regular file.
-	if err := os.WriteFile(filepath.Join(root, "model-quota-plans"), []byte("not a directory"), 0o644); err != nil {
+	// Block the store directory path with a regular file.
+	blocked := filepath.Join(root, "model-quota-plans")
+	if err := os.WriteFile(blocked, []byte("not a directory"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	w := planPut(t, h, ModelQuotaPlanCommand{Revision: 0, Action: ModelQuotaPlanActionConfirm, CredentialIDs: []string{k1}})
@@ -662,9 +669,46 @@ func TestModelQuotaPlanFilesystemFailure1196(t *testing.T) {
 	if strings.Contains(w.Body.String(), k1) {
 		t.Fatalf("500 leaks the credential ID: %s", w.Body.String())
 	}
-	// The read-back stays honest: no confirmed state exists, and the view
-	// must not pretend one does.
-	view := planGet(t, h)
+	// The planted path is not absence: the read refuses too, fail closed.
+	w = planReq(t, h, "GET", "", true, nil)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("planted parent path read: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "不可读取") {
+		t.Fatalf("planted parent path message: %s", w.Body.String())
+	}
+	// The planted bytes are untouched.
+	if b, err := os.ReadFile(blocked); err != nil || string(b) != "not a directory" {
+		t.Fatalf("planted path modified: %v %q", err, b)
+	}
+
+	// A write failure with a genuinely absent state: the Server's temp
+	// root is replaced by a regular file, so the committing write cannot
+	// stage. The PUT answers 500, nothing is reported as success, and the
+	// read stays the honest empty store — the store directory itself was
+	// created, but no state document exists.
+	_, h2, root2, _, _ := planEnvAt(t, "")
+	k2 := credentialID(hex64("7702bb7702bb7702702702702702702702702702702702702702702702702702"))
+	seedQuotaNodes(t, h2, "aabbccdd00000001",
+		[]p.CredentialCandidate{credentialCandidate(0, k2, "")},
+		[]p.CredentialQuotaObservation{
+			quotaObs(k2, p.CredentialQuotaStateFresh, "", recent, quotaSnapshot(recent, "pro")),
+		})
+	tmpRoot := filepath.Join(root2, "tmp")
+	if err := os.RemoveAll(tmpRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmpRoot, []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w = planPut(t, h2, ModelQuotaPlanCommand{Revision: 0, Action: ModelQuotaPlanActionConfirm, CredentialIDs: []string{k2}})
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("staging failure: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), k2) {
+		t.Fatalf("staging 500 leaks the credential ID: %s", w.Body.String())
+	}
+	view := planGet(t, h2)
 	if view.Revision != 0 || len(view.Plans) != 1 || view.Plans[0].Status != ModelQuotaPlanStatusUnconfirmed {
 		t.Fatalf("read-back after failed write: %+v", view)
 	}
@@ -747,5 +791,239 @@ func TestModelQuotaPlanVisitorBoundary1196(t *testing.T) {
 	// Nothing was written.
 	if again := planGet(t, h); again.Revision != view.Revision || len(again.Plans) != len(view.Plans) {
 		t.Fatalf("visitor wrote state: %+v", again)
+	}
+}
+
+// TestModelQuotaPlanCrossNodeSnapshot1196 proves over real HTTP that a
+// member's snapshot and its latest attempt are independent facts, each
+// with its own source: Runner A succeeds at t2, Runner B attempts later
+// and fails — the GET shows A's t2 snapshot plus B's t3 failure, never B's
+// older retained value (or nothing) in place of A's newer success. An
+// explicit unavailable with no retained success leaves A's snapshot
+// intact too. Same-second attempts on different members keep their
+// sub-second precision through the plan fold: the plan-level latest
+// attempt is decided by the real times, not by the credential-ID
+// tie-break over truncated strings. The old /api/usage read still works
+// on the same server.
+func TestModelQuotaPlanCrossNodeSnapshot1196(t *testing.T) {
+	t.Parallel()
+	_, h, _, _, _ := planEnvAt(t, "")
+	nodeA, nodeB := "aabbccdd00000001", "aabbccdd00000002"
+	kRetained := credentialID(hex64("aa01aa01aa01aa01aa0101aa01aa01aa01aa01aa01aa01aa01aa01aa01aa0101"))
+	kNoRetain := credentialID(hex64("aa02aa02aa02aa02aa0202aa02aa02aa02aa02aa02aa02aa02aa02aa02aa0202"))
+	k3 := credentialID(hex64("aa03aa03aa03aa03aa0303aa03aa03aa03aa03aa03aa03aa03aa03aa03aa0303"))
+	k4 := credentialID(hex64("aa04aa04aa04aa04aa0404aa04aa04aa04aa04aa04aa04aa04aa04aa04aa0404"))
+	base := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	t1 := base.Add(-time.Hour)              // B's retained older success
+	t2 := base.Add(250 * time.Millisecond)  // A's success, sub-second
+	t3 := base.Add(1750 * time.Millisecond) // B's later failure
+
+	seedQuotaNodes(t, h, nodeA,
+		[]p.CredentialCandidate{
+			credentialCandidate(0, kRetained, ""), credentialCandidate(1, kNoRetain, ""),
+			credentialCandidate(2, k3, ""), credentialCandidate(3, k4, ""),
+		},
+		[]p.CredentialQuotaObservation{
+			quotaObs(kRetained, p.CredentialQuotaStateFresh, "", t2, quotaSnapshot(t2, "pro")),
+			quotaObs(kNoRetain, p.CredentialQuotaStateFresh, "", t2, quotaSnapshot(t2, "max")),
+			// The k3/k4 members' own attempts sit at base+1.25s — the same
+			// second as B's later failure at base+1.75s, so only the
+			// sub-second precision decides the plan-level latest attempt.
+			quotaObs(k3, p.CredentialQuotaStateFresh, "", base.Add(1250*time.Millisecond), quotaSnapshot(base.Add(250*time.Millisecond), "pro")),
+			quotaObs(k4, p.CredentialQuotaStateFresh, "", base.Add(1250*time.Millisecond), quotaSnapshot(base.Add(250*time.Millisecond), "pro")),
+		})
+	seedQuotaNodes(t, h, nodeB,
+		[]p.CredentialCandidate{
+			credentialCandidate(0, kRetained, ""), credentialCandidate(1, kNoRetain, ""),
+		},
+		[]p.CredentialQuotaObservation{
+			quotaObs(kRetained, p.CredentialQuotaStateUnavailable, p.CredentialQuotaReasonDenied, t3, quotaSnapshot(t1, "pro")),
+			quotaObs(kNoRetain, p.CredentialQuotaStateUnavailable, p.CredentialQuotaReasonDenied, t3, nil),
+		})
+
+	// Unconfirmed members: A's newer success stays displayed with its own
+	// source, B's later failure is the attempt, in both variants.
+	view := planGet(t, h)
+	quotaOf := func(id string) *ModelQuotaPlanQuota {
+		pl, ok := planFind(view, planIDOfCredential(t, view, id))
+		if !ok {
+			t.Fatalf("no plan for %s", id)
+		}
+		return pl.Quota
+	}
+	for _, id := range []string{kRetained, kNoRetain} {
+		q := quotaOf(id)
+		if q == nil || q.DataState != ModelQuotaDataStateOK {
+			t.Fatalf("%s: trusted data must read ok: %+v", id, q)
+		}
+		if q.Snapshot == nil || !q.Snapshot.ObservedAt.Equal(t2) || q.SnapshotSourceNode != nodeA {
+			t.Fatalf("%s: snapshot must be A's t2 success, not B's retained t1: %+v", id, q)
+		}
+		if q.SnapshotStale {
+			t.Fatalf("%s: recent snapshot must not be stale: %+v", id, q)
+		}
+		if q.Attempt.State != p.CredentialQuotaStateUnavailable || q.Attempt.Reason != p.CredentialQuotaReasonDenied ||
+			q.Attempt.SourceNode != nodeB || q.Attempt.AttemptAt != t3.UTC().Format(time.RFC3339Nano) {
+			t.Fatalf("%s: attempt must be B's t3 failure with sub-second time: %+v", id, q.Attempt)
+		}
+	}
+
+	// The plan fold keeps the same independence across members. The
+	// later attempt (t3) sits on whichever of k3/k4 derives the larger
+	// credential ID — with truncated seconds the old comparison would
+	// have tied at the same second and let the smaller ID win.
+	later, earlier := k3, k4
+	if earlier > later {
+		earlier, later = later, earlier
+	}
+	seedQuotaNodes(t, h, nodeB,
+		[]p.CredentialCandidate{credentialCandidate(0, later, "")},
+		[]p.CredentialQuotaObservation{
+			quotaObs(later, p.CredentialQuotaStateUnavailable, p.CredentialQuotaReasonDenied, t3, nil),
+		})
+	w := planPut(t, h, ModelQuotaPlanCommand{Revision: view.Revision, Action: ModelQuotaPlanActionConfirm,
+		CredentialIDs: []string{k3, k4}})
+	if w.Code != http.StatusOK {
+		t.Fatalf("confirm shared: %d %s", w.Code, w.Body.String())
+	}
+	var v ModelQuotaPlanView
+	credentialDecode(t, w, &v)
+	pl, _ := planFind(v, planIDOfCredential(t, v, k3))
+	q := pl.Quota
+	if q == nil || q.DataState != ModelQuotaDataStateOK || q.Conflict {
+		t.Fatalf("plan quota state: %+v", q)
+	}
+	if q.Attempt.SourceCredentialID != later || q.Attempt.State != p.CredentialQuotaStateUnavailable ||
+		q.Attempt.AttemptAt != t3.UTC().Format(time.RFC3339Nano) || q.Attempt.SourceNode != nodeB {
+		t.Fatalf("plan attempt must be the later failure on %s with sub-second precision: %+v", later, q.Attempt)
+	}
+	if q.Snapshot == nil || !q.Snapshot.ObservedAt.Equal(base.Add(250*time.Millisecond)) ||
+		q.SnapshotSourceCredentialID != earlier || q.SnapshotSourceNode != nodeA {
+		t.Fatalf("plan snapshot: %+v", q)
+	}
+	// The member quotas inside the plan keep their own sources.
+	for _, m := range pl.Members {
+		if m.CredentialID == later && (m.Quota == nil || m.Quota.SnapshotSourceNode != nodeA ||
+			m.Quota.Attempt.SourceNode != nodeB || m.Quota.DataState != ModelQuotaDataStateOK) {
+			t.Fatalf("later member quota lost its independent facts: %+v", m.Quota)
+		}
+	}
+
+	// The old aggregate read still answers on the same server.
+	u := httptest.NewRequest("GET", "/api/usage", nil)
+	u.SetBasicAuth("admin", "pass")
+	uw := httptest.NewRecorder()
+	h.ServeHTTP(uw, u)
+	if uw.Code != http.StatusOK {
+		t.Fatalf("/api/usage read: %d %s", uw.Code, uw.Body.String())
+	}
+	var usage map[string]any
+	if err := json.Unmarshal(uw.Body.Bytes(), &usage); err != nil {
+		t.Fatalf("/api/usage body: %v", err)
+	}
+}
+
+// TestModelQuotaPlanStateIntegrity1196 exercises stored states that must
+// fail closed over the real HTTP handlers: a planted directory or symlink
+// on the state path, an oversized document and a valid-JSON document that
+// violates the grouping invariants. Every variant refuses GET and PUT,
+// and the stored bytes are preserved byte for byte. Removing the state
+// restores the honest empty read.
+func TestModelQuotaPlanStateIntegrity1196(t *testing.T) {
+	t.Parallel()
+	_, h, root, _, _ := planEnvAt(t, "")
+	dir := filepath.Join(root, "model-quota-plans")
+	statePath := filepath.Join(dir, "state.json")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	refuse := func(label string) {
+		t.Helper()
+		w := planReq(t, h, "GET", "", true, nil)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("%s: GET must fail closed: %d %s", label, w.Code, w.Body.String())
+		}
+		w = planPut(t, h, ModelQuotaPlanCommand{Revision: 0, Action: ModelQuotaPlanActionConfirm,
+			CredentialIDs: []string{credentialID(hex64("cc01aa01aa01aa01aa01aa01aa01aa01aa01aa01aa01aa01aa01aa01aa01aa01"))}})
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("%s: PUT must refuse: %d %s", label, w.Code, w.Body.String())
+		}
+	}
+	preserved := func(label string, before []byte) {
+		t.Helper()
+		after, err := os.ReadFile(statePath)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("%s: state bytes not preserved: %v", label, err)
+		}
+	}
+
+	// The state path planted as a directory: unreadable, fail closed.
+	if err := os.MkdirAll(statePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	refuse("planted directory")
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+
+	// A symlinked state document: refused even though the target itself
+	// is a perfectly valid state document — the path is not trusted, and
+	// the target's bytes stay untouched.
+	target := filepath.Join(root, "elsewhere.json")
+	validState := []byte(`{"revision":1,"plans":[{"id":"plan-0f0e0d0c0b0a0908","name":"Pro","credential_ids":["` +
+		credentialID(hex64(strings.Repeat("11", 32))) + `"]}]}`)
+	if err := os.WriteFile(target, validState, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, statePath); err != nil {
+		t.Fatal(err)
+	}
+	refuse("symlinked state")
+	if b, err := os.ReadFile(target); err != nil || !bytes.Equal(b, validState) {
+		t.Fatalf("symlink target modified: %v", err)
+	}
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+
+	// An oversized document: beyond the read bound, refused on both
+	// methods, bytes preserved.
+	oversized := bytes.Repeat([]byte("a"), storageMaxFactBytes+1)
+	if err := os.WriteFile(statePath, oversized, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refuse("oversized state")
+	preserved("oversized state", oversized)
+
+	// Valid JSON documents that violate the grouping invariants.
+	kid := credentialID(hex64(strings.Repeat("22", 32)))
+	kid2 := credentialID(hex64(strings.Repeat("33", 32)))
+	variants := map[string][]byte{
+		"duplicate plan IDs": []byte(`{"revision":2,"plans":[` +
+			`{"id":"plan-0f0e0d0c0b0a0908","credential_ids":["` + kid + `"]},` +
+			`{"id":"plan-0f0e0d0c0b0a0908","credential_ids":["` + kid2 + `"]}]}`),
+		"empty confirmed plan":    []byte(`{"revision":2,"plans":[{"id":"plan-0f0e0d0c0b0a0908","credential_ids":[]}]}`),
+		"malformed credential ID": []byte(`{"revision":2,"plans":[{"id":"plan-0f0e0d0c0b0a0908","credential_ids":["not-a-credential"]}]}`),
+		"duplicate members": []byte(`{"revision":2,"plans":[` +
+			`{"id":"plan-0f0e0d0c0b0a0908","credential_ids":["` + kid + `"]},` +
+			`{"id":"plan-1716151413121110","credential_ids":["` + kid + `"]}]}`),
+	}
+	for label, doc := range variants {
+		if err := os.WriteFile(statePath, doc, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		refuse(label)
+		preserved(label, doc)
+	}
+
+	// With the state genuinely absent again, the read is honest: revision
+	// 0, no confirmed plans.
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	view := planGet(t, h)
+	if view.Revision != 0 || len(view.Plans) != 0 {
+		t.Fatalf("state absent again: %+v", view)
 	}
 }

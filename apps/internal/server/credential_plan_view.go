@@ -17,10 +17,14 @@ package server
 //     the plan-level summary displays the single newest trusted snapshot
 //     across the plan's members — different sampled times are never
 //     summed or averaged — and states where it was sampled (node and
-//     credential). The latest attempt is a separate fact with its own
+//     credential). The latest attempt is an independent fact with its own
 //     source, so a member that attempted later than the displayed
 //     snapshot's sampler never hides the snapshot's age: observed_at and
-//     snapshot_stale carry it.
+//     snapshot_stale carry it. On one credential the same independence
+//     holds across nodes: a runner that succeeded at t2 keeps its
+//     snapshot displayed even when another runner attempted later and
+//     failed — the GET shows the t2 snapshot plus the later failure,
+//     each with its own source.
 //
 // Conflict is projected, never stored or masked: a reliable disagreement
 // is two nodes' CURRENT (non-stale) observations of the SAME credential
@@ -133,33 +137,48 @@ func credentialObservations(records map[string]credentialReportRecord, id string
 }
 
 // memberPlanQuota folds one credential's per-node observations into the
-// member's quota display: the single latest trusted snapshot, the latest
-// attempt, and the data state. nil when nobody ever reported anything —
-// absence reads as the missing state, not as zero.
+// member's quota display: the single latest trusted snapshot and the
+// latest attempt are two independent facts, each with its own source, and
+// the data state names what is shown. nil when nobody ever reported
+// anything — absence reads as the missing state, not as zero.
 func (s *Server) memberPlanQuota(id string, obs []credentialNodeObservation, now time.Time) *ModelQuotaPlanQuota {
 	if len(obs) == 0 {
 		return nil
 	}
 	q := &ModelQuotaPlanQuota{}
+	// The latest attempt is its own fact: by LastAttempt, tie broken
+	// deterministically by node name. A node that attempted later than
+	// another node's success never hides that success.
 	latest := latestObservation(obs)
 	q.Attempt = planAttempt(latest.Observation, latest.Node, "")
-	switch latest.Observation.State {
-	case p.CredentialQuotaStateFresh, p.CredentialQuotaStateStale:
+	// The snapshot is likewise its own fact: the newest trusted successful
+	// snapshot across every real observation, whatever the latest attempt
+	// says — a later failure on one node must not demote a newer success
+	// sampled on another (nor promote its own older retained value over
+	// it). The snapshot keeps its sampling node as the source.
+	snap, node := newestSnapshot(obs)
+	if snap != nil {
+		q.Snapshot = snap
+		q.SnapshotSourceNode = node
+	}
+	// The data state: current trusted data — some node's own latest
+	// conclusion is fresh or stale — reads ok, and the displayed snapshot
+	// (then the newest trusted one, wherever it was sampled) carries its
+	// own source and age. Otherwise the latest attempt's explicit state
+	// stands verbatim — unavailable, unknown or not-provided stay
+	// separately recognizable; only the empty default collapses to
+	// unknown.
+	if hasCurrentTrustedObservation(obs) {
 		q.DataState = ModelQuotaDataStateOK
-		q.Snapshot = latest.Observation.LastSuccess
-		q.SnapshotSourceNode = latest.Node
-	case p.CredentialQuotaStateUnavailable:
-		q.DataState = ModelQuotaDataStateUnavailable
-		q.Snapshot = latest.Observation.LastSuccess // retained older success, with its own time
-		if q.Snapshot != nil {
-			q.SnapshotSourceNode = latest.Node
+	} else {
+		switch latest.Observation.State {
+		case p.CredentialQuotaStateUnavailable:
+			q.DataState = ModelQuotaDataStateUnavailable
+		case p.CredentialQuotaStateNotProvided:
+			q.DataState = ModelQuotaDataStateNotProvided
+		default:
+			q.DataState = ModelQuotaDataStateUnknown
 		}
-	case p.CredentialQuotaStateUnknown:
-		q.DataState = ModelQuotaDataStateUnknown
-	case p.CredentialQuotaStateNotProvided:
-		q.DataState = ModelQuotaDataStateNotProvided
-	default:
-		q.DataState = ModelQuotaDataStateUnknown
 	}
 	// A reliable conflict: two nodes' current (non-stale) observations of
 	// this same credential naming different tiers. The displayed snapshot
@@ -178,18 +197,29 @@ func (s *Server) memberPlanQuota(id string, obs []credentialNodeObservation, now
 	for i := range current {
 		for j := i + 1; j < len(current); j++ {
 			if current[i].tier != current[j].tier {
+				// The displayed snapshot already is the newest trusted
+				// one — the conflict never hides or swaps it.
 				q.DataState = ModelQuotaDataStateConflict
 				q.Conflict = true
-				if snap, node := newestSnapshot(obs); snap != nil {
-					q.Snapshot = snap
-					q.SnapshotSourceNode = node
-				}
 				i, j = len(current), len(current) // break both loops
 			}
 		}
 	}
 	markSnapshotStale(q, now)
 	return q
+}
+
+// hasCurrentTrustedObservation reports whether any node's own latest
+// conclusion for the credential is still fresh or stale — i.e. trusted
+// current data exists somewhere, whatever a later attempt on another node
+// concluded.
+func hasCurrentTrustedObservation(obs []credentialNodeObservation) bool {
+	for _, o := range obs {
+		if o.Observation.State == p.CredentialQuotaStateFresh || o.Observation.State == p.CredentialQuotaStateStale {
+			return true
+		}
+	}
+	return false
 }
 
 // latestObservation picks the most recent attempt: by LastAttempt, tie
@@ -213,7 +243,7 @@ func newestSnapshot(obs []credentialNodeObservation) (*p.CredentialQuotaSnapshot
 	node := ""
 	for _, o := range obs {
 		snap := o.Observation.LastSuccess
-		if snap == nil {
+		if snap == nil || snap.ObservedAt.IsZero() {
 			continue
 		}
 		if best == nil || snap.ObservedAt.After(best.ObservedAt) || (snap.ObservedAt.Equal(best.ObservedAt) && o.Node < node) {
@@ -223,11 +253,14 @@ func newestSnapshot(obs []credentialNodeObservation) (*p.CredentialQuotaSnapshot
 	return best, node
 }
 
-// planAttempt renders one observation as the attempt DTO.
+// planAttempt renders one observation as the attempt DTO. The attempt
+// time is formatted with sub-second precision: same-second attempts on
+// different members must stay comparable, never collapse into a tie that
+// the credential-ID tie-break would then decide.
 func planAttempt(o p.CredentialQuotaObservation, node, sourceCredentialID string) ModelQuotaPlanAttempt {
 	at := ModelQuotaPlanAttempt{State: o.State, Reason: o.Reason, SourceNode: node, SourceCredentialID: sourceCredentialID}
 	if !o.LastAttempt.IsZero() {
-		at.AttemptAt = o.LastAttempt.UTC().Format(time.RFC3339)
+		at.AttemptAt = o.LastAttempt.UTC().Format(time.RFC3339Nano)
 	}
 	return at
 }
@@ -281,9 +314,9 @@ func foldPlanQuota(members []ModelQuotaPlanMember, now time.Time) *ModelQuotaPla
 		q.SnapshotSourceNode = snapMember.Quota.SnapshotSourceNode
 		q.SnapshotSourceCredentialID = snapMember.CredentialID
 	}
-	// Latest attempt across members by the attempt time (parsed back so
-	// the comparison does not depend on offset formatting); tie by
-	// credential ID.
+	// Latest attempt across members by the attempt time (parsed back with
+	// sub-second precision, so the comparison never depends on the
+	// formatting's truncation); tie by credential ID.
 	var attemptMember *ModelQuotaPlanMember
 	var attemptTime time.Time
 	for i := range members {
@@ -291,7 +324,7 @@ func foldPlanQuota(members []ModelQuotaPlanMember, now time.Time) *ModelQuotaPla
 		if m.Quota == nil || m.Quota.Attempt.AttemptAt == "" {
 			continue
 		}
-		t, err := time.Parse(time.RFC3339, m.Quota.Attempt.AttemptAt)
+		t, err := time.Parse(time.RFC3339Nano, m.Quota.Attempt.AttemptAt)
 		if err != nil {
 			t = time.Time{}
 		}
