@@ -145,8 +145,41 @@ func unescapeMount(p string) string {
 // projected parent destination is masked and every authorized child bind
 // whose destination the mask covers is re-applied after it (bubblewrap
 // applies mounts in argv order, so a re-applied bind survives the mask).
+// coveredInternally reports whether the projected mount destination box is
+// already fully hidden by an internal runtime mask — a tmpfs bubblewrap
+// applies before every grant and every mount mask — with no grant bound at
+// or above box that would replace the mask content. Such a mount needs no
+// mask of its own: the parent mask hides it completely, and an extra mask
+// would only make bubblewrap create its mountpoint directories on the
+// covering mask, polluting it with entries the boundary must keep empty
+// (observed live on a host mounting trees under /usr/local: the nested
+// mount masks grew a lib/ tree and a bin sibling onto the /usr/local mask,
+// Issue #1017). A grant at or above box is bound after the mask and
+// re-exposes the subtree, so its nested mounts keep their own masks.
+func coveredInternally(box string, internal map[string]bool, grants []bind) bool {
+	covered := false
+	for h := range internal {
+		if containsPath(h, box) {
+			covered = true
+			break
+		}
+	}
+	if !covered {
+		return false
+	}
+	for _, g := range grants {
+		// g.box is box itself or an ancestor: bound after the mask, so the
+		// mount enters through the grant's own recursive bind and keeps a
+		// dedicated mask.
+		if containsPath(g.box, box) {
+			return false
+		}
+	}
+	return true
+}
+
 // Caller Hide entries are not duplicated.
-func mountMasks(mounts []string, binds []bind, tmpfs, hidden map[string]bool) ([]string, []bind) {
+func mountMasks(mounts []string, binds []bind, tmpfs, hidden, internal map[string]bool, grants []bind) ([]string, []bind) {
 	var out []string
 	var rebinds []bind
 	seen := func(p string) bool { return tmpfs[p] || hidden[p] }
@@ -160,7 +193,7 @@ func mountMasks(mounts []string, binds []bind, tmpfs, hidden map[string]bool) ([
 				continue // an exact bind of the mount authorizes it; otherwise a different tree
 			}
 			box := b.box + mp[len(b.host):]
-			if seen(box) {
+			if seen(box) || coveredInternally(box, internal, grants) {
 				continue
 			}
 			// A mount-root bind whose destination coincides with this

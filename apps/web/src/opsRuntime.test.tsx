@@ -1672,15 +1672,15 @@ describe('Runner 与 Team project task overview (#982)', () => {
         const s = optInStatus() as StatusResponse & { project_tasks?: unknown }
         if (call === 1) {
           s.project_tasks = [
-            { project: '甲', running: 4, available: 12 },
-            { project: '乙', running: 2, available: 5 },
-            { project: '丙', running: 1, available: 0 },
+            { project: '甲', running: 1, available: 0, waiting_dependencies: 4 },
+            { project: '乙', running: 2, available: 5, waiting_dependencies: 0 },
+            { project: '丙', running: 1, available: 0, waiting_dependencies: 2 },
           ]
         } else {
           s.project_tasks = [
-            { project: '甲', running: 5, available: 11 },
-            { project: '乙', running: 2, available: 5 },
-            { project: '丙', running: 1, available: 0 },
+            { project: '甲', running: 0, available: 1, waiting_dependencies: 3 },
+            { project: '乙', running: 2, available: 5, waiting_dependencies: 0 },
+            { project: '丙', running: 1, available: 0, waiting_dependencies: 2 },
           ]
         }
         return jsonResponse(s)
@@ -1696,22 +1696,57 @@ describe('Runner 与 Team project task overview (#982)', () => {
     expect(paths).toEqual(['/api/status?project_tasks=1'])
     const overview = screen.getByRole('region', { name: '项目任务概况' })
     expect(overview).toBeInTheDocument()
-    const rows = within(overview).getAllByTestId('project-task-row')
-    expect(rows.map((r) => r.textContent)).toEqual(['甲412', '乙25', '丙10'])
-    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('7')
-    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('17')
+    const cells = (row: HTMLElement) => Array.from(row.children, (cell) => cell.textContent)
+    expect(within(overview).getAllByRole('columnheader').map((cell) => cell.textContent))
+      .toEqual(['项目', '执行中', '待领取', '等待依赖'])
+    expect(within(overview).getAllByTestId('project-task-row').map(cells))
+      .toEqual([['甲', '1', '0', '4'], ['乙', '2', '5', '0'], ['丙', '1', '0', '2']])
+    expect(cells(within(overview).getByTestId('project-task-total'))).toEqual(['合计', '4', '5', '6'])
     // Still above the existing runner / team details.
     expect(screen.getAllByTestId('runtime-runner').length).toBeGreaterThan(0)
 
-    // 甲 has one queued issue claimed; the next 10s poll reflects it without
-    // re-entering the page.
+    // The first issue closes and unlocks the next one on the existing poll.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_000)
     })
     expect(paths).toEqual(['/api/status?project_tasks=1', '/api/status?project_tasks=1'])
-    expect(within(overview).getAllByTestId('project-task-row')[0]).toHaveTextContent('11')
-    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('8')
-    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('16')
+    expect(within(overview).getAllByTestId('project-task-row').map(cells))
+      .toEqual([['甲', '0', '1', '3'], ['乙', '2', '5', '0'], ['丙', '1', '0', '2']])
+    expect(cells(within(overview).getByTestId('project-task-total'))).toEqual(['合计', '3', '6', '5'])
+  })
+
+  it('explains missing, malformed and failed dependency counts and restores them on refresh', async () => {
+    let recovered = false
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+      ...optInStatus(),
+      project_tasks: [
+        { project: '甲', running: 1, available: 0, ...(recovered ? { waiting_dependencies: 4 } : {}) },
+        { project: '乙', running: 2, available: 5, waiting_dependencies: recovered ? 0 : -1 },
+        {
+          project: '丙', running: 1, available: 2,
+          ...(recovered ? { waiting_dependencies: 1 } : { waiting_dependencies_error: '等待依赖统计读取失败' }),
+        },
+      ],
+    })))
+    render(<OpsRuntime {...props} page={runnerTeamPage} />)
+
+    const table = await screen.findByTestId('project-tasks')
+    const cells = (row: HTMLElement) => Array.from(row.children, (cell) => cell.textContent)
+    const rows = () => within(table).getAllByTestId('project-task-row').map(cells)
+    const totals = () => cells(within(table).getByTestId('project-task-total'))
+    expect(rows()).toEqual([
+      ['甲', '1', '0', '—甲：缺少等待依赖工单数。'],
+      ['乙', '2', '5', '—乙：等待依赖工单数格式异常。'],
+      ['丙', '1', '2', '—丙：等待依赖统计读取失败'],
+    ])
+    expect(totals()).toEqual(['合计', '4', '7', '—'])
+
+    recovered = true
+    fireEvent.click(screen.getByRole('button', { name: '手动刷新运行态' }))
+    await waitFor(() => expect(rows()).toEqual([
+      ['甲', '1', '0', '4'], ['乙', '2', '5', '0'], ['丙', '1', '2', '1'],
+    ]))
+    expect(totals()).toEqual(['合计', '4', '7', '5'])
   })
 
   it('surfaces per-project availability diagnostics in the cell and the shared warning banner, then recovers', async () => {

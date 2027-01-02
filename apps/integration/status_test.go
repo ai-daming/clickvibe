@@ -107,6 +107,14 @@ func TestFullRunnerInConsole(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The #1193 credential recognition performs its own node-ops exchange
+		// (GET bootstrap, POST report) beside the heartbeat loop. Those are
+		// legitimate requests the real Server serves itself; anything else
+		// that is not the target heartbeat below stays an unexpected request.
+		if r.URL.Path == p.CredentialBootstrapPath || r.URL.Path == p.CredentialReportPath {
+			h.ServeHTTP(w, r)
+			return
+		}
 		// This Server carries the #1082 heartbeat-paths route, the primary
 		// full-snapshot beat, so the full Runner must beat there with its
 		// capability block and path-push fields intact; the #1064
