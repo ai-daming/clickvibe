@@ -58,14 +58,16 @@ func (s *Server) LocateLogOriginal(ctx context.Context, ref p.LogOriginalRef) (p
 	if err != nil {
 		return p.LogOriginal{}, err
 	}
-	e = s.projectLogEvent(e, row.Phase)
 	// #1194: the detail read of an admin-only original shares the
 	// event-not-found answer — the boundary hides the journal projection,
-	// attachments and their URLs with the bytes, never a partial view.
-	if e.Kind == p.OriginalKind && p.ArtifactDigest(e.To) &&
-		!s.originalReadable(ctx, s.artifactDir(ref.Project, ref.Issue), e.To) {
+	// attachments and their URLs with the bytes, never a partial view. The
+	// verdict answers from the row's own stored reference, before the
+	// ordinary-caller projection clears it.
+	if row.OrigDigest != "" && e.Kind == p.OriginalKind &&
+		!s.originalReadable(ctx, s.artifactDir(ref.Project, ref.Issue), row.OrigDigest) {
 		return p.LogOriginal{}, fmt.Errorf("%w: event not found", os.ErrNotExist)
 	}
+	e = s.projectLogEvent(ctx, e, row.Phase)
 	journal, err := s.journalProjection(ctx, db, e)
 	if err != nil {
 		if ctx.Err() != nil {

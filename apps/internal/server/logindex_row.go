@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -222,7 +223,7 @@ func (s *Server) logRowFromEvent(e p.Event, source, sourceFile, bodyKind, segmen
 	}
 }
 
-func (s *Server) projectRow(r logIndexRow, body string, truncated bool) p.Event {
+func (s *Server) projectRow(ctx context.Context, r logIndexRow, body string, truncated bool) p.Event {
 	var e p.Event
 	_ = json.Unmarshal([]byte(r.Meta), &e)
 	e.Text = body
@@ -233,5 +234,5 @@ func (s *Server) projectRow(r logIndexRow, body string, truncated bool) p.Event 
 	if e.Kind == p.OriginalKind && len(e.To) == 64 && e.Project != "" && e.Issue != "" {
 		e.ArtifactStatus = originalStatus(s.artifactDir(e.Project, e.Issue), e.To)
 	}
-	return e
+	return s.publicEventReferences(ctx, e)
 }

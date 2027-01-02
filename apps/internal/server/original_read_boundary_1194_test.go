@@ -147,7 +147,7 @@ func Test1194BoundaryLocateLogOriginal(t *testing.T) {
 	pr, iss := claim.Project.Name, claim.Issue.ID
 	// The page query brings the log index up to date; the detail lookup
 	// reads only from the index.
-	page, err := s.LogsPage(context.Background(), p.LogQuery{Project: pr, Issue: iss, Page: 1, Limit: 100})
+	page, err := s.LogsPage(p.WithAdmin(context.Background(), "admin"), p.LogQuery{Project: pr, Issue: iss, Page: 1, Limit: 100})
 	if err != nil {
 		t.Fatalf("index page: %v", err)
 	}

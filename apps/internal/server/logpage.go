@@ -258,8 +258,14 @@ func (s *Server) logOriginForRow(r logIndexRow, e p.Event, atts []p.LogAttachmen
 	return o
 }
 
-func (s *Server) logItemForRow(r logIndexRow, summary string) p.LogItem {
-	e := s.projectRow(r, "", false)
+// logItemForRow builds one metadata list item. A journal-kind row's
+// summary is projected to the caller's visibility (#1194): a stored snippet
+// that reaches the admin-only credential-selection citation is recomputed
+// from the redacted body, and an ordinary caller never sees the private
+// rel or digest in the list either.
+func (s *Server) logItemForRow(ctx context.Context, r logIndexRow, summary string) p.LogItem {
+	summary = s.publicJournalRowSummary(ctx, r, summary)
+	e := s.projectRow(ctx, r, "", false)
 	atts := s.protocolAttachments(e)
 	item := p.LogItem{Event: e, Summary: summary, TextOmitted: true}
 	origin := s.logOriginForRow(r, e, atts)
@@ -330,7 +336,7 @@ func (s *Server) logsPageIndexed(ctx context.Context, lq logQuery) (p.LogPage, e
 		}
 	}
 	for _, r := range rows {
-		item := s.logItemForRow(r, r.Snippet)
+		item := s.logItemForRow(ctx, r, r.Snippet)
 		page.Events = append(page.Events, item)
 	}
 	return page, nil

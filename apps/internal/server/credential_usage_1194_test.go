@@ -521,7 +521,7 @@ func Test1194UnmarkedSelectionFailsClosed(t *testing.T) {
 	})
 	// Demote the marker in place, exactly the state an unmarked record has.
 	adir := s.artifactDir("demo", job.Issue.ID)
-	es, err := s.LogsQuery(context.Background(), p.LogQuery{Project: "demo", Issue: job.Issue.ID, Kind: p.JournalKind})
+	es, err := s.LogsQuery(p.WithAdmin(context.Background(), "admin"), p.LogQuery{Project: "demo", Issue: job.Issue.ID, Kind: p.JournalKind})
 	if err != nil {
 		t.Fatal(err)
 	}
