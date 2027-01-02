@@ -263,6 +263,12 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// as before by the launch's own executable grant.
 	launchCtx = withToolReadGrants(launchCtx, toolResult.Selections, ep.ReadFile)
 	launchCtx = withToolReadGrants(launchCtx, memberSels)
+	launchCtx, closeHome, err := s.prepareMemberHome(launchCtx, env)
+	if err != nil {
+		s.team.finishLaunch(span, LaunchError, err.Error(), "", false)
+		return operation{}, "", err
+	}
+	defer closeHome()
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in

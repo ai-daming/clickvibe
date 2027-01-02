@@ -141,7 +141,7 @@ func TestVerifyCommandRelativeToolRefusedBeforeStart(t *testing.T) {
 // search the controlled PATH only, never the working directory.
 func TestVerifyCommandRunsCheckoutRelativeTool(t *testing.T) {
 	requireRealVerifySandbox(t)
-	work := t.TempDir()
+	work := realPath(t, t.TempDir())
 	scratch, env, toolPath := verifyTestEnv(t, work)
 	script := filepath.Join(work, "verifytool")
 	marker := filepath.Join(work, "relative-ran.txt")
@@ -226,7 +226,7 @@ func longTestWorkspace(t testing.TB) string {
 // trailing cause, and that after the tool appears the same entry through
 // the same command really runs and recovers (#1016).
 func TestVerifyCommandLongPathRefusalKeepsPhaseAndCause(t *testing.T) {
-	work := longTestWorkspace(t)
+	work := realPath(t, longTestWorkspace(t))
 	scratch, env, toolPath := verifyTestEnv(t, work)
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "long-path-relative-tool",
@@ -261,7 +261,7 @@ func TestVerifyCommandLongPathRefusalKeepsPhaseAndCause(t *testing.T) {
 		t.Fatalf("recovery after the tool appeared: %+v", recovered)
 	}
 	if b, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(b)) != "cwd="+work {
-		t.Fatalf("the recovered run never executed the tool: %v", err)
+		t.Fatalf("the recovered run never executed the tool: read %q, want cwd=%q (marker %s): %v", string(b), work, marker, err)
 	}
 }
 

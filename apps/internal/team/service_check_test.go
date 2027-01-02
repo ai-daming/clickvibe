@@ -451,6 +451,29 @@ func TestServiceChecksRouteSkipsHostDerivation(t *testing.T) {
 	}
 }
 
+func TestServiceChecksNeverStartCheckHome(t *testing.T) {
+	tm, _, _, _, stateDir := serviceCheckFixture(t)
+	// A service-only batch must never prepare a host HOME: pointing tm.dir
+	// at a regular file makes startCheckHome fail loudly if it is reached.
+	blocked := filepath.Join(tm.dir, "not-a-directory")
+	if err := os.WriteFile(blocked, []byte("blocked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tm.dir = blocked
+	tm.job.Project.Checks = [][]string{{protocol.ServiceCheckMarker, "alpine:3", "true"}}
+	tm.job.Project.Services = map[string]protocol.Service{"cache": {Image: "redis:7-alpine"}}
+	stub := &stubServicePrepare{run: &recordingServiceRun{cmd: exec.Command("sh", "-c", "exit 0"), resultStarted: true, resultExit: 0}}
+	stubServicePrepareFor(t, stub)
+	ctx := WithServiceState(context.Background(), stateDir)
+
+	if err := tm.checks(ctx, tm.repo, "review"); err != nil {
+		t.Fatalf("checks: %v", err)
+	}
+	if stub.calls() != 1 {
+		t.Fatalf("the single service entry must route through the backend once, calls=%d", stub.calls())
+	}
+}
+
 func TestServiceCheckValidateServicesGatesBeforeExecuting(t *testing.T) {
 	tm, sink, _, _, stateDir := serviceCheckFixture(t)
 	// The marker entry without any declared service is refused by the

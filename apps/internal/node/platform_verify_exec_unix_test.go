@@ -133,7 +133,7 @@ func TestPlatformVerifyCommandBoundKillsProcessTree(t *testing.T) {
 		t.Fatalf("tool lookup sh: %v", lookupErr)
 	}
 	argv[0] = exe0
-	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, toolPath, nil)
+	boxed, err := verifySandboxArgv(t.Context(), argv, work, []string{scratch}, toolPath, nil)
 	if err != nil {
 		t.Fatalf("filesystem isolation unavailable: %v", err)
 	}

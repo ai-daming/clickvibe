@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +45,7 @@ type checkEvidenceRun struct {
 	Tests    *protocol.CheckTestEvidence
 	StageEnv []string
 	StageDir string
+	Env      []string
 
 	// Requirement is the shared execution-preparation requirement derived for
 	// this entry from the current copy's hard checkenv facts (issue #1021);
@@ -677,11 +679,16 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 			}
 		}
 	}
-	env, err := t.memberEnv(&member{id: "@checks"})
-	if err != nil {
-		startFailure(err)
-		return "", err
+	env := slices.Clone(meta.Env)
+	if env == nil {
+		var err error
+		env, err = t.memberEnv(&member{id: "@checks"})
+		if err != nil {
+			startFailure(err)
+			return "", err
+		}
 	}
+	tmp := taskEnvValue(env, "TMPDIR")
 	// Typed provably-unsatisfiable requirement (#1021): the entry's hard
 	// facts cannot be met by any toolchain, so nothing may start and no
 	// default release silently substitutes for them. This is a pre-start
@@ -702,7 +709,7 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	if stageDir != "" {
 		stageWritable = []string{stageDir}
 	}
-	toolResult, terr := t.prepareToolchain(ctx, argv, wt, filepath.Join(t.dir, "tmp", "@checks"), env, stageWritable, meta.Families, meta.Requirement)
+	toolResult, terr := t.prepareToolchain(ctx, argv, wt, tmp, env, stageWritable, meta.Families, meta.Requirement)
 	if terr != nil {
 		startFailure(terr)
 		return "", terr
@@ -731,7 +738,7 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	// files travel as explicit read grants to the boundary (#1021), for the
 	// preflight and the check alike; nothing writable is added.
 	checkCtx := withToolReadGrants(ctx, toolResult.Selections)
-	if err := t.runLockedInstallPreflight(build, checkCtx, checkenvEntry(meta.Index, argv), wt, filepath.Join(t.dir, "tmp", "@checks"), env, stageWritable, writable, stageEnv, meta.Requirement, &report); err != nil {
+	if err := t.runLockedInstallPreflight(build, checkCtx, checkenvEntry(meta.Index, argv), wt, tmp, env, stageWritable, writable, stageEnv, meta.Requirement, &report); err != nil {
 		if meta.Tests != nil {
 			meta.Tests.Gaps = append(meta.Tests.Gaps, "check did not start: "+t.checkDiagnostic(err.Error()))
 		}

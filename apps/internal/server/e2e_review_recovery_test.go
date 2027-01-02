@@ -1197,7 +1197,11 @@ func rrRepo(t *testing.T) p.Project {
 	rrGit(t, dir, "commit", "--allow-empty", "-m", "base")
 	return p.Project{
 		Name: "example", Path: dir, Base: "main", Kind: "local",
-		Checks: [][]string{{"sh", "-c", `echo ran >> "$TMPDIR/check-runs"; test -f feature.txt`}},
+		// The persistent check counter lives in CV_ARTIFACT_DIR: the checks
+		// TMPDIR is per-batch and removed with it, so a counter there would
+		// lose every completed run. The append must gate the phase so a
+		// failed counter write fails the check visibly.
+		Checks: [][]string{{"sh", "-c", `echo ran >> "$CV_ARTIFACT_DIR/check-runs" && test -f feature.txt`}},
 	}
 }
 

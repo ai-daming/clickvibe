@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -28,6 +29,55 @@ func requireFsboxVerifyHost(t *testing.T) {
 		t.Skip("bubblewrap not installed; live fsbox entry not verifiable on this host")
 	}
 	requireRealVerifySandbox(t)
+}
+
+func TestFsboxVerifyLiveProjectHomeOverlay(t *testing.T) {
+	requireFsboxVerifyHost(t)
+	cache, work, scratch := t.TempDir(), t.TempDir(), t.TempDir()
+	seed, err := gocache.PrepareHomeOverlay(cache, "verify", filepath.Join(t.TempDir(), "upper"), work, scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lower, upper, _ := seed.Paths()
+	if err := os.Mkdir(filepath.Join(upper, ".cache"), 0o700); err != nil {
+		seed.Close()
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper, ".cache", "asset"), []byte("baseline"), 0o600); err != nil {
+		seed.Close()
+		t.Fatal(err)
+	}
+	err = seed.Promote()
+	seed.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, closeHome, overlayErr := prepareVerifyProjectHome(t.Context(), cache, "verify", work, scratch)
+	script := `test "$(cat "$HOME/.cache/asset")" = baseline; printf private > "$HOME/.cache/asset"`
+	if overlayErr == nil {
+		defer closeHome()
+		t.Log("verification is using a native HOME overlay")
+	} else {
+		if !strings.HasPrefix(overlayErr.Error(), "project HOME overlay probe:") || strings.Contains(overlayErr.Error(), scratch) {
+			t.Fatalf("overlay fallback diagnostic: %v", overlayErr)
+		}
+		t.Logf("verification is using a private HOME: %v", overlayErr)
+		script = `test ! -e "$HOME/.cache/asset"; mkdir -p "$HOME/.cache"; printf private > "$HOME/.cache/asset"`
+	}
+	env, path, err := verifyAttemptEnv(work, scratch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := runVerifyCommand(ctx, work, scratch, env, path, p.PlatformVerifyCommand{
+		Name: "project-home",
+		Argv: []string{"sh", "-ec", script},
+	}, nil, 10*time.Second)
+	if res.Outcome != p.PlatformVerifyPassed {
+		t.Fatalf("verification HOME: %+v", res)
+	}
+	if data, err := os.ReadFile(filepath.Join(lower, ".cache", "asset")); err != nil || string(data) != "baseline" {
+		t.Fatalf("verification wrote into the baseline: %q, %v", data, err)
+	}
 }
 
 // TestFsboxVerifyLiveEntryGrantedAndDenied runs a real shell as an
@@ -65,7 +115,7 @@ func TestFsboxVerifyLiveEntryGrantedAndDenied(t *testing.T) {
 		t.Fatalf("live entry failed: %+v", res)
 	}
 	// The same command, captured directly, proves each grant and refusal.
-	boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath, nil)
+	boxed, err := verifySandboxArgv(t.Context(), []string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath, nil)
 	if err != nil {
 		t.Fatalf("verify sandbox argv: %v", err)
 	}
@@ -160,7 +210,7 @@ func TestFsboxVerifyLivePathEntryExactGrantOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	boxed, err := verifySandboxArgv([]string{selected, "--flag"}, work, []string{scratch}, []string{localBin}, nil)
+	boxed, err := verifySandboxArgv(t.Context(), []string{selected, "--flag"}, work, []string{scratch}, []string{localBin}, nil)
 	if err != nil {
 		t.Fatalf("verify sandbox argv: %v", err)
 	}
@@ -220,7 +270,7 @@ func TestFsboxVerifyLiveSymlinkedLauncherKeepsPackageContext(t *testing.T) {
 	// entry, and the alias spelling must resolve to the canonical file.
 	ambient := filepath.Join(home, ".profile")
 	if _, err := os.Stat(ambient); err == nil {
-		boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c",
+		boxed, err := verifySandboxArgv(t.Context(), []string{"/bin/sh", "-c",
 			"cat " + ambient + " 2>/dev/null && echo AMBIENT-READ; " +
 				"test -L " + piPath + " && echo LINK-RESOLVES; " +
 				"readlink -f " + piPath + " | grep -q cli.js && echo REALPATH-KEPT"},
@@ -283,7 +333,7 @@ func TestFsboxVerifyLiveChildToolDiscovery(t *testing.T) {
 		t.Fatalf("child tool discovery failed under the boundary: %+v", res)
 	}
 	// Capture the per-tool markers directly.
-	boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath, nil)
+	boxed, err := verifySandboxArgv(t.Context(), []string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath, nil)
 	if err != nil {
 		t.Fatalf("verify sandbox argv: %v", err)
 	}

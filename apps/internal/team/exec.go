@@ -1097,6 +1097,19 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 	if err := project.ValidateServices(); err != nil {
 		return err
 	}
+	// Host checks share one managed HOME (issue #1216): it is started on the
+	// first host check, its context and env serve every host check, it closes
+	// when the batch ends, and it promotes only after every configured check
+	// succeeded. A batch of only formal container checks (issue #1221) never
+	// starts one: each service entry keeps the caller's original context and
+	// never initializes or depends on host HOME.
+	home := checkHome{context: ctx}
+	homeStarted := false
+	defer func() {
+		if homeStarted {
+			home.close()
+		}
+	}()
 	var passed, scopes []string
 	for i, argv := range project.Checks {
 		desc := fmt.Sprintf("check %d (%s)", i, checkCommand(argv))
@@ -1104,14 +1117,31 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		if t.models.TimeoutSeconds > 0 {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 		}
-		cctx, cancel := context.WithTimeout(ctx, timeout)
 		// Formal container checks (#1221): an entry with the protocol service
 		// marker routes to the task's isolated container group and skips the
 		// host derivations entirely — its image and program are declared in
 		// the entry itself, and its environment belongs to the container, not
 		// to the host dependency facts, toolchains or member environment the
-		// legacy checks resolve here.
+		// legacy checks resolve here. It never starts the shared host HOME
+		// and keeps the caller's context as its timeout base.
 		_, isService := serviceCheckEntry(argv)
+		if !isService && !homeStarted {
+			prepared, err := t.startCheckHome(ctx)
+			if err != nil {
+				return err
+			}
+			home = prepared
+			homeStarted = true
+		}
+		checkCtx := ctx
+		if !isService {
+			checkCtx = home.context
+		}
+		// The timeout starts before the host derivations so the whole
+		// per-entry budget — derivations included — is charged to the same
+		// parent: a service entry to the caller's context, a host entry to
+		// the shared HOME context.
+		cctx, cancel := context.WithTimeout(checkCtx, timeout)
 		var requirement execprep.Requirement
 		var requirementErr error
 		var families []toolenv.Tool
@@ -1159,6 +1189,8 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		}
 		if isService {
 			meta.Services = project.Services
+		} else {
+			meta.Env = home.env
 		}
 		output, err := t.runCheckEvidence(cctx, argv, wt, journal, ident, meta)
 		if !isService && cctx.Err() != nil {
@@ -1209,6 +1241,9 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		if meta.Tests != nil {
 			scopes = append(scopes, t.checkDiagnostic(fmt.Sprintf("check %d evidence scope: %s", i, checkTestScope(meta.Tests))))
 		}
+	}
+	if home.promote != nil && ctx.Err() == nil {
+		home.promote()
 	}
 	t.mu.Lock()
 	t.checksDesc = strings.Join(passed, "\n")
