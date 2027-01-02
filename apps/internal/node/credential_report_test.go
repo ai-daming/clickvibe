@@ -324,11 +324,11 @@ func TestRunnerCredentialReportProjectedFallbackAndDuplicates(t *testing.T) {
 		Projects: []protocol.CredentialProjectModels{{
 			Project: "demo",
 			Models: []protocol.CredentialIdentityModel{
-	// Identity-level override: primary prov/glm, and the role's fallbacks
-	// follow it in configured order. The short fallback repeating the
-	// override's model is a different real command (a different argv, a
-	// distinct launch), while the twice-listed backup entry collapses to
-	// one slot.
+				// Identity-level override: primary prov/glm, and the role's fallbacks
+				// follow it in configured order. The short fallback repeating the
+				// override's model is a different real command (a different argv, a
+				// distinct launch), while the twice-listed backup entry collapses to
+				// one slot.
 				{Identity: "worker-1", Role: protocol.CredentialRoleWorker,
 					Scope: protocol.CredentialScopeIdentity,
 					Model: &protocol.IdentityModel{CLI: "pi", Model: "prov/glm"}},
