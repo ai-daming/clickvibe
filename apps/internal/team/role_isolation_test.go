@@ -65,10 +65,10 @@ func testRoleFilesystemIsolation(t *testing.T, cachePath string) {
 		}
 	}
 
-	repo := initRepoIn(t, t.TempDir())
+	repo := initRepoIn(t, sandboxBoundaryTempDir(t))
 	tm := &team{
 		inbox: map[string][]msg{},
-		repo:  repo, dir: t.TempDir(), base: headSHA(t, repo), branch: "clickvibe/isolated", job: baseJob(repo), sink: &memSink{repo: repo}, members: map[string]*member{},
+		repo:  repo, dir: sandboxBoundaryTempDir(t), base: headSHA(t, repo), branch: "clickvibe/isolated", job: baseJob(repo), sink: &memSink{repo: repo}, members: map[string]*member{},
 		cachePath: cachePath,
 	}
 	defer tm.releaseCacheLease()
@@ -88,7 +88,7 @@ func testRoleFilesystemIsolation(t *testing.T, cachePath string) {
 		members = append(members, m)
 		marked = append(marked, m.wt, envValue(env, "TMPDIR"), envValue(env, "CV_ARTIFACT_DIR"))
 	}
-	unrelated := filepath.Join(t.TempDir(), "unrelated")
+	unrelated := filepath.Join(sandboxBoundaryTempDir(t), "unrelated")
 	must(os.MkdirAll(unrelated, 0o755))
 	marked = append(marked, repo, unrelated)
 	for _, d := range marked {
@@ -134,5 +134,11 @@ func testRoleFilesystemIsolation(t *testing.T, cachePath string) {
 				t.Fatalf("cv_exec %s: %v\n%s", m.id, err, out)
 			}
 		})
+	}
+	// Every marked directory was probed by at least one other role.
+	for _, d := range marked {
+		if _, err := os.Lstat(filepath.Join(d, "restricted")); !os.IsNotExist(err) {
+			t.Fatalf("restricted directory %s accepted a write: lstat err=%v", d, err)
+		}
 	}
 }

@@ -20,7 +20,12 @@ func TestSyncPreservesLeadScratchAndShowsCleanCandidate(t *testing.T) {
 	j.Branch = "clickvibe/investigate"
 	leadOriginal := filepath.Join(bin, "lead-original")
 	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = 1 ];then echo scratch > base.txt; echo "$PWD" > "`+leadOriginal+`";fi
- if [ "$n" = 4 ];then grep -q '^candidate$' base.txt || exit 6; grep -q scratch "$(cat "`+leadOriginal+`")/base.txt" || exit 7;fi`, []string{
+ if [ "$n" = 4 ];then
+   grep -q '^candidate$' base.txt || exit 6
+   original="$(cat "`+leadOriginal+`")/base.txt"
+   grep -q scratch "$original" || exit 7
+   if (echo tampered >> "$original") 2>/dev/null; then exit 9; fi
+ fi`, []string{
 		`{"name":"cv_no_changes","arguments":{"summary":"scratch only"}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"change base"}],"spec":"replace base"}}`,
 		`{"name":"cv_integrate","arguments":{}}`,

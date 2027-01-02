@@ -10,34 +10,42 @@ package node
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 // hostJDK returns the path of a real host JDK java launcher, or "" when
 // none is available: on PATH, under JAVA_HOME, or among the worker's
 // preinstalled JDK directories.
 func hostJDK() string {
-	search := filepath.SplitList(os.Getenv("PATH"))
+	var candidates []string
 	if jh := os.Getenv("JAVA_HOME"); jh != "" {
-		search = append(search, filepath.Join(jh, "bin"))
+		candidates = append(candidates, filepath.Join(jh, "bin", "java"))
 	}
-	for _, pattern := range []string{"/Library/Java/JavaVirtualMachines/*/Contents/Home/bin", "/home/daming/jdk/*/bin"} {
+	if p, err := exec.LookPath("java"); err == nil {
+		candidates = append(candidates, p)
+	}
+	patterns := []string{"/home/daming/jdk/*/bin/java"}
+	if runtime.GOOS == "darwin" {
+		patterns = []string{"/Library/Java/JavaVirtualMachines/*/Contents/Home/bin/java"}
+		if home, err := os.UserHomeDir(); err == nil {
+			patterns = append(patterns, filepath.Join(home, "Library/Java/JavaVirtualMachines/*/Contents/Home/bin/java"))
+		}
+	}
+	for _, pattern := range patterns {
 		matches, _ := filepath.Glob(pattern)
-		search = append(search, matches...)
+		candidates = append(candidates, matches...)
 	}
-	for _, dir := range search {
-		candidate, err := procenv.ExecutableLookup("java", []string{dir})
-		if err != nil {
+	for _, candidate := range candidates {
+		java, err := filepath.EvalSymlinks(candidate)
+		if err != nil || (runtime.GOOS == "darwin" && java == "/usr/bin/java") {
 			continue
 		}
-		real, err := filepath.EvalSymlinks(candidate)
-		if err == nil {
-			return real
+		if fi, err := os.Stat(java); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 {
+			return java
 		}
 	}
 	return ""
@@ -54,6 +62,11 @@ func TestVerifyAttemptEnvPinsJVMHome(t *testing.T) {
 	scratch, env, _ := verifyTestEnv(t, work)
 	home := filepath.Join(scratch, "home")
 	want := `-Duser.home="` + home + `"`
+	if runtime.GOOS == "darwin" {
+		// #1217: the managed JVM runtime temp pin travels in the same
+		// entry, pointed at the attempt scratch tmp.
+		want += ` -Djava.io.tmpdir="` + filepath.Join(scratch, "tmp") + `"`
+	}
 	found := false
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
@@ -101,16 +114,14 @@ func TestVerifyCommandRealJavaConsumesManagedHome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verify attempt environment: %v", err)
 	}
-	// The JDK is authorized through the same controlled PATH the attempt
-	// already scopes executable lookup with: its bin directory is the
-	// trusted tool directory, so the sandbox carries the verified JDK root
-	// and the exact launcher entry — no unrelated host tree.
+	// Supply the same read grant a selected managed JDK receives.
 	toolPath := []string{filepath.Dir(java)}
+	jdkRoot := filepath.Dir(toolPath[0])
 	home := filepath.Join(scratch, "home")
 
 	var readable []string
 	if runtime.GOOS == "darwin" {
-		readable = []string{filepath.Dir(filepath.Dir(java))}
+		readable = []string{jdkRoot}
 	}
 	boxed, err := verifySandboxArgv([]string{java, "-XshowSettings:properties", "-version"}, work, []string{scratch}, toolPath, readable)
 	if err != nil {
@@ -126,6 +137,11 @@ func TestVerifyCommandRealJavaConsumesManagedHome(t *testing.T) {
 	}
 	if want := " user.home = " + home + "\n"; !strings.Contains(out.String(), want) {
 		t.Fatalf("JVM user.home not pinned to %s\noutput: %s", home, out.String())
+	}
+	if runtime.GOOS == "darwin" {
+		if tmp := filepath.Join(scratch, "tmp"); !strings.Contains(out.String(), " java.io.tmpdir = "+tmp+"\n") {
+			t.Fatalf("JVM java.io.tmpdir not pinned to %s\noutput: %s", tmp, out.String())
+		}
 	}
 	if strings.Contains(out.String(), "/host/jvm") || strings.Contains(out.String(), "host home") {
 		t.Fatalf("ambient JVM options reached the sandboxed child\noutput: %s", out.String())

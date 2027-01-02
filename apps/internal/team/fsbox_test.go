@@ -368,7 +368,7 @@ func TestFSBoxArgumentLiteralSafety(t *testing.T) {
 // no prefix, no PATH neighbor — and a program outside the personal home is
 // never filtered by location.
 func TestSandboxExecutableContract(t *testing.T) {
-	base := fsboxTestRealPath(t, t.TempDir())
+	base := canonicalFixtureDir(t)
 	bin := mustMkdir(t, filepath.Join(base, "bin"))
 	other := mustMkdir(t, filepath.Join(base, "other"))
 	tool := filepath.Join(bin, "tool")

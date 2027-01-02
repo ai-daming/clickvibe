@@ -7,6 +7,7 @@ package procenv
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -28,7 +29,14 @@ func TestPreparePinsJVMUserHome(t *testing.T) {
 			t.Fatalf("ambient _JAVA_OPTIONS entered the managed environment")
 		}
 	}
-	if want := `-Duser.home="` + home + `"`; got["JAVA_TOOL_OPTIONS"] != want {
+	tmp := filepath.Join(root, "tmp")
+	want := `-Duser.home="` + home + `"`
+	if runtime.GOOS == "darwin" {
+		// #1217: the managed JVM runtime temp pin travels in the same
+		// entry, after the user.home pin.
+		want += ` -Djava.io.tmpdir="` + tmp + `"`
+	}
+	if got["JAVA_TOOL_OPTIONS"] != want {
 		t.Fatalf("JAVA_TOOL_OPTIONS = %q, want purely managed pin %q", got["JAVA_TOOL_OPTIONS"], want)
 	}
 }
@@ -58,12 +66,17 @@ func TestPrepareSpaceBearingHomeIsQuotedInThePin(t *testing.T) {
 	}
 	t.Cleanup(func() { os.RemoveAll(root) })
 	home := filepath.Join(root, "managed home")
-	env, err := Prepare(home, filepath.Join(root, "tmp"))
+	tmp := filepath.Join(root, "task tmp")
+	env, err := Prepare(home, tmp)
 	if err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
 	got := envMap(env)
-	if want := `-Duser.home="` + home + `"`; got["JAVA_TOOL_OPTIONS"] != want {
+	want := `-Duser.home="` + home + `"`
+	if runtime.GOOS == "darwin" {
+		want += ` -Djava.io.tmpdir="` + tmp + `"`
+	}
+	if got["JAVA_TOOL_OPTIONS"] != want {
 		t.Fatalf("JAVA_TOOL_OPTIONS = %q, want quoted pin %q", got["JAVA_TOOL_OPTIONS"], want)
 	}
 }
