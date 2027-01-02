@@ -7,7 +7,9 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,6 +59,34 @@ func plainDirChain(dir string) bool {
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			return true
+		}
+		dir = parent
+	}
+}
+
+// plainDirChainMissing is plainDirChain's absence-distinguishing variant:
+// it walks the directory chain up to the filesystem root and reports
+// (missing, nil) when a component does not exist — everything below it
+// cannot exist either, so the leaf is genuinely absent — (false, nil)
+// when every component is a real directory, and (false, err) when a
+// component exists but is not a real directory (a symlink or special
+// file — the same refusal plainDirChain applies) or cannot be stat-ed.
+func plainDirChainMissing(dir string) (bool, error) {
+	dir = resolveHostAlias(filepath.Clean(dir))
+	for {
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return true, nil
+			}
+			return false, err
+		}
+		if !fi.IsDir() {
+			return false, errors.New("state path is not a real directory")
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false, nil
 		}
 		dir = parent
 	}

@@ -13,7 +13,7 @@ import {
 import { useHistoryPages } from './ops/useHistoryPages'
 import type { LogLocate, UsageLocate } from './ops/locate'
 import OpsLogs from './ops/OpsLogs'
-import OpsUsage from './ops/OpsUsage'
+import OpsModelUsage from './ops/OpsModelUsage'
 import OpsRuntime from './ops/OpsRuntime'
 import OpsStorage from './ops/OpsStorage'
 import ProjectIssueRow from './ops/ProjectIssueRow'
@@ -172,7 +172,7 @@ export default function ProjectPage({
       />
     )
   if (page === 'logs' || page === 'usage' || page === 'queue' || page === 'storage') {
-    const View = page === 'logs' ? OpsLogs : page === 'queue' ? OpsRuntime : page === 'storage' ? OpsStorage : OpsUsage
+    const View = page === 'logs' ? OpsLogs : page === 'queue' ? OpsRuntime : page === 'storage' ? OpsStorage : OpsModelUsage
     return (
       <View
         projects={[project]}
