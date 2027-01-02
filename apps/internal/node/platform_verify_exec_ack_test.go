@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -189,11 +188,10 @@ func TestVerifyAckCollectorClassifiesReadFailure(t *testing.T) {
 	origGrace := verifyAckWriterGrace
 	verifyAckWriterGrace = 100 * time.Millisecond
 	t.Cleanup(func() { verifyAckWriterGrace = origGrace })
-	dupFd, err := syscall.Dup(int(pw2.Fd()))
+	dup, err := dupTestWriter(pw2)
 	if err != nil {
 		t.Fatalf("dup writer: %v", err)
 	}
-	dup := os.NewFile(uintptr(dupFd), "retained-writer")
 	t.Cleanup(func() { _ = dup.Close() })
 	started := time.Now()
 	if got := ack2.settled(); got != verifyAckUncertain {

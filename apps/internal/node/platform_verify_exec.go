@@ -309,13 +309,21 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	readable := verifyReadGrants(accepted)
 	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, toolPath, readable)
 	if err != nil {
-		// The boundary could not be established, so nothing of the command
-		// ran: this is a host environment gap (#1131-style managed hosts
-		// refuse sandbox-exec), not a failed test — the result stays
-		// untested with the refusal phase and bounded cause, and an explicit
-		// replay of the same request re-verifies it once the host isolates
-		// again. A policy refusal of the command itself (empty argv, tool
-		// lookup) keeps its explicit failure below.
+		// A deterministic policy refusal of the requested command itself
+		// (procenv.ToolPolicyError: an unauthorized selected executable,
+		// rejected by the trust boundary alone) is an explicit failed
+		// request — the platform WAS available and identical inputs can
+		// never succeed on replay, so it must not answer as "not tested
+		// here". A boundary that could not be established stays a host
+		// environment gap (#1131-style managed hosts refuse sandbox-exec):
+		// the result stays untested with the refusal phase and bounded
+		// cause, and an explicit replay of the same request re-verifies it
+		// once the host isolates again. Other input refusals of the command
+		// (empty argv, tool lookup) keep their explicit failure below.
+		var toolPolicy *procenv.ToolPolicyError
+		if errors.As(err, &toolPolicy) {
+			return failedBeforeStartVerifyCommand(cmd, "tool policy refusal: "+err.Error())
+		}
 		return refusedBeforeStartVerifyCommand(cmd, verifyIsolationPrefix+err.Error())
 	}
 	// A provably authorized npm consumer entry whose current lockfile is
@@ -614,7 +622,8 @@ func untestedVerifyCommand(cmd p.PlatformVerifyCommand, cause string) p.Platform
 // command ran, so the result records no execution window and is never a
 // failed test — the receipt stays recheckable under the existing replay
 // contract. Policy refusals of the command itself (empty argv, tool lookup,
-// dependency plan) keep failedBeforeStartVerifyCommand below.
+// tool-policy refusal, dependency plan) keep failedBeforeStartVerifyCommand
+// below.
 func refusedBeforeStartVerifyCommand(cmd p.PlatformVerifyCommand, cause string) p.PlatformVerifyCommandResult {
 	return p.PlatformVerifyCommandResult{
 		Name:    cmd.Name,
