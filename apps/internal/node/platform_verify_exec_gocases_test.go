@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,11 +32,60 @@ func writeGoCaseModule(t *testing.T, work, testFile string) string {
 	return "caseprobe"
 }
 
+// One process-scoped attempt scratch is shared by this file's live runs.
+// The production entry composes one attempt scratch per attempt (fresh HOME,
+// TMPDIR and Go build cache), and every live run in this file pays the same
+// trivial-module toolchain compile from that cold cache. Under the CI race
+// run the per-test cold compiles alone pushed the whole package past the
+// fixed `go test -timeout 240s` budget (Issue #1190 hosted CI), so the
+// fixture composes one shared scratch instead: every run still goes through
+// the real verifyAttemptEnv composition and the real sandbox with the
+// scratch as its only writable grant, the cache warms once per test process,
+// and no assertion or identity binding changes. -run selections that pick a
+// single live test still work: the shared scratch just starts cold.
+var (
+	sharedGocasesScratchOnce sync.Once
+	sharedGocasesScratchDir  string
+	sharedGocasesScratchErr  error
+)
+
+func sharedGocasesScratch(t testing.TB) string {
+	t.Helper()
+	sharedGocasesScratchOnce.Do(func() {
+		sharedGocasesScratchDir, sharedGocasesScratchErr = os.MkdirTemp("", "cv-verify-gocases-")
+	})
+	if sharedGocasesScratchErr != nil {
+		t.Fatalf("shared attempt scratch: %v", sharedGocasesScratchErr)
+	}
+	return sharedGocasesScratchDir
+}
+
+// cleanupSharedGocasesScratch removes the shared scratch after the package's
+// tests have run; TestMain calls it so no temp root outlives the process.
+func cleanupSharedGocasesScratch() {
+	if sharedGocasesScratchDir != "" {
+		os.RemoveAll(sharedGocasesScratchDir)
+	}
+}
+
+// verifySharedAttemptTestEnv composes the attempt-scoped managed environment
+// against the shared scratch, the same way verifyTestEnv composes it against
+// a per-test scratch.
+func verifySharedAttemptTestEnv(t testing.TB, work string) (string, []string, []string) {
+	t.Helper()
+	scratch := sharedGocasesScratch(t)
+	env, toolPath, err := verifyAttemptEnv(work, scratch)
+	if err != nil {
+		t.Fatalf("verify attempt environment: %v", err)
+	}
+	return scratch, env, toolPath
+}
+
 // runGoTestRequired runs one real `go test ./...` command for the module in
 // work with the given required cases, through the full production entry.
 func runGoTestRequired(t testing.TB, work string, required []p.PlatformVerifyGoCase, bound time.Duration) p.PlatformVerifyCommandResult {
 	t.Helper()
-	scratch, env, toolPath := verifyTestEnv(t, work)
+	scratch, env, toolPath := verifySharedAttemptTestEnv(t, work)
 	return runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name:     "go-test",
 		Argv:     []string{"go", "test", "./..."},
@@ -269,11 +319,12 @@ func TestLateStall(t *testing.T) { select {} }
 	// under shared compile load a cold build can consume the whole bound
 	// before the early case ever streams its run event, which would turn
 	// the interruption into a pre-evidence kill. The warm-up compiles the
-	// exact test binary into this attempt's own scratch HOME (the build
-	// cache lives there), so the timed run below starts warm and the 8s
-	// bound covers only execution. A generous outer bound keeps the
-	// warm-up itself bounded.
-	scratch, env, toolPath := verifyTestEnv(t, work)
+	// exact test binary through this attempt's environment, so the timed
+	// run below starts warm and the 8s bound covers only execution. When
+	// the whole file runs, the shared attempt scratch above already holds a
+	// warm toolchain cache; the warm-up keeps this test self-sufficient
+	// under -run and gives the compile a generous outer bound.
+	scratch, env, toolPath := verifySharedAttemptTestEnv(t, work)
 	warm := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "go-warm-build",
 		Argv: []string{"go", "test", "-c", "-o", "caseprobe-warm.test", "./..."},
@@ -322,7 +373,7 @@ func TestPlatformVerifyGoCasesEntryKeepsNonGoCommandUntouched(t *testing.T) {
 		[]byte("#!/bin/sh\nprintf 'ran\\n' > runs.marker\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	scratch, env, toolPath := verifyTestEnv(t, work)
+	scratch, env, toolPath := verifySharedAttemptTestEnv(t, work)
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name:     "sh",
 		Argv:     []string{"./probe.sh"},
@@ -680,7 +731,7 @@ func TestCDir(t *testing.T) {}
 func TestCDirSkip(t *testing.T) { t.Skip("not here") }
 `)
 	required := []p.PlatformVerifyGoCase{goCase(pkg, "TestCDir"), goCase(pkg, "TestCDirSkip")}
-	scratch, env, toolPath := verifyTestEnv(t, work)
+	scratch, env, toolPath := verifySharedAttemptTestEnv(t, work)
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name:     "go-test",
 		Argv:     []string{"go", "-C", "mod", "test", "./..."},
@@ -720,7 +771,7 @@ func TestStderrWriter(t *testing.T) {
 	os.Stderr.WriteString("--- PASS: TestGhost (0.00s)\n")
 }
 `)
-	scratch, env, toolPath := verifyTestEnv(t, work)
+	scratch, env, toolPath := verifySharedAttemptTestEnv(t, work)
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name:     "go-test",
 		Argv:     []string{"go", "test", "-run", "TestStderrWriter", "./..."},
