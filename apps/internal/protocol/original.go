@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -58,6 +59,15 @@ const (
 	// kept forever by the existing reclamation rules.
 	OriginalsRoot = "originals"
 )
+
+// ErrOriginalPrivate marks a read denial whose only cause is the
+// original's write-time admin visibility (#1194): the caller did not
+// hold management authentication, so the bytes and detail stay closed.
+// Where a surface already answers not-found, the error also wraps
+// os.ErrNotExist. An export bundle uses the mark to omit the entry for
+// that caller — never to expose the classification as a distinct
+// failure.
+var ErrOriginalPrivate = errors.New("original is private to management")
 
 // OriginalSegment describes one segment of a streamed original: the
 // range of the original bytes it holds, the exact original byte count
