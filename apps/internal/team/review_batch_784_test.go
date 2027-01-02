@@ -256,6 +256,16 @@ func TestReviewerReReviewContinuesLaunchSequence(t *testing.T) {
 	// A resend of round 1's exact launch record (receipt lost) replays
 	// under the same standing IDs and content: the event identity set is
 	// unchanged and the spool is confirmed and removed again.
+	// The resend replays the launch's durable inputs, not only the record:
+	// a genuine receipt-lost replay (recovery settle, salvage, re-handoff)
+	// always operates on the spool the launch kept, which still carries the
+	// durable pre-exec selection record (#1194) — the selection's only
+	// state. Re-spool it exactly as startLaunch did, so the replay
+	// reproduces the archived selection citation instead of dropping it
+	// from the standing summary.
+	if err := journal.SpoolSelection(id1, launchSelection{}, launchSwitch{}); err != nil {
+		t.Fatalf("resend must restore the launch's durable selection record: %v", err)
+	}
 	before := review784Fingerprints(sink)
 	journal.durableJournal.Record(rec1)
 	after := review784Fingerprints(sink)
