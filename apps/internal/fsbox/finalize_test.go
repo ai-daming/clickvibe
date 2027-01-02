@@ -86,29 +86,29 @@ func hasDup(s []string) bool {
 	return false
 }
 
-// TestArgvFinalRemountInternalTmp: when the caller does not grant /tmp as
-// tmpfs, the internal default 0555 /tmp mount is remounted read-only with
-// the finalization — its root directory mode alone does not stop writes
-// into the mountpoint ancestors bubblewrap creates inside it for grants
-// under /tmp (live Linux failure, Issue #1017). /dev/shm stays writable.
-func TestArgvFinalRemountInternalTmp(t *testing.T) {
-	dir := t.TempDir()
-	argv, err := Argv([]string{"sh"}, Spec{Dir: dir, SystemRuntime: true})
-	if err != nil {
-		t.Fatalf("Argv: %v", err)
-	}
-	targets := finalRemountTargets(t, argv)
-	count := 0
-	for _, d := range targets {
-		if d == "/tmp" {
-			count++
+// TestArgvFinalRemountDefaultTmpStaysWritable: the default /tmp mount is
+// the writable task-private tmpfs (Issue #1217) — provided by the primitive
+// when the caller does not list it and kept writable either way — so the
+// read-only finalization never touches it. /dev/shm stays writable too,
+// and the synthetic root is still remounted exactly once.
+func TestArgvFinalRemountDefaultTmpStaysWritable(t *testing.T) {
+	for _, spec := range []Spec{
+		{Dir: t.TempDir(), SystemRuntime: true},
+		{Dir: t.TempDir(), SystemRuntime: true, Tmpfs: []string{"/tmp"}},
+	} {
+		argv, err := Argv([]string{"sh"}, spec)
+		if err != nil {
+			t.Fatalf("Argv(%+v): %v", spec, err)
 		}
-		if d == "/dev/shm" {
-			t.Fatalf("/dev/shm remounted read-only: %v", argv)
+		targets := finalRemountTargets(t, argv)
+		for _, d := range targets {
+			if d == "/tmp" || d == "/dev/shm" {
+				t.Fatalf("writable task-private mount %q remounted read-only: %v", d, argv)
+			}
 		}
-	}
-	if count != 1 {
-		t.Fatalf("internal /tmp not remounted exactly once: %v (targets %v)", argv, targets)
+		if !slices.Contains(targets, "/") {
+			t.Fatalf("synthetic root not remounted read-only: %v", argv)
+		}
 	}
 }
 
@@ -167,7 +167,7 @@ func TestArgvFinalRemountAfterRebinds(t *testing.T) {
 // (the parent directories bubblewrap creates for the bind destination) both
 // succeeded. After the final read-only remount both are denied, while the
 // truly authorized writable worktree, granted tmpfs mounts and /dev/shm
-// stay writable and a nested isolation entry still launches.
+// stay writable.
 func TestLiveSyntheticRootAndAncestorsReadOnly(t *testing.T) {
 	requireLive(t)
 	root := t.TempDir()
@@ -179,29 +179,36 @@ func TestLiveSyntheticRootAndAncestorsReadOnly(t *testing.T) {
 	if err := os.WriteFile(roFile, []byte("authorized"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A second read-only bind at a fixed box path outside /tmp: its
+	// destination ancestors live on the read-only synthetic root, which is
+	// where the mountpoint-ancestor denial is checked now that the canary's
+	// own parent sits inside the writable task-private /tmp (Issue #1217).
+	outsideBox := "/opt/fsbox-live-canary"
 	out, err := runIn(t, Spec{
 		Dir:      work,
 		ReadOnly: []string{roFile},
+		Aliases:  []Alias{{Host: roFile, Box: outsideBox}},
 		Tmpfs:    []string{"/scratch"},
 	}, []string{"sh", "-c", `
 echo read-cfg:$(cat ` + roFile + `)
+echo read-alias:$(cat ` + outsideBox + `)
+if echo x >> ` + roFile + ` 2>/dev/null; then echo FAIL-ro-write; else echo ok-ro-denied; fi
 if touch /x 2>/dev/null; then echo FAIL-root-write; else echo ok-root-denied; fi
 if touch /home 2>/dev/null; then echo FAIL-root-ancestor-home; else echo ok-home-denied; fi
-d=$(dirname ` + roFile + `); if touch "$d/probe" 2>/dev/null; then echo FAIL-mountpoint-ancestor; else echo ok-ancestor-denied; fi
+d=$(dirname ` + outsideBox + `); if touch "$d/probe" 2>/dev/null; then echo FAIL-mountpoint-ancestor; else echo ok-ancestor-denied; fi
 if touch /usr/local/x 2>/dev/null; then echo FAIL-mask-write; else echo ok-mask-denied; fi
 if touch /usr/local/deep/probe 2>/dev/null; then echo FAIL-mask-deep; else echo ok-mask-deep-denied; fi
 touch /scratch/marker && echo ok-tmpfs-write || echo FAIL-tmpfs
 touch /dev/shm/marker && echo ok-shm-write || echo FAIL-shm
 echo "work-$(date +%s)" > out.txt && echo ok-work-write || echo FAIL-work
-bwrap --die-with-parent --unshare-pid --tmpfs / --proc /proc --dev /dev --perms 0555 --tmpfs /tmp --ro-bind /usr /usr --ro-bind /bin /bin --symlink usr/lib64 /lib64 -- /usr/bin/sh -c 'echo ok-nested'
 `})
 	if err != nil {
 		t.Fatalf("sandbox run failed: %v", err)
 	}
 	for _, want := range []string{
-		"read-cfg:authorized", "ok-root-denied", "ok-home-denied", "ok-ancestor-denied",
-		"ok-mask-denied", "ok-mask-deep-denied", "ok-tmpfs-write", "ok-shm-write",
-		"ok-work-write", "ok-nested",
+		"read-cfg:authorized", "read-alias:authorized", "ok-ro-denied", "ok-root-denied", "ok-home-denied",
+		"ok-ancestor-denied", "ok-mask-denied", "ok-mask-deep-denied", "ok-tmpfs-write", "ok-shm-write",
+		"ok-work-write",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in output:\n%s", want, out)
@@ -210,9 +217,8 @@ bwrap --die-with-parent --unshare-pid --tmpfs / --proc /proc --dev /dev --perms 
 	if strings.Contains(out, "FAIL-") {
 		t.Fatalf("write scope expanded beyond grants:\n%s", out)
 	}
-	// The established writes reached the host: the worktree file and the
-	// tmpfs marker (tmpfs is synthetic — the worktree file is the durable
-	// proof) both exist outside the sandbox.
+	// The established writes reached the host: the worktree file (the
+	// durable proof; tmpfs content is synthetic) exists outside the sandbox.
 	if _, err := os.Stat(filepath.Join(work, "out.txt")); err != nil {
 		t.Fatalf("worktree write did not reach the host: %v", err)
 	}

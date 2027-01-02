@@ -28,3 +28,18 @@ package procenv
 func jvmHomeEnv(home string) string {
 	return `JAVA_TOOL_OPTIONS=-Duser.home="` + home + `"`
 }
+
+// jvmEnv composes the single JAVA_TOOL_OPTIONS entry a managed process
+// carries: the user.home pin above and — on darwin — the managed runtime
+// temp pin (jvmTempOption, #1217) pointed at the same task-private tmp the
+// TMPDIR entry names. One entry, because a duplicated environment name
+// would leave the launcher-observed value ambiguous; the JVM launcher
+// applies space-separated options in one value in order, so the composed
+// value reads as two options.
+func jvmEnv(home, tmp string) string {
+	options := jvmHomeEnv(home)
+	if temp := jvmTempOption(tmp); temp != "" {
+		options += " " + temp
+	}
+	return options
+}

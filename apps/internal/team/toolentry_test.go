@@ -56,12 +56,13 @@ func clearToolchainTestEnv(t *testing.T) {
 
 // useDirectHostProbe substitutes the direct host probe for the sandboxed
 // candidate verification in a non-boundary unit fixture: the fixture's
-// fake binaries prove version/compatibility selection, not the platform
-// boundary. The real sandbox launch is exercised by the dedicated
-// sandboxed-probe fixtures (toolentry_probe_sandbox_test.go), which never
-// install this substitution.
+// fake binaries prove version and compatibility selection without consulting
+// local JDK installations. Fixtures with real probes re-arm the sandbox below.
 func useDirectHostProbe(t *testing.T) {
 	t.Helper()
+	oldHomes := discoverHostJDKHomes
+	discoverHostJDKHomes = func() []jdkHostHome { return nil }
+	t.Cleanup(func() { discoverHostJDKHomes = oldHomes })
 	old := toolchainProbeSandbox
 	toolchainProbeSandbox = func(ctx context.Context, argv []string, parse func(string) string, probeEnv, baseEnv []string, wt, tmp string, extraWritable []string, sels []execprep.Selection) (version, phase, cause string) {
 		if len(argv) == 0 {
@@ -86,6 +87,15 @@ func useDirectHostProbe(t *testing.T) {
 		return parse(string(out)), "", ""
 	}
 	t.Cleanup(func() { toolchainProbeSandbox = old })
+}
+
+func canonicalFixtureDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // useRealSandboxProbe re-arms the production sandboxed candidate probe

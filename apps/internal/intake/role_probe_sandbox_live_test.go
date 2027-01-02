@@ -7,7 +7,7 @@ package intake
 // fsbox isolation as the production authorized entry even though it
 // archives no call evidence. An actual bubblewrap launch through
 // ProbeModelTool proves with real allow/deny records that unrelated host
-// content is unreadable and /tmp is not writable under the probe, while
+// content is unreadable and /tmp is task-private under the probe, while
 // the probe's own tool channel still succeeds. Skipped only when the host
 // cannot run the primitive at all; the skip states the unverified scope.
 
@@ -41,15 +41,15 @@ func TestProbeModelToolBoundaryLive(t *testing.T) {
 	// A unique sandbox /tmp probe name per run so concurrent live tests
 	// never race on the host /tmp.
 	probeName := fmt.Sprintf("/tmp/cv-intake-probe-live-%d", os.Getpid())
-	_ = os.RemoveAll(probeName)
+	t.Cleanup(func() { os.Remove(probeName) })
 	// The probe CLI reads the host secret, probes the sandbox /tmp both
 	// ways, writes the granted scratch, then performs the real probe tool
 	// call so the run itself stays a valid successful probe.
 	pi := intakeRoleFakeCLI(t, "pi", intakeRoleEnvGuard(t)+fmt.Sprintf(`
 {
   printf 'secret: '; cat "$FAKE_PROBE_SECRET" 2>&1 || true
-  if (echo probe > %[1]s); then echo tmpwrite-succeeded; else echo tmpwrite-denied; fi
-  if cat %[1]s; then echo tmpread-succeeded; else echo tmpread-denied; fi
+  if (echo probe > %[1]s); then echo tmpwrite-succeeded; fi
+  if [ "$(cat %[1]s)" = probe ]; then echo tmpread-succeeded; fi
   printf 'scratch: '; (echo written > "$FAKE_PROBE_OUT") 2>&1 || echo denied
 } > "$FAKE_PROBE_RECORD" 2>&1
 `, probeName)+intakeProbePiCall)
@@ -69,16 +69,13 @@ func TestProbeModelToolBoundaryLive(t *testing.T) {
 	rec := string(raw)
 	for _, c := range []struct{ name, want string }{
 		{"secret", "secret: cat: "},
-		{"tmpwrite-denied", "tmpwrite-denied"},
-		{"tmpread-denied", "tmpread-denied"},
+		{"tmpwrite", "tmpwrite-succeeded"},
+		{"tmpread", "tmpread-succeeded"},
 		{"scratch", "scratch: "},
 	} {
 		if !strings.Contains(rec, c.want) {
 			t.Fatalf("boundary record missing %s (%q):\n%s", c.name, c.want, rec)
 		}
-	}
-	if strings.Contains(rec, "tmpwrite-succeeded") || strings.Contains(rec, "tmpread-succeeded") {
-		t.Fatalf("sandbox /tmp probe write or read-back succeeded under the init probe, boundary broken:\n%s", rec)
 	}
 	if strings.Contains(rec, "TOPSECRET") {
 		t.Fatalf("the secret crossed the probe boundary:\n%s", rec)

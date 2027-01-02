@@ -93,9 +93,10 @@ func sandboxArgvEnvReadOnly(_ context.Context, argv []string, dir string, writab
 // sandboxArgvCommandReadGrantReadOnly matches sandboxArgvCommandReadOnly and
 // applies the launch's explicit read grants (#1016: the exact selected
 // executable and, only for the trusted native-model entry, the identity
-// configuration entries).
-func sandboxArgvCommandReadGrantReadOnly(_ context.Context, argv []string, dir string, writable, readable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
-	boxed, err := sandboxArgvRead(argv, dir, writable, readable, readOnlyDir)
+// configuration entries) together with trusted launch-context grants.
+func sandboxArgvCommandReadGrantReadOnly(ctx context.Context, argv []string, dir string, writable, readable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
+	grants := append(sandboxReadOnlyFromContext(ctx), readable...)
+	boxed, err := sandboxArgvRead(argv, dir, writable, grants, readOnlyDir)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -105,12 +106,8 @@ func sandboxArgvCommandReadGrantReadOnly(_ context.Context, argv []string, dir s
 // sandboxArgvCommandReadOnly builds the macOS sandbox prefix and returns the
 // exact inner argv it wraps plus the unchanged environment; macOS keeps the
 // original argv spelling and host paths.
-func sandboxArgvCommandReadOnly(_ context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
-	boxed, err := sandboxArgvEnvReadOnly(context.Background(), argv, dir, writable, env, readOnlyDir)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return boxed, append([]string(nil), argv...), env, nil
+func sandboxArgvCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
+	return sandboxArgvCommandReadGrantReadOnly(ctx, argv, dir, writable, nil, env, readOnlyDir)
 }
 
 func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {
