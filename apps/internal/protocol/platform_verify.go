@@ -362,9 +362,15 @@ func (t PlatformTarget) Matches(actualOS, actualArch string) bool {
 // PlatformVerifyCommand names one concrete acceptance command as an argv
 // vector (never a shell string). Name is the stable per-request result key;
 // Argv is exactly what the Runner must execute on the candidate checkout.
+// Required optionally names the Go test cases that must actually run and
+// pass under this command (#1190): matching is exact on the package import
+// path and the full test/subtest name, and the request spec — including
+// these cases — participates in the request identity, so a replayed RequestID
+// keeps the same required cases and a changed spec is a conflict.
 type PlatformVerifyCommand struct {
-	Name string   `json:"name"`
-	Argv []string `json:"argv"`
+	Name     string                 `json:"name"`
+	Argv     []string               `json:"argv"`
+	Required []PlatformVerifyGoCase `json:"required,omitempty"`
 }
 
 func validatePlatformVerifyArgv(argv []string) error {
@@ -394,7 +400,7 @@ func (c PlatformVerifyCommand) Validate() error {
 	if err := validatePlatformVerifyArgv(c.Argv); err != nil {
 		return err
 	}
-	return nil
+	return validatePlatformVerifyGoCaseList(c.Required)
 }
 
 // PlatformVerifyRequest is the original Team Lead's request on one uploaded
@@ -469,7 +475,8 @@ func (r PlatformVerifyRequest) Equal(o PlatformVerifyRequest) bool {
 		return false
 	}
 	for i := range r.Commands {
-		if r.Commands[i].Name != o.Commands[i].Name || !slices.Equal(r.Commands[i].Argv, o.Commands[i].Argv) {
+		if r.Commands[i].Name != o.Commands[i].Name || !slices.Equal(r.Commands[i].Argv, o.Commands[i].Argv) ||
+			!slices.Equal(r.Commands[i].Required, o.Commands[i].Required) {
 			return false
 		}
 	}

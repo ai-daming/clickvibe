@@ -89,6 +89,13 @@ func platformVerifyRequestID(req protocol.PlatformVerifyRequest) string {
 	fmt.Fprintf(h, "%s\x00%s\x00%s\x00", req.Target.HostOS, req.Target.HostArch, req.Scope)
 	for _, c := range req.Commands {
 		fmt.Fprintf(h, "%s\x00%s\x00", c.Name, strings.Join(c.Argv, "\x00"))
+		// #1190: the required-case spec is part of the request identity, in the
+		// exact order declared. A command without required cases appends
+		// nothing, so a legacy request (no cases anywhere) derives exactly the
+		// same identity it did before the field existed.
+		for _, gc := range c.Required {
+			fmt.Fprintf(h, "%s\x00%s\x00", gc.Package, gc.Test)
+		}
 	}
 	return "pv-" + hex.EncodeToString(h.Sum(nil)[:8])
 }
@@ -112,10 +119,11 @@ func platformVerifyTerminal(state string) bool {
 // misuse of the tool itself is an error.
 func (s *toolSession) invokePlatformVerify(args json.RawMessage) (string, error) {
 	var in struct {
-		GOOS     string     `json:"goos"`
-		GOARCH   string     `json:"goarch"`
-		Commands [][]string `json:"commands"`
-		Scope    string     `json:"scope"`
+		GOOS     string        `json:"goos"`
+		GOARCH   string        `json:"goarch"`
+		Commands [][]string    `json:"commands"`
+		GoCases  []pvGoCaseArg `json:"go_cases"`
+		Scope    string        `json:"scope"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(args))
 	decoder.DisallowUnknownFields()
@@ -132,6 +140,31 @@ func (s *toolSession) invokePlatformVerify(args json.RawMessage) (string, error)
 	commands := make([]protocol.PlatformVerifyCommand, len(in.Commands))
 	for i, argv := range in.Commands {
 		commands[i] = protocol.PlatformVerifyCommand{Name: fmt.Sprintf("cmd%d", i+1), Argv: argv}
+	}
+	// #1190: explicit required Go test cases, each bound to one requested
+	// command by 1-based index or generated name. The argv vectors keep their
+	// old shape; go_cases is purely additive and the declaration is exact —
+	// package import path plus full test/subtest name, no pattern, no
+	// implicit parsing of the scope prose.
+	required := make([][]protocol.PlatformVerifyGoCase, len(commands))
+	for _, gc := range in.GoCases {
+		idx, err := pvCommandIndex(gc.Command, commands)
+		if err != nil {
+			return "", err
+		}
+		decl := protocol.PlatformVerifyGoCase{Package: gc.Package, Test: gc.Test}
+		if err := decl.Validate(); err != nil {
+			return "", fmt.Errorf("platform verify: go_cases entry for %s: %w", commands[idx].Name, err)
+		}
+		for _, prev := range required[idx] {
+			if prev == decl {
+				return "", fmt.Errorf("platform verify: duplicate required case %s %s on %s", decl.Package, decl.Test, commands[idx].Name)
+			}
+		}
+		required[idx] = append(required[idx], decl)
+	}
+	for i := range commands {
+		commands[i].Required = required[i]
 	}
 	if err := target.Validate(); err != nil {
 		return "", err
@@ -255,6 +288,54 @@ func (s *toolSession) invokePlatformVerify(args json.RawMessage) (string, error)
 // statusCause names the bounded diagnostic a terminal status carries: the
 // classification reason when the item stayed untested, otherwise the
 // receipt's cause.
+// pvGoCaseArg is one Lead-declared required Go test case in the tool
+// arguments (#1190). Command binds it to a requested command by 1-based
+// index or generated name; the declaration itself is the exact package
+// import path plus the full test/subtest name.
+type pvGoCaseArg struct {
+	Command any    `json:"command"`
+	Package string `json:"package"`
+	Test    string `json:"test"`
+}
+
+// pvCommandIndex resolves a go_cases binding to a requested command's
+// 0-based index. A JSON number is the 1-based position in commands; a
+// string is either the generated name ("cmd2") or that same position as a
+// decimal string. Anything else, out of range or unresolvable is a tool
+// misuse, refused before anything is bound or shipped.
+func pvCommandIndex(binding any, commands []protocol.PlatformVerifyCommand) (int, error) {
+	fail := func() (int, error) {
+		return 0, fmt.Errorf("platform verify: go_cases command must be a 1-based command index or a command name (cmd1..cmd%d), got %v", len(commands), binding)
+	}
+	switch v := binding.(type) {
+	case float64:
+		i := int(v)
+		if float64(i) != v || i < 1 || i > len(commands) {
+			return fail()
+		}
+		return i - 1, nil
+	case string:
+		if strings.HasPrefix(v, "cmd") {
+			for i := range commands {
+				if commands[i].Name == v {
+					return i, nil
+				}
+			}
+			return fail()
+		}
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err != nil || fmt.Sprint(n) != v || n < 1 || n > len(commands) {
+			return fail()
+		}
+		return n - 1, nil
+	default:
+		return fail()
+	}
+}
+
+// statusCause names the bounded diagnostic a terminal status carries: the
+// classification reason when the item stayed untested, otherwise the
+// receipt's cause.
 func statusCause(st protocol.PlatformVerifyStatus) string {
 	if st.Reason != "" {
 		return st.Reason
@@ -355,10 +436,18 @@ func platformVerifyReport(req protocol.PlatformVerifyRequest, st protocol.Platfo
 			results[c.Name] = c
 		}
 	}
+	caseBudget := platformVerifyReportCaseKeep
+	missing := 0
+	requiredTotal := 0
+	omitted := 0
+	incomplete := 0
 	for _, c := range req.Commands {
 		r, ok := results[c.Name]
 		if !ok {
 			fmt.Fprintf(&b, "- %s [%s]: no result\n", c.Name, strings.Join(c.Argv, " "))
+			m, o := writeCaseLines(&b, c.Name, c.Required, nil, &caseBudget)
+			missing, omitted = missing+m, omitted+o
+			requiredTotal += len(c.Required)
 			continue
 		}
 		line := r.Outcome
@@ -369,6 +458,15 @@ func platformVerifyReport(req protocol.PlatformVerifyRequest, st protocol.Platfo
 			line += ": " + r.Cause
 		}
 		fmt.Fprintf(&b, "- %s [%s]: %s\n", c.Name, strings.Join(c.Argv, " "), line)
+		if r.GoCasesIncomplete != "" {
+			fmt.Fprintf(&b, "  case evidence: %s\n", oneLine(r.GoCasesIncomplete))
+		}
+		m, o := writeCaseLines(&b, c.Name, c.Required, r.GoCases, &caseBudget)
+		missing, omitted = missing+m, omitted+o
+		requiredTotal += len(c.Required)
+		if r.GoCasesIncomplete != "" {
+			incomplete++
+		}
 		for _, t := range r.Tools {
 			fact := fmt.Sprintf("%s %s (actual %s", t.Tool, t.Version, t.Actual)
 			if t.NPM != "" {
@@ -391,9 +489,73 @@ func platformVerifyReport(req protocol.PlatformVerifyRequest, st protocol.Platfo
 	if r := st.Receipt; r != nil && len(r.Gaps) > 0 {
 		fmt.Fprintf(&b, "Gaps: %s\n", strings.Join(r.Gaps, "; "))
 	}
+	if omitted > 0 {
+		fmt.Fprintf(&b, "Required case lines omitted from this view to stay bounded: %d — every required case above still counted; the durable journal record and Reviewer handoff carry the full per-case list.\n", omitted)
+	}
+	// #1190 recovery: a required case without a passed fact keeps the whole
+	// item unverified. The bound status — never the exit code — drives this,
+	// and the note names how a Lead requests recovery without erasing the
+	// prior records or triggering a default rerun.
+	if missing > 0 && st.Applicable {
+		fmt.Fprintf(&b, "Required case evidence incomplete (%d of %d required cases without a passed fact): those items stay unverified and the command's exit status does not prove them. To recover, invoke cv_platform_verify again with identical arguments to re-query the recorded result without rerunning; for fresh evidence post a recovery request bound to the same commands — list only the still-missing cases in go_cases (the required-case spec is part of the request identity, so a subset names a new request), or keep the identical case set and restate a new scope. Earlier records stay in the evidence and the Reviewer handoff; nothing reruns automatically.\n", missing, requiredTotal)
+	}
+	// #1190: an incomplete case stream can leave a request nonpassing even
+	// when every observed required case fact passed — the command exit and
+	// the per-case passes never prove what the stream could not carry. Such
+	// an applicable request joins the recovery guidance too, naming that a
+	// subset is pointless here because no case is missing: fresh evidence
+	// needs the identical case set under a new scope.
+	if missing == 0 && incomplete > 0 && st.Applicable {
+		fmt.Fprintf(&b, "Case evidence stream incomplete on %d command(s): every observed required case passed, but the evidence stream ended before the executing Runner could prove them all, so the outcome stays untested and the command's exit status does not prove them. To recover, invoke cv_platform_verify again with identical arguments to re-query the recorded result without rerunning; for fresh evidence post a recovery request bound to the same commands and keep the identical case set under a new scope (no case is missing, so listing a subset names a different request without adding evidence). Earlier records stay in the evidence and the Reviewer handoff; nothing reruns automatically.\n", incomplete)
+	}
 	switch st.State {
 	case protocol.PlatformVerifyPending, protocol.PlatformVerifyClaimed:
 		fmt.Fprintf(&b, "The request stays open until %s; invoke cv_platform_verify again with identical arguments to re-query.", st.Deadline.Format(time.TimeOnly))
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// platformVerifyReportCaseKeep bounds how many required-case lines one
+// report renders before the rest is summarized; the count of omitted lines
+// is always stated, never silently dropped.
+const platformVerifyReportCaseKeep = 24
+
+// writeCaseLines renders each required Go case of one command from the
+// receipt's bound case facts only: a fact shows its own outcome and cause,
+// a required case without a fact shows no result with the bounded
+// incomplete-evidence cause. The command's exit status and outcome are
+// never consulted — the acceptance of a case is its own recorded fact.
+// It returns the number of required cases without a passed fact and the
+// number of case lines omitted because the report's case budget ran out.
+func writeCaseLines(b *strings.Builder, cmdName string, required []protocol.PlatformVerifyGoCase, facts []protocol.PlatformVerifyGoCaseResult, budget *int) (missing, omitted int) {
+	if len(required) == 0 {
+		return 0, 0
+	}
+	byCase := make(map[protocol.PlatformVerifyGoCase]protocol.PlatformVerifyGoCaseResult, len(facts))
+	for _, f := range facts {
+		byCase[protocol.PlatformVerifyGoCase{Package: f.Package, Test: f.Test}] = f
+	}
+	missing, omitted = 0, 0
+	for _, want := range required {
+		fact, ok := byCase[want]
+		if !ok || fact.Outcome != protocol.PlatformVerifyPassed {
+			missing++
+		}
+		if *budget <= 0 {
+			omitted++
+			continue
+		}
+		*budget--
+		name := want.Package + "/" + want.Test
+		if !ok {
+			fmt.Fprintf(b, "  required case %s on %s: no result: %s\n", name, cmdName, protocol.PlatformVerifyCaseNoFactCause)
+			continue
+		}
+		line := "  required case " + name + " on " + cmdName + ": " + fact.Outcome
+		if fact.Cause != "" {
+			line += ": " + fact.Cause
+		}
+		b.WriteString(oneLine(line) + "\n")
+	}
+	return missing, omitted
 }

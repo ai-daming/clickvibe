@@ -31,6 +31,25 @@ type PlatformVerifyCommandResult struct {
 	// bound elapsed before the original started) leaves the command untested
 	// while the restore's real window and exit stay visible here.
 	Restore *PlatformVerifyRestoreEvidence `json:"restore,omitempty"`
+	// GoCases records the observed fact for each required Go test case of
+	// this command (#1190), matched by exact package import path and full
+	// test/subtest name. Optional evidence: an absent list keeps older
+	// receipts byte-compatible, but absence never counts as a pass — the
+	// acceptance verdict treats a required case without a passed fact as
+	// untested. A skipped or zero-matched case is untested with its reason;
+	// a genuinely failed case is failed with its bounded cause.
+	GoCases []PlatformVerifyGoCaseResult `json:"go_cases,omitempty"`
+	// GoCasesIncomplete marks that the case evidence stream for this
+	// command was known to be incomplete: corrupt or unparseable lines, a
+	// dangling fragment, an exceeded parse bound, or a package whose own
+	// terminal event never arrived. It is bounded, single-line and
+	// redacted by the producer. Optional evidence: an absent field keeps
+	// older receipts byte-compatible. Per-case facts proven before the
+	// defect stay as observed — a failed case still fails — but the
+	// acceptance verdict treats a command carrying this note as at best
+	// untested, so an apparent all-pass over an incomplete stream can
+	// never promote a request to passed.
+	GoCasesIncomplete string `json:"go_cases_incomplete,omitempty"`
 }
 
 // PlatformVerifyMaxTools bounds the per-command selected-tool evidence list
@@ -155,7 +174,17 @@ func (c PlatformVerifyCommandResult) Validate() error {
 			return err
 		}
 	}
-	return nil
+	if c.GoCasesIncomplete != "" && !validPlatformVerifyText(c.GoCasesIncomplete, PlatformVerifyMaxCauseRunes) {
+		return errors.New("platform verify: invalid incomplete case-evidence note")
+	}
+	caseNames := make([]PlatformVerifyGoCase, 0, len(c.GoCases))
+	for _, fact := range c.GoCases {
+		if err := fact.Validate(); err != nil {
+			return err
+		}
+		caseNames = append(caseNames, PlatformVerifyGoCase{Package: fact.Package, Test: fact.Test})
+	}
+	return validatePlatformVerifyGoCaseList(caseNames)
 }
 
 // PlatformVerifyPreparationCause is the bounded cause prefix a Runner sets
@@ -321,6 +350,15 @@ func (r PlatformVerifyReceipt) ValidateFor(req PlatformVerifyRequest, activeAtte
 		if got.Name != want.Name || !slices.Equal(got.Argv, want.Argv) {
 			return fmt.Errorf("platform verify: receipt command %d does not match the requested command", i)
 		}
+		// Case facts must name required cases of this exact command. A fact
+		// for anything else cannot participate in this request's acceptance
+		// and is a conflict, not silent extra evidence.
+		for _, fact := range got.GoCases {
+			key := PlatformVerifyGoCase{Package: fact.Package, Test: fact.Test}
+			if !slices.Contains(want.Required, key) {
+				return fmt.Errorf("platform verify: case fact %s %s is not required by command %q", fact.Package, fact.Test, want.Name)
+			}
+		}
 	}
 	return nil
 }
@@ -336,7 +374,9 @@ func (c PlatformVerifyCommandResult) Equal(o PlatformVerifyCommandResult) bool {
 	return c.Name == o.Name && slices.Equal(c.Argv, o.Argv) && c.Outcome == o.Outcome &&
 		c.StartedAt.Equal(o.StartedAt) && c.EndedAt.Equal(o.EndedAt) &&
 		sameIntPointer(c.ExitCode, o.ExitCode) && c.Cause == o.Cause &&
-		slices.Equal(c.Tools, o.Tools) && restoreEvidenceEqual(c.Restore, o.Restore)
+		slices.Equal(c.Tools, o.Tools) && restoreEvidenceEqual(c.Restore, o.Restore) &&
+		c.GoCasesIncomplete == o.GoCasesIncomplete &&
+		slices.Equal(c.GoCases, o.GoCases)
 }
 
 func restoreEvidenceEqual(a, b *PlatformVerifyRestoreEvidence) bool {

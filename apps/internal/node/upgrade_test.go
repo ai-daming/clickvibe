@@ -53,7 +53,10 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	cleanupSharedGocasesScratch()
+	cleanupSharedTeamTestBinary()
+	os.Exit(code)
 }
 
 // TestRunnerReplacementKeepsTeam runs a real upgrade — the parent runner is

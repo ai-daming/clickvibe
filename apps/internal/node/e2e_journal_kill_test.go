@@ -48,6 +48,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -402,16 +403,51 @@ func runChild(t *testing.T, env []string) {
 	}
 }
 
-// buildTeamTestBinary compiles the team package's test binary once — it is
+// buildTeamTestBinary compiles the team package's test binary — it is
 // the separate OS process the regression can strong-kill and restart.
+// Every consumer launches the exact same child entry point, so the file's
+// call sites share one process-scoped build instead of paying the identical
+// toolchain link per call: under the hosted race budget (Issue #1190) six
+// cold links pushed the package toward its fixed timeout. The binary file
+// is never mutated after the build — the regressions kill processes, not
+// the file — and TestMain removes the shared build root after the run.
+var (
+	sharedTeamTestBinaryOnce sync.Once
+	sharedTeamTestBinaryDir  string
+	sharedTeamTestBinaryPath string
+	sharedTeamTestBinaryErr  error
+)
+
 func buildTeamTestBinary(t *testing.T) string {
 	t.Helper()
-	exe := filepath.Join(t.TempDir(), "team.e2e.test")
-	cmd := exec.Command("go", "test", "-c", "-o", exe, "../team")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build team test binary: %v\n%s", err, out)
+	sharedTeamTestBinaryOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "cv-team-e2e-bin-")
+		if err != nil {
+			sharedTeamTestBinaryErr = err
+			return
+		}
+		sharedTeamTestBinaryDir = dir
+		exe := filepath.Join(dir, "team.e2e.test")
+		cmd := exec.Command("go", "test", "-c", "-o", exe, "../team")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			sharedTeamTestBinaryErr = fmt.Errorf("build team test binary: %v\n%s", err, out)
+			return
+		}
+		sharedTeamTestBinaryPath = exe
+	})
+	if sharedTeamTestBinaryErr != nil {
+		t.Fatalf("team test binary: %v", sharedTeamTestBinaryErr)
 	}
-	return exe
+	return sharedTeamTestBinaryPath
+}
+
+// cleanupSharedTeamTestBinary removes the shared build root after the
+// package's tests have run; TestMain calls it so no binary outlives the
+// process.
+func cleanupSharedTeamTestBinary() {
+	if sharedTeamTestBinaryDir != "" {
+		os.RemoveAll(sharedTeamTestBinaryDir)
+	}
 }
 
 func waitFor(t *testing.T, within time.Duration, what string, cond func() error) {
