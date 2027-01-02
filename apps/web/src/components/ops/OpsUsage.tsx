@@ -4,6 +4,8 @@ import { describeLocate } from './locate'
 import UsageDetailCard from './UsageDetailCard'
 import UsageTable from './UsageTable'
 import { UsageRequestError, fetchUsageReport } from './usageApi'
+import { hasRequestEvidence, requestEvidenceTokens } from './runtimeUsageEvidence'
+import type { CredentialSelectionView } from './usageRuntimeContract'
 import {
   EMPTY_USAGE_FILTERS,
   USAGE_STATES,
@@ -15,6 +17,7 @@ import {
   rowKey,
   selectedRowText,
   stateLabel,
+  tokenText,
   usageQueryString,
   usageScopeText,
   validateUsageFilters,
@@ -61,7 +64,8 @@ export default function OpsUsage({
   onOpenIssue,
   onLocate,
   initialLocate,
-}: OpsViewProps) {
+  evidence,
+}: OpsViewProps & { evidence?: CredentialSelectionView[] }) {
   const [initial] = useState(() => locateToUsageQuery(initialLocate))
   const [filters, setFilters] = useState<UsageFilters>(() => ({
     ...EMPTY_USAGE_FILTERS,
@@ -113,7 +117,10 @@ export default function OpsUsage({
     setLoading(true)
     setElapsed(0)
     try {
-      const raw = await fetchUsageReport(usageQueryString(projectOverride, f), ctrl.signal)
+      const query = new URLSearchParams(usageQueryString(projectOverride, f))
+      const source = evidence?.[0]
+      if (source?.source === 'team' && source.record_key) query.set('session', source.record_key)
+      const raw = await fetchUsageReport(query.toString(), ctrl.signal)
       if (mine !== genRef.current || !mountedRef.current) return
       const next = normalizeUsageReport(raw)
       if (!next) {
@@ -131,7 +138,7 @@ export default function OpsUsage({
     } finally {
       if (mine === genRef.current && mountedRef.current) setLoading(false)
     }
-  }, [])
+  }, [evidence])
 
   useEffect(() => {
     mountedRef.current = true
@@ -196,9 +203,11 @@ export default function OpsUsage({
   )
   const filteredDetails: UsageDetailView[] = useMemo(() => {
     if (!report) return []
+    if (evidence) return report.details.filter((d) => evidence.some((attempt) => hasRequestEvidence(d, attempt)))
     return selected ? report.details.filter((d) => detailInRow(selected, d)) : report.details
-  }, [report, selected])
+  }, [report, selected, evidence])
   const lastLimitNumber = /^\d+$/.test(lastLimit) ? Number(lastLimit) : 0
+  const evidenceTotals = evidence && filteredDetails.length ? requestEvidenceTokens(filteredDetails) : null
   const detailsTruncated = Boolean(
     report && lastLimitNumber > 0 && report.details.length >= lastLimitNumber,
   )
@@ -213,6 +222,7 @@ export default function OpsUsage({
           className="rounded-lg bg-accentSoft px-3 py-2 text-sm text-accent"
         >
           {locateNotice}
+          {evidence?.[0]?.record_key && ` · 归档记录 ${evidence[0].record_key}`}
         </p>
       )}
 
@@ -234,6 +244,7 @@ export default function OpsUsage({
             className="ml-1 rounded-md border border-line bg-surface px-2 py-1 text-sm"
           >
             {!lockedProject && <option value="">全部项目</option>}
+            {lockedProject && !project && <option value="">项目未记录</option>}
             {project && !projects.includes(project) && (
               <option value={project}>{project}</option>
             )}
@@ -370,7 +381,12 @@ export default function OpsUsage({
             </p>
           )}
 
-          {report.rows.length === 0 ? (
+          {evidence ? (
+            <details>
+              <summary className="cursor-pointer text-sm">查看整个查询范围的聚合（可能包含同一范围内的其他请求）</summary>
+              <UsageTable rows={report.rows} selectedKey={null} />
+            </details>
+          ) : report.rows.length === 0 ? (
             <p className="text-sm text-inkMuted" data-testid="usage-rows-empty">
               {report.gaps.length > 0
                 ? '已读取范围内没有符合条件的聚合用量记录；上述读取缺口未计入，不能据此判断为零用量或没有执行。'
@@ -384,7 +400,7 @@ export default function OpsUsage({
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-semibold">单次请求明细</h3>
               <span className="text-xs text-inkMuted" data-testid="usage-details-summary">
-                显示 {filteredDetails.length} 条 / 本次返回 {report.details.length} 条
+                {evidence ? '请求证据命中 ' : '显示 '}{filteredDetails.length} 条 / 本次返回 {report.details.length} 条
                 {selected ? ` · 已按聚合下钻：${selectedRowText(selected)}` : ''}
               </span>
               {selected && (
@@ -397,7 +413,15 @@ export default function OpsUsage({
                 </button>
               )}
             </div>
-            {report.details.length === 0 ? (
+            {evidenceTotals && (
+              <p className="text-xs text-inkMuted">
+                已定位去重请求的用量 · 输入 {tokenText(evidenceTotals.input)} · 输出 {tokenText(evidenceTotals.output)}
+                {' · 缓存读 '}{tokenText(evidenceTotals.read)} · 缓存写 {tokenText(evidenceTotals.write)}
+              </p>
+            )}
+            {evidence && filteredDetails.length === 0 ? (
+              <p className="text-sm text-inkMuted">本次返回的去重明细中未找到与该归档和请求标识同时匹配的记录。</p>
+            ) : report.details.length === 0 ? (
               <p className="text-sm text-inkMuted" data-testid="usage-details-empty">
                 {report.gaps.length > 0
                   ? '已读取范围内没有可展开的单次请求明细；读取缺口范围未计入，不能据此判断为未执行或零用量。'
@@ -415,6 +439,7 @@ export default function OpsUsage({
                   <UsageDetailCard
                     key={detailKey(d)}
                     detail={d}
+                    selections={report.selections}
                     onLocate={onLocate}
                     onOpenIssue={onOpenIssue}
                   />

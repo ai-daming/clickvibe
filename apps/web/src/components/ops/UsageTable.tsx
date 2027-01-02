@@ -45,7 +45,7 @@ function CostCell({ row }: { row: UsageRowView }) {
 interface UsageTableProps {
   rows: UsageRowView[]
   selectedKey: string | null
-  onSelect: (key: string | null) => void
+  onSelect?: (key: string | null) => void
 }
 
 export default function UsageTable({ rows, selectedKey, onSelect }: UsageTableProps) {
@@ -79,7 +79,7 @@ export default function UsageTable({ rows, selectedKey, onSelect }: UsageTablePr
               '缓存读',
               '缓存写',
               '费用',
-              '操作',
+              ...(onSelect ? ['操作'] : []),
             ].map((h) => (
               <th key={h} scope="col" className="whitespace-nowrap px-2 py-1 font-medium">
                 {h}
@@ -130,7 +130,7 @@ export default function UsageTable({ rows, selectedKey, onSelect }: UsageTablePr
                 <td className="px-2 py-1">
                   <CostCell row={row} />
                 </td>
-                <td className="whitespace-nowrap px-2 py-1">
+                {onSelect && <td className="whitespace-nowrap px-2 py-1">
                   <button
                     type="button"
                     className="rounded border border-line px-2 py-0.5 hover:text-ink"
@@ -138,7 +138,7 @@ export default function UsageTable({ rows, selectedKey, onSelect }: UsageTablePr
                   >
                     {active ? '取消下钻' : '下钻明细'}
                   </button>
-                </td>
+                </td>}
               </tr>
             )
           })}

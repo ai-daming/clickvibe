@@ -1,4 +1,7 @@
 import type { OpsViewProps } from './contracts'
+import { hasRequestEvidence } from './runtimeUsageEvidence'
+import { attributionReason, SelectionFacts } from './RuntimeSelection'
+import type { CredentialSelectionView } from './usageRuntimeContract'
 import UsageOriginal from './UsageOriginal'
 import UsagePrivateArchive from './UsagePrivateArchive'
 import {
@@ -27,12 +30,14 @@ import {
 
 interface UsageDetailCardProps {
   detail: UsageDetailView
+  selections?: CredentialSelectionView[]
   onLocate?: OpsViewProps['onLocate']
   onOpenIssue?: OpsViewProps['onOpenIssue']
 }
 
 export default function UsageDetailCard({
   detail,
+  selections,
   onLocate,
   onOpenIssue,
 }: UsageDetailCardProps) {
@@ -47,6 +52,10 @@ export default function UsageDetailCard({
   const logLocate = teamRecordLogLocate(detail)
   const raw = rawUsageText(f.raw_usage)
   const switchFacts = isFallbackSwitch(f)
+  const selection = detail.credential_attribution === 'known' && detail.credential_selection
+    ? selections?.find((entry) => entry.id === detail.credential_selection && hasRequestEvidence(detail, entry))
+    : undefined
+  const reason = attributionReason(detail.credential_attribution_reason)
 
   const requestBits: string[] = []
   if (f.request_id) requestBits.push(`请求 ${f.request_id}`)
@@ -102,6 +111,14 @@ export default function UsageDetailCard({
           <dd>{tokenText(f.cache_write_tokens)}</dd>
         </div>
       </dl>
+
+      {detail.credential_attribution && (
+        <section aria-label="请求运行归属" className="mt-2 space-y-1 rounded border border-line p-2 text-xs">
+          {selection ? <SelectionFacts selection={selection} plan={detail.plan_name || detail.plan_id} launchTotals={false} /> : (
+            <p>凭据与套餐归属未知{reason && ` · ${reason}`}</p>
+          )}
+        </section>
+      )}
 
       <div className="mt-2 space-y-1 text-xs">
         <p data-testid="usage-detail-cost">
@@ -175,7 +192,7 @@ export default function UsageDetailCard({
             <button
               type="button"
               className="rounded border border-line px-2 py-0.5 hover:text-ink"
-              onClick={() => onOpenIssue(detail.project as string, detail.issue as string)}
+              onClick={() => onOpenIssue(detail.project as string, (detail.issue as string).replace(/^#/, ''))}
             >
               打开工单
             </button>
