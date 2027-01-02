@@ -206,7 +206,12 @@ func execLogRefName(t *testing.T, reply string) string {
 // position against the drained stdout is not ordered.
 func TestExecFeedbackLongSuccessKeepsHeadTailAndReadableLog(t *testing.T) {
 	_, _, sess, tmpDir := execFeedbackFixture(t)
-	cmd := "echo HEAD-MARK; awk 'BEGIN{for(i=1;i<=2000;i++)print \"filler-\" i}'; " +
+	// The filler uses only shell builtins (while/printf): the sandboxed
+	// member shell may lack external binaries like awk, and `set -e` makes
+	// fixture generation fail the command instead of continuing past an
+	// error and polluting the byte-exact comparison below.
+	cmd := "set -e; echo HEAD-MARK; i=1; while [ \"$i\" -le 2000 ]; do " +
+		"printf 'filler-%d\\n' \"$i\"; i=$((i+1)); done; " +
 		"echo MIDDLE-MARK; echo TAIL-MARK; echo ERR-MARK >&2"
 	reply := sess.call("x1", "cv_exec", json.RawMessage(fmt.Sprintf(`{"command":%q}`, cmd)))
 	if reply.IsError {
