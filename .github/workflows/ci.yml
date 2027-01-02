@@ -42,13 +42,6 @@ jobs:
   web-and-build:
     name: Web, Vet, and Build
     runs-on: ubuntu-latest
-    # Minimal read scope for the reuse decision (pulls/actions/commits APIs).
-    # Explicit even under a permissive default so a restricted default
-    # repository still activates reuse instead of silently falling back.
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
     defaults:
       run:
         working-directory: apps
@@ -91,6 +84,13 @@ jobs:
   go-core:
     name: Go Core & Host
     runs-on: ubuntu-latest
+    # Minimal read scope for the reuse decision (pulls/actions/commits APIs).
+    # Explicit even under a permissive default so a restricted default
+    # repository still activates reuse instead of silently falling back.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     defaults:
       run:
         working-directory: apps
