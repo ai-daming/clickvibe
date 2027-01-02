@@ -1293,12 +1293,9 @@ func (h *Handler) logsExportBundle(w http.ResponseWriter, r *http.Request, _ str
 			return
 		}
 	}
-	manifestJSON, err := json.Marshal(manifest)
-	if err != nil {
-		writeLogErr(w, err)
-		return
-	}
+	var manifestJSON []byte
 	var streams []protocol.LogOriginalStream
+	var bundled []protocol.LogManifestOriginal
 	defer func() {
 		for _, s := range streams {
 			if s.Body != nil {
@@ -1316,12 +1313,28 @@ func (h *Handler) logsExportBundle(w http.ResponseWriter, r *http.Request, _ str
 			st, err := opener.OpenLogOriginal(r.Context(), protocol.LogOriginalRef{
 				Project: o.Project, Issue: o.Issue, Digest: o.Digest, Kind: o.Kind, Path: o.Path,
 			})
+			if errors.Is(err, protocol.ErrOriginalPrivate) {
+				// #1194: an original this caller cannot read by its write-time
+				// admin visibility stays out of the bundle entirely — the
+				// archive neither truncates nor names the private entry, and
+				// a management caller still bundles every original.
+				continue
+			}
 			if err != nil {
 				writeLogErr(w, err)
 				return
 			}
 			streams = append(streams, st)
+			bundled = append(bundled, o)
 		}
+		manifest.Originals = bundled
+	}
+	// The bundle manifest is serialized only after the private-entry
+	// filtering above, so the written manifest matches the bundled bytes.
+	manifestJSON, err = json.Marshal(manifest)
+	if err != nil {
+		writeLogErr(w, err)
+		return
 	}
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Content-Disposition", `attachment; filename="clickvibe-logs.tar.gz"`)
