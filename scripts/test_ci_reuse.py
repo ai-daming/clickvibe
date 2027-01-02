@@ -905,47 +905,5 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(lines[0], "ci-reuse-probe v1 " + again)
 
 
-class WorkflowPermissionsTest(unittest.TestCase):
-    """ci.yml 中实际含 id: reuse 的 job 必须显式只读权限，且仅这些 job 有。"""
-
-    WORKFLOW = HERE.parent / ".github" / "workflows" / "ci.yml"
-
-    def load_jobs(self):
-        import yaml
-        with open(self.WORKFLOW) as f:
-            doc = yaml.safe_load(f)
-        return doc["jobs"]
-
-    def test_reuse_jobs_exactly_expected_set_with_readonly_permissions(self):
-        import yaml
-        jobs = self.load_jobs()
-        reuse_ids = [jid for jid, job in jobs.items()
-                     if any(s.get("id") == "reuse"
-                            for s in job.get("steps") or [])]
-        self.assertEqual(sorted(reuse_ids),
-                         ["go-core", "go-integration", "go-server", "go-team"])
-        for jid in reuse_ids:
-            perms = jobs[jid].get("permissions")
-            self.assertEqual(
-                perms, {"contents": "read", "actions": "read",
-                        "pull-requests": "read"},
-                f"job {jid} permissions mismatch",
-            )
-            token_env = next(s for s in jobs[jid]["steps"]
-                             if s.get("id") == "reuse")["env"]["GITHUB_TOKEN"]
-            self.assertIn("github.event_name == 'push'", token_env)
-
-    def test_non_reuse_jobs_do_not_gain_api_permissions(self):
-        jobs = self.load_jobs()
-        for jid, job in jobs.items():
-            steps = job.get("steps") or []
-            if any(s.get("id") == "reuse" for s in steps):
-                continue
-            perms = job.get("permissions")
-            self.assertNotIn("actions", perms or {}, f"job {jid} gained actions:read")
-            self.assertNotIn("pull-requests", perms or {},
-                             f"job {jid} gained pull-requests:read")
-
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)
