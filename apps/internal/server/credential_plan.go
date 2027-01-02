@@ -75,10 +75,11 @@ const (
 	ModelQuotaPlanStatusConflict = "conflict"
 )
 
-// Quota data-state vocabulary for one member's quota display. Exactly one
-// per member. It distinguishes the states the #1196 acceptance requires:
-// a displayable snapshot, a missing observation, an explicit unknown, a
-// failed latest attempt, and a reliable-source conflict.
+// Quota data-state vocabulary for one member's (and one plan's) quota
+// display. Exactly one per quota. It distinguishes the states the #1196
+// acceptance requires: a displayable snapshot, a missing observation, an
+// explicit unknown, an explicit not-provided, a failed latest attempt, and
+// a reliable-source conflict.
 const (
 	// ModelQuotaDataStateOK: a snapshot is displayed (Snapshot is present).
 	ModelQuotaDataStateOK = "ok"
@@ -98,6 +99,11 @@ const (
 	// disagreeing per-node observations stay readable through the
 	// unchanged /api/model-credentials view, so nothing is hidden.
 	ModelQuotaDataStateConflict = "conflict"
+	// ModelQuotaDataStateNotProvided: the latest observation explicitly
+	// says the credential is identified but no supported quota source
+	// exists for it — an explicit "not provided", distinct from missing
+	// (nobody ever reported) and from unknown (no history).
+	ModelQuotaDataStateNotProvided = "not-provided"
 )
 
 // ModelQuotaPlanView is the whole GET /api/model-quota-plans response.
@@ -124,10 +130,20 @@ type ModelQuotaPlan struct {
 	// The name is an operations label only — it never claims a provider
 	// account relationship.
 	Name string `json:"name,omitempty"`
-	// Status is one of the ModelQuotaPlanStatus* values.
+	// Status is one of the ModelQuotaPlanStatus* values — confirmed or
+	// unconfirmed, the administrator's grouping fact only. Data states
+	// (including a reliable-source conflict) never change it: they live
+	// on Quota, so "confirmed but conflicted" stays readable as such.
 	Status string `json:"status"`
 	// Members are the plan's credentials, each expandable to its uses.
 	Members []ModelQuotaPlanMember `json:"members"`
+	// Quota is the plan's single quota display — one plan shows one
+	// quota: the newest trusted snapshot across the members, the latest
+	// attempt with its source, and the data state. nil when no member
+	// has any quota fact at all. nil only for missing; every other state
+	// (unknown, not-provided, unavailable, conflict) is a real quota
+	// entry without a snapshot.
+	Quota *ModelQuotaPlanQuota `json:"quota,omitempty"`
 }
 
 // ModelQuotaPlanMember is one credential inside a plan: the redacted ID
@@ -158,6 +174,19 @@ type ModelQuotaPlanQuota struct {
 	// reporting nodes, with its state and source, so "latest attempt
 	// state" and "where it came from" are always separable facts.
 	Attempt ModelQuotaPlanAttempt `json:"attempt"`
+	// SnapshotStale marks a displayed snapshot that the Server's own
+	// staleness judgment (credentialQuotaStaleAfter against the snapshot's
+	// sampling time) considers old. It is independent of the latest
+	// attempt: a member whose latest attempt failed while an older success
+	// is retained shows unavailable with snapshot_stale, and a member
+	// whose latest attempt succeeded shows the snapshot's own age through
+	// observed_at plus this flag even when another member attempted later.
+	SnapshotStale bool `json:"snapshot_stale,omitempty"`
+	// SnapshotSourceCredentialID is the redacted credential ID the
+	// displayed snapshot was sampled for. Meaningful on the plan-level
+	// quota, where the snapshot may come from any member; on a member's
+	// own quota it is the member itself and stays absent.
+	SnapshotSourceCredentialID string `json:"snapshot_source_credential_id,omitempty"`
 	// Snapshot is the single latest trusted snapshot — the newest
 	// time-legal last success across nodes — shown once per member.
 	// Different times' readings are never summed. Its window fields are
@@ -189,6 +218,10 @@ type ModelQuotaPlanAttempt struct {
 	// SourceNode is the node that reported this attempt. Absent when no
 	// node has reported anything (DataState missing).
 	SourceNode string `json:"source_node,omitempty"`
+	// SourceCredentialID is the redacted credential ID the attempt was
+	// made for. Meaningful on the plan-level attempt, where the latest
+	// attempt may come from any member; absent on a member's own attempt.
+	SourceCredentialID string `json:"source_credential_id,omitempty"`
 }
 
 // ModelQuotaPlanCommand is the single PUT envelope. One action per
@@ -203,10 +236,12 @@ type ModelQuotaPlanCommand struct {
 	Revision uint64 `json:"revision"`
 	// Action is one of the ModelQuotaPlanAction* values.
 	Action string `json:"action"`
-	// Name is the plan name for a confirm (optional — unnamed is valid)
-	// or a rename (also valid when clearing the name).
+	// Name is the plan name for a confirm (optional — unnamed is valid),
+	// a rename (also valid when clearing the name), or a move-out with
+	// Confirm true (the new independent plan's optional name).
 	Name string `json:"name,omitempty"`
-	// PlanID is the rename target, or the move target for a move-in.
+	// PlanID is the rename target, the move target for a move-in, or
+	// empty for a move-out (Confirm decides the result).
 	PlanID string `json:"plan_id,omitempty"`
 	// CredentialIDs lists the credentials a confirm applies to: exactly
 	// one confirms it as an independent plan, several confirm them as one
@@ -254,10 +289,12 @@ var modelQuotaPlanIDPattern = regexp.MustCompile(`^plan-[0-9a-f]{16}$`)
 // action needs and no others it cannot use, well-formed redacted
 // credential IDs, and a bounded name. Errors name the field, never a
 // credential value.
+// The command revision is NOT validated here: its presence is a decoding
+// fact (an omitted or null revision is rejected during decoding, before
+// Validate runs) and revision 0 is a valid value — it is the empty store's
+// revision and the first PUT legitimately carries it. The store wave
+// compares the decoded revision against the stored one (409 on mismatch).
 func (c ModelQuotaPlanCommand) Validate() error {
-	if c.Revision == 0 {
-		return fmt.Errorf("command revision is required")
-	}
 	switch c.Action {
 	case ModelQuotaPlanActionConfirm:
 		if len(c.CredentialIDs) == 0 {
@@ -303,6 +340,14 @@ func (c ModelQuotaPlanCommand) Validate() error {
 		if c.PlanID != "" && !modelQuotaPlanIDPattern.MatchString(c.PlanID) {
 			return fmt.Errorf("move command plan_id is not a valid plan ID")
 		}
+		// A name is meaningful only for a move-out that confirms the
+		// credential as a new independent plan; a move-in renames nothing
+		// and a cancelled confirmation names nothing.
+		if c.PlanID != "" || !c.Confirm {
+			if c.Name != "" {
+				return fmt.Errorf("move command carries a name without confirming a new independent plan")
+			}
+		}
 		if len(c.Name) > modelQuotaPlanNameMax {
 			return fmt.Errorf("move command name is too long")
 		}
@@ -312,13 +357,8 @@ func (c ModelQuotaPlanCommand) Validate() error {
 	return nil
 }
 
-// ModelQuotaPlans assembles the plan view. Skeleton scope: no stored
-// confirmation exists yet, so the honest view is the empty one —
-// revision 0, no plans. The projection wave replaces exactly this
-// assembly; the wire shape it must produce is the DTOs above.
-func (s *Server) ModelQuotaPlans() ModelQuotaPlanView {
-	return ModelQuotaPlanView{Revision: 0, Plans: []ModelQuotaPlan{}}
-}
+// The projection and the persistence live in credential_plan_view.go and
+// credential_plan_store.go; this file stays the wire contract.
 
 // serveModelQuotaPlans answers both methods of modelQuotaPlansPath behind
 // the console gate. Every response is no-store: a cached plan view could
@@ -332,7 +372,12 @@ func (s *Server) serveModelQuotaPlans(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		writeSnippetJSON(w, http.StatusOK, s.ModelQuotaPlans())
+		view, err := s.ModelQuotaPlans()
+		if err != nil {
+			writeSnippetErr(w, http.StatusInternalServerError, "套餐额度读取失败："+err.Error())
+			return
+		}
+		writeSnippetJSON(w, http.StatusOK, view)
 	case http.MethodPut:
 		s.updateModelQuotaPlans(w, r)
 	default:
@@ -341,25 +386,42 @@ func (s *Server) serveModelQuotaPlans(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// updateModelQuotaPlans accepts one PUT command. The skeleton validates
-// the command fully — the same validation the store wave will rely on —
-// and then answers 501: nothing is written, nothing is confirmed, and no
-// response can be mistaken for a successful update. The implemented waves
-// keep this contract: 200 returns the read-back view (the new revision
+// updateModelQuotaPlans accepts one PUT command. The revision deserves
+// its own decoding step: an omitted or null revision is a malformed
+// command and is rejected here, while revision 0 is a real value — the
+// empty store's revision, which the first PUT legitimately carries. The
+// implemented contract: 200 returns the read-back view (the new revision
 // and plans, the client's 读回), 409 answers a revision conflict with the
 // current revision in the error body, and 4xx/5xx failures leave the
-// stored state untouched.
+// stored state untouched — a failed write is never reported as success.
 func (s *Server) updateModelQuotaPlans(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, modelQuotaPlanCommandMaxBytes))
 	dec.DisallowUnknownFields()
-	var cmd ModelQuotaPlanCommand
-	if err := dec.Decode(&cmd); err != nil || dec.Decode(new(any)) != io.EOF {
+	var raw struct {
+		Revision *uint64 `json:"revision"`
+		ModelQuotaPlanCommand
+	}
+	if err := dec.Decode(&raw); err != nil || dec.Decode(new(any)) != io.EOF {
 		writeSnippetErr(w, http.StatusBadRequest, "套餐更新命令格式无效")
 		return
 	}
+	if raw.Revision == nil {
+		writeSnippetErr(w, http.StatusBadRequest, "套餐更新命令被拒绝：command revision is required")
+		return
+	}
+	cmd := raw.ModelQuotaPlanCommand
+	cmd.Revision = *raw.Revision
 	if err := cmd.Validate(); err != nil {
 		writeSnippetErr(w, http.StatusBadRequest, "套餐更新命令被拒绝："+err.Error())
 		return
 	}
-	writeSnippetErr(w, http.StatusNotImplemented, "套餐更新尚未实现：本次仅交付契约骨架，未写入任何状态")
+	view, status, msg, revision := s.applyModelQuotaPlanCommand(cmd)
+	switch status {
+	case http.StatusOK:
+		writeSnippetJSON(w, http.StatusOK, view)
+	case http.StatusConflict:
+		writeSnippetJSON(w, http.StatusConflict, map[string]any{"error": msg, "revision": revision})
+	default:
+		writeSnippetErr(w, status, msg)
+	}
 }
