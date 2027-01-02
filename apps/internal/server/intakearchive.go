@@ -336,16 +336,8 @@ func (s *Server) IntakeRecords(ctx context.Context, f p.IntakeArchiveFilter) ([]
 	if err != nil {
 		return nil, err
 	}
-	// #1194: the call's credential-selection record is an admin-only
-	// sidecar. Ordinary read-back keeps the record valid but serves no
-	// credential attribution — the trim happens here, at the one public
-	// re-serialization surface, together with the writer that archives it.
-	admin := adminRequest(ctx)
 	out := make([]p.IntakeRecord, 0, len(rows))
 	for _, r := range rows {
-		if !admin && r.Call != nil {
-			r.Call.CredentialSelection = nil
-		}
 		if f.Kind != "" && r.Kind != f.Kind {
 			continue
 		}

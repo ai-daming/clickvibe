@@ -604,24 +604,6 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// #1194: a launch credential-selection original's exact bytes are
-	// admin-only. Classification is two-layered: the summary-citation scan
-	// answers from the producer's own citation, and — because summaries are
-	// a bounded secondary read that can miss an orphan/in-flight or
-	// aged-out original — the requested artifact's own bytes are probed as
-	// the authoritative backstop. Every storage form of a protected
-	// original — online file, streamed original or compressed copy — is
-	// denied alike, and neither an unknown form nor a read gap between the
-	// summary and the original store yields the content to an ordinary
-	// caller. The denial shares the missing-artifact answer, so the
-	// response reveals neither the bytes nor a confirmed selection
-	// classification.
-	if _, admin := p.AdminUser(r.Context()); !admin &&
-		(s.selectionOriginalDigest(r.Context(), project, issue, digest) ||
-			s.protectedSelectionContent(r.Context(), project, issue, digest)) {
-		http.NotFound(w, r)
-		return
-	}
 	s.serveArtifact(w, r, project, issue, digest)
 }
 
