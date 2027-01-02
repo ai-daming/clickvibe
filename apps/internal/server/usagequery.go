@@ -61,15 +61,19 @@ type launchRef struct {
 }
 
 // collectUsage gathers every archived usage entry from both sources, plus
-// the distinct credential-selection records they cite (#1194).
+// the distinct credential-selection records they cite (#1194). withSel is
+// the admin flag: selection records are admin-private evidence, so only an
+// admin query reads their bytes at all — an ordinary read never opens a
+// selection original and never emits a selection-shaped gap, so the mere
+// existence of a private record stays undisclosed.
 // Per-scope read failures become bounded gaps — a scope that cannot be
 // read is reported, never silently served as zero.
-func (s *Server) collectUsage(ctx context.Context) ([]usageEntry, []credentialSelRef, []p.LogGap) {
+func (s *Server) collectUsage(ctx context.Context, withSel bool) ([]usageEntry, []credentialSelRef, []p.LogGap) {
 	var out []usageEntry
 	var sels []credentialSelRef
 	var gaps []p.LogGap
-	intake, isels, ig := s.collectIntakeUsage(ctx)
-	team, tsels, tg := s.collectTeamUsage(ctx)
+	intake, isels, ig := s.collectIntakeUsage(ctx, withSel)
+	team, tsels, tg := s.collectTeamUsage(ctx, withSel)
 	out = append(out, intake...)
 	out = append(out, team...)
 	sels = append(sels, isels...)
@@ -79,8 +83,11 @@ func (s *Server) collectUsage(ctx context.Context) ([]usageEntry, []credentialSe
 	return out, sels, gaps
 }
 
-// collectIntakeUsage gathers the archived Intake per-request facts.
-func (s *Server) collectIntakeUsage(ctx context.Context) ([]usageEntry, []credentialSelRef, []p.LogGap) {
+// collectIntakeUsage gathers the archived Intake per-request facts. The
+// call's credential-selection field is admin-private evidence: withSel
+// false (an ordinary read) never validates, attaches or reports it, so the
+// record stays unread and its presence undisclosed.
+func (s *Server) collectIntakeUsage(ctx context.Context, withSel bool) ([]usageEntry, []credentialSelRef, []p.LogGap) {
 	var out []usageEntry
 	var sels []credentialSelRef
 	var gaps []p.LogGap
@@ -130,12 +137,12 @@ func (s *Server) collectIntakeUsage(ctx context.Context) ([]usageEntry, []creden
 			if rows[i].Call == nil {
 				continue
 			}
-			if rows[i].Call.CredentialSelection != nil && !intakeSelectionScoped(rows[i].Call.CredentialSelection, rows[i]) {
+			if withSel && rows[i].Call.CredentialSelection != nil && !intakeSelectionScoped(rows[i].Call.CredentialSelection, rows[i]) {
 				// One malformed or mis-scoped record fails its conversation
 				// only; the record itself is never served.
 				gaps = append(gaps, p.LogGap{Scope: "intake:" + name.Name(), Reason: "mis-scoped archived intake credential selection record"})
 			}
-			ents, sel := s.intakeUsageEntries(rows[i])
+			ents, sel := s.intakeUsageEntries(rows[i], withSel)
 			out = append(out, ents...)
 			if sel != nil {
 				sels = append(sels, *sel)
@@ -152,7 +159,9 @@ func (s *Server) collectIntakeUsage(ctx context.Context) ([]usageEntry, []creden
 // original it cites. A retransmission
 // of the same launch is one launch: events sharing the launch identity are
 // deduplicated before any count, so a resend never repeats missing reports.
-func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []credentialSelRef, []p.LogGap) {
+// withSel selects the admin-private collection
+// of the launch credential-selection sidecars (#1194): see collectUsage.
+func (s *Server) collectTeamUsage(ctx context.Context, withSel bool) ([]usageEntry, []credentialSelRef, []p.LogGap) {
 	var out []usageEntry
 	var sels []credentialSelRef
 	var gaps []p.LogGap
@@ -182,7 +191,7 @@ func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []credenti
 		groups[k] = append(groups[k], e)
 	}
 	for _, k := range order {
-		entries, launches, g := s.readTeamLaunches(ctx, groups[k], k.project, k.issue)
+		entries, launches, g := s.readTeamLaunches(ctx, groups[k], k.project, k.issue, withSel)
 		out = append(out, entries...)
 		for i := range launches {
 			if l := launches[i]; l.sel != nil {
@@ -298,11 +307,14 @@ func teamUsageEntries(sum p.JournalSummary, project, issue string, ju p.JournalU
 // as missing, never as zero, and never stack on top of an already itemized
 // call). A malformed or mis-scoped selection is reported by the caller as a
 // gap and never served.
-func (s *Server) intakeUsageEntries(r p.IntakeRecord) ([]usageEntry, *credentialSelRef) {
+func (s *Server) intakeUsageEntries(r p.IntakeRecord, withSel bool) ([]usageEntry, *credentialSelRef) {
 	call := r.Call
 	var sel *p.CredentialSelection
 	var cite string
-	if call.CredentialSelection != nil {
+	// The call's own selection field is admin-private evidence (#1194): an
+	// ordinary read never attaches it, so no selection bytes influence the
+	// public rows and no gap hints at the record's existence.
+	if withSel && call.CredentialSelection != nil {
 		cs := *call.CredentialSelection
 		if cs.Validate() == nil && intakeSelectionScoped(&cs, r) {
 			sel = &cs
@@ -364,13 +376,16 @@ func intakeSelRef(sel *p.CredentialSelection, cite string) *credentialSelRef {
 
 // intakeSelectionScoped reports whether an archived call's own selection
 // record is correctly scoped to the record it was archived under: Intake
-// provenance and an outer locator naming exactly the record's scope.
+// provenance and an outer locator naming exactly the record's scope —
+// project, channel, conversation and record key, and when either side
+// states an issue, exactly that issue.
 func intakeSelectionScoped(sel *p.CredentialSelection, r p.IntakeRecord) bool {
 	return sel.Validate() == nil && sel.Source == p.CredentialSourceIntake &&
 		sel.RecordChannel == r.Scope.Channel &&
 		sel.RecordConversation == r.Scope.Conversation &&
 		sel.RecordKey == r.Key &&
-		sel.Project == r.Scope.Project
+		sel.Project == r.Scope.Project &&
+		(sel.Issue == "" || r.Call == nil || r.Call.Issue == "" || sel.Issue == r.Call.Issue)
 }
 
 // intakeNativeOriginal resolves the archived native-session original a
@@ -413,17 +428,35 @@ func (s *Server) UsageQuery(ctx context.Context, q p.UsageQuery) (p.UsageReport,
 	if q.Credential != "" && !admin {
 		return p.UsageReport{}, fmt.Errorf("%w: credential 查询仅限管理员", p.ErrUsageQuery)
 	}
-	entries, sels, gaps := s.collectUsage(ctx)
+	entries, sels, gaps := s.collectUsage(ctx, admin)
 	// Per-request attribution is proven on the full collected set before
 	// any narrowing, so the credential filter never decides attribution.
 	attributeUsage(entries)
+	// Selections are marked before the dedupe collapse, so a request
+	// observed under two rotated selections keeps both records visible
+	// while its own attribution stays unknown. The pre-filter mark keeps
+	// the launch's own provable request presence: a selection whose
+	// archived request rows were missing or unreadable is never treated as
+	// provably outside the filter, so it stays queryable instead of being
+	// suppressed by an absence the archive could not prove.
+	allContributed := map[string]bool{}
+	for i := range entries {
+		if entries[i].sel != nil {
+			allContributed[entries[i].cite] = true
+		}
+	}
 	entries = filterUsage(entries, q)
 	// Selections contributed by the matching set are marked before the
 	// dedupe collapse, so a request observed under two rotated selections
 	// keeps both records visible while its own attribution stays unknown.
+	// The date filter is the one narrowing filterUsage does not carry (it
+	// buckets rows later), so the contributed mark applies it here too — a
+	// selection whose collected requests provably fall outside the queried
+	// day is outside the intended filters.
+	loc, _ := q.Location()
 	contributed := map[string]bool{}
 	for _, e := range entries {
-		if e.sel != nil {
+		if e.sel != nil && (q.Date == "" || usageDay(e.Fact.OccurredAt, loc) == q.Date) {
 			contributed[e.cite] = true
 		}
 	}
@@ -433,7 +466,7 @@ func (s *Server) UsageQuery(ctx context.Context, q p.UsageQuery) (p.UsageReport,
 	}
 	report := buildUsageReport(deduped, gaps, q, s.now().UTC().Format(time.RFC3339Nano))
 	if admin {
-		report.Selections = selectionsForReport(sels, contributed, q)
+		report.Selections = selectionsForReport(sels, contributed, allContributed, q)
 		report.Unattributed = countUnattributed(deduped)
 	}
 	return report, nil
@@ -546,13 +579,10 @@ func dedupeUsage(in []usageEntry) []usageEntry {
 		// never overwrite with a borrowed known.
 		if e.attrState != p.CredentialAttributionKnown &&
 			e.attrReason != p.CredentialAttributionReasonSessionRotated {
-			ns := credentialNamespace(e.sel)
-			if ns == "" {
-				ns = e.RecordChannel + "\x1f" + e.RecordConversation + "\x1f" + e.RecordKey
-			}
+			ns := entryNamespace(e)
 			for _, g := range group {
 				if g.attrState == p.CredentialAttributionKnown &&
-					credentialNamespace(g.sel) == ns {
+					entryNamespace(g) == ns {
 					e.sel, e.cite = g.sel, g.cite
 					e.attrState, e.attrReason = g.attrState, g.attrReason
 					break

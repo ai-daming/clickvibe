@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -50,6 +51,16 @@ func selectionCitation(sel *p.CredentialSelection, digest string) string {
 // whose launch identity does not match the citing summary, becomes a
 // bounded gap and no selection — the record is never served, and the
 // launch's requests fall back to labelled unknown attribution.
+//
+// Beyond the launch identity, the sidecar's authoritative outer fields
+// must agree with the trusted enclosing summary it was archived beside
+// (#1194): the team source, and — when the record states them — the
+// archive's own project, issue, record channel and session key. A record
+// that names another scope never proves this launch's choice. A field the
+// record left empty (a pre-locator legacy record) is joined through the
+// enclosing summary itself: the summary was read from exactly this
+// project/issue archive and its launch identity already pins the session,
+// so filling the locator from it is proven provenance, never a guess.
 func (s *Server) readLaunchSelection(ctx context.Context, l launchRef, gaps *[]p.LogGap) *p.CredentialSelection {
 	if l.selectionDigest == "" {
 		return nil
@@ -103,6 +114,45 @@ func (s *Server) readLaunchSelection(ctx context.Context, l launchRef, gaps *[]p
 		gap("credential selection record cites another launch identity")
 		return nil
 	}
+	// The authoritative outer fields against the trusted summary (#1194):
+	// a stated value that disagrees is another record's claim, never this
+	// launch's credential choice.
+	if sel.Source != p.CredentialSourceTeam {
+		gap("credential selection record is not a team record")
+		return nil
+	}
+	if sel.Project != "" && sel.Project != l.project {
+		gap("credential selection record cites another project")
+		return nil
+	}
+	if sel.Issue != "" && sel.Issue != l.issue {
+		gap("credential selection record cites another issue")
+		return nil
+	}
+	if sel.RecordChannel != "" && sel.RecordChannel != p.CredentialSourceTeam {
+		gap("credential selection record cites another record channel")
+		return nil
+	}
+	if sel.RecordKey != "" && sel.RecordKey != l.sum.Session {
+		gap("credential selection record cites another record key")
+		return nil
+	}
+	// Legacy compatibility: a pre-locator record carries no outer fields.
+	// The locator is filled from the enclosing trusted summary itself —
+	// the same provenance that already validated the launch identity — so
+	// an old archive stays joinable without ever trusting a stated scope.
+	if sel.Project == "" {
+		sel.Project = l.project
+	}
+	if sel.Issue == "" {
+		sel.Issue = l.issue
+	}
+	if sel.RecordChannel == "" {
+		sel.RecordChannel = p.CredentialSourceTeam
+	}
+	if sel.RecordKey == "" {
+		sel.RecordKey = l.sum.Session
+	}
 	return &sel
 }
 
@@ -118,7 +168,22 @@ func credentialNamespace(sel *p.CredentialSelection) string {
 	if sel == nil {
 		return ""
 	}
-	return sel.RecordChannel + "\x1f" + sel.RecordConversation + "\x1f" + sel.RecordKey
+	return strings.Join([]string{sel.Project, sel.Issue, sel.RecordChannel,
+		sel.RecordConversation, sel.RecordKey}, "\x1f")
+}
+
+// entryNamespace is the record scope of one usage entry's own archived
+// locator — the same fold credentialNamespace speaks, applied to the
+// entry's proven outer context. A selection is joined to its entry only
+// inside this scope, and a replay borrows proven attribution only across
+// an identical one, so two independent scopes that reuse a request key
+// never interact.
+func entryNamespace(e usageEntry) string {
+	if e.sel != nil {
+		return credentialNamespace(e.sel)
+	}
+	return strings.Join([]string{e.Project, e.Issue, e.RecordChannel,
+		e.RecordConversation, e.RecordKey}, "\x1f")
 }
 
 // attributeUsage computes the per-request known/unknown verdict on every
@@ -135,14 +200,17 @@ func credentialNamespace(sel *p.CredentialSelection) string {
 // verdict keeps its original error, never a filled-in answer.
 func attributeUsage(in []usageEntry) []usageEntry {
 	claims := map[string]map[string]map[string]bool{} // namespace -> key -> citing citations
-	credOf := map[string]string{}                     // citation -> the record's proven credential ID
+	credOf := map[string]map[string]string{}          // namespace -> citation -> the record's proven credential ID
 	for i := range in {
 		e := &in[i]
 		if e.sel == nil || e.cite == "" {
 			continue
 		}
-		credOf[e.cite] = e.sel.Credential.ID
 		ns := credentialNamespace(e.sel)
+		if credOf[ns] == nil {
+			credOf[ns] = map[string]string{}
+		}
+		credOf[ns][e.cite] = e.sel.Credential.ID
 		byKey := claims[ns]
 		if byKey == nil {
 			byKey = map[string]map[string]bool{}
@@ -168,7 +236,8 @@ func attributeUsage(in []usageEntry) []usageEntry {
 			// The request has no provable identity of its own.
 			e.attrState, e.attrReason = p.CredentialAttributionUnknown, p.CredentialAttributionReasonUnlinked
 		default:
-			owners := claims[credentialNamespace(e.sel)][k]
+			ns := credentialNamespace(e.sel)
+			owners := claims[ns][k]
 			switch {
 			case len(owners) == 1 && owners[e.cite]:
 				e.attrState, e.attrReason = p.CredentialAttributionKnown, ""
@@ -181,7 +250,7 @@ func attributeUsage(in []usageEntry) []usageEntry {
 				cred, same := "", true
 				first := true
 				for cite := range owners {
-					c := credOf[cite]
+					c := credOf[ns][cite]
 					if c == "" {
 						same = false
 						break
@@ -273,7 +342,7 @@ func credentialSelectionMatches(sel p.CredentialSelection, q p.UsageQuery) bool 
 // selection with no usage stays independently queryable and is never
 // filled with a synthetic zero. Records deduplicate by citation, so a
 // retransmission of the same launch adds nothing.
-func selectionsForReport(sels []credentialSelRef, contributed map[string]bool, q p.UsageQuery) []p.CredentialSelection {
+func selectionsForReport(sels []credentialSelRef, contributed, allContributed map[string]bool, q p.UsageQuery) []p.CredentialSelection {
 	out := []p.CredentialSelection{}
 	seen := map[string]bool{}
 	for i := range sels {
@@ -288,11 +357,18 @@ func selectionsForReport(sels []credentialSelRef, contributed map[string]bool, q
 		if q.Credential != "" && r.sel.Credential.ID != q.Credential {
 			continue
 		}
-		// A selection whose launch made provable requests must have
-		// contributed at least one matching request to this report; a
-		// selection with no recorded usage (nil total or a proven zero)
-		// stands on its own.
-		if !contributed[r.cite] && r.sel.Requests != nil && *r.sel.Requests > 0 {
+		// A selection whose collected request evidence provably matched
+		// nothing under this query is outside the intended filters; a
+		// selection whose request rows were never collected (an unreadable
+		// usage original, an ambiguous identity) is only absent, which is
+		// not proof of absence — it stays queryable, with no guessed count.
+		// A device-narrowed query is the one exception: the request rows
+		// carry no authenticated device today, so a row's blank device is
+		// unknown, not a mismatch, and the record's own stated device keeps
+		// it queryable under the device it names.
+		if !contributed[r.cite] && allContributed[r.cite] &&
+			r.sel.Requests != nil && *r.sel.Requests > 0 &&
+			!(q.Device != "" && r.sel.Device == q.Device) {
 			continue
 		}
 		out = append(out, r.sel)
