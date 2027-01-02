@@ -11,7 +11,7 @@ import OpsPosts from './OpsPosts'
 import OpsRules from './OpsRules'
 import OpsRuntime from './OpsRuntime'
 import OpsStorage from './OpsStorage'
-import OpsUsage from './OpsUsage'
+import OpsModelUsage from './OpsModelUsage'
 import RunnerManagement from './RunnerManagement'
 
 // OpsArea is the shell of the 运维与观察 half of the console. It owns the
@@ -36,7 +36,7 @@ const VIEWS: Record<Exclude<OpsSubview, 'posts' | 'runner-config'>, ComponentTyp
   logs: OpsLogs,
   rules: OpsRules,
   storage: OpsStorage,
-  usage: OpsUsage,
+  usage: OpsModelUsage,
 }
 
 export default function OpsArea({
