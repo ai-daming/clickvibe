@@ -347,6 +347,14 @@ func (c *captureCall) update(fn func(*protocol.IntakeCall)) {
 	c.mu.Unlock()
 }
 
+// refreshSelection recomputes the call's credential-selection outcome and
+// launch totals from the call's current outcome and observed request facts
+// (#1194). A call without a selection (no recognized credential evidence)
+// stays without one.
+func (c *captureCall) refreshSelection() {
+	c.update(refreshCallCredentialSelection)
+}
+
 func (c *captureCall) addMissing(gap string) {
 	if c == nil {
 		return

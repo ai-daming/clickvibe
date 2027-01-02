@@ -40,6 +40,9 @@ func buildCredentialReport(ctx context.Context, cfg Config, token string) (proto
 		slog.Warn("intake credential report bootstrap rejected")
 		return protocol.CredentialReport{}, false
 	}
+	// #1194: the same derived key drives per-call credential-selection
+	// derivation; cache it for the selection path (memory only).
+	noteCredentialIDKey(bootstrap.Key)
 	ev := credrecog.Recognize(cfg.Model)
 	usage := ev.Usage(protocol.CredentialScopeDevice, protocol.CredentialRoleIntake, bootstrap.Key)
 	report := protocol.CredentialReport{Node: protocol.CredentialRoleIntake, Usages: []protocol.CredentialUsage{usage}}

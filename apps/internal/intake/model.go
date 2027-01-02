@@ -700,6 +700,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	fail := func(outcome string, err error) (string, error) {
 		if call != nil {
 			call.setOutcome(outcome, redact(err.Error(), m.secrets))
+			call.refreshSelection()
 			if perr := persistCallRetry(call); perr != nil {
 				slog.Warn("intake call archive pending", "reason", "cannot persist model failure record")
 			}
@@ -809,6 +810,17 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		// Explicit --session-dir has the highest precedence in Pi and beats
 		// pre-existing agent/project sessionDir settings and ambient env.
 		launchArgs = injectPrivatePiSessionDir(launchArgs, stateDir)
+	}
+	// #1194: recognize, from this launch's actual private CLI state (the
+	// per-call copy or the conversation's durable generation), which
+	// credential the call uses, and archive the redacted selection with the
+	// call. Recognition runs after provisioning and env-login mapping, so
+	// the provisioned file login is what is recognized — never the ambient
+	// configuration-credential report. A launch without a supported private
+	// state records no selection: an unprovable attribution is omitted,
+	// never guessed.
+	if call != nil && stateCLI != "" && stateDir != "" {
+		applyCallCredentialSelection(call, launchArgs, stateCLI, stateDir)
 	}
 	// Real lookup of the model CLI against the controlled PATH (#1015 tool
 	// selection: modelEnv's toolPath, never an endpoint Env PATH or ambient
@@ -1226,6 +1238,9 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	}
 	persistFailed := false
 	if call != nil {
+		// #1194: final selection outcome/totals from the call's own observed
+		// request facts, before the completed record is persisted.
+		call.refreshSelection()
 		if perr := persistCallRetry(call); perr != nil {
 			// The begin-time record holds the raw input; without the output
 			// record the call is not complete, so never report success while
@@ -1259,6 +1274,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			outcome = "error"
 			if call != nil {
 				call.setOutcome(outcome, redact(retErr.Error(), m.secrets))
+				call.refreshSelection()
 				if perr := persistCallRetry(call); perr != nil {
 					slog.Warn("intake call archive pending", "reason", "cannot persist failure record")
 				}
