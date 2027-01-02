@@ -36,6 +36,16 @@ import (
 var (
 	credentialIDKeyMu  sync.RWMutex
 	credentialIDKeyVal []byte
+	// selectionPeerMu/selectionPeerCapable cache the bootstrap's negotiated
+	// selection-archive capability (#1194): a Server that strict-decodes the
+	// intake archive rejects the whole call record with 400 when it carries
+	// credential_selection, so the selection must stay off the wire toward
+	// such a peer. A fresh process defaults to capable — an up-to-date peer
+	// must archive the selection by default — and the archive write's own
+	// definite 400 (strip-and-retry) corrects an old or rolled-back peer.
+	selectionPeerMu       sync.RWMutex
+	selectionPeerCapable  = true
+	selectionPeerDeferred bool
 )
 
 // noteCredentialIDKey caches the bootstrap-derived key for per-call
@@ -59,6 +69,51 @@ func currentCredentialIDKey() []byte {
 	return credentialIDKeyVal
 }
 
+// noteSelectionPeer caches the bootstrap's negotiated selection-archive
+// answer for the call-archive path. Called by the reporting loop after a
+// successful bounded bootstrap; a bootstrap failure never calls this, so a
+// transient operations outage cannot downgrade the peer.
+func noteSelectionPeer(version int) {
+	capable := version >= protocol.CredentialSelectionArchiveVersion
+	selectionPeerMu.Lock()
+	defer selectionPeerMu.Unlock()
+	if capable && !selectionPeerCapable {
+		selectionPeerDeferred = false
+	}
+	selectionPeerCapable = capable
+}
+
+// downgradeSelectionPeer records the typed fact that the archive endpoint
+// rejected the record with a pre-write 400 while it carried the selection —
+// the old Server's strict decode. Later calls omit the selection at source.
+func downgradeSelectionPeer() {
+	selectionPeerMu.Lock()
+	defer selectionPeerMu.Unlock()
+	selectionPeerCapable = false
+	selectionPeerDeferred = false
+}
+
+// selectionArchiveCapable reports whether the call record may carry the
+// credential selection on the wire right now.
+func selectionArchiveCapable() bool {
+	selectionPeerMu.RLock()
+	defer selectionPeerMu.RUnlock()
+	return selectionPeerCapable
+}
+
+// noteSelectionDeferred logs the explicit absence once per downgraded state:
+// the call is archived without its selection evidence, which the archived
+// record itself marks as missing rather than guessing an attribution.
+func noteSelectionDeferred() {
+	selectionPeerMu.Lock()
+	defer selectionPeerMu.Unlock()
+	if selectionPeerDeferred {
+		return
+	}
+	selectionPeerDeferred = true
+	slog.Warn("intake credential selection deferred: peer does not accept the selection archive")
+}
+
 // applyCallCredentialSelection recognizes, from the launch's actual private
 // CLI state directory, which credential this call used, and archives the
 // redacted selection on the call. argv is the fully composed launch argv
@@ -71,6 +126,14 @@ func currentCredentialIDKey() []byte {
 // observed request facts are final.
 func applyCallCredentialSelection(c *captureCall, argv []string, cli, stateDir string) {
 	if c == nil || cli == "" || stateDir == "" {
+		return
+	}
+	if !selectionArchiveCapable() {
+		// #1194: an old (or rolled-back) Server strict-decodes the intake
+		// archive and rejects the whole call record with 400 when it carries
+		// credential_selection. No selection rides the wire toward it; the
+		// absence is explicit, never guessed.
+		noteSelectionDeferred()
 		return
 	}
 	ev := credrecog.RecognizeIn(argv, stateDir)

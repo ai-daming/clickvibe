@@ -260,7 +260,24 @@ func archiveSpoolEntry(ctx context.Context, sink archiveWriter, dir string) erro
 		}
 	}
 	if err := sink.Archive(ctx, env.Record); err != nil {
-		return err
+		// #1194: an old (or rolled-back) Server strict-decodes the intake
+		// archive and answers a definite pre-write 400 when the record
+		// carries credential_selection. The call archive must still publish:
+		// strip the selection on the wire copy, mark the absence explicitly
+		// in the archived record, downgrade the negotiated capability so
+		// later calls omit the selection at source, and retry once. Any
+		// other failure — transient outage, 409 key conflict, a 400 that
+		// survives the strip — keeps the original error and the spool.
+		if env2, ok := stripSelectionForUnsupportedPeer(env, err); ok {
+			if err2 := sink.Archive(ctx, env2.Record); err2 != nil {
+				return err2
+			}
+			env = env2
+			downgradeSelectionPeer()
+			noteSelectionDeferred()
+		} else {
+			return err
+		}
 	}
 	// The Server confirmed the complete record. Windows cannot remove a
 	// directory that holds an open lock file, so the confirmed primary
@@ -275,6 +292,28 @@ func archiveSpoolEntry(ctx context.Context, sink archiveWriter, dir string) erro
 	occ.Close()
 	occ = nil
 	return os.RemoveAll(dir)
+}
+
+// stripSelectionForUnsupportedPeer reports whether a failed archive write
+// is the old Server's definite pre-write strict-decode rejection (HTTP 400
+// on the archive operation) of a record carrying the credential selection,
+// and returns the wire copy without it plus the explicit missing marker.
+// Nothing is persisted: the spool keeps its evidence until the write truly
+// succeeds, and any other failure keeps its original error.
+func stripSelectionForUnsupportedPeer(env spoolEnvelope, err error) (spoolEnvelope, bool) {
+	var f *intakeapi.Failure
+	if !errors.As(err, &f) || f.Operation != "archive" || f.Reason != "upstream HTTP 400" {
+		return env, false
+	}
+	if env.Record.Call == nil || env.Record.Call.CredentialSelection == nil {
+		return env, false
+	}
+	out := env
+	call := *env.Record.Call
+	call.CredentialSelection = nil
+	out.Record.Call = &call
+	appendMissingRecord(&out.Record, "credential selection not archived: the server does not accept the selection archive")
+	return out, true
 }
 
 // drainArchive lists pending call spools and hands them off using their
