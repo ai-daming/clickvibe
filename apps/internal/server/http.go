@@ -504,6 +504,13 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.serveUsage(w, r)
 			return
 		}
+		// Issue #1197: the admin-restricted runtime projection. Reads ride
+		// the console gate like /api/model-quota-plans and the handler itself
+		// re-checks the verified admin stamp — an ordinary visitor gets 401.
+		if r.URL.Path == p.UsageRuntimePath {
+			s.serveUsageRuntime(w, r)
+			return
+		}
 		if r.URL.Path == "/api/tier" {
 			// The direct tier write accepts JSON bytes with any content type
 			// and has no same-site guard of its own, so the console entry
