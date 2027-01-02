@@ -338,6 +338,13 @@ func (s *Server) logsQuery(ctx context.Context, q p.LogQuery, filter func(p.Even
 		if !q.Match(e) {
 			return
 		}
+		// #1194: the legacy full read projects an admin-only original's
+		// content reference and a journal summary's citation list to the
+		// caller's visibility before they are returned — an ordinary caller
+		// never receives the credential-selection citation. The stored
+		// events and every internal filter above stay raw.
+		e = s.publicEventReferences(ctx, e)
+		e.Text = s.publicJournalBody(ctx, e.Project, e.Issue, e.Kind, e.Text)
 		es = append(es, e)
 		if q.Limit > 0 && len(es)/2 >= q.Limit {
 			keepNewest()

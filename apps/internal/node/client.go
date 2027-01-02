@@ -206,7 +206,12 @@ type Client struct {
 	// bgLog receives the background failures that never reach an error
 	// return. NewClient seeds it with the process default; only Execute
 	// replaces it, before the client is shared with any goroutine.
-	bgLog       *slog.Logger
+	bgLog *slog.Logger
+	// selection is the negotiated credential-selection transport capability
+	// (#1194): the peer's bootstrap answer and its definite private-ingress
+	// refusal decide whether the private kind rides the wire. See
+	// selection_transport.go.
+	selection   selectionPeer
 	reportFault func(string, error)
 }
 
@@ -766,7 +771,7 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 		}
 		path := filepath.Join(c.dir, f.Name())
 		var event p.Event
-		publish := strings.HasSuffix(f.Name(), pendingArtifactSuffix)
+		publish := pendingPublish(f.Name())
 		record := path
 		if publish {
 			if !f.IsDir() {
@@ -791,7 +796,27 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 			return nil
 		}
 		if publish {
+			if privateTransport(path) && !c.selectionPeerCapable() {
+				// #1194: the peer does not accept the private ingress, so the
+				// private bytes must not ride either ingress kind. The entry
+				// stays durably pending per the private retention semantics —
+				// never retired, never downgraded to the ordinary kind — and
+				// the absence of the selection evidence is logged once per
+				// not-capable state. Ordinary entries behind it still publish.
+				c.noteSelectionSkip()
+				continue
+			}
 			if err := c.uploadArtifact(ctx, event, path, wait); err != nil {
+				var unsupported errPrivateUnsupported
+				if errors.As(err, &unsupported) {
+					// #1194: a definite old-peer rejection of the private kind.
+					// Downgrade the negotiated capability, keep the entry
+					// durably pending for recovery on peer upgrade, and let the
+					// pass continue so ordinary work is never blocked behind it.
+					c.downgradeSelectionPeer()
+					c.noteSelectionSkip()
+					continue
+				}
 				if permanentRefusal(err) {
 					if err := retire(err); err != nil {
 						return err

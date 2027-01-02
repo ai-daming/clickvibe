@@ -196,7 +196,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// session files are spooled before the private CLI directory below is
 	// removed. Without an attached journal the span stays nil and the run
 	// behaves exactly as before.
-	span := s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
+	span := s.team.startLaunch(s.me, argv, s.attempt, input, state, sw, s.sel)
 	s.launch = span
 	if span != nil && span.capture != nil && streamClaude && dpx == nil {
 		// The launch capture taps the already-chosen writer (the explicit
@@ -289,7 +289,17 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		received()
 	}
 	var threadID string
+	bind := func() {
+		// The credential-selection binding (#1194): immediately before the
+		// CLI process starts, after provisioning and every launch
+		// preparation that can change the credential inputs — against the
+		// effective exec argv and the launch's own post-provisioning private
+		// state. What is provable here is what the archived selection names,
+		// whatever the CLI changes during the run.
+		s.team.bindLaunchCredential(span, args, state)
+	}
 	stdout, err := func() (string, error) {
+		bind()
 		if dpx != nil {
 			_, err := runModelIsolatedMode(launchCtx, args, argv, dir, "", env, ep.Env, extractor, spanCapture(span), notify, nil, dpx.send, s.readOnlyDir)
 			extractor.flushLine()
@@ -312,7 +322,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			if s.team.sink != nil {
 				_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", "Codex App Server unavailable before turn/start, using exec: "+cause)
 			}
-			span = s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
+			span = s.team.startLaunch(s.me, argv, s.attempt, input, state, sw, s.sel)
 			s.launch = span
 		}
 		if s.native != nil && s.native.cli == nativeCLICodex {
@@ -327,6 +337,9 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 				}
 			}
 		}
+		// The fallback launch binds its own credential immediately before
+		// its actual exec, against the same post-provisioning state.
+		bind()
 		return runModelIsolatedMode(launchCtx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
 			// Streaming stdout/stderr is progress: the member watchdog observes
 			// the process itself, not only its tool calls, so a chatty CLI that

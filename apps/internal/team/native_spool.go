@@ -86,13 +86,26 @@ func spoolNativeCapture(spoolDir string, plan nativeCapturePlan, rawStdout []byt
 	// Per-request usage facts: derived only from the evidence above,
 	// written next to it and summarized inside it. A failure is a spool
 	// failure like an evidence write failure, never silently dropped.
-	counts, err := writeUsageFacts(spoolDir, ev, plan.Launch)
+	counts, facts, err := writeUsageFacts(spoolDir, ev, plan.Launch)
 	if err != nil {
 		return ev, err
 	}
 	ev.UsageCounts = &counts
 	if err := writeNativeEvidence(spoolDir, ev); err != nil {
 		return ev, err
+	}
+	// The credential-selection record (#1194): one actual launch's
+	// selection sidecar beside usage.json, derived only from the configured
+	// facts the round loop carried here and the request evidence above. A
+	// recovery rescan (plan.Sel nil) never fabricates one.
+	if plan.Sel != nil {
+		if err := writeSelectionFacts(spoolDir, *plan.Sel, plan.Attempt, launchSwitch{
+			PreviousProvider: plan.PreviousProvider,
+			PreviousModel:    plan.PreviousModel,
+			SwitchReason:     plan.SwitchReason,
+		}, counts, facts); err != nil {
+			return ev, err
+		}
 	}
 	// The capture outcome is decided from what discovery and copy
 	// observed, shared through nativeDiscovery.ioFailures — never from a

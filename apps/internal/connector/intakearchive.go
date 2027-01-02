@@ -600,7 +600,8 @@ func (e *Engine) archiveRecords(ctx context.Context, scope protocol.IntakeScope,
 		return nil, failStatus(503, "archive", "此部署不支持私有归档读取")
 	}
 	if limit > 0 {
-		return store.IntakeRecords(ctx, protocol.IntakeArchiveFilter{Scope: scope, Kind: kind, Key: key, Limit: limit, After: after})
+		records, err := store.IntakeRecords(ctx, protocol.IntakeArchiveFilter{Scope: scope, Kind: kind, Key: key, Limit: limit, After: after})
+		return projectOwnerIntakeRecords(records), err
 	}
 	var all []protocol.IntakeRecord
 	cursor := after
@@ -618,7 +619,45 @@ func (e *Engine) archiveRecords(ctx context.Context, scope protocol.IntakeScope,
 			return nil, failStatus(500, "archive", "归档记录翻页超出上限")
 		}
 	}
-	return all, nil
+	return projectOwnerIntakeRecords(all), nil
+}
+
+// projectOwnerIntakeRecords is the single owner-facing presentation
+// projection of the connector's archive read boundary (#1194). Every
+// connector caller of Engine.archiveRecords is owner-authorized — the Web
+// read-back handler and the Feishu private export — and the conversation
+// owner is not necessarily an admin, so the admin-only credential-selection
+// record (IntakeCall.CredentialSelection) is stripped here, once, before
+// any serialization. Ordinary call metadata, usage facts and pagination
+// keys stay intact, and the Server's own internal archive read for the
+// admin /api/usage query is unaffected.
+//
+// The projection is non-destructive on both levels. It shallow-copies the
+// IntakeCall value instead of mutating the shared *IntakeCall pointer, and
+// it never replaces a slot in the caller-supplied slice: the store may hand
+// out a slice aliasing its own internal state, so the first record that
+// needs stripping triggers a one-shot copy of the slice, and untouched
+// input is returned as-is. Only the CredentialSelection pointer is
+// replaced; all other fields, including slice-backed metadata and usage
+// facts, stay aliased and unmodified.
+func projectOwnerIntakeRecords(records []protocol.IntakeRecord) []protocol.IntakeRecord {
+	out := records
+	copied := false
+	for i := range records {
+		call := records[i].Call
+		if call == nil || call.CredentialSelection == nil {
+			continue
+		}
+		if !copied {
+			out = make([]protocol.IntakeRecord, len(records))
+			copy(out, records)
+			copied = true
+		}
+		c := *call
+		c.CredentialSelection = nil
+		out[i].Call = &c
+	}
+	return out
 }
 
 // archiveAttachmentBytes reads one original attachment's stored bytes by

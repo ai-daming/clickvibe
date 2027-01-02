@@ -118,7 +118,7 @@ func TestSnapshotCurrentModelCodexShortModelPerRole(t *testing.T) {
 			tm.members = map[string]*member{role: m}
 			tm.busy = map[string]bool{role: true}
 
-			span := tm.startLaunch(m, argv, 1, "in", "", launchSwitch{})
+			span := tm.startLaunch(m, argv, 1, "in", "", launchSwitch{}, launchSelection{})
 			if span == nil {
 				t.Fatal("startLaunch returned no span")
 			}

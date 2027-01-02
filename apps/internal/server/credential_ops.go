@@ -107,6 +107,11 @@ func (s *Server) serveCredentialBootstrap(w http.ResponseWriter, r *http.Request
 		// Server accepts. Old nodes ignore it; new nodes only report quota
 		// observations when the version matches what they implement.
 		QuotaReportVersion: p.CredentialQuotaReportVersion,
+		// #1194: the protocol version of the credential-selection extension
+		// this Server accepts — the private original ingress kind and the
+		// intake call's credential_selection field. Old nodes ignore it; new
+		// nodes keep selection evidence off the wire toward an old Server.
+		SelectionArchiveVersion: p.CredentialSelectionArchiveVersion,
 	}
 	if !intake {
 		runner := requestRunner(r, nil).id

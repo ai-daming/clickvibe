@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -73,7 +72,7 @@ func (c *Client) pendingEvidenceLocked() ([]p.EvidenceItem, error) {
 			continue
 		}
 		path := filepath.Join(c.dir, f.Name())
-		publish := strings.HasSuffix(f.Name(), pendingArtifactSuffix)
+		publish := pendingPublish(f.Name())
 		record := path
 		if publish {
 			if !f.IsDir() {

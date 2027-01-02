@@ -33,7 +33,7 @@ import (
 // member time, and the bounded gaps of originals that could not be read —
 // a partial read never poses as a complete zero.
 func (s *Server) teamUsageFromEvents(ctx context.Context, events []p.Event, project, issue string) ([]usageEntry, []launchRef, []p.LogGap) {
-	entries, launches, gaps := s.readTeamLaunches(ctx, events, project, issue)
+	entries, launches, gaps := s.readTeamLaunches(ctx, events, project, issue, false)
 	return dedupeUsage(entries), launches, gaps
 }
 
@@ -41,8 +41,14 @@ func (s *Server) teamUsageFromEvents(ctx context.Context, events []p.Event, proj
 // and collectTeamUsage: same isolation, launch dedup (newest summary per
 // launch identity wins, so a retransmission never doubles a missing count)
 // and bounded gaps — but the entries stay undeduplicated, so the aggregate
-// query can filter first and dedupe once across both sources.
-func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project, issue string) ([]usageEntry, []launchRef, []p.LogGap) {
+// query can filter first and dedupe once across both sources. withSel
+// selects the admin-private collection of the launch credential-selection
+// sidecars (#1194): only an admin usage query passes true. An ordinary
+// caller (the issue UI, the per-issue projections) never opens a selection
+// original, never attaches a selection and never emits a selection-shaped
+// gap, so the mere existence of a private record stays undisclosed — the
+// public request counts are unchanged.
+func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project, issue string, withSel bool) ([]usageEntry, []launchRef, []p.LogGap) {
 	var out []usageEntry
 	var kept []launchRef
 	var gaps []p.LogGap
@@ -65,7 +71,7 @@ func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project
 		if sum.Kind != "" {
 			continue
 		}
-		digest, evidence := "", ""
+		digest, evidence, selDigest := "", "", ""
 		for _, f := range sum.Files {
 			if f.Rel == p.JournalUsageName && f.Digest != "" {
 				digest = f.Digest
@@ -73,8 +79,16 @@ func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project
 			if f.Rel == legacyEvidenceName && f.Digest != "" {
 				evidence = f.Digest
 			}
+			if (f.Rel == p.CredentialSelectionName || f.Rel == p.CredentialSelectionSpoolName) && f.Digest != "" {
+				selDigest = f.Digest
+			}
 		}
-		ref := launchRef{digest: digest, evidence: evidence, eventID: e.ID, sum: sum, project: project, issue: issue}
+		ref := launchRef{digest: digest, evidence: evidence, selectionDigest: selDigest, eventID: e.ID, sum: sum, project: project, issue: issue}
+		if !withSel {
+			// Admin-private evidence stays sealed on ordinary paths: the
+			// sidecar is not read, not attached and not cited.
+			ref.selectionDigest = ""
+		}
 		id := launchIdentity(sum)
 		if at, seen := at[id]; seen {
 			kept[at] = ref
@@ -83,9 +97,17 @@ func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project
 		at[id] = len(kept)
 		kept = append(kept, ref)
 	}
-	for _, l := range kept {
+	for i := range kept {
+		l := &kept[i]
 		if err := ctx.Err(); err != nil {
 			return out, kept, gaps
+		}
+		// The launch's credential-selection sidecar (#1194) is read back
+		// through the same original store by digest — admin queries only
+		// (withSel, see above); an unreadable or invalid record is a
+		// bounded gap, never a guessed selection.
+		if withSel {
+			l.sel = s.readLaunchSelection(ctx, *l, &gaps)
 		}
 		if l.digest == "" {
 			// A launch archived before the usage pass cites only its
@@ -97,10 +119,10 @@ func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project
 					From:   l.sum.StartedAt, To: l.sum.EndedAt})
 				continue
 			}
-			s.readLaunchUsage(ctx, l, &out, &gaps, l.evidence, legacyJournalUsage, legacyEvidenceName)
+			s.readLaunchUsage(ctx, *l, &out, &gaps, l.evidence, legacyJournalUsage, legacyEvidenceName)
 			continue
 		}
-		s.readLaunchUsage(ctx, l, &out, &gaps, l.digest, decodeJournalUsage, p.JournalUsageName)
+		s.readLaunchUsage(ctx, *l, &out, &gaps, l.digest, decodeJournalUsage, p.JournalUsageName)
 	}
 	return out, kept, gaps
 }

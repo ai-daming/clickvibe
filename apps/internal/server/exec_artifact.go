@@ -48,6 +48,15 @@ func (s *Server) execArtifact(w http.ResponseWriter, r *http.Request, claim stri
 	}
 	q := r.URL.Query()
 	kind, digest, ref := q.Get("kind"), q.Get("digest"), q.Get("ref")
+	// #1194: OriginalPrivateKind is the transport-only ingress of a private
+	// streamed original. It maps onto the ordinary original staging with a
+	// write-time admin visibility marker; GET keeps the ordinary kinds
+	// only. A Server without this mapping validates kind strictly and
+	// rejects the upload before any byte is staged.
+	private := r.Method == http.MethodPut && kind == p.OriginalPrivateKind
+	if private {
+		kind = p.OriginalKind
+	}
 	byRef := r.Method == http.MethodGet && kind == "artifact" && p.ArtifactDigest(ref)
 	if (!p.ArtifactDigest(digest) && !(byRef && digest == "")) ||
 		(kind != "artifact" && kind != p.OriginalKind) || (ref != "" && !byRef) {
@@ -67,6 +76,15 @@ func (s *Server) execArtifact(w http.ResponseWriter, r *http.Request, claim stri
 	if r.Method == http.MethodGet {
 		if q.Get("project") != "" || q.Get("issue") != "" || q.Get("path") != "" {
 			http.Error(w, "artifact downloads use the current claim and an exact reference or digest", http.StatusBadRequest)
+			return
+		}
+		if kind == p.OriginalKind && !s.originalReadable(r.Context(), adir, digest) {
+			// #1194: an admin-only streamed original is closed to an ordinary
+			// claim read too — the exec GET shares the not-found answer, and
+			// an unreadable manifest fails closed. A claim holder never
+			// needs the bytes back: recovery replays the private upload
+			// from its own spool.
+			http.NotFound(w, r)
 			return
 		}
 		if kind == "artifact" {
@@ -109,7 +127,7 @@ func (s *Server) execArtifact(w http.ResponseWriter, r *http.Request, claim stri
 			return
 		}
 	}
-	err = s.acceptExecArtifact(ctx, claim, adir, kind, digest, rel, id, body, drain)
+	err = s.acceptExecArtifact(ctx, claim, adir, kind, digest, rel, id, body, drain, private)
 	if err != nil {
 		execArtifactError(w, err)
 		return
@@ -139,7 +157,7 @@ func execArtifactError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, digest, rel, id string, body io.Reader, drain bool) error {
+func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, digest, rel, id string, body io.Reader, drain, private bool) error {
 	lock, tmp, err := tempwrite.Create(filepath.Dir(adir), tempwrite.DirPrefix)
 	if errors.Is(err, fs.ErrNotExist) {
 		if err = ensureManagedDirUnder(s.root, filepath.Dir(adir)); err != nil {
@@ -163,6 +181,22 @@ func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, dige
 		}
 		if m.Digest != digest {
 			return errArtifactDigest
+		}
+		if private {
+			// #1194: the admin visibility marker is persisted into the staged
+			// payload's manifest before the directory is renamed into place,
+			// so marker and bytes become readable in one atomic step and no
+			// public window exists. The producer asserts the visibility; the
+			// receiver never inspects content to classify. The marker rides
+			// manifest version 2, not a free-standing field: a Server that
+			// predates the marker rejects the version it has always checked
+			// and fails closed, so a rollback over this archive can never
+			// silently serve the private bytes as an ordinary original.
+			m.Version = 2
+			m.Visibility = p.OriginalVisibilityAdmin
+			if err := writeOriginalManifest(payload, m); err != nil {
+				return err
+			}
 		}
 		size = m.Size
 	} else {
@@ -232,6 +266,19 @@ func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, dige
 	}
 	if err == nil && !exists {
 		err = os.Rename(payload, target)
+	}
+	if err == nil && private && exists && kind == p.OriginalKind {
+		// #1194 replay: a private re-upload of an existing same-digest
+		// original keeps the stored bytes and upgrades the on-disk manifest
+		// marker if an earlier public upload left it ordinary. A manifest
+		// that already carries the marker is left untouched. Same-digest
+		// content conflicts keep the existing 422 verdict above.
+		if m, merr := openOriginalManifest(adir, digest); merr == nil &&
+			m.Visibility != p.OriginalVisibilityAdmin {
+			err = persistOriginalVisibility(adir, digest, m)
+		} else if merr != nil && !errors.Is(merr, fs.ErrNotExist) {
+			err = merr
+		}
 	}
 	if err != nil && created {
 		_ = os.Remove(flag)

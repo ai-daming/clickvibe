@@ -400,3 +400,42 @@ func TestCredentialBootstrapQuotaReportVersion(t *testing.T) {
 		t.Fatal("quota_report_version missing from the wire payload")
 	}
 }
+
+func TestCredentialBootstrapSelectionArchiveVersion(t *testing.T) {
+	// The field is omitempty: an older Server's bootstrap payload carries
+	// no selection version, and a node's strict JSON decoding of it still
+	// succeeds with the field left at its zero value — the #1194 selection
+	// evidence then stays off the wire toward that peer.
+	old := []byte(`{"key":"a2V5","projects":[]}`)
+	var b CredentialBootstrap
+	if err := json.Unmarshal(old, &b); err != nil {
+		t.Fatalf("old-server bootstrap without selection_archive_version rejected: %v", err)
+	}
+	if b.SelectionArchiveVersion != 0 {
+		t.Fatalf("unexpected selection version %d on old-server payload", b.SelectionArchiveVersion)
+	}
+	if b.SelectionArchiveVersion >= CredentialSelectionArchiveVersion {
+		t.Fatal("zero version must not advertise selection compatibility")
+	}
+	// A selection-capable Server sends the version, and it survives the
+	// round-trip without any additional configuration.
+	wire, err := json.Marshal(CredentialBootstrap{
+		Key:                     []byte("0123456789abcdef0123456789abcdef"),
+		Projects:                []CredentialProjectModels{},
+		QuotaReportVersion:      CredentialQuotaReportVersion,
+		SelectionArchiveVersion: CredentialSelectionArchiveVersion,
+	})
+	if err != nil {
+		t.Fatalf("marshal bootstrap: %v", err)
+	}
+	b = CredentialBootstrap{}
+	if err := json.Unmarshal(wire, &b); err != nil {
+		t.Fatalf("unmarshal bootstrap: %v", err)
+	}
+	if b.SelectionArchiveVersion != CredentialSelectionArchiveVersion {
+		t.Fatalf("got selection_archive_version %d, want %d", b.SelectionArchiveVersion, CredentialSelectionArchiveVersion)
+	}
+	if !strings.Contains(string(wire), "selection_archive_version") {
+		t.Fatal("selection_archive_version missing from the wire payload")
+	}
+}

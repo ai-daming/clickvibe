@@ -88,6 +88,11 @@ func buildCredentialReport(ctx context.Context, c Config, client *Client, qc *cr
 	if bootstrap.QuotaReportVersion >= p.CredentialQuotaReportVersion {
 		sink = credrecog.NewQuotaSink()
 	}
+	// #1194: the same negotiated answer also gates the credential-selection
+	// transport (the private original ingress kind). A failed bootstrap never
+	// reaches this line, so a transient operations outage cannot downgrade
+	// the peer.
+	client.noteSelectionPeer(bootstrap.SelectionArchiveVersion)
 	report := p.CredentialReport{
 		Node:   client.runnerID,
 		Usages: append(deviceCredentialUsages(c.Models, bootstrap.Key, sink), projectedCredentialUsages(c.Models, bootstrap, bootstrap.Key, sink)...),

@@ -114,6 +114,30 @@ type LaunchSourceJournal interface {
 	SpoolSource(id LaunchIdent, argv []string, stateDir string) error
 }
 
+// LaunchSelectionJournal is implemented by journals that record one actual
+// launch's credential-selection facts (#1194). The facts travel before
+// exec — like SpoolBegin's open marker, so a crash mid-launch still leaves
+// an attributable selection — and the journal binds them to the launch
+// identity when it spools the native capture. A journal without this
+// capability simply records no selection; capture itself never blocks on
+// it.
+type LaunchSelectionJournal interface {
+	SpoolSelection(id LaunchIdent, sel launchSelection, sw launchSwitch) error
+}
+
+// LaunchCredentialJournal is implemented by journals that bind one launch's
+// recognized credential durably before exec (#1194). It runs immediately
+// before the CLI process starts — after provisioning and every launch
+// preparation that can change the credential inputs — against the launch's
+// own post-provisioning private CLI state and the effective exec argv, so
+// the archived selection names the credential the launch actually ran with,
+// whatever the CLI or another writer does to the state during the run. A
+// journal without this capability records the credential unknown; capture
+// itself never blocks on it.
+type LaunchCredentialJournal interface {
+	BindLaunchCredential(id LaunchIdent, argv []string, stateDir string) error
+}
+
 // CLIJournalRoots returns the native-session subpaths a known CLI keeps
 // inside its private CLI state directory. An unknown CLI reports no roots
 // rather than a guess. The identification is the shared nativeCLIFor one,
@@ -164,6 +188,7 @@ type launchSpan struct {
 	spoolErr string
 	stateDir string       // the private CLI state dir, recorded for the durable source association
 	sw       launchSwitch // set when this launch is a fallback attempt (#645); zero otherwise
+	sel      launchSelection
 	capture  *launchCapture
 }
 
@@ -228,7 +253,7 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 // argv disables native persistence by a known flag, one bounded note per
 // member makes the gap observable without spamming the run log. Sanitized
 // production argv never hits this — the note is the bypass indicator.
-func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string, sw launchSwitch) *launchSpan {
+func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string, sw launchSwitch, sel launchSelection) *launchSpan {
 	t.mu.Lock()
 	// An idle board turn has an isolated member view. Allocate from the
 	// same sequence as the member's work, including a concurrent resumption.
@@ -306,6 +331,19 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 				}
 			}
 		}
+		// The configured-selection facts (#1194) bind durably before exec,
+		// the same way the open marker and the source association do: a
+		// crash mid-launch leaves a selection record joinable to this
+		// launch identity, its credential unknown (recognition binds at
+		// BindLaunchCredential time, immediately before the CLI starts).
+		// A journal without selection capability records no selection;
+		// neither path blocks the other.
+		span.sel = sel
+		if sj, ok := t.launch.(LaunchSelectionJournal); ok {
+			if err := sj.SpoolSelection(span.ident, sel, sw); err != nil {
+				span.spoolErr = t.spoolFailureCause(err)
+			}
+		}
 		if m.role == "reviewer" {
 			t.addReviewLaunchLocked(span.ident)
 		}
@@ -333,6 +371,21 @@ func spanCapture(span *launchSpan) *launchCapture {
 	return span.capture
 }
 
+// bindLaunchCredential recognizes and durably binds the launch's actual
+// credential immediately before exec (#1194). A failure is a bounded spool
+// gap: the record keeps the unknown credential, never a guess. Safe on a
+// nil span.
+func (t *team) bindLaunchCredential(span *launchSpan, argv []string, stateDir string) {
+	if span == nil || t.launch == nil {
+		return
+	}
+	if cj, ok := t.launch.(LaunchCredentialJournal); ok {
+		if err := cj.BindLaunchCredential(span.ident, argv, stateDir); err != nil {
+			span.spoolErr = t.spoolFailureCause(err)
+		}
+	}
+}
+
 // harvestLaunch spools the CLI's native session files out of the private
 // state directory. It runs at session return, registered after the
 // RemoveAll defer so it always executes before the directory is gone.
@@ -345,6 +398,13 @@ func (t *team) harvestLaunch(span *launchSpan, stateDir string) bool {
 	if span.capture != nil {
 		rawStdout = span.capture.out.Bytes()
 	}
+	// The selection facts (#1194) were delivered before exec, when the
+	// launch identity was opened; the credential was bound durably by
+	// BindLaunchCredential immediately before the CLI started. SpoolNative
+	// carries the request evidence over the durable pre-exec record and
+	// never re-recognizes: a credential changed during the run stays the
+	// one bound at launch. A journal without selection capability records
+	// no selection; neither path blocks the other.
 	if err := t.launch.SpoolNative(span.ident, span.argv, stateDir, rawStdout, span.sw); err != nil {
 		span.spoolErr = t.spoolFailureCause(err)
 		_ = t.logf(context.Background(), span.ident.Member, span.role, "note", "",

@@ -114,7 +114,7 @@ func (s *Server) ExportLogs(ctx context.Context, q p.LogQuery) (p.LogExport, err
 			exp.Incomplete = append(exp.Incomplete, p.LogGap{Scope: logScope(r.Project, r.Issue), Reason: "导出读取原文失败: " + reason})
 			return exp, err
 		}
-		e = s.projectLogEvent(e, r.Phase)
+		e = s.projectLogEvent(ctx, e, r.Phase)
 		exp.Events = append(exp.Events, e)
 	}
 	m := p.LogManifestFromExport(exp)
@@ -180,7 +180,7 @@ func (s *Server) ExportManifest(ctx context.Context, q p.LogQuery) (p.LogExportM
 		return p.LogExportManifest{}, logIndexErr(err)
 	}
 	for _, r := range rows {
-		page.Events = append(page.Events, s.logItemForRow(r, r.Snippet))
+		page.Events = append(page.Events, s.logItemForRow(ctx, r, r.Snippet))
 	}
 	return p.LogManifestFromPage(page), nil
 }

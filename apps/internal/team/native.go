@@ -125,6 +125,12 @@ type nativeCapturePlan struct {
 	// usage.json so two launches with identical facts never share one
 	// content digest across the original store.
 	Launch LaunchIdent
+	// Sel carries the actual launch's credential-selection facts (#1194):
+	// the configured position before cooldown filtering, the provably
+	// skipped candidates, the launch start and the recognized credential.
+	// It is set only by the live launch path; a recovery rescan builds its
+	// plan without it, so recovery never fabricates a selection.
+	Sel *launchSelection
 }
 
 // nativeCLIFor returns the supported CLI base name of argv[0], or "".

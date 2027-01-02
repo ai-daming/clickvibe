@@ -62,10 +62,11 @@ func usageLaunchOf(id LaunchIdent) *protocol.JournalUsageLaunch {
 
 // writeUsageFacts derives the per-request facts from the normalized
 // evidence, writes spoolDir/usage.json with the launch identity and
-// returns the bounded counts. It runs only on facts already in memory: a
-// failure here is a spool failure like an evidence write failure, never
-// silently dropped.
-func writeUsageFacts(spoolDir string, ev nativeEvidence, launch LaunchIdent) (usageCounts, error) {
+// returns the bounded counts together with the facts themselves — the
+// caller may cite only what the launch actually preserved. It runs only
+// on facts already in memory: a failure here is a spool failure like an
+// evidence write failure, never silently dropped.
+func writeUsageFacts(spoolDir string, ev nativeEvidence, launch LaunchIdent) (usageCounts, []usage.Fact, error) {
 	facts := usageFactsFromEvidence(ev)
 	counts := usageCounts{Requests: len(facts)}
 	for _, f := range facts {
@@ -80,9 +81,9 @@ func writeUsageFacts(spoolDir string, ev nativeEvidence, launch LaunchIdent) (us
 	}
 	body, err := json.Marshal(usageRecord{Launch: usageLaunchOf(launch), Facts: facts, Counts: counts})
 	if err != nil {
-		return counts, err
+		return counts, facts, err
 	}
-	return counts, os.WriteFile(filepath.Join(spoolDir, usageName), body, 0o600)
+	return counts, facts, os.WriteFile(filepath.Join(spoolDir, usageName), body, 0o600)
 }
 
 // originFromSource maps the evidence's per-record source label to the
