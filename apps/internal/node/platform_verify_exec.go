@@ -306,7 +306,10 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	// attempt's own managed scratch root (carrying its HOME and TMPDIR);
 	// the ambient TMPDIR — which on a managed worker hosts every sibling
 	// attempt's workspace — stays out of reach.
-	readable := verifyReadGrants(accepted)
+	readable, err := verifyReadGrants(accepted, work, scratch)
+	if err != nil {
+		return refusedBeforeStartVerifyCommand(cmd, verifyIsolationPrefix+err.Error())
+	}
 	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, toolPath, readable)
 	if err != nil {
 		// A deterministic policy refusal of the requested command itself

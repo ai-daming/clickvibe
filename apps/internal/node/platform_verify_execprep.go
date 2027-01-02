@@ -15,11 +15,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
@@ -202,20 +204,27 @@ func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv [
 	})
 }
 
-// verifyReadGrants returns the managed release directories the selected
-// toolchain needs read access to inside a read-denying sandbox (macOS). A
-// host entry needs only its exact executable grant, which the sandbox helper
-// derives itself; a provisioned release may hold runtime libraries, standard
-// libraries and package-manager files, so its whole release directory is
-// granted read-only, never writable.
-func verifyReadGrants(prepared execprep.Result) []string {
+// verifyReadGrants grants selected managed releases and, on macOS, the
+// verified runtime root of a selected host Go distribution. Go needs its
+// compiler and standard library alongside the executable.
+func verifyReadGrants(prepared execprep.Result, work, scratch string) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
 	for _, sel := range prepared.Selections {
-		if sel.Release != "" && !seen[sel.Release] {
-			seen[sel.Release] = true
-			out = append(out, sel.Release)
+		root := sel.Release
+		if runtime.GOOS == "darwin" && sel.Tool == toolenv.Go && sel.Source == execprep.SourceHost {
+			if goRoot, ok := procenv.GoRootForExe(sel.Entry); ok {
+				validated, err := procenv.TrustedToolDirs([]string{goRoot}, work, []string{scratch})
+				if err != nil {
+					return nil, fmt.Errorf("verify sandbox host Go root: %w", err)
+				}
+				root = validated[0]
+			}
+		}
+		if root != "" && !seen[root] {
+			seen[root] = true
+			out = append(out, root)
 		}
 	}
-	return out
+	return out, nil
 }

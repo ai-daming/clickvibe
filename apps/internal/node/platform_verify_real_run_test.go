@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -146,6 +147,11 @@ func TestPlatformVerifyRealNPMRestoreAndTestFromLocalRegistry(t *testing.T) {
 }
 }`+"\n", srv.URL+"/realreg/-/realreg-1.0.0.tgz", integrity))
 
+	if runtime.GOOS == "darwin" {
+		// Exercise the managed Node distribution. A split Homebrew install
+		// needs libraries outside the platform sandbox's host entry grant.
+		t.Setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+	}
 	scratch, env, toolPath := verifyTestEnv(t, work)
 	cacheRoot := readOnlyCacheRoot(t)
 	cache, closeCache := verifyToolCache(filepath.Join(cacheRoot, "go-build"), work, scratch)
