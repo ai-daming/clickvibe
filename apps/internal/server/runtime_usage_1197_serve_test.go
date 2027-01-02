@@ -3,13 +3,17 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/connector"
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // Issue #1197 workbench serve fixture: hosts the exact runtime-usage
@@ -30,7 +34,9 @@ import (
 // Stable fixture facts (all asserted by TestUsageRuntimeHistory1197):
 //   - project demo, issue t1; team session sess-1197, instance inst-a on
 //     runner 0123456789abcdef (a second runner fedcba9876543210 reports the
-//     same-named model with a different credential — exact runner/scope).
+//     same-named model with a different credential, starts t2 under the new
+//     default, and is then marked offline).
+//   - t1's ident-worker uses the prior model (one initial archived selection).
 //   - launch 7 (member worker): attempt 1 initial, failed with recorded
 //     cause "rate_limit: upstream 429"; the fallback is its own actual
 //     launch 8, attempt 2 failure-switch to backup, outcome confirmed. The
@@ -52,7 +58,11 @@ func TestUsageRuntimeServe1197(t *testing.T) {
 	if addr == "" {
 		t.Skip("RUNTIME_USAGE_SERVE_ADDR not set")
 	}
-	s, _, _ := rt1197Fixture(t)
+	s, _, claim := rt1197Fixture(t)
+	seedRuntimeUsageCohorts1197(t, s, claim)
+	// Keep the online Runner online while the external driver runs.
+	now := s.now()
+	s.now = func() time.Time { return now }
 	// The production handler assembly: the same connector the Server wires
 	// in cmd/clickvibe-server (connector.New + s.Handler), so the Web live
 	// adapter drives the real project list and console routes — not a test
@@ -75,4 +85,42 @@ func TestUsageRuntimeServe1197(t *testing.T) {
 	case <-time.After(30 * time.Minute):
 		_ = srv.Close()
 	}
+}
+
+func seedRuntimeUsageCohorts1197(t *testing.T, s *Server, oldClaim string) {
+	t.Helper()
+	s.leases.Lock()
+	old := s.active[oldClaim]
+	oldJob := old.Job
+	for i := range old.snapshot.Members {
+		member := &old.snapshot.Members[i]
+		if member.ID == "ident-worker" {
+			member.Model, member.Provider = "same-model", "openai"
+		}
+	}
+	s.leases.Unlock()
+	// The existing snapshot already distinguishes the fallback worker. Add
+	// another member's original selection to represent the prior configuration.
+	sum := rt1197Summary(28, 1, "ident-worker", rt1197InstA)
+	sel := rt1197Selection(28, 1, "ident-worker", rt1197InstA, p.CredentialSelectionInitial,
+		p.CredentialOutcomeUnreported, rt1197Cred("a"), "2026-03-01T01:58:00Z")
+	rt1197Archive(t, s, oldJob, sum, sel, `{"version":1,"requests":1,"reported":0}`, nil)
+
+	ctx := context.WithValue(t.Context(), claimRunnerKey{}, runnerIdentity{id: rt1197RunnerB})
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim == "" || job.Issue.ID != "t2" {
+		t.Fatalf("claim new team: issue=%s err=%v", job.Issue.ID, err)
+	}
+	s.leases.Lock()
+	s.active[job.Claim].Started = true
+	s.leases.Unlock()
+	raw, err := json.Marshal(p.TeamSnapshot{
+		Session: "sess-1197-new", Instance: "inst-new",
+		Members: []p.MemberSnapshot{{ID: "worker", Role: "worker", State: "running", Model: "proj-x", Provider: "openai"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.setSnapshot(job.Claim, strings.NewReader(string(raw)), "", "")
+	runtimeOfflineRunner(t, s, rt1197RunnerB)
 }
