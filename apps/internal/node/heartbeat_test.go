@@ -109,6 +109,11 @@ func TestServeReturnsAfterItsBackgroundGoroutines(t *testing.T) {
 
 func serveNode(t *testing.T, cfg Config) (context.CancelFunc, <-chan error) {
 	t.Helper()
+	if cfg.GoBuildCache == "" {
+		// Keep the startup sweep in the fixture. Walking an operator's
+		// shared tool cache can outlast the complete shutdown budget.
+		cfg.GoBuildCache = filepath.Join(t.TempDir(), "go-build")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- Serve(ctx, cfg, "key", "", false, nil) }()

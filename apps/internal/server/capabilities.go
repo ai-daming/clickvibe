@@ -34,7 +34,7 @@ func cloneRunnerCapabilities(c *p.RunnerCapabilities) *p.RunnerCapabilities {
 	if c == nil {
 		return nil
 	}
-	out := &p.RunnerCapabilities{}
+	out := &p.RunnerCapabilities{TaskServices: c.TaskServices}
 	if c.Platform != nil {
 		plat := *c.Platform
 		out.Platform = &plat

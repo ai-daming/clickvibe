@@ -19,6 +19,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/taskservices"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
@@ -226,6 +227,11 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 				go func() {
 					defer background.Done()
 					defer sweeping.Store(false)
+					recoveryCtx, cancelRecovery := context.WithTimeout(beatCtx, 20*time.Second)
+					if err := taskservices.Sweep(recoveryCtx, serviceStateDir(c.Runtime)); err != nil {
+						logger.Warn("task services recovery", "err", p.Diagnostic(err.Error()))
+					}
+					cancelRecovery()
 					// The sweep reports one structured round outcome: one
 					// failed round per failing sweep, whatever it held, the
 					// last redacted failure line, and the bytes its reclaims
@@ -304,6 +310,11 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			// completed result, so a probe pass never delays a claim or a
 			// beat.
 			go cliProbeLoop(beatCtx, client, c)
+			background.Add(1)
+			go func() {
+				defer background.Done()
+				serviceCapabilityLoop(beatCtx, client)
+			}()
 			go reportLoop(beatCtx, client, p.RunnerSnapshot{
 				ID:        client.runnerID,
 				Name:      client.runnerName,
@@ -542,6 +553,9 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 	// mutates the process environment and every flow of this installation
 	// resolves the same cache as the runner's trim.
 	work = withCacheContext(work, c)
+	if len(j.Project.Services) != 0 {
+		work = team.WithServiceState(work, serviceStateDir(c.Runtime))
+	}
 	go func() {
 		last := time.Now()
 		ticker := time.NewTicker(12 * time.Second)

@@ -213,6 +213,10 @@ type Project struct {
 	Guardrails *Guardrails `json:"guardrails,omitempty"`
 
 	CheckEvidence map[int]CheckEvidenceConfig `json:"check_evidence,omitempty"` // per-check project reports, indexed by checks position
+
+	// Services declares the task-scoped container services a check opts
+	// into with the ServiceCheckMarker head; see project_services.go.
+	Services map[string]Service `json:"services,omitempty"`
 }
 
 // IssuePager lets remote hosts stream oldest-first open issues. Prior IDs

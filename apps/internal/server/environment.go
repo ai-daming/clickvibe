@@ -79,7 +79,9 @@ func claimEnvEntries(checks [][]string) []checkenv.Entry {
 	}
 	entries := make([]checkenv.Entry, 0, len(checks))
 	for i, argv := range checks {
-		if len(argv) == 0 {
+		// A service-backed command uses the check image's environment,
+		// independent of the platform and toolchain of the Runner host.
+		if len(argv) == 0 || argv[0] == p.ServiceCheckMarker {
 			continue
 		}
 		entries = append(entries, checkenv.Entry{Index: i, Argv: slices.Clone(argv), Dir: "."})
