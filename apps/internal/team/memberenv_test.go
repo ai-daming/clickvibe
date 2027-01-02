@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -94,8 +95,14 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 				t.Fatalf("%s: shared cache missing: %v", id, err)
 			}
 			home := filepath.Join(tt.dir, "home", id)
-			if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != `-Duser.home="`+home+`"` {
-				t.Fatalf("%s: JAVA_TOOL_OPTIONS = %q, want managed user.home", id, got)
+			wantJVM := `-Duser.home="` + home + `"`
+			if runtime.GOOS == "darwin" {
+				// #1217: the managed JVM runtime temp pin travels in the same
+				// entry, pointed at this member's private tmp.
+				wantJVM += ` -Djava.io.tmpdir="` + tmp + `"`
+			}
+			if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != wantJVM {
+				t.Fatalf("%s: JAVA_TOOL_OPTIONS = %q, want managed %q", id, got, wantJVM)
 			}
 			if w := writableDirs(env); !slices.Equal(w, []string{home, tmp, art, cache}) {
 				t.Fatalf("%s: writableDirs = %v, want only HOME/TMPDIR/ART/GOCACHE", id, w)
@@ -315,8 +322,12 @@ func TestMemberEnvAmbientJVMOptionsNeverCarried(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := filepath.Join(tt.dir, "home", "lead")
-	if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != `-Duser.home="`+home+`"` {
-		t.Fatalf("JAVA_TOOL_OPTIONS must be purely managed, got %q", got)
+	wantJVM := `-Duser.home="` + home + `"`
+	if runtime.GOOS == "darwin" {
+		wantJVM += ` -Djava.io.tmpdir="` + envValue(env, "TMPDIR") + `"`
+	}
+	if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != wantJVM {
+		t.Fatalf("JAVA_TOOL_OPTIONS must be purely managed, got %q want %q", got, wantJVM)
 	}
 	composed := append(procBaseEnv(), env...)
 	for _, kv := range composed {

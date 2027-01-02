@@ -53,12 +53,13 @@ func clearToolchainTestEnv(t *testing.T) {
 
 // useDirectHostProbe substitutes the direct host probe for the sandboxed
 // candidate verification in a non-boundary unit fixture: the fixture's
-// fake binaries prove version/compatibility selection, not the platform
-// boundary. The real sandbox launch is exercised by the dedicated
-// sandboxed-probe fixtures (toolentry_probe_sandbox_test.go), which never
-// install this substitution.
+// fake binaries prove version and compatibility selection without consulting
+// local JDK installations. Fixtures with real probes re-arm the sandbox below.
 func useDirectHostProbe(t *testing.T) {
 	t.Helper()
+	oldHomes := discoverHostJDKHomes
+	discoverHostJDKHomes = func() []jdkHostHome { return nil }
+	t.Cleanup(func() { discoverHostJDKHomes = oldHomes })
 	old := toolchainProbeSandbox
 	toolchainProbeSandbox = func(ctx context.Context, argv []string, parse func(string) string, probeEnv, baseEnv []string, wt, tmp string, extraWritable []string, sels []execprep.Selection) (version, phase, cause string) {
 		if len(argv) == 0 {
@@ -83,6 +84,15 @@ func useDirectHostProbe(t *testing.T) {
 		return parse(string(out)), "", ""
 	}
 	t.Cleanup(func() { toolchainProbeSandbox = old })
+}
+
+func canonicalFixtureDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // useRealSandboxProbe re-arms the production sandboxed candidate probe
@@ -1062,7 +1072,7 @@ func TestToolchainCheckEntrySandboxBoundary(t *testing.T) {
 	}
 	clearToolchainTestEnv(t)
 	t.Setenv("PATH", "") // empty PATH: entry resolution sees no host Go/Node
-	base := t.TempDir()
+	base := sandboxBoundaryTempDir(t)
 	cachePath := filepath.Join(base, "go-build")
 	root := ensureToolsLayout(t, cachePath)
 	spec := toolenv.Spec{Tool: toolenv.Node, Version: defaultNodeVersion}
@@ -1156,6 +1166,9 @@ touch "$XDG_CACHE_HOME/dep-cache-probe" 2>/dev/null && echo dep_cache_write=ok |
 	}
 	if _, err := os.Lstat(root + ".moved"); !os.IsNotExist(err) {
 		t.Fatalf("shared cache root must not be renamed: lstat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "tamper")); !os.IsNotExist(err) {
+		t.Fatalf("shared cache root accepted a write: lstat err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(privateHome, "home-write")); err != nil {
 		t.Fatalf("private HOME write missing: %v", err)

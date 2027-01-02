@@ -77,7 +77,7 @@ func writeHostTool(t *testing.T, dir, name, body string) {
 func TestEntryBareJavacAndJavaProvisionVerifiedJDK(t *testing.T) {
 	clearToolchainTestEnv(t)
 	t.Setenv("PATH", emptyHostPath(t))
-	base := t.TempDir()
+	base := canonicalFixtureDir(t)
 	cachePath := filepath.Join(base, "go-build")
 	root := ensureToolsLayout(t, cachePath)
 	release := publishFamilyRelease(t, root, toolenv.JDK, "21.0.5", map[string]string{
@@ -167,7 +167,7 @@ func TestEntryJREOnlyReleaseRejected(t *testing.T) {
 
 func TestEntryHostJDKCompatibilityAndJREFallback(t *testing.T) {
 	clearToolchainTestEnv(t)
-	base := t.TempDir()
+	base := canonicalFixtureDir(t)
 	hostRoot := filepath.Join(base, "jdk")
 	hostBin := filepath.Join(hostRoot, "bin")
 	writeHostTool(t, hostBin, "java", "#!/bin/sh\necho 'openjdk version \"21.0.5\" 2025-04-15' >&2\n")

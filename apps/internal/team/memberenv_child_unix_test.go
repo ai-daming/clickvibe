@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -45,9 +46,10 @@ mkdir -p "$XDG_CACHE_HOME"
 printf '%s' "$TPID" > "$XDG_CACHE_HOME/identity"
 # The managed HOME is task-specific, not the host home.
 [ "$HOME" != "$HOSTHOME" ] || exit 5
-# The JVM user.home pin is purely managed: it targets the managed HOME and
-# no ambient JVM option string reaches the child.
-[ "$JAVA_TOOL_OPTIONS" = "-Duser.home=\"$HOME\"" ] || { echo "JAVA_TOOL_OPTIONS=$JAVA_TOOL_OPTIONS"; exit 6; }
+# The JVM options are purely managed: they target the managed HOME and, on
+# macOS, the member's own tmp, and no ambient JVM option string reaches the
+# child.
+[ "$JAVA_TOOL_OPTIONS" = "$EXPECTED_JTO" ] || { echo "JAVA_TOOL_OPTIONS=$JAVA_TOOL_OPTIONS"; exit 6; }
 [ -z "${_JAVA_OPTIONS:-}" ] || exit 8
 printf 'OK\n'
 `
@@ -71,11 +73,18 @@ printf 'OK\n'
 	children := make([]*child, 0, len(ids))
 	for _, id := range ids {
 		env := envs[id]
+		// The expected managed JVM options: the user.home pin, plus on macOS
+		// the managed runtime temp pin (#1217) pointed at this member's own
+		// tmp — both inside the single JAVA_TOOL_OPTIONS entry.
+		wantJVM := `-Duser.home="` + filepath.Join(tt.dir, "home", id) + `"`
+		if runtime.GOOS == "darwin" {
+			wantJVM += ` -Djava.io.tmpdir="` + tmps[id] + `"`
+		}
 		// The composed child environment starts from the allowlisted base,
 		// so ambient host cache variables and MAVEN_OPTS never reach it.
 		childEnv := append(append([]string{}, procBaseEnv()...), env...)
 		childEnv = append(childEnv,
-			"TPID="+id, "HOSTHOME="+hostHome)
+			"TPID="+id, "HOSTHOME="+hostHome, "EXPECTED_JTO="+wantJVM)
 		m := &child{id: id, tmp: tmps[id]}
 		other := "member-b"
 		if id == "member-b" {

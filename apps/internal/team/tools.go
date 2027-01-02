@@ -682,21 +682,35 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		// build or a test run left behind by a crash is reaped the same way.
 		// The evidence half streams the redacted dual output into the record's
 		// spool while the command is live and writes the structured exit
-		// facts; the sandbox, watchdog tap, whole-stdout return and error
-		// wording are exactly the old runIsolatedNotify path's.
-		out, execBodies, execGaps, err := s.team.runExecEvidence(execCtx, []string{"sh", "-c", cmd}, s.me.wt, env,
-			s.team.evidenceJournalOf(), execIdent, cmd, s.team.recordSession, s.prog.touch)
+		// facts; the sandbox, watchdog tap and whole-stdout return follow the
+		// old runIsolatedNotify path's shape.
+		fb := newExecFeedback(envTmpDir(env, ""))
+		out, execBodies, execGaps, err := s.team.runExecEvidenceFeedback(execCtx, []string{"sh", "-c", cmd}, s.me.wt, env,
+			s.team.evidenceJournalOf(), execIdent, cmd, s.team.recordSession, s.prog.touch, fb)
 		s.execBodies = execBodies
 		s.execGaps = execGaps
-		// The reply stays bounded: the full redacted output lives in the
-		// record's bodies/stdout.raw, the bound contracts keep their bytes.
-		out = bound(redactSecrets(out))
+		// The reply stays bounded and secret-free: the raw stdout is redacted
+		// once and the feedback renderer bounds it, while the log in the
+		// member's private TMPDIR holds the complete raw output. A failed
+		// command's reply names the exact exit and the log reference first
+		// (#1219), so the fixed head cut keeps the root-cause tail, and the
+		// wrapped original error stays reachable underneath for classification.
+		raw := sanitizeUTF8(redactSecrets(out))
 		if err != nil {
-			err = fmt.Errorf("%w %s", err, oneLine(out))
+			if msg, ok := fb.failureReply(err, raw); ok {
+				err = keepCommandCause(fmt.Errorf("%s", msg), err)
+			} else {
+				err = fmt.Errorf("%w %s", err, oneLine(raw))
+			}
 			if s.observeCommand(cmd, "failed", err.Error()) {
 				err = fmt.Errorf("[Team] New messages in cv_inbox. %w", err)
 			}
 			return "", err
+		}
+		if msg, ok := fb.successReply(raw); ok {
+			out = msg
+		} else {
+			out = bound(raw)
 		}
 		s.observeCommand(cmd, "completed", out)
 		// A completed command is a natural delivery point: claim whatever is

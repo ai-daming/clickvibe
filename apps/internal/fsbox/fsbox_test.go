@@ -113,6 +113,15 @@ func TestArgvWritableInsideReadOnlyComposes(t *testing.T) {
 }
 
 func TestArgvValidationFailures(t *testing.T) {
+	// Pin HOME to an existing controlled directory: the ambient HOME may
+	// sit directly under the root (the managed Linux harness runs with
+	// HOME=/tmp), where filepath.Dir(home) is "/" and fails earlier as the
+	// filesystem root instead of exercising the home-ancestor cases below.
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
 	dir := t.TempDir()
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(dir, link); err != nil {
@@ -142,6 +151,14 @@ func TestArgvValidationFailures(t *testing.T) {
 		{"tmpfs root", Spec{Dir: dir, Tmpfs: []string{"/"}}, "synthetic root"},
 		{"tmpfs collides with bind", Spec{Dir: dir, Writable: []string{other}, Tmpfs: []string{other}}, "collides"},
 		{"relative tmpfs", Spec{Dir: dir, Tmpfs: []string{"tmp"}}, "not absolute"},
+		// An exact host /tmp bind would replace the task-private /tmp tmpfs
+		// with host content (Issue #1217); grants nested under /tmp compose.
+		{"tmp shadow as dir", Spec{Dir: "/tmp"}, "shadow the task-private /tmp"},
+		{"tmp shadow as writable", Spec{Dir: dir, Writable: []string{"/tmp"}}, "shadow the task-private /tmp"},
+		{"tmp shadow as read-only", Spec{Dir: dir, ReadOnly: []string{"/tmp"}}, "shadow the task-private /tmp"},
+		{"tmp shadow as optional read-only", Spec{Dir: dir, OptionalReadOnly: []string{"/tmp"}}, "shadow the task-private /tmp"},
+		{"tmp shadow as alias box", Spec{Dir: dir, Aliases: []Alias{{Host: other, Box: "/tmp"}}}, "shadow the task-private /tmp"},
+		{"tmp shadow as alias host", Spec{Dir: dir, Aliases: []Alias{{Host: "/tmp", Box: other}}}, "shadow the task-private /tmp"},
 	}
 	for _, tc := range cases {
 		argv, err := Argv([]string{"sh"}, tc.spec)
@@ -154,6 +171,74 @@ func TestArgvValidationFailures(t *testing.T) {
 		if argv != nil {
 			t.Errorf("%s: argv returned on failure: %v", tc.name, argv)
 		}
+	}
+}
+
+// TestArgvDefaultTmpTaskPrivate pins the #1217 contract: /tmp is always a
+// synthetic writable task-private tmpfs mounted before every child bind —
+// provided by the primitive when the caller does not list it and kept as a
+// single mount when it does — never the 0555 read-only mount and never
+// remounted read-only by the finalization.
+func TestArgvDefaultTmpTaskPrivate(t *testing.T) {
+	tmpMountPos := func(argv []string) int {
+		for i, a := range argv {
+			if a == "--tmpfs" && i+1 < len(argv) && argv[i+1] == "/tmp" {
+				return i
+			}
+		}
+		return -1
+	}
+	for _, spec := range []Spec{
+		{Dir: t.TempDir()},
+		{Dir: t.TempDir(), SystemRuntime: true},
+		{Dir: t.TempDir(), SystemRuntime: true, Tmpfs: []string{"/tmp"}},
+		{Dir: t.TempDir(), SystemRuntime: true, Tmpfs: []string{"/scratch"}},
+	} {
+		argv, err := Argv([]string{"sh"}, spec)
+		if err != nil {
+			t.Fatalf("Argv(%+v): %v", spec, err)
+		}
+		pos := tmpMountPos(argv)
+		if pos < 0 {
+			t.Fatalf("spec %+v: task-private /tmp tmpfs missing: %v", spec, argv)
+		}
+		if tmpMountPos(argv[pos+1:]) >= 0 {
+			t.Fatalf("spec %+v: /tmp mounted more than once: %v", spec, argv)
+		}
+		if chdir := findArgvIndex(argv, "--chdir"); !(0 < pos && pos < chdir) {
+			t.Fatalf("spec %+v: /tmp tmpfs must precede the child binds (pos %d, chdir %d): %v", spec, pos, chdir, argv)
+		}
+		if slices.Contains(argv, "--perms") {
+			t.Fatalf("spec %+v: /tmp must be writable, not the 0555 read-only mount: %v", spec, argv)
+		}
+		if slices.Contains(finalRemountTargets(t, argv), "/tmp") {
+			t.Fatalf("spec %+v: task-private /tmp remounted read-only: %v", spec, argv)
+		}
+	}
+}
+
+// TestArgvWritableUnderTmpComposes: a grant nested under /tmp composes with
+// the task-private tmpfs like any nested bind — the bind shadows a subtree
+// of the private tmpfs; only the exact /tmp bind is refused.
+func TestArgvWritableUnderTmpComposes(t *testing.T) {
+	managed, err := os.MkdirTemp("/tmp", "fsbox-under-tmp-")
+	if err != nil {
+		t.Fatalf("host /tmp not usable for a nested grant: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(managed) })
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), Writable: []string{managed}})
+	if err != nil {
+		t.Fatalf("nested grant under /tmp refused: %v", err)
+	}
+	tmpPos := -1
+	for i, a := range argv {
+		if a == "--tmpfs" && i+1 < len(argv) && argv[i+1] == "/tmp" {
+			tmpPos = i
+		}
+	}
+	bindPos := findArgvIndex(argv, "--bind")
+	if !(0 < tmpPos && tmpPos < bindPos && slices.Contains(argv[bindPos:], managed)) {
+		t.Fatalf("nested grant must bind after the /tmp tmpfs at its own path: %v", argv)
 	}
 }
 
@@ -270,8 +355,18 @@ func TestArgvOptionalReadOnlySkipsVanishedEntry(t *testing.T) {
 	if _, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), ReadOnly: []string{missing}}); err == nil {
 		t.Fatal("explicit read-only grant with missing path must fail closed")
 	}
-	// Optional entries still cannot grant the home directory or an ancestor.
-	if _, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), OptionalReadOnly: []string{filepath.Dir(homeDir())}}); err == nil || !strings.Contains(err.Error(), "covers the home directory") {
+	// Optional entries still cannot grant the home directory or an
+	// ancestor. HOME is pinned to an existing controlled directory because
+	// the ambient HOME may sit directly under the root (the managed Linux
+	// harness runs with HOME=/tmp), where filepath.Dir(home) is "/" and
+	// fails earlier as the filesystem root instead of as the home-ancestor
+	// case under test.
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	if _, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), OptionalReadOnly: []string{filepath.Dir(home)}}); err == nil || !strings.Contains(err.Error(), "covers the home directory") {
 		t.Fatalf("optional home ancestor not refused: %v", err)
 	}
 }
@@ -319,13 +414,17 @@ func TestArgvHideCoversLast(t *testing.T) {
 	}
 	// The finalization starts after the hide mask, sits entirely before the
 	// terminator, and remounts both the synthetic root and the hide
-	// destination (an empty mask, not a granted tmpfs) read-only. /tmp is
-	// not granted here, so the internal default tmpfs is remounted too.
+	// destination (an empty mask, not a granted tmpfs) read-only. The
+	// task-private /tmp tmpfs stays writable: it is write authority
+	// (Issue #1217), so the finalization never remounts it.
 	targets := finalRemountTargets(t, argv)
-	for _, want := range []string{"/", secret, "/tmp"} {
+	for _, want := range []string{"/", secret} {
 		if !slices.Contains(targets, want) {
 			t.Fatalf("finalization does not remount %q read-only: %v", want, argv)
 		}
+	}
+	if slices.Contains(targets, "/tmp") {
+		t.Fatalf("task-private /tmp remounted read-only: %v", argv)
 	}
 	for i, a := range argv {
 		if a == "--remount-ro" {

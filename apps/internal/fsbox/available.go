@@ -63,21 +63,8 @@ func Available() error {
 	return enforcementProbe(probe, work)
 }
 
-// enforcementProbe runs one sandboxed shell that (1) announces begin and end
-// markers, (2) attempts a write into each read-only location the probe spec
-// grants — the ro-bound canary file, the internal /usr/local mask and the
-// synthetic read-only /tmp, all existing inside the sandbox — (3) verifies
-// the exact read-only mount status of the synthetic root (the --remount-ro
-// / finalization: /proc/mounts is the namespace's own mount table, and a
-// missing or unreadable entry is reported, never read as protection), and
-// (4) exits 0. Every successful write or unverifiable check prints a
-// violation marker; denied writes stay silent, and the end marker proves
-// the payload ran to completion, so a marker-free output is a positive
-// proof of enforcement, not a failed or truncated command. The canary path
-// travels as positional argv data (referenced as "$1"), never interpolated
-// into the shell source, and the write probes use shell builtins (redirects,
-// read) so an unavailable test command can only fail loudly, never masquerade
-// as an effective protection.
+// enforcementProbe exercises the read-only grants, the synthetic root and
+// the writable standard temporary mount in one real sandbox launch.
 func enforcementProbe(probe, work string) error {
 	canary := filepath.Join(probe, "ro", "canary")
 	if err := os.MkdirAll(filepath.Dir(canary), 0o700); err != nil {
@@ -86,29 +73,41 @@ func enforcementProbe(probe, work string) error {
 	if err := os.WriteFile(canary, []byte("clean"), 0o600); err != nil {
 		return fmt.Errorf("fsbox unavailable: probe canary: %w", err)
 	}
-	script := "" +
-		"echo fsbox-probe-begin; " +
-		"if echo x >> \"$1\" 2>/dev/null; then echo fsbox-probe: ro-bind write permitted; fi; " +
-		"if ! IFS= read -r cvline < \"$1\" 2>/dev/null && [ -z \"$cvline\" ]; then echo fsbox-probe: ro-bind canary unreadable; fi; " +
-		"if echo x > /usr/local/fsbox-probe 2>/dev/null; then echo fsbox-probe: mask write permitted; fi; " +
-		"if echo x > /tmp/fsbox-probe 2>/dev/null; then echo fsbox-probe: tmp write permitted; fi; " +
-		// Mountpoint-ancestor write inside the internal /tmp tmpfs: the
-		// canary lives under the probe temp dir, so its parent directory is
-		// an ancestor bubblewrap created inside the synthetic /tmp for the
-		// ro-bind destination — exactly the surface that stayed writable
-		// when only the root and the masks were remounted (Issue #1017).
-		"d=$(dirname \"$1\"); if echo x > \"$d/fsbox-probe\" 2>/dev/null; then echo fsbox-probe: mountpoint-ancestor write permitted; fi; " +
-		// Exact read-only status of the synthetic root: the fourth field of
-		// the namespace's own / line must start with ro. An absent or
-		// unreadable mount table is a violation marker, never a pass. Run
-		// last: it consumes the positional parameters.
-		"set -- $(grep '^[^ ]* / ' /proc/mounts 2>/dev/null | head -n 1); " +
-		"if [ $# -lt 4 ]; then echo fsbox-probe: root mount status unverifiable; " +
-		"elif [ \"$4\" = \"${4#ro}\" ]; then echo fsbox-probe: root mount not read-only; fi; " +
-		"echo fsbox-probe-end"
-	argv, err := Argv([]string{"/bin/sh", "-c", script, "fsbox-probe", canary}, Spec{
+	// Probe an ancestor on the synthetic root even when the canary's
+	// original path is mounted beneath the writable /tmp.
+	const alias = "/fsbox-probe-dir/canary"
+	const script = `
+echo fsbox-probe-begin
+if [ "$(cat "$1" 2>/dev/null)" != clean ]; then
+	echo "fsbox-probe: ro-bind canary unreadable"
+fi
+if (echo x >> "$1") 2>/dev/null; then
+	echo "fsbox-probe: ro-bind write permitted"
+fi
+if (echo x > "${2%/*}/probe") 2>/dev/null; then
+	echo "fsbox-probe: mountpoint-ancestor write permitted"
+fi
+if (echo x > /usr/local/fsbox-probe) 2>/dev/null; then
+	echo "fsbox-probe: mask write permitted"
+fi
+if path=$(mktemp /tmp/fsbox-probe.XXXXXX) &&
+	printf clean > "$path" && [ "$(cat "$path")" = clean ]; then
+	rm -f -- "$path"
+else
+	echo "fsbox-probe: private /tmp write failed"
+fi
+set -- $(grep -m 1 '^[^ ]* / ' /proc/mounts 2>/dev/null)
+case "${4-}" in
+	ro|ro,*) ;;
+	"") echo "fsbox-probe: root mount status unverifiable" ;;
+	*) echo "fsbox-probe: root mount not read-only" ;;
+esac
+echo fsbox-probe-end
+`
+	argv, err := Argv([]string{"/bin/sh", "-c", script, "fsbox-probe", canary, alias}, Spec{
 		Dir:           work,
 		ReadOnly:      []string{canary},
+		Aliases:       []Alias{{Host: canary, Box: alias}},
 		SystemRuntime: true,
 	})
 	if err != nil {

@@ -88,6 +88,11 @@ func (s *Server) Log(ctx context.Context, key string, event p.Event) error {
 	if event.ID == "node.finish" && event.Agent == "runner" && event.Role == "runner" && event.Kind == "decision" {
 		s.rememberReady(ctx, key, event)
 	}
+	// Update the lease after archiveEvent releases the archive lock.
+	// A deduplicated replay can retry a failed binding write.
+	if event.Kind == "profile" {
+		s.bindRegisteredMember(key, event)
+	}
 	if event.Agent == "team" && event.Role == "system" && event.Kind == "start" {
 		return s.started(key)
 	}
@@ -260,9 +265,6 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 		return err
 	}
 	s.recordTeamStorageDiagnostic(event)
-	if event.Kind == "profile" {
-		s.bindRegisteredMember(key, event)
-	}
 	// The index projection is updated best-effort after the authoritative
 	// record is durable: a projection failure leaves an explicit dirty
 	// marker, never a lost log record or a silent stale answer.

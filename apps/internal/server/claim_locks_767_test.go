@@ -725,19 +725,24 @@ func TestCleanIneligibleLeasesRevalidatesUnderAuthority(t *testing.T) {
 	}
 
 	// The snapshot predates the renewal: the renewed lease survives. The
-	// decision is held, so the heartbeat renews directly under the table
-	// lock — exactly what a successful tick's write step does.
+	// decision is held, so the heartbeat renews directly under the claim's
+	// own writer — exactly what a successful tick's write step does.
 	advanceClock(t, s, ttl+time.Minute)
 	parked := s.expiredLeases(pr.Name)
 	if parked[j.Issue.ID] != j.Claim {
 		t.Fatalf("expired snapshot: %v", parked)
 	}
-	s.leases.Lock()
-	if err := s.renewLeaseLocked(s.active[j.Claim], runnerIdentity{id: "r1", name: "r1"}); err != nil {
-		s.leases.Unlock()
+	unlockLease := s.lockLeaseWrite(j.Claim)
+	l, ok := s.leaseSnapshot(j.Claim)
+	if !ok {
+		unlockLease()
+		t.Fatal("claimed lease vanished before the direct renewal")
+	}
+	err = s.renewLease(&l, runnerIdentity{id: "r1", name: "r1"})
+	unlockLease()
+	if err != nil {
 		t.Fatal(err)
 	}
-	s.leases.Unlock()
 	if err := s.cleanIneligibleLeases(ctx, pr, parked); err != nil {
 		t.Fatal(err)
 	}

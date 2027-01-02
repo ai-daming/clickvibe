@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/fsbox"
 )
@@ -58,11 +59,17 @@ func TestFSBoxLinuxBwrapContract(t *testing.T) {
 	if slices.Contains(args, "--unshare-net") {
 		t.Fatalf("network was unshared: %v", args)
 	}
-	if !strings.Contains(joined, "--perms\x000555\x00--tmpfs\x00/tmp") {
-		t.Fatalf("synthetic /tmp must stay read-only: %v", args)
+	// Issue #1217: the sandbox /tmp is the default writable task-private
+	// tmpfs, mounted before the child binds — not the old 0555 read-only
+	// mount, and never an exact host /tmp bind that would shadow it.
+	if !strings.Contains(joined, "--tmpfs\x00/tmp") {
+		t.Fatalf("task-private /tmp tmpfs missing: %v", args)
 	}
-	if strings.Contains(joined, "--bind\x00/tmp\x00/tmp") {
-		t.Fatalf("/tmp was granted writable: %v", args)
+	if strings.Contains(joined, "--perms\x000555\x00--tmpfs\x00/tmp") {
+		t.Fatalf("/tmp is still the read-only 0555 mount: %v", args)
+	}
+	if strings.Contains(joined, "--bind\x00/tmp\x00/tmp") || strings.Contains(joined, "--ro-bind\x00/tmp\x00/tmp") {
+		t.Fatalf("an exact host /tmp bind shadows the task-private tmpfs: %v", args)
 	}
 
 	out, errOut, err := runFSBox(t, work, nil, shDevices(), "")
@@ -74,6 +81,18 @@ func TestFSBoxLinuxBwrapContract(t *testing.T) {
 	out, errOut, err = runFSBox(t, work, nil, shShm(shmPath), "")
 	if err != nil {
 		t.Fatalf("/dev/shm write failed: out=%q stderr=%q err=%v", out, errOut, err)
+	}
+
+	// Issue #1217: a managed process that ignores TMPDIR and writes /tmp
+	// directly lands in the task-private tmpfs; the write succeeds inside
+	// its own launch and never reaches the host /tmp.
+	tmpMarker := fmt.Sprintf("/tmp/fsbox-team-tmp-%d-%d", os.Getpid(), time.Now().UnixNano())
+	out, errOut, err = runFSBox(t, work, nil, fsboxSh(`printf ok > "$1" && cat "$1"`, tmpMarker), "")
+	if err != nil || out != "ok" {
+		t.Fatalf("task-private /tmp write failed: out=%q stderr=%q err=%v", out, errOut, err)
+	}
+	if _, serr := os.Stat(tmpMarker); !os.IsNotExist(serr) {
+		t.Fatalf("sandbox /tmp write reached the host /tmp: %v", serr)
 	}
 
 	out, errOut, err = runFSBox(t, work, nil, shRead(filepath.Join(work, "work.txt")), "")

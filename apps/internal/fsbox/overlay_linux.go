@@ -50,11 +50,25 @@ func validateOverlay(o Overlay, l layout) error {
 	if clean, err := cleanPathShape(o.Box); err != nil || clean != o.Box || o.Box == "/tmp" {
 		return errors.New("project HOME overlay layout: invalid destination")
 	}
-	for _, paths := range [][]string{{"/proc", "/dev"}, l.hide, l.hideInternal, l.tmpfs} {
+	for _, paths := range [][]string{{"/proc", "/dev"}, l.hide, l.hideInternal} {
 		for _, path := range paths {
 			if overlaps(path, o.Box) {
 				return errors.New("project HOME overlay layout: destination overlaps a sandbox mount")
 			}
+		}
+	}
+	// l.tmpfs leads with the standard task-private /tmp (Issue #1217), which
+	// the mount sequence places before every bind and before this overlay:
+	// a HOME destination strictly below /tmp layers onto that private mount
+	// and shadows no other grant. /tmp itself stays rejected, and every
+	// additional caller-granted tmpfs keeps the full overlap check in both
+	// directions.
+	for _, path := range l.tmpfs {
+		if path == "/tmp" && o.Box != path && containsPath(path, o.Box) {
+			continue // strictly inside the task-private /tmp mount
+		}
+		if overlaps(path, o.Box) {
+			return errors.New("project HOME overlay layout: destination overlaps a sandbox mount")
 		}
 	}
 	for _, b := range l.readOnly {
