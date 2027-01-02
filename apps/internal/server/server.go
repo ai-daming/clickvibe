@@ -856,7 +856,9 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		if d.Wait.Kind == "checks" && d.Wait.Fault {
 			x.WaitKind = "external"
 		}
-		if !d.Wait.Next.IsZero() {
+		// A queued handoff's adjudicated phrase (#1199) names a standing
+		// automatic wait, not a scheduled retry: no next clock travels.
+		if !d.Wait.Next.IsZero() && d.Wait.Load == "" {
 			next := d.Wait.Next.UTC()
 			x.WaitNext = &next
 		}
@@ -866,6 +868,15 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		} else {
 			x.Detail = waitLine(d.Wait)
 			x.WaitText = renderWaitLine(d.Wait, true)
+		}
+		// A live dependency note (#1199) rides its real waited-on references
+		// on the queued plain platform handoff's item view: the same note read
+		// below, gone the moment the note clears — no extra state. Only a
+		// plain handoff shows them: a capability wait has its own identity,
+		// and an env, external or claim-retry wait must not borrow a stale
+		// note's dependency references as its own.
+		if d.Wait.Capability == nil && d.Wait.Stage == p.WaitStagePlatform && d.Wait.Platform != "" && len(note.waitingFor) > 0 {
+			x.WaitingFor = note.waitingFor
 		}
 	case reconcilingDelivery(&d, i):
 		// The receipt scan still owns the next action, even between a

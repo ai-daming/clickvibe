@@ -49,25 +49,40 @@ func TestNativeHandoff(t *testing.T) {
 	}
 }
 
+// The plain platform handoff keeps its preference indefinitely as an
+// automatic wait (#1199): an online target that never claims never hands
+// the issue back to another platform, and no window elapses the wait into
+// a pause. A restarted Server inherits no Runner from a previous process.
 func TestNativeHandoffFallback(t *testing.T) {
-	s, _, _, _ := setup(t, false)
+	s, _, pr, _ := setup(t, false)
 	now := s.now()
-	w := &extWait{Stage: p.WaitStagePlatform, Platform: "linux/amd64", Next: now}
-	ctx := claimContext(t.Context(), "darwin/arm64")
-	if s.preferNative(ctx, w) {
-		t.Fatal("unobserved target blocked work")
-	}
+	s.now = func() time.Time { return now }
+	linux := claimContext(context.WithValue(t.Context(), claimRunnerKey{}, runnerIdentity{id: "aaaaaaaaaaaaaaaa"}), "linux/amd64")
+	mac := claimContext(t.Context(), "darwin/arm64")
 	beat := p.RunnerSnapshot{ID: "aaaaaaaaaaaaaaaa", Version: "dev", Capacity: 1, StartedAt: now}
 	if err := s.heartbeat(beat, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	s.observePlatform(claimContext(context.WithValue(t.Context(), claimRunnerKey{}, runnerIdentity{id: beat.ID}), w.Platform))
-	if !s.preferNative(ctx, w) {
-		t.Fatal("target lost")
+	s.observePlatform(linux)
+	j, err := s.Claim(mac)
+	if err != nil || j.Claim == "" {
+		t.Fatalf("claim: %+v %v", j, err)
 	}
-	w.Next = now.Add(-3 * time.Minute)
-	if s.preferNative(ctx, w) {
-		t.Fatal("preference did not expire")
+	if err = s.Finish(mac, j.Claim, p.Result{Status: "wait", Summary: "native", Wait: &p.WaitFailure{Stage: p.WaitStagePlatform, Platform: "linux/amd64", Reason: "native"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Well past any preference window: the target stays online but never
+	// claims, so the original platform still yields and no pause is armed.
+	now = now.Add(waitBackoff(1, "model") + 3*time.Minute)
+	if err := s.heartbeat(beat, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	s.observePlatform(linux)
+	if got, err := s.Claim(mac); err != nil || got.Claim != "" {
+		t.Fatalf("unclaimed target handed work back: %v %v", got.Claim, err)
+	}
+	if d := readDecisionOr(t, t.Context(), pr, "opaque"); d.Hold != "" || d.Wait == nil || d.Wait.Platform != "linux/amd64" {
+		t.Fatalf("hold %q wait %+v, want the open automatic wait", d.Hold, d.Wait)
 	}
 	beat.StartedAt = now.Add(time.Second)
 	if err := s.heartbeat(beat, "", ""); err != nil {
