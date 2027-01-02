@@ -8,6 +8,8 @@ package team
 // selected for the command.
 
 import (
+	"path/filepath"
+
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
@@ -58,8 +60,11 @@ func toolchainAdditions(plan *toolPlan, resolved map[toolenv.Tool]*resolvedTool,
 		additions = append(additions, "JAVA_HOME="+jdk.javaHome)
 	}
 	if anyManaged {
-		_, private := toolchainPrivateEnvTools(tools, tmp)
-		additions = append(additions, private...)
+		home := taskEnvValue(env, "HOME")
+		if !filepath.IsAbs(home) {
+			home = toolEnvPrivateHome(tmp)
+		}
+		additions = append(additions, toolchainHomeEnv(tools, home, tmp)...)
 	} else if plan.needs(toolenv.Go) {
 		// Host Go still may not download a different toolchain past the
 		// selected one.

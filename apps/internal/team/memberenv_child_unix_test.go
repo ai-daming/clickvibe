@@ -16,15 +16,10 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 )
 
 func TestMemberEnvRealChildConcurrentIdentityIsolation(t *testing.T) {
 	t.Setenv("GOCACHE", "")
-	for _, spec := range gocache.ToolCacheSpecs {
-		t.Setenv(spec.Env, "")
-	}
 	// Ambient host values that must never reach or steer the children.
 	hostHome := t.TempDir()
 	t.Setenv("HOME", hostHome)
@@ -34,7 +29,6 @@ func TestMemberEnvRealChildConcurrentIdentityIsolation(t *testing.T) {
 	cfgCache := filepath.Join(t.TempDir(), "go-build")
 	tt := &team{dir: t.TempDir(), cachePath: cfgCache}
 	defer tt.releaseCacheLease()
-	toolsRoot := gocache.ToolCacheRoot(cfgCache)
 
 	script := `set -eu
 other_tmp="$1"; other_id="$2"
@@ -46,9 +40,9 @@ while [ ! -f "$other_tmp/identity" ]; do
 done
 got=$(cat "$other_tmp/identity")
 [ "$got" = "$other_id" ] || { echo "sibling identity $got, want $other_id"; exit 3; }
-# The managed Maven repo redirect is explicit; no ambient -Duser.home or
-# ambient repo path is reintroduced.
-[ "$MAVEN_OPTS" = "-Dmaven.repo.local=$EXPECTED_REPO" ] || { echo "MAVEN_OPTS=$MAVEN_OPTS"; exit 4; }
+[ -z "${MAVEN_OPTS:-}${GOMODCACHE:-}" ] || exit 4
+mkdir -p "$XDG_CACHE_HOME"
+printf '%s' "$TPID" > "$XDG_CACHE_HOME/identity"
 # The managed HOME is task-specific, not the host home.
 [ "$HOME" != "$HOSTHOME" ] || exit 5
 # The JVM user.home pin is purely managed: it targets the managed HOME and
@@ -64,7 +58,7 @@ printf 'OK\n'
 		cmd     *exec.Cmd
 		out     strings.Builder
 	}
-	envs, tmps, repos := map[string][]string{}, map[string]string{}, map[string]string{}
+	envs, tmps := map[string][]string{}, map[string]string{}
 	for _, id := range ids {
 		env, err := tt.memberEnv(&member{id: id})
 		if err != nil {
@@ -72,11 +66,7 @@ printf 'OK\n'
 		}
 		envs[id] = env
 		tmps[id] = envValue(env, "TMPDIR")
-		repo := strings.TrimPrefix(envValue(env, "MAVEN_OPTS"), "-Dmaven.repo.local=")
-		if repo == "" {
-			t.Fatalf("%s: no managed repo redirect in %q", id, envValue(env, "MAVEN_OPTS"))
-		}
-		repos[id] = repo
+
 	}
 	children := make([]*child, 0, len(ids))
 	for _, id := range ids {
@@ -85,7 +75,7 @@ printf 'OK\n'
 		// so ambient host cache variables and MAVEN_OPTS never reach it.
 		childEnv := append(append([]string{}, procBaseEnv()...), env...)
 		childEnv = append(childEnv,
-			"TPID="+id, "HOSTHOME="+hostHome, "EXPECTED_REPO="+repos[id])
+			"TPID="+id, "HOSTHOME="+hostHome)
 		m := &child{id: id, tmp: tmps[id]}
 		other := "member-b"
 		if id == "member-b" {
@@ -131,24 +121,11 @@ printf 'OK\n'
 		}
 		seen[m.tmp] = m.id
 	}
-	// The shared regenerable caches resolve into the managed tools root for
-	// both children; identity-scoped tool homes stay per-member.
-	for _, k := range []string{"GOMODCACHE", "npm_config_cache", "PIP_CACHE_DIR"} {
-		var first string
-		for _, m := range children {
-			env, err := tt.memberEnv(&member{id: m.id})
-			if err != nil {
-				t.Fatal(err)
-			}
-			v := envValue(env, k)
-			if !strings.HasPrefix(v, toolsRoot+string(filepath.Separator)) {
-				t.Fatalf("%s for %s = %q, want under %s", k, m.id, v, toolsRoot)
-			}
-			if first == "" {
-				first = v
-			} else if v != first {
-				t.Fatalf("%s differs between members: %q vs %q", k, first, v)
-			}
+	for _, id := range ids {
+		home := filepath.Join(tt.dir, "home", id)
+		got, err := os.ReadFile(filepath.Join(home, ".cache", "identity"))
+		if err != nil || string(got) != id {
+			t.Fatalf("%s: private HOME cache marker = %q, %v", id, got, err)
 		}
 	}
 	// A real JVM child, when a JDK is present on the host, proves the pin is

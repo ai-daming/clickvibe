@@ -1093,6 +1093,17 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 	if err := project.ValidateCheckEvidence(); err != nil {
 		return err
 	}
+	var env []string
+	var publishHome func()
+	if len(project.Checks) > 0 {
+		var closeHome func()
+		var err error
+		env, publishHome, closeHome, err = t.startCheckHome(ctx)
+		if err != nil {
+			return err
+		}
+		defer closeHome()
+	}
 	var passed, scopes []string
 	for i, argv := range project.Checks {
 		desc := fmt.Sprintf("check %d (%s)", i, checkCommand(argv))
@@ -1135,7 +1146,7 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
 		var observedCommit string
 		meta := checkEvidenceRun{Index: i, Phase: phase, Baseline: baseline, ObservedCommit: &observedCommit,
-			Requirement: requirement, RequirementErr: requirementErr, Families: families}
+			Requirement: requirement, RequirementErr: requirementErr, Families: families, Env: env}
 		if cfg, ok := project.CheckEvidence[i]; ok {
 			desc = t.checkDiagnostic(desc)
 			meta.Config = cfg
@@ -1190,6 +1201,9 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		if meta.Tests != nil {
 			scopes = append(scopes, t.checkDiagnostic(fmt.Sprintf("check %d evidence scope: %s", i, checkTestScope(meta.Tests))))
 		}
+	}
+	if publishHome != nil && ctx.Err() == nil {
+		publishHome()
 	}
 	t.mu.Lock()
 	t.checksDesc = strings.Join(passed, "\n")

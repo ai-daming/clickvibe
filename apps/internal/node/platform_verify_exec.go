@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,6 +64,27 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 			"attempt scratch: "+p.DiagnosticTail(err.Error()), nil)
 	}
 	defer os.RemoveAll(scratch)
+	// A configured managed cache seeds the attempt's private HOME from this
+	// project's baseline. Commands are member supplied, so this path only
+	// reads the baseline and never promotes artifacts back into it.
+	if project := req.Binding.Project; project != "" {
+		if cachePath := gocache.FromContext(ctx); cachePath != "" {
+			home := filepath.Join(scratch, "home")
+			ph, perr := gocache.PrepareProjectHome(cachePath, project, home, work, scratch)
+			if ph != nil {
+				defer ph.Close()
+			}
+			if perr != nil {
+				logger := c.bgLog
+				if logger == nil {
+					logger = slog.Default()
+				}
+				logger.Warn("platform verify project HOME prepare failed",
+					"request", req.RequestID,
+					"err", p.ExecutionDiagnosticSummary(perr.Error(), p.PlatformVerifyMaxGapRunes))
+			}
+		}
+	}
 	env, toolPath, err := verifyAttemptEnv(work, scratch)
 	if err != nil {
 		return untestedVerifyReceipt(req, claim, p.DiagnosticTail(err.Error()), nil)

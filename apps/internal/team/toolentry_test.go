@@ -38,9 +38,6 @@ import (
 // from a test that drives memberEnv and the toolchain entry.
 func clearToolchainTestEnv(t *testing.T) {
 	t.Helper()
-	for _, spec := range gocache.ToolCacheSpecs {
-		t.Setenv(spec.Env, "")
-	}
 	for _, k := range []string{
 		"MAVEN_OPTS", "GOCACHE", "GOENV", "GOTOOLCHAIN", "GOPATH", "GOBIN", "GOTMPDIR",
 		"GOWORK", "GO111MODULE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
@@ -1077,7 +1074,7 @@ echo "home=$HOME"
 echo "xdg=$XDG_CONFIG_HOME"
 echo "npmrc=$NPM_CONFIG_USERCONFIG"
 echo "tmp=$TMPDIR"
-echo "npmcache=$npm_config_cache"
+echo "npmcache=${npm_config_cache:-}"
 mkdir -p "$XDG_CONFIG_HOME" "$HOME/.cache" 2>/dev/null && echo config_mkdir=ok || echo config_mkdir=denied
 touch "$HOME/home-write" 2>/dev/null && echo home_write=ok || echo home_write=denied
 touch "$XDG_CONFIG_HOME/config-write" 2>/dev/null && echo config_write=ok || echo config_write=denied
@@ -1087,7 +1084,7 @@ mv "$release" "$release.moved" 2>/dev/null && echo release_rename=ok || echo rel
 touch "$root/tamper" 2>/dev/null && echo ancestor_write=ok || echo ancestor_write=denied
 mv "$root" "$root.moved" 2>/dev/null && echo ancestor_rename=ok || echo ancestor_rename=denied
 touch sandbox-ok 2>/dev/null && echo workdir_write=ok || echo workdir_write=denied
-touch "$npm_config_cache/dep-cache-probe" 2>/dev/null && echo dep_cache_write=ok || echo dep_cache_write=denied
+touch "$XDG_CACHE_HOME/dep-cache-probe" 2>/dev/null && echo dep_cache_write=ok || echo dep_cache_write=denied
 `
 	release := writeFakeRelease(t, root, spec, script)
 	before := fakeReleaseTreeDigest(t, release)
@@ -1121,13 +1118,13 @@ touch "$npm_config_cache/dep-cache-probe" 2>/dev/null && echo dep_cache_write=ok
 	}
 	text := out
 	privateTmp := filepath.Join(teamDir, "tmp", "@checks")
-	privateHome := filepath.Join(privateTmp, "home")
+	privateHome := filepath.Join(teamDir, "home", "@checks")
 	for _, want := range []string{
 		"home=" + privateHome,
 		"xdg=" + filepath.Join(privateHome, ".config"),
 		"npmrc=" + filepath.Join(privateHome, ".npmrc"),
 		"tmp=" + privateTmp,
-		"npmcache=" + filepath.Join(root, "npm"),
+		"npmcache=\n",
 		"config_mkdir=ok",
 		"home_write=ok",
 		"config_write=ok",
@@ -1155,8 +1152,8 @@ touch "$npm_config_cache/dep-cache-probe" 2>/dev/null && echo dep_cache_write=ok
 	if _, err := os.Stat(filepath.Join(privateHome, "home-write")); err != nil {
 		t.Fatalf("private HOME write missing: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "npm", "dep-cache-probe")); err != nil {
-		t.Fatalf("shared dependency cache write missing: %v", err)
+	if _, err := os.Stat(filepath.Join(privateHome, ".cache", "dep-cache-probe")); err != nil {
+		t.Fatalf("private dependency cache write missing: %v", err)
 	}
 }
 

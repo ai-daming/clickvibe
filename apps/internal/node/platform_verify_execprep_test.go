@@ -248,12 +248,16 @@ func TestPlatformVerifyProvisionedNodeRunsInCheckout(t *testing.T) {
 	prefixVerifyHostNode(t, "v20.0.0", "")
 	cachePath := filepath.Join(t.TempDir(), "go-build")
 	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime"), GoBuildCache: cachePath}
-	work := filepath.Join(cfg.Runtime, verifyDirName, req.RequestID+"-1", "work")
+	parent, err := filepath.EvalSymlinks(filepath.Dir(cfg.Runtime))
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(parent, filepath.Base(cfg.Runtime), verifyDirName, req.RequestID+"-1", "work")
 	hostHome := os.Getenv("HOME")
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"--version\" ]; then echo v22.14.0; exit 0; fi\n" +
 		"if [ \"$1\" = \"probe.js\" ]; then\n" +
-		"  [ \"$PWD\" = " + shQuoted(work) + " ] || exit 12\n" +
+		"  [ \"$(pwd -P)\" = " + shQuoted(work) + " ] || exit 12\n" +
 		"  [ -f probe.js ] || exit 13\n" +
 		"  [ \"$HOME\" != " + shQuoted(hostHome) + " ] || exit 14\n" +
 		"  echo verified-probe\n" +
