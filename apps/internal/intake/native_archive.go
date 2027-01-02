@@ -118,6 +118,10 @@ func salvageCLIState(dir string, env *spoolEnvelope) (bool, error) {
 		} else {
 			call.Facts, _ = usage.Merge(call.Facts, callFacts)
 		}
+		// #1194: the salvaged call's observed request facts just changed —
+		// recompute the credential selection's outcome and launch totals
+		// from them (crash recovery covers the same facts as the live path).
+		refreshCallCredentialSelection(call)
 		removable = append(removable, state)
 		changed = true
 	}
@@ -187,6 +191,15 @@ func archiveSpoolEntry(ctx context.Context, sink archiveWriter, dir string) erro
 		return fmt.Errorf("native session salvage failed: %w", err)
 	} else if salvaged {
 		changed = true
+	}
+	// #1194: the interrupted/crash-recovered record's final outcome is now
+	// known — recompute the credential selection's outcome and totals from
+	// it and the record's observed facts.
+	if env.Record.Call != nil && env.Record.Call.CredentialSelection != nil {
+		// A re-refresh is idempotent, so persisting the rewritten record is
+		// always safe; the flag keeps the first rewritten version durable.
+		changed = true
+		refreshCallCredentialSelection(env.Record.Call)
 	}
 	if changed {
 		if err := persistSpoolEnvelope(dir, env); err != nil {
