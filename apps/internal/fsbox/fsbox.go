@@ -30,8 +30,10 @@
 //	                                     // /etc runtime entries (Issue #1017)
 //	    Hide:          []string{...},    // mount aliases masked inside an
 //	                                     // exposed directory
-//	    Tmpfs:         []string{"/tmp"}, // synthetic private dirs, only
-//	                                     // when the caller grants them
+//	    Tmpfs:         []string{"/scratch"}, // extra synthetic private dirs;
+//	                                     // /tmp is always provided as the
+//	                                     // writable task-private tmpfs
+//	                                     // (Issue #1217)
 //	})
 //
 // Descendants are covered because the confinement lives in the kernel
@@ -106,9 +108,14 @@ type Spec struct {
 	// (/usr/local, /etc/ssl/private) are applied without any Hide entry.
 	Hide []string
 	// Tmpfs creates synthetic empty writable directories in the sandbox
-	// (for example /tmp). Each entry is a grant: write permission is not
-	// expanded beyond this list, matching the earlier box where /tmp was
-	// not writable.
+	// (for example a scratch mount). /tmp is always provided as the writable
+	// task-private tmpfs (Issue #1217) — a fresh per-launch mount placed
+	// before every child bind, so a process that ignores TMPDIR and writes
+	// /tmp directly stays inside its own task, invisible to the host /tmp
+	// and to concurrent tasks — and need not be listed; an explicit entry
+	// spells out the same mount and is deduplicated. Entries beyond /tmp
+	// are grants: write permission is not expanded beyond this list and
+	// the task-private /tmp.
 	Tmpfs []string
 	// Aliases bind a host path (a file or directory, reached without
 	// crossing a symlink) at a different sandbox path — the primitive used
@@ -221,16 +228,13 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 		"--dev", "/dev",
 		"--tmpfs", "/dev/shm",
 	}
-	if !spec.hasTmpfs("/tmp") {
-		// A read-only synthetic /tmp: it holds no host content and is not
-		// writable, matching the earlier box where /tmp was part of the
-		// read-only root (managed processes receive their writable TMPDIR
-		// as an explicit grant of #1015). The directory must exist because
-		// bubblewrap itself mounts a private tmpfs over /tmp before exec,
-		// which is what keeps a nested sandbox launchable inside this one
-		// (Issue #1017 nested isolation entry).
-		out = append(out, "--perms", "0555", "--tmpfs", "/tmp")
-	}
+	// l.tmpfs holds the task-private /tmp (default or explicitly listed,
+	// Issue #1217) and every other caller-granted tmpfs. They are mounted
+	// here — before the working directory and every child bind — so a grant
+	// nested under /tmp composes by shadowing a subtree of the private
+	// tmpfs, never the reverse, and the writable /tmp keeps a nested
+	// bubblewrap launchable (it mounts its own private /tmp over this one
+	// before exec, Issue #1017 nested isolation entry).
 	for _, t := range l.tmpfs {
 		out = append(out, "--tmpfs", t)
 	}
@@ -274,10 +278,11 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 	}
 	// Read-only finalization comes after every mount and after the symlink
 	// assembly (symlinks are created on the still-writable synthetic root
-	// and masks): the synthetic root, the default 0555 /tmp and the empty
-	// masks must stay default-mode while bubblewrap creates bind destination
-	// directories and links inside them, and are remounted read-only once
-	// the mount tree is complete (see finalize.go).
+	// and masks): the synthetic root and the empty masks must stay
+	// default-mode while bubblewrap creates bind destination directories and
+	// links inside them, and are remounted read-only once the mount tree is
+	// complete (see finalize.go). The task-private /tmp keeps its own mount
+	// flags: it is write authority (Issue #1217) and is never remounted.
 	out = finalizeReadOnly(out, l)
 	out = append(out, "--")
 	return append(out, argv...), nil
@@ -290,20 +295,10 @@ func roBindFlag(b bind) string {
 	return "--ro-bind"
 }
 
-func (s Spec) hasTmpfs(path string) bool {
-	p := filepath.Clean(path)
-	for _, t := range s.Tmpfs {
-		if filepath.Clean(t) == p {
-			return true
-		}
-	}
-	return false
-}
-
 // validate turns spec into the canonical layout, failing closed on every
 // path that is not an explicit, resolvable, disjoint grant.
 func validate(spec Spec) (layout, error) {
-	var l layout
+	l := layout{tmpfs: []string{"/tmp"}}
 	home := homeDir()
 
 	if len(spec.Dir) == 0 || !filepath.IsAbs(spec.Dir) {
@@ -453,6 +448,9 @@ func validate(spec Spec) (layout, error) {
 		if box == "/" {
 			return layout{}, errors.New("fsbox alias: refusing to bind at the sandbox root")
 		}
+		if box == "/tmp" {
+			return layout{}, fmt.Errorf("fsbox alias[%d]: bind would shadow the task-private /tmp", i)
+		}
 		if boxTaken[box] {
 			return layout{}, fmt.Errorf("fsbox alias[%d]: box path %q collides with another bind", i, box)
 		}
@@ -510,6 +508,9 @@ func validate(spec Spec) (layout, error) {
 		p := filepath.Clean(t)
 		if p == "/" {
 			return layout{}, errors.New("fsbox tmpfs: refusing to replace the synthetic root")
+		}
+		if p == "/tmp" {
+			continue // The standard mount is already first, before any child mounts.
 		}
 		for _, b := range append(append([]bind{}, l.readOnly...), l.writable...) {
 			if b.box == p {
@@ -780,6 +781,9 @@ func (l layout) maskedAbove(p string) bool {
 		}
 	}
 	for _, m := range l.tmpfs {
+		if m == "/tmp" {
+			continue // Child binds are mounted on top of the standard tmpfs.
+		}
 		if containsPath(m, p) {
 			return true
 		}
@@ -880,6 +884,9 @@ func cleanPathShape(p string) (string, error) {
 	clean := filepath.Clean(p)
 	if clean == "/" {
 		return "", errors.New("refusing to expose the filesystem root")
+	}
+	if clean == "/tmp" {
+		return "", errors.New("binding the host /tmp would shadow the task-private /tmp mount")
 	}
 	return clean, nil
 }

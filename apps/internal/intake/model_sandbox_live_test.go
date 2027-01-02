@@ -5,7 +5,7 @@ package intake
 // Live boundary evidence of the sandboxed production model entry (#1017):
 // an actual bubblewrap launch through the production invoke path
 // (requireEvidence runner with a captured call) proves with real allow/deny
-// records that unrelated host content is unreadable, /tmp is not writable,
+// records that unrelated host content is unreadable, /tmp is task-private,
 // the granted scratch is writable and the intentional lock FD survives the
 // isolation handoff. Skipped only when the host cannot run the primitive at
 // all; the skip states the unverified scope.
@@ -67,12 +67,14 @@ func TestModelSandboxProductionEntryBoundaryLive(t *testing.T) {
 	scratch := t.TempDir()
 	result := filepath.Join(scratch, "result.txt")
 	out := filepath.Join(scratch, "out.txt")
+	probeName := fmt.Sprintf("/tmp/cv-intake-model-live-%d", os.Getpid())
+	t.Cleanup(func() { os.Remove(probeName) })
 	script := writeFakeCLI(t, "pi", `
 {
   printf 'secret: '; cat "$FAKE_BOUNDARY_FILE" 2>&1 || true
   printf 'listing: '; ls "$FAKE_BOUNDARY_DIR" 2>&1 || true
-  if (echo probe > /tmp/cv-probe); then echo tmpwrite-succeeded; else echo tmpwrite-denied; fi
-  if cat /tmp/cv-probe; then echo tmpread-succeeded; else echo tmpread-denied; fi
+  if (echo probe > "$FAKE_BOUNDARY_TMP"); then echo tmpwrite-succeeded; fi
+  if [ "$(cat "$FAKE_BOUNDARY_TMP")" = probe ]; then echo tmpread-succeeded; fi
   printf 'fd3: '; ([ -e /proc/self/fd/3 ] && echo present) || echo absent
   gopath="$(command -v go)"
   printf 'gowhich: %s\n' "$gopath"
@@ -91,6 +93,7 @@ printf 'done'
 	t.Setenv("FAKE_BOUNDARY_DIR", unrelated)
 	t.Setenv("FAKE_BOUNDARY_RECORD", result)
 	t.Setenv("FAKE_BOUNDARY_OUT", out)
+	t.Setenv("FAKE_BOUNDARY_TMP", probeName)
 
 	q := dialog.Request{Scope: "sandbox-live"}
 	rc := newRoundCapture(configForSandboxTest(t), "", q, nil)
@@ -112,22 +115,16 @@ printf 'done'
 		{"listing", "listing: ls: cannot access"},
 		{"goalias", "go version go1."},
 		{"scratch", "scratch: "},
-		{"tmpwrite-denied", "tmpwrite-denied"},
-		{"tmpread-denied", "tmpread-denied"},
+		{"tmpwrite", "tmpwrite-succeeded"},
+		{"tmpread", "tmpread-succeeded"},
 	}
 	for _, c := range checks {
 		if !strings.Contains(rec, c.want) {
 			t.Fatalf("boundary record missing %s (%q):\n%s", c.name, c.want, rec)
 		}
 	}
-	// The sandbox /tmp is a read-only filesystem: the probe write must fail
-	// and the written content must never be readable back. The shell emits
-	// one marker per attempt (succeeded/denied) and its natural stderr lands
-	// in the same record, so a denied attempt with no errno text still fails
-	// the exact marker assertions above. The intentional lock FD survives
-	// the isolation handoff.
-	if strings.Contains(rec, "tmpwrite-succeeded") || strings.Contains(rec, "tmpread-succeeded") {
-		t.Fatalf("sandbox /tmp probe write or read-back succeeded, write boundary broken:\n%s", rec)
+	if _, err := os.Stat(probeName); !os.IsNotExist(err) {
+		t.Fatalf("the production sandbox /tmp leaked to the host: %v", err)
 	}
 	if !strings.Contains(rec, "fd3: present") {
 		t.Fatalf("boundary record missing fd3 present:\n%s", rec)

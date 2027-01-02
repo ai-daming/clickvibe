@@ -117,7 +117,12 @@ func TestLinuxExactMountsPreservesExactTargetAndSpelling(t *testing.T) {
 	if _, err := LinuxExactMounts([]string{filepath.Join(base, "missing")}); err == nil || !strings.Contains(err.Error(), "missing") {
 		t.Fatalf("missing exact path did not fail closed naming the path: %v", err)
 	}
-	if _, err := LinuxExactMounts([]string{filepath.Dir(linuxHome())}); err == nil || !strings.Contains(err.Error(), "home directory") {
+	// Use a non-root home ancestor even when the test runs as root in a container.
+	homeParent := t.TempDir()
+	home := filepath.Join(homeParent, "home")
+	mkdirTest(t, home)
+	t.Setenv("HOME", home)
+	if _, err := LinuxExactMounts([]string{homeParent}); err == nil || !strings.Contains(err.Error(), "home directory") {
 		t.Fatalf("home ancestor did not fail closed: %v", err)
 	}
 }

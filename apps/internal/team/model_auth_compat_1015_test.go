@@ -40,6 +40,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -89,11 +90,12 @@ func assertCompatEnv(t *testing.T, path, label, stateKey, state, teamDir string)
 	if !dumpContains(t, path, label, stateKey+"="+state) {
 		t.Fatalf("%s does not see its private CLI state %s=%s", label, stateKey, state)
 	}
-	if !dumpContains(t, path, label, "HOME=/home/worker-1") {
-		// The managed identity home is pinned at its short sandbox spelling
-		// (writable box alias): sandboxed processes only see /home/<member>,
-		// never the long host path.
-		t.Fatalf("%s does not see the managed identity home alias /home/worker-1", label)
+	home := filepath.Join(teamDir, "home", "worker-1")
+	if runtime.GOOS == "linux" {
+		home = "/home/worker-1"
+	}
+	if !dumpContains(t, path, label, "HOME="+home) {
+		t.Fatalf("%s does not see the managed identity home %s", label, home)
 	}
 	if !dumpContains(t, path, label, "CLICKVIBE_MCP=http://127.0.0.1:1/mcp") {
 		t.Fatalf("%s does not see the tool endpoint", label)
@@ -434,7 +436,11 @@ func TestMemberModelLaunchInsideRealSandbox(t *testing.T) {
 	if err := checkSandboxExecutable(fsboxToolPath); err != nil {
 		t.Skipf("sandbox executable unavailable: %v", err)
 	}
-	cli := fakeModelCLI(t)
+	fixture := fakeModelCLI(t)
+	cli := filepath.Join(filepath.Dir(fixture), "codex")
+	if err := os.Rename(fixture, cli); err != nil {
+		t.Fatal(err)
+	}
 	hostState := t.TempDir()
 	if err := os.WriteFile(filepath.Join(hostState, "auth.json"), []byte(`{"OPENAI_API_KEY":"fake-key-1015"}`), 0o600); err != nil {
 		t.Fatal(err)

@@ -42,6 +42,8 @@ type jdkHostHome struct {
 	Real string
 }
 
+var discoverHostJDKHomes = jdkHostHomes
+
 // resolveHostJDK selects a complete, compatible host JDK for the effective
 // environment of this run. req carries the requested version/compatibility
 // line and the entry (java or javac) the command must launch; env carries
@@ -151,7 +153,7 @@ func resolveHostJDK(ctx context.Context, dirCandidates []string, probeBin string
 	for _, host := range toolchainHostCandidates(nil, probeBin, wt, env) {
 		try(host, host)
 	}
-	for _, h := range jdkHostHomes() {
+	for _, h := range discoverHostJDKHomes() {
 		if selected != nil {
 			break
 		}

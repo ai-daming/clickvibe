@@ -93,7 +93,7 @@ func TestHostToolSkipsDirWithoutEntryThenFallsBackToPath(t *testing.T) {
 
 func TestHostJDKFromConfiguredDirBeatsPath(t *testing.T) {
 	clearToolchainTestEnv(t)
-	base := t.TempDir()
+	base := canonicalFixtureDir(t)
 	consoleHome := filepath.Join(base, "console-jdk")
 	pathHome := filepath.Join(base, "path-jdk")
 	consoleBin := writeEnvAssertingJDK(t, consoleHome, "21.0.5")
