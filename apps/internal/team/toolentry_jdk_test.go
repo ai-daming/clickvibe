@@ -292,10 +292,17 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 	}
 	marker := filepath.Join(base, "execs")
 	pidFile := filepath.Join(base, "sleeper.pid")
+	// The launcher loop re-executes itself without spawning anything after
+	// the first iteration: the one sleeper child confirms its own start with
+	// an atomic handshake — the child records its pid in a unique temporary
+	// file (only after proving sleep is launchable) and renames it into
+	// place — so the pid file is never observed truncated or empty, and the
+	// bounded probe kills one real sleeper, not an unbounded child stream.
 	java := "#!/bin/sh\n" +
 		"printf 'x\\n' >> " + marker + "\n" +
-		"sleep 300 &\n" +
-		"echo $! > " + pidFile + "\n" +
+		"if [ ! -e " + pidFile + " ]; then\n" +
+		"  ( if command -v sleep >/dev/null 2>&1; then echo $$ > " + pidFile + ".handshake; mv " + pidFile + ".handshake " + pidFile + "; exec sleep 300; fi ) &\n" +
+		"fi\n" +
 		`exec "$0"` + "\n"
 	if err := os.WriteFile(filepath.Join(bin, "java"), []byte(java), 0o755); err != nil {
 		t.Fatal(err)
@@ -303,7 +310,10 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "javac"), []byte("#!/bin/sh\necho 'javac 21.0.5'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin)
+	// The fixture PATH carries the system directories beside the candidate
+	// bin so the spawned sleeper really runs (sleep, mv) instead of failing
+	// to exec inside the restricted probe PATH.
+	t.Setenv("PATH", strings.Join([]string{bin, "/usr/bin", "/bin"}, string(os.PathListSeparator)))
 	saved := probeTimeout
 	probeTimeout = 500 * time.Millisecond
 	t.Cleanup(func() { probeTimeout = saved })
@@ -321,20 +331,26 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 		t.Fatalf("timeout refusal must name the phase and cause, got: %v", err)
 	}
 
-	// No leftover process survives the bounded cleanup: the spawned
-	// sleeper child recorded by the last loop iteration is dead, and the
-	// launcher's exec loop has stopped counting.
+	// No leftover process survives the bounded cleanup, asserted in three
+	// separate steps: the handshake pid is readable (the sleeper was really
+	// observed, never an empty or truncated record), the recorded process
+	// has exited, and the launcher's exec loop has stopped counting.
 	// The group kill is synchronous before the probe returns; the wait
 	// only covers teardown scheduling on a loaded host, so the bound is
-	// generous and the failure names the surviving process.
+	// generous and each failure names its distinct cause.
 	deadline := time.Now().Add(15 * time.Second)
+	var pid int
+	var ok bool
 	for {
-		if pid, ok := readIntFile(pidFile); ok && !processAlive(pid) {
+		pid, ok = readIntFile(pidFile)
+		if ok && !processAlive(pid) {
 			break
 		}
 		if time.Now().After(deadline) {
-			pid, ok := readIntFile(pidFile)
-			t.Fatalf("the spawned sleeper survived the process-group kill (pid %v, known %v)", pid, ok)
+			if !ok {
+				t.Fatalf("the sleeper handshake never reported a readable pid (pid %v, known %v): the child was killed before it confirmed its start, so no sleeper process was observed", pid, ok)
+			}
+			t.Fatalf("the spawned sleeper survived the process-group kill (pid %v)", pid)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -430,11 +446,19 @@ func TestEntryLauncherLoopFallbackRetainsCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(base, "execs")
-	java := "#!/bin/sh\nprintf 'x\\n' >> " + marker + "\nsleep 300 &\necho $! > " + filepath.Join(base, "sleeper.pid") + "\n" + `exec "$0"` + "\n"
+	// Same one-shot atomic-handshake sleeper as the bounded-probe fixture
+	// above: the launcher loop spawns nothing after the first iteration and
+	// the pid record is never truncated or empty.
+	java := "#!/bin/sh\n" +
+		"printf 'x\\n' >> " + marker + "\n" +
+		"if [ ! -e " + filepath.Join(base, "sleeper.pid") + " ]; then\n" +
+		"  ( if command -v sleep >/dev/null 2>&1; then echo $$ > " + filepath.Join(base, "sleeper.pid") + ".handshake; mv " + filepath.Join(base, "sleeper.pid") + ".handshake " + filepath.Join(base, "sleeper.pid") + "; exec sleep 300; fi ) &\n" +
+		"fi\n" +
+		`exec "$0"` + "\n"
 	if err := os.WriteFile(filepath.Join(bin, "java"), []byte(java), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin)
+	t.Setenv("PATH", strings.Join([]string{bin, "/usr/bin", "/bin"}, string(os.PathListSeparator)))
 	saved := probeTimeout
 	probeTimeout = 500 * time.Millisecond
 	t.Cleanup(func() { probeTimeout = saved })
@@ -449,15 +473,29 @@ func TestEntryLauncherLoopFallbackRetainsCause(t *testing.T) {
 			t.Fatalf("fallback error missing %q: %v", want, err)
 		}
 	}
+	// The same three separate assertions as the bounded-probe fixture:
+	// readable handshake pid, exited process, stopped loop.
 	deadline := time.Now().Add(15 * time.Second)
+	var pid int
+	var ok bool
 	for {
-		if pid, ok := readIntFile(filepath.Join(base, "sleeper.pid")); ok && !processAlive(pid) {
+		pid, ok = readIntFile(filepath.Join(base, "sleeper.pid"))
+		if ok && !processAlive(pid) {
 			break
 		}
 		if time.Now().After(deadline) {
-			pid, ok := readIntFile(filepath.Join(base, "sleeper.pid"))
-			t.Fatalf("the spawned sleeper survived the process-group kill (pid %v, known %v)", pid, ok)
+			if !ok {
+				t.Fatalf("the sleeper handshake never reported a readable pid (pid %v, known %v): the child was killed before it confirmed its start, so no sleeper process was observed", pid, ok)
+			}
+			t.Fatalf("the spawned sleeper survived the process-group kill (pid %v)", pid)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	// Loop stopped: the exec loop must have stopped counting after the
+	// bounded kill, exactly as the bounded-probe fixture asserts.
+	count1 := countLines(marker)
+	time.Sleep(500 * time.Millisecond)
+	if count2 := countLines(marker); count2 != count1 {
+		t.Fatalf("the launcher loop kept re-executing after the deadline: %d -> %d execs", count1, count2)
 	}
 }
