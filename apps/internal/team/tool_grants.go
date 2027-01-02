@@ -8,9 +8,8 @@ package team
 // would fail to exec or load. The selected facts travel with the launch
 // context to the one place that builds the boundary, which grants exactly:
 // for a managed selection, its validated canonical release directory
-// (read-only, never writable); for a host selection, the exact selected
-// entry file. No PATH directory, host prefix or neighboring release is
-// ever derived, and nothing here changes the writable set. The grants are
+// (read-only, never writable); for a host selection, the selected entry
+// and verified runtime files. Nothing here changes the writable set. The grants are
 // consumed by the same explicit read-grant flow the boundary already
 // validates (normalizeSandboxReadPath), so a symlinked entry resolves to
 // its exact real file and non-directories are refused the same way as any
@@ -73,6 +72,9 @@ func withToolReadGrants(ctx context.Context, sels []execprep.Selection, files ..
 			p = sel.Entry
 		}
 		add(p)
+		for _, path := range SandboxHostToolReads(sel) {
+			add(path)
+		}
 		if sel.Release == "" {
 			for _, entry := range sel.Companions {
 				add(entry)

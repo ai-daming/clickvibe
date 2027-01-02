@@ -179,6 +179,10 @@ func TestLiveSyntheticRootAndAncestorsReadOnly(t *testing.T) {
 	if err := os.WriteFile(roFile, []byte("authorized"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	inner, err := Argv([]string{"sh", "-c", "echo ok-nested"}, Spec{Dir: work, SystemRuntime: true})
+	if err != nil {
+		t.Fatalf("inner Argv: %v", err)
+	}
 	// A second read-only bind at a fixed box path outside /tmp: its
 	// destination ancestors live on the read-only synthetic root, which is
 	// where the mountpoint-ancestor denial is checked now that the canary's
@@ -201,14 +205,14 @@ if touch /usr/local/deep/probe 2>/dev/null; then echo FAIL-mask-deep; else echo 
 touch /scratch/marker && echo ok-tmpfs-write || echo FAIL-tmpfs
 touch /dev/shm/marker && echo ok-shm-write || echo FAIL-shm
 echo "work-$(date +%s)" > out.txt && echo ok-work-write || echo FAIL-work
-`})
+` + "PATH=/usr/bin:/bin " + escapeSh(inner)})
 	if err != nil {
 		t.Fatalf("sandbox run failed: %v", err)
 	}
 	for _, want := range []string{
 		"read-cfg:authorized", "read-alias:authorized", "ok-ro-denied", "ok-root-denied", "ok-home-denied",
 		"ok-ancestor-denied", "ok-mask-denied", "ok-mask-deep-denied", "ok-tmpfs-write", "ok-shm-write",
-		"ok-work-write",
+		"ok-work-write", "ok-nested",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in output:\n%s", want, out)

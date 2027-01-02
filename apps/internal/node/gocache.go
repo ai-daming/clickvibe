@@ -119,18 +119,43 @@ func trimGoBuildCacheFacts(c Config, now time.Time, note func(string)) (rec roun
 	return rec, failed, lastFail
 }
 
+// retainedToolCacheEnv is the legacy per-tool environment mapping still
+// needed to protect user-owned caches during retention. It stays private to
+// the runner sweep so gocache can drop the exported specification list.
+type retainedToolCacheEnv struct {
+	env    string
+	subdir string
+}
+
+var retainedToolCacheEnvs = []retainedToolCacheEnv{
+	{env: "GOMODCACHE", subdir: "go-mod"},
+	{env: "npm_config_cache", subdir: "npm"},
+	{env: "npm_config_cache_dir", subdir: "pnpm-cache"},
+	{env: "npm_config_store_dir", subdir: "pnpm"},
+	{env: "PIP_CACHE_DIR", subdir: "pip"},
+	{env: "PLAYWRIGHT_BROWSERS_PATH", subdir: "playwright"},
+	{env: "PNPM_CONFIG_CACHE_DIR", subdir: "pnpm-cache"},
+	{env: "PNPM_CONFIG_STORE_DIR", subdir: "pnpm"},
+	{env: "YARN_GLOBAL_FOLDER", subdir: "yarn"},
+	{env: "YARN_CACHE_FOLDER", subdir: "yarn"},
+	{env: "GRADLE_USER_HOME", subdir: "gradle"},
+	{env: "MAVEN_USER_HOME", subdir: "maven"},
+}
+
+const retainedMavenRepoSubdir = "maven-repo"
+
 // protectedToolSubdirs returns the top-level tool cache subdirectories
 // claimed by explicitly inherited host environment variables so TrimTools
 // never touches user-owned caches.
 func protectedToolSubdirs() map[string]bool {
 	out := map[string]bool{}
-	for _, spec := range gocache.ToolCacheSpecs {
-		if os.Getenv(spec.Env) != "" {
-			out[gocache.ToolTopSubdir(spec.Subdir)] = true
+	for _, spec := range retainedToolCacheEnvs {
+		if os.Getenv(spec.env) != "" {
+			out[spec.subdir] = true
 		}
 	}
 	if strings.Contains(os.Getenv("MAVEN_OPTS"), "-Dmaven.repo.local=") {
-		out[gocache.MavenRepoSubdir] = true
+		out[retainedMavenRepoSubdir] = true
 	}
 	return out
 }

@@ -671,6 +671,11 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		// release passes the default-deny read boundary exactly like the
 		// member process does (#1164).
 		execCtx := withToolReadGrants(s.withWorkspaceHistory(s.ctx), s.memberLaunchSels)
+		execCtx, env, closeHome, err := s.prepareExecHome(execCtx, env)
+		if err != nil {
+			return "", err
+		}
+		defer closeHome()
 		// cv_exec's identity was preallocated by the handler before invoke,
 		// so the streaming spool opens under the sequence that pairs the
 		// closed record.

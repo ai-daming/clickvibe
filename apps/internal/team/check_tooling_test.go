@@ -116,6 +116,11 @@ func hermeticHostPath(t *testing.T) string {
 // without depending on the host matching the built-in default release.
 func hermeticHostRequirement(t *testing.T) {
 	t.Helper()
+	// Keep the selected runtime on PATH without inheriting unrelated host
+	// launchers. On macOS a denied PATH entry can stop libuv's shell lookup.
+	if node, err := exec.LookPath("node"); err == nil {
+		t.Setenv("PATH", strings.Join([]string{filepath.Dir(node), "/usr/bin", "/bin"}, string(os.PathListSeparator)))
+	}
 	stubCheckRequirement(t, func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
 		return func(tool toolenv.Tool, actual string) (execprep.Constraint, bool) {
 			if tool == toolenv.Node && actual != "" {
