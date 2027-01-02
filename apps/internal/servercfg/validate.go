@@ -20,6 +20,9 @@ import (
 // gh selects the repository by name. Git pushes to origin. Reject an
 // accidental split between the two, including additional push URLs.
 func ValidateProject(ctx context.Context, pr p.Project) error {
+	if err := pr.ValidateServices(); err != nil {
+		return err
+	}
 	if err := pr.ValidateCheckEvidence(); err != nil {
 		return err
 	}

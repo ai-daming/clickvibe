@@ -20,6 +20,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // runCmd executes argv in dir with the stdin payload. CV_* and CLICKVIBE_*
@@ -1097,15 +1098,22 @@ func (t *team) checksWith(build isolatedCommand, ctx context.Context, wt, phase 
 	if err := project.ValidateCheckEvidence(); err != nil {
 		return err
 	}
-	home := checkHome{context: ctx}
-	if len(project.Checks) > 0 {
-		var err error
-		home, err = t.startCheckHome(ctx)
-		if err != nil {
-			return err
-		}
-		defer home.close()
+	if err := project.ValidateServices(); err != nil {
+		return err
 	}
+	// Host checks share one managed HOME (issue #1216): it is started on the
+	// first host check, its context and env serve every host check, it closes
+	// when the batch ends, and it promotes only after every configured check
+	// succeeded. A batch of only formal container checks (issue #1221) never
+	// starts one: each service entry keeps the caller's original context and
+	// never initializes or depends on host HOME.
+	home := checkHome{context: ctx}
+	homeStarted := false
+	defer func() {
+		if homeStarted {
+			home.close()
+		}
+	}()
 	var passed, scopes []string
 	for i, argv := range project.Checks {
 		desc := fmt.Sprintf("check %d (%s)", i, checkCommand(argv))
@@ -1113,31 +1121,60 @@ func (t *team) checksWith(build isolatedCommand, ctx context.Context, wt, phase 
 		if t.models.TimeoutSeconds > 0 {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 		}
-		cctx, cancel := context.WithTimeout(home.context, timeout)
-		// Environment-fact derivation (issue #1020): re-derived before each
-		// actual check from that step's argv, zero-based index and the current
-		// copy, so a check that changes a declaration (e.g. rewrites
-		// .node-version) is seen by the next step's derivation. Every caller
-		// of t.checks — review, queue-verify, recovery runs and synthesized
-		// candidates — re-derives its own snapshot from its own copy; nothing
-		// is persisted or reused across candidates. Fail-open: any resolution
-		// problem is logged as unknowns and never changes the checks, their
-		// order or their outcome.
-		t.resolveCheckEnv(ctx, wt, newWorktreeReader(wt), checkenvEntry(i, argv))
-		// Toolchain requirement (issue #1021): the shared execution-preparation
-		// requirement for exactly this entry, derived from the current copy's
-		// hard checkenv facts through the shared contract — never re-derived or
-		// cached here. A typed error means the entry's declared facts provably
-		// have no satisfying toolchain; the check then fails before anything
-		// starts instead of silently running a default release. Any other
-		// resolution problem stays fail-open: a nil requirement keeps the
-		// existing default-release behavior.
-		requirement, requirementErr := checkEntryRequirement(ctx, wt, checkenvEntry(i, argv))
-		// Provable wrapper families (issue #1021): the managed families this
-		// entry invokes through a wrapper script or command string, from the
-		// same static trace — prepared additively, argv untouched. Fail-open:
-		// an unprovable wrapper yields none.
-		families := CheckEntryFamilies(ctx, wt, checkenvEntry(i, argv))
+		// Formal container checks (#1221): an entry with the protocol service
+		// marker routes to the task's isolated container group and skips the
+		// host derivations entirely — its image and program are declared in
+		// the entry itself, and its environment belongs to the container, not
+		// to the host dependency facts, toolchains or member environment the
+		// legacy checks resolve here. It never starts the shared host HOME
+		// and keeps the caller's context as its timeout base.
+		_, isService := serviceCheckEntry(argv)
+		if !isService && !homeStarted {
+			prepared, err := t.startCheckHome(ctx)
+			if err != nil {
+				return err
+			}
+			home = prepared
+			homeStarted = true
+		}
+		checkCtx := ctx
+		if !isService {
+			checkCtx = home.context
+		}
+		// The timeout starts before the host derivations so the whole
+		// per-entry budget — derivations included — is charged to the same
+		// parent: a service entry to the caller's context, a host entry to
+		// the shared HOME context.
+		cctx, cancel := context.WithTimeout(checkCtx, timeout)
+		var requirement execprep.Requirement
+		var requirementErr error
+		var families []toolenv.Tool
+		if !isService {
+			// Environment-fact derivation (issue #1020): re-derived before each
+			// actual check from that step's argv, zero-based index and the current
+			// copy, so a check that changes a declaration (e.g. rewrites
+			// .node-version) is seen by the next step's derivation. Every caller
+			// of t.checks — review, queue-verify, recovery runs and synthesized
+			// candidates — re-derives its own snapshot from its own copy; nothing
+			// is persisted or reused across candidates. Fail-open: any resolution
+			// problem is logged as unknowns and never changes the checks, their
+			// order or their outcome.
+			t.resolveCheckEnv(ctx, wt, newWorktreeReader(wt), checkenvEntry(i, argv))
+			// Toolchain requirement (issue #1021): the shared execution-preparation
+			// requirement for exactly this entry, derived from the current copy's
+			// hard checkenv facts through the shared contract — never re-derived or
+			// cached here. A typed error means the entry's declared facts provably
+			// have no satisfying toolchain; the check then fails before anything
+			// starts instead of silently running a default release. Any other
+			// resolution problem stays fail-open: a nil requirement keeps the
+			// existing default-release behavior.
+			requirement, requirementErr = checkEntryRequirement(ctx, wt, checkenvEntry(i, argv))
+			// Provable wrapper families (issue #1021): the managed families this
+			// entry invokes through a wrapper script or command string, from the
+			// same static trace — prepared additively, argv untouched. Fail-open:
+			// an unprovable wrapper yields none.
+			families = CheckEntryFamilies(ctx, wt, checkenvEntry(i, argv))
+		}
 		// The formal check entry (#642): one attributable evidence record per
 		// configured check, real phase and pinned baseline. Checks run with no
 		// member binding — Worker IDs cannot contain '@', and no reviewer or
@@ -1148,14 +1185,19 @@ func (t *team) checksWith(build isolatedCommand, ctx context.Context, wt, phase 
 			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
 		var observedCommit string
 		meta := checkEvidenceRun{Index: i, Phase: phase, Baseline: baseline, ObservedCommit: &observedCommit,
-			Requirement: requirement, RequirementErr: requirementErr, Families: families, Env: home.env}
+			Requirement: requirement, RequirementErr: requirementErr, Families: families}
 		if cfg, ok := project.CheckEvidence[i]; ok {
 			desc = t.checkDiagnostic(desc)
 			meta.Config = cfg
 			meta.Tests = &protocol.CheckTestEvidence{}
 		}
+		if isService {
+			meta.Services = project.Services
+		} else {
+			meta.Env = home.env
+		}
 		output, err := t.runCheckEvidenceWith(build, cctx, argv, wt, journal, ident, meta)
-		if cctx.Err() != nil {
+		if !isService && cctx.Err() != nil {
 			err = cctx.Err()
 		}
 		cancel()

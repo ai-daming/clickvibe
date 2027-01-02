@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -171,7 +170,10 @@ func TestFSBoxValidationRejectsUnsafeInputs(t *testing.T) {
 }
 
 func TestFSBoxReadGrantValidation(t *testing.T) {
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	dir := mustMkdir(t, filepath.Join(base, "work"))
 	cache := mustMkdir(t, filepath.Join(base, "cache"))
 	file := filepath.Join(base, "file")
@@ -244,12 +246,8 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The worktree and extra directory stay readable/writable; an
-	// unrelated host directory is denied on the synthetic-root Linux
-	// boundary and remains readable on the macOS write-only boundary.
-	// (The earlier #1016 Linux read-only-host expectation is superseded by
-	// the accepted #1017 synthetic-root isolation: unrelated directories
-	// are neither listed nor readable on Linux.)
+	// The worktree and extra directory are readable and writable.
+	// Unrelated host files are outside both platforms' read grants.
 	inside := filepath.Join(work, "existing")
 	if err := os.WriteFile(inside, []byte("original"), 0o600); err != nil {
 		t.Fatal(err)
@@ -259,12 +257,8 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 		t.Fatalf("read worktree: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 	out, errOut, err = runFSBox(t, work, []string{extra}, shRead(outsideFile), "")
-	if runtime.GOOS == "linux" {
-		if err == nil || out != "" {
-			t.Fatalf("unrelated host file readable on Linux: out=%q stderr=%q err=%v", out, errOut, err)
-		}
-	} else if err != nil || out != "original" {
-		t.Fatalf("read outside: out=%q stderr=%q err=%v", out, errOut, err)
+	if err == nil || out != "" {
+		t.Fatalf("unrelated host file readable: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 
 	// The working directory and the extra directory are writable.

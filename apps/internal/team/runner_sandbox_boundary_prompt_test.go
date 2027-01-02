@@ -23,15 +23,25 @@ func TestRunnerSandboxBoundaryPrompt(t *testing.T) {
 		"cannot nest privileged isolation",
 		"bwrap sandbox does not mount the host Docker daemon",
 		"sandbox-exec sandbox cannot nest sandbox-exec (Operation not permitted)",
-		// Environment-boundary disposition, not a blocking gap/wait.
+		// Environment-boundary disposition, not a blocking gap/wait — for
+		// capabilities that are genuinely unavailable and have no declared
+		// formal container route.
 		"not permission misconfiguration",
 		"hosted-CI or local manual verification owner",
 		"do not raise it as a blocking gap or cv_wait",
+		// Declared container coverage routes through the formal container
+		// checks (#1221), outside the member sandbox, and stays mandatory.
+		"never runs containers ad hoc",
+		"formal container checks (the @services entries)",
+		"isolated task containers outside the member sandbox",
+		"those checks stay mandatory like every check",
 		// Explicit acceptance gate is never excused as a sandbox limitation.
 		"when the user explicitly required pre-merge local, manual, or real-device verification, that gate stays",
 		"follows the normal gap and cv_wait rules",
-		// Lead routing: in-scope CI, arranged manual evidence, separate Issue.
-		"in-scope checks go through the current Issue's PR and hosted CI when applicable",
+		// Lead routing: the declared container route first, then in-scope CI,
+		// arranged manual evidence, separate Issue.
+		"a declared formal container check runs through the task's isolated container route",
+		"other in-scope checks go through the current Issue's PR and hosted CI when applicable",
 		"arrange and report the required manual verification, and resume when the evidence is supplied",
 		// Honest evidence invariants stay mandatory.
 		"checks the sandbox can run stay mandatory",
@@ -68,6 +78,10 @@ func TestRunnerSandboxBoundaryPrompt(t *testing.T) {
 		"never a blocking gap or wait",
 		"unless the user explicitly required pre-merge local, manual, or real-device verification",
 		"that acceptance gate stays",
+		// Declared container coverage routes through the formal container
+		// checks (#1221); other in-scope work keeps the ordinary routing.
+		"never runs containers ad hoc",
+		"formal container checks (the @services entries)",
 		"current Issue's PR and hosted CI when applicable",
 		"arranged and reported, resuming when its evidence is supplied",
 		"recommended as a separate Issue",
@@ -88,6 +102,12 @@ func TestRunnerSandboxBoundaryPrompt(t *testing.T) {
 		"hosted-CI or local manual owner",
 		"unless the user explicitly required pre-merge local, manual, or real-device verification",
 		"normal gap and cv_wait rules stated in your role instructions",
+		// Declared container coverage routes through the formal container
+		// checks (#1221); the reviewer judges them like any mandatory check.
+		"never runs containers ad hoc",
+		"formal container checks (the @services entries)",
+		"isolated task containers",
+		"those checks stay mandatory",
 	} {
 		if !strings.Contains(spec, fact) {
 			t.Errorf("default reviewer spec missing boundary fact %q", fact)
