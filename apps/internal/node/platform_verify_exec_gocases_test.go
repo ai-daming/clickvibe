@@ -101,15 +101,19 @@ func goFact(pkg, test, outcome string) p.PlatformVerifyGoCaseResult {
 	return p.PlatformVerifyGoCaseResult{Package: pkg, Test: test, Outcome: outcome}
 }
 
-// TestPlatformVerifyGoCasesAllPassRealRun proves the pass path with proof of
-// an actual run: the required test appends to a marker file inside the
-// candidate checkout, and two attempts on the same checkout append twice —
-// cached results could not produce the second marker, because the entry
-// pins -count=1 and the facts come from the streamed events.
-func TestPlatformVerifyGoCasesAllPassRealRun(t *testing.T) {
-	requireRealVerifySandbox(t)
-	work := t.TempDir()
-	pkg := writeGoCaseModule(t, work, `package caseprobe
+// gocasesPassModuleSource is the one passing candidate module the file's
+// exit-0 live runs share. Every scenario below pins its own required-case
+// subset against the same real run, so each test previously laid down its
+// own module text and paid the identical toolchain compile despite the
+// shared attempt scratch — the build cache is content-addressed, and three
+// slightly different sources are three cold compiles. Under the hosted
+// race budget (Issue #1190) those redundant compiles pushed the package
+// toward its fixed timeout. The scenarios keep their own work directory,
+// required subset and full assertion set; the shared source only makes the
+// fixture bytes identical, so exactly one compile warms the cache and the
+// later runs reuse it. -count=1 stays pinned by the entry, so cached test
+// results can never stand in for a real run (the marker proves that).
+const gocasesPassModuleSource = `package caseprobe
 
 import (
 	"os"
@@ -130,7 +134,32 @@ func TestMarker(t *testing.T) {
 }
 
 func TestOtherPass(t *testing.T) {}
-`)
+
+func TestUnrelated(t *testing.T) {}
+
+func TestReal(t *testing.T) {}
+
+func TestSandbox(t *testing.T) {
+	t.Skip("isolated start unavailable")
+	t.Run("child", func(t *testing.T) { t.Fatal("must never run") })
+}
+
+func TestOptional(t *testing.T) { t.Skip("optional on this host") }
+
+func TestCDir(t *testing.T) {}
+
+func TestCDirSkip(t *testing.T) { t.Skip("not here") }
+`
+
+// TestPlatformVerifyGoCasesAllPassRealRun proves the pass path with proof of
+// an actual run: the required test appends to a marker file inside the
+// candidate checkout, and two attempts on the same checkout append twice —
+// cached results could not produce the second marker, because the entry
+// pins -count=1 and the facts come from the streamed events.
+func TestPlatformVerifyGoCasesAllPassRealRun(t *testing.T) {
+	requireRealVerifySandbox(t)
+	work := t.TempDir()
+	pkg := writeGoCaseModule(t, work, gocasesPassModuleSource)
 	required := []p.PlatformVerifyGoCase{goCase(pkg, "TestMarker"), goCase(pkg, "TestOtherPass")}
 	for run := 1; run <= 2; run++ {
 		res := runGoTestRequired(t, work, required, 3*time.Minute)
@@ -228,12 +257,7 @@ func TestSkipping(t *testing.T) { t.Skip("not for this platform") }
 func TestPlatformVerifyGoCasesZeroMatchExitZeroRealRun(t *testing.T) {
 	requireRealVerifySandbox(t)
 	work := t.TempDir()
-	pkg := writeGoCaseModule(t, work, `package caseprobe
-
-import "testing"
-
-func TestUnrelated(t *testing.T) {}
-`)
+	pkg := writeGoCaseModule(t, work, gocasesPassModuleSource)
 	required := []p.PlatformVerifyGoCase{goCase(pkg, "TestAbsent")}
 	res := runGoTestRequired(t, work, required, 3*time.Minute)
 	if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
@@ -256,19 +280,7 @@ func TestUnrelated(t *testing.T) {}
 func TestPlatformVerifyGoCasesSkippedParentRealRun(t *testing.T) {
 	requireRealVerifySandbox(t)
 	work := t.TempDir()
-	pkg := writeGoCaseModule(t, work, `package caseprobe
-
-import "testing"
-
-func TestSandbox(t *testing.T) {
-	t.Skip("isolated start unavailable")
-	t.Run("child", func(t *testing.T) { t.Fatal("must never run") })
-}
-
-func TestReal(t *testing.T) {}
-
-func TestOptional(t *testing.T) { t.Skip("optional on this host") }
-`)
+	pkg := writeGoCaseModule(t, work, gocasesPassModuleSource)
 	required := []p.PlatformVerifyGoCase{
 		goCase(pkg, "TestSandbox"),
 		goCase(pkg, "TestSandbox/child"),
@@ -722,14 +734,7 @@ func TestPlatformVerifyGoCasesGoCDirRealRun(t *testing.T) {
 	if err := os.MkdirAll(mod, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	pkg := writeGoCaseModule(t, mod, `package caseprobe
-
-import "testing"
-
-func TestCDir(t *testing.T) {}
-
-func TestCDirSkip(t *testing.T) { t.Skip("not here") }
-`)
+	pkg := writeGoCaseModule(t, mod, gocasesPassModuleSource)
 	required := []p.PlatformVerifyGoCase{goCase(pkg, "TestCDir"), goCase(pkg, "TestCDirSkip")}
 	scratch, env, toolPath := verifySharedAttemptTestEnv(t, work)
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
