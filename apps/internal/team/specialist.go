@@ -39,6 +39,18 @@ type specialist struct {
 	version string // hex prefix of the snapshot's canonical content hash
 }
 
+// specialistIdentity is a member's public logical identity (#1197): the
+// frozen specialist definition ID — the same ID the member's specialist
+// section already cites. A plain role member (no professional binding) has
+// no provable identity: empty, never the roster ID, which is a per-run
+// label that must not be read back as an identity.
+func specialistIdentity(m *member) string {
+	if m == nil || m.prof == nil {
+		return ""
+	}
+	return m.prof.def.ID
+}
+
 // roleBinding freezes, once per team run, what one role runs with: the
 // professional definition snapshot and the resolved command, cloned from
 // the configuration so later edits never reach running members.

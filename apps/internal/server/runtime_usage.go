@@ -85,12 +85,13 @@ func (s *Server) usageRuntimeReport(ctx context.Context, history bool) p.UsageRu
 	// Executions source: refreshed only on the explicit history read.
 	execState, execDetail := p.UsageRuntimeSourceStale, runtimeExecutionsStaleDetail
 	var memberCreds map[string]p.CredentialRef
+	var memberSels map[string]p.CredentialSelection
 	var execs []p.UsageRuntimeExecution
 	if history {
 		var execErr error
 		var truncated bool
 		var execGaps []p.LogGap
-		execs, memberCreds, truncated, execGaps, execErr = s.collectRuntimeExecutions(ctx, plans)
+		execs, memberCreds, memberSels, truncated, execGaps, execErr = s.collectRuntimeExecutions(ctx, plans)
 		if execErr != nil {
 			execState, execDetail = p.UsageRuntimeSourceError, Safe(execErr)
 			execs = nil
@@ -131,7 +132,7 @@ func (s *Server) usageRuntimeReport(ctx context.Context, history bool) p.UsageRu
 	teams := s.activeTeams()
 	report.Teams = make([]p.UsageRuntimeTeam, 0, len(teams))
 	for _, tv := range teams {
-		report.Teams = append(report.Teams, s.runtimeTeamView(tv, memberCreds, plans))
+		report.Teams = append(report.Teams, s.runtimeTeamView(tv, memberCreds, memberSels, plans))
 	}
 	live := func(name string) p.UsageRuntimeSource {
 		return p.UsageRuntimeSource{Name: name, State: p.UsageRuntimeSourceOK, UpdatedAt: generated}

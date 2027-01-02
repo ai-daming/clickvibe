@@ -63,6 +63,10 @@ export interface UsageRuntimeDefaultView {
  * /api/status; carries no credential fields by construction. */
 export interface UsageRuntimeMemberLiveFact {
   id: string
+  /** The frozen specialist definition ID — the only public logical
+   * identity the Team can prove; absent = no explicit identity evidence
+   * (the roster id is a per-run label, never an identity). */
+  identity?: string
   role: string
   state: string
   activity?: string
@@ -126,6 +130,10 @@ export interface UsageRuntimeExecutionView {
   plan_id?: string
   plan_name?: string
   failure_class?: UsageRuntimeFailureClass
+  /** The FINAL attempt's launch-summary terminal facts (team source
+   * only): how that launch actually ended. Empty = not recorded. */
+  end_outcome?: string
+  end_cause?: string
 }
 
 export interface UsageRuntimeReportView {
@@ -173,6 +181,8 @@ export interface CredentialSelectionView {
   previous_provider?: string
   previous_model?: string
   switch_reason?: string
+  /** Producer's own non-sensitive same-model-call marker (#1197). */
+  call_id?: string
   outcome: string
   project?: string
   issue?: string

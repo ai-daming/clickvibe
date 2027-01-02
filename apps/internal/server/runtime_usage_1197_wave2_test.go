@@ -70,12 +70,12 @@ func rt1197Selection(launch, attempt int, member, inst, kind, outcome, credID st
 			State: p.CredentialStateIdentified, Subject: p.CredentialSubjectAPIKey, ID: credID,
 		},
 		CLI: "codex", Provider: "openai", Model: "same-model",
-		Outcome:      outcome,
-		Project:      "demo",
-		Device:       rt1197RunnerA,
+		Outcome:       outcome,
+		Project:       "demo",
+		Device:        rt1197RunnerA,
 		RecordChannel: p.CredentialSourceTeam,
-		RecordKey:    rt1197Session,
-		OccurredAt:   occurred,
+		RecordKey:     rt1197Session,
+		OccurredAt:    occurred,
 	}
 	return s
 }
@@ -153,17 +153,19 @@ func rt1197Fixture(t *testing.T) (*Server, http.Handler, string) {
 	}
 
 	// The live team: one lease with a three-member snapshot on runner A.
+	// Instance is the run instance the archived team records carry (the
+	// same provenance rule the live member credential join uses).
 	s.leases.Lock()
 	if l := s.active[job.Claim]; l != nil {
 		l.RunnerID, l.RunnerName, l.Started = rt1197RunnerA, "runner-a", true
 	}
 	s.leases.Unlock()
 	snap := p.TeamSnapshot{
-		Session: rt1197Session, Instance: rt1197RunnerA,
+		Session: rt1197Session, Instance: rt1197InstA,
 		Members: []p.MemberSnapshot{
 			{ID: "worker", Role: "worker", State: "running", Model: "actual-x", Provider: "actual-p"},
 			{ID: "ident-worker", Role: "worker", State: "running"},
-			{ID: "worker-4", Role: "worker", State: "idle"},
+			{ID: "worker-4", Role: "worker", State: "idle", Identity: "worker-4"},
 			{ID: "worker-2", Role: "worker", State: "running"},
 			{ID: "worker-3", Role: "worker", State: "idle"},
 			{ID: "ghost", Role: "worker", State: "idle"},
@@ -175,23 +177,36 @@ func rt1197Fixture(t *testing.T) (*Server, http.Handler, string) {
 	}
 	s.setSnapshot(job.Claim, strings.NewReader(string(raw)), "", "")
 
-	// Archived executions, all on one issue of demo:
-	//  - launch 7 (worker): primary failed with a recorded 429, backup
+	// Archived executions, all on one issue of demo — the launch numbers
+	// mirror real production: every fallback candidate is its own actual
+	// CLI launch (the per-member launch sequence advances) with the
+	// attempt ordinal continuing, so the SAME model call's records carry
+	// adjacent launches with incrementing attempts:
+	//  - launches 7/8 (worker): primary failed with a recorded 429, backup
 	//    succeeded — one execution, two attempts, plan-cited credential.
-	//  - launch 8 (worker-2): primary in cooldown, backup skipped in —
-	//    cooldown-skip evidence, never a failure-switch.
-	//  - launch 9 (worker-3, other instance): every candidate failed, the
-	//    cause never classified — generic error, outcome failed.
-	//  - launch 10: a summary citing a selection original whose bytes never
+	//  - launch 9 (worker-2): primary in cooldown, backup skipped in —
+	//    cooldown-skip evidence, never a failure-switch. Its record cites
+	//    runner B's device, so it never joins runner A's live member.
+	//  - launches 10/11 (worker-3, other instance): primary 429, backup
+	//    ended in a recorded timeout — the TERMINAL summary cause decides,
+	//    the primary's switch reason stays trace evidence.
+	//  - launch 12 (solo): a first launch with no backup, an explicit but
+	//    unclassified end cause — generic error, never an invented class.
+	//  - launch 13: a summary citing a selection original whose bytes never
 	//    landed — a bounded gap, and no execution.
+	//  - launches 14/15 (member rot): same request key claimed with two
+	//    different credentials → per-request attribution stays unknown.
 	anchor := rt1197Fact(rt1197Session, "req-7b")
-	rt1197Archive(t, s, job, rt1197Summary(7, 1, "worker", rt1197InstA),
+	sum71 := rt1197Summary(7, 1, "worker", rt1197InstA)
+	sum71.Outcome, sum71.Cause = "failover", "rate_limit: upstream 429"
+	rt1197Archive(t, s, job, sum71,
 		rt1197Selection(7, 1, "worker", rt1197InstA, p.CredentialSelectionInitial,
 			p.CredentialOutcomeFailed, rt1197Cred("a"), "2026-03-01T02:00:00Z"),
 		`{"version":1,"requests":1,"reported":0,"missing":1}`, nil)
-	rt1197Archive(t, s, job, rt1197Summary(7, 2, "worker", rt1197InstA),
+	sum72 := rt1197Summary(8, 2, "worker", rt1197InstA)
+	rt1197Archive(t, s, job, sum72,
 		func() p.CredentialSelection {
-			sel := rt1197Selection(7, 2, "worker", rt1197InstA, p.CredentialSelectionFailureSwitch,
+			sel := rt1197Selection(8, 2, "worker", rt1197InstA, p.CredentialSelectionFailureSwitch,
 				p.CredentialOutcomeConfirmed, rt1197Cred("a"), "2026-03-01T02:05:00Z")
 			sel.CandidatePosition = 1
 			sel.PreviousProvider, sel.PreviousModel = "openai", "same-model"
@@ -202,9 +217,10 @@ func rt1197Fixture(t *testing.T) (*Server, http.Handler, string) {
 			return sel
 		}(),
 		string(runtimeUsageBody(t, []usage.Fact{anchor}, 1, 0)), []usage.Fact{anchor})
-	rt1197Archive(t, s, job, rt1197Summary(8, 1, "worker-2", rt1197InstA),
+	sum9 := rt1197Summary(9, 1, "worker-2", rt1197InstA)
+	rt1197Archive(t, s, job, sum9,
 		func() p.CredentialSelection {
-			sel := rt1197Selection(8, 1, "worker-2", rt1197InstA, p.CredentialSelectionCooldownSkip,
+			sel := rt1197Selection(9, 1, "worker-2", rt1197InstA, p.CredentialSelectionCooldownSkip,
 				p.CredentialOutcomeUnreported, rt1197Cred("b"), "2026-03-01T02:02:00Z")
 			sel.CandidatePosition = 1
 			sel.Credential = p.CredentialRef{State: p.CredentialStateIdentified, Subject: p.CredentialSubjectAPIKey, ID: rt1197Cred("b")}
@@ -213,28 +229,75 @@ func rt1197Fixture(t *testing.T) (*Server, http.Handler, string) {
 			return sel
 		}(),
 		`{"version":1,"requests":1,"reported":0}`, nil)
-	rt1197Archive(t, s, job, rt1197Summary(9, 1, "worker-3", "inst-b"),
-		rt1197Selection(9, 1, "worker-3", "inst-b", p.CredentialSelectionInitial,
+	sum101 := rt1197Summary(10, 1, "worker-3", "inst-b")
+	sum101.Outcome, sum101.Cause = "failover", "rate_limit: upstream 429"
+	rt1197Archive(t, s, job, sum101,
+		rt1197Selection(10, 1, "worker-3", "inst-b", p.CredentialSelectionInitial,
 			p.CredentialOutcomeFailed, rt1197Cred("b"), "2026-03-01T02:03:00Z"),
 		`{"version":1,"requests":1,"reported":0}`, nil)
-	rt1197Archive(t, s, job, rt1197Summary(9, 2, "worker-3", "inst-b"),
+	sum112 := rt1197Summary(11, 2, "worker-3", "inst-b")
+	sum112.Outcome, sum112.Cause = "timeout", "context deadline exceeded"
+	rt1197Archive(t, s, job, sum112,
 		func() p.CredentialSelection {
-			sel := rt1197Selection(9, 2, "worker-3", "inst-b", p.CredentialSelectionFailureSwitch,
+			sel := rt1197Selection(11, 2, "worker-3", "inst-b", p.CredentialSelectionFailureSwitch,
 				p.CredentialOutcomeFailed, rt1197Cred("b"), "2026-03-01T02:04:00Z")
 			sel.CandidatePosition = 1
 			sel.PreviousProvider, sel.PreviousModel = "openai", "same-model"
+			sel.SwitchReason = "rate_limit: upstream 429"
 			return sel
 		}(),
 		`{"version":1,"requests":1,"reported":0}`, nil)
+	// A first launch with no backup whose own end cause is explicit but
+	// unclassified: the recorded end stays a generic error, never an
+	// invented class.
+	sumSolo := rt1197Summary(12, 1, "solo", rt1197InstA)
+	sumSolo.Outcome, sumSolo.Cause = "error", "upstream closed the connection"
+	rt1197Archive(t, s, job, sumSolo,
+		rt1197Selection(12, 1, "solo", rt1197InstA, p.CredentialSelectionInitial,
+			p.CredentialOutcomeFailed, rt1197Cred("b"), "2026-03-01T02:06:00Z"),
+		`{"version":1,"requests":1,"reported":0}`, nil)
+	// The call marker: the producers' own same-round anchor. Two records
+	// of one marked model call merge even across a launch gap; two records
+	// with DIFFERENT markers never merge, whatever the adjacency.
+	markedA := rt1197Selection(20, 1, "marked", rt1197InstA, p.CredentialSelectionInitial,
+		p.CredentialOutcomeFailed, rt1197Cred("a"), "2026-03-01T02:08:00Z")
+	markedA.CallID = "call-42"
+	sumA := rt1197Summary(20, 1, "marked", rt1197InstA)
+	sumA.Outcome, sumA.Cause = "failover", "rate_limit: upstream 429"
+	rt1197Archive(t, s, job, sumA, markedA, `{"version":1,"requests":1,"reported":0}`, nil)
+	markedB := rt1197Selection(25, 2, "marked", rt1197InstA, p.CredentialSelectionFailureSwitch,
+		p.CredentialOutcomeUnreported, rt1197Cred("a"), "2026-03-01T02:09:00Z")
+	markedB.CandidatePosition = 1
+	markedB.PreviousProvider, markedB.PreviousModel = "openai", "same-model"
+	markedB.SwitchReason = "rate_limit: upstream 429"
+	markedB.CallID = "call-42"
+	sumB := rt1197Summary(25, 2, "marked", rt1197InstA)
+	rt1197Archive(t, s, job, sumB, markedB, `{"version":1,"requests":1,"reported":0}`, nil)
+	otherA := rt1197Selection(26, 1, "marked", rt1197InstA, p.CredentialSelectionInitial,
+		p.CredentialOutcomeFailed, rt1197Cred("a"), "2026-03-01T02:10:00Z")
+	otherA.CallID = "call-43"
+	sumC := rt1197Summary(26, 1, "marked", rt1197InstA)
+	sumC.Outcome, sumC.Cause = "failover", "rate_limit: upstream 429"
+	rt1197Archive(t, s, job, sumC, otherA, `{"version":1,"requests":1,"reported":0}`, nil)
+	otherB := rt1197Selection(27, 2, "marked", rt1197InstA, p.CredentialSelectionFailureSwitch,
+		p.CredentialOutcomeUnreported, rt1197Cred("a"), "2026-03-01T02:11:00Z")
+	otherB.CandidatePosition = 1
+	otherB.PreviousProvider, otherB.PreviousModel = "openai", "same-model"
+	otherB.SwitchReason = "rate_limit: upstream 429"
+	otherB.CallID = "call-43"
+	sumD := rt1197Summary(27, 2, "marked", rt1197InstA)
+	rt1197Archive(t, s, job, sumD, otherB, `{"version":1,"requests":1,"reported":0}`, nil)
 	// The gap launch: a summary citing a selection original whose bytes
 	// never landed — bounded gap, no execution.
-	rt1197ArchiveMissing(t, s, job, rt1197Summary(10, 1, "ghost", rt1197InstA))
+	rt1197ArchiveMissing(t, s, job, rt1197Summary(13, 1, "ghost", rt1197InstA))
 
 	// Rotation conflict: two records of one lineage citing the SAME request
 	// key — the request's attribution stays unknown for both, so neither
-	// attempt's plan may reach the row.
+	// attempt's plan may reach the row. The second launch is a rotation of
+	// the same member WITHOUT switch evidence and the same attempt 1: the
+	// legacy adjacency rule never merges a restart into the first record.
 	rot := rt1197Fact(rt1197Session, "req-rot")
-	for i, launch := range []int{11, 12} {
+	for i, launch := range []int{14, 15} {
 		cred := []string{rt1197Cred("a"), rt1197Cred("b")}[i]
 		rt1197Archive(t, s, job, rt1197Summary(launch, 1, "rot", rt1197InstA),
 			func() p.CredentialSelection {
@@ -263,6 +326,25 @@ func rt1197Fixture(t *testing.T) (*Server, http.Handler, string) {
 		Scope: scope, Key: "key-1197", Kind: "call", Time: "2026-03-01T03:00:00Z",
 		Call: &p.IntakeCall{Kind: "discussion", CLI: "codex", CredentialSelection: &isel,
 			Facts: []usage.Fact{ifact}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A second conversation is its own record context: never merged into
+	// the first conversation's execution, whatever the launch identity
+	// looks like.
+	scope2 := p.IntakeScope{Project: "demo", Channel: "web", Conversation: "conv-other"}
+	isel2 := rt1197Selection(1, 1, "", "", p.CredentialSelectionInitial,
+		p.CredentialOutcomeConfirmed, rt1197Cred("b"), "2026-03-01T03:05:00Z")
+	isel2.Source = p.CredentialSourceIntake
+	isel2.RecordChannel, isel2.RecordConversation, isel2.RecordKey = scope2.Channel, scope2.Conversation, "key-other"
+	isel2.Device = ""
+	ifact2 := rt1197Fact(rt1197Session, "req-intake-2")
+	isel2.Requests, isel2.Reported = &reqs, 1
+	isel2.RequestKeys = []string{ifact2.Key()}
+	if err := s.ArchiveIntake(context.Background(), p.IntakeRecord{
+		Scope: scope2, Key: "key-other", Kind: "call", Time: "2026-03-01T03:05:00Z",
+		Call: &p.IntakeCall{Kind: "discussion", CLI: "codex", CredentialSelection: &isel2,
+			Facts: []usage.Fact{ifact2}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -467,8 +549,8 @@ func TestUsageRuntimeLive1197(t *testing.T) {
 	if m3 := rt1197FindMember(t, report, "worker-3"); m3.Default != "proj-x" || m3.DefaultTier != p.UsageRuntimeTierProject {
 		t.Fatalf("worker-3 default: %+v", m3)
 	}
-	if m2 := rt1197FindMember(t, report, "worker-2"); m2.Default != "" || m2.DefaultTier != "" {
-		t.Fatalf("worker-2 unknown default must stay empty: %+v", m2)
+	if m2 := rt1197FindMember(t, report, "worker-2"); m2.Default != "proj-x" || m2.DefaultTier != p.UsageRuntimeTierProject {
+		t.Fatalf("worker-2 scope default (no identity evidence): %+v", m2)
 	}
 }
 
@@ -485,76 +567,110 @@ func TestUsageRuntimeHistory1197(t *testing.T) {
 		t.Fatalf("executions source: %+v", src)
 	}
 
-	// One execution per launch lineage. Launch 7: two attempts, the
-	// switch-induced retry stays inside it, the final selection is the
-	// succeeded backup, and the recorded 429 stays a rate limit.
-	var exec7, exec8, exec9, execIntake *p.UsageRuntimeExecution
+	// One execution per proven model call. The worker lineage spans two
+	// launches (7 primary, 8 backup) and stays ONE execution: the
+	// recorded 429 stays a rate limit, the terminal summary reads ok.
+	var execWorker, execCooldown, execAllFailed, execSolo *p.UsageRuntimeExecution
+	intakes := 0
 	for i := range report.Executions {
 		e := &report.Executions[i]
-		switch e.Selection.Launch.Launch {
-		case 7:
-			exec7 = e
-		case 8:
-			exec8 = e
-		case 9:
-			exec9 = e
-		}
-		if e.Selection.Source == p.CredentialSourceIntake {
-			execIntake = e
+		switch {
+		case e.Selection.Source == p.CredentialSourceIntake:
+			intakes++
+		case e.Selection.Launch.Member == "worker":
+			execWorker = e
+		case e.Selection.Launch.Member == "worker-2":
+			execCooldown = e
+		case e.Selection.Launch.Member == "worker-3":
+			execAllFailed = e
+		case e.Selection.Launch.Member == "solo":
+			execSolo = e
 		}
 	}
-	if exec7 == nil || exec8 == nil || exec9 == nil || execIntake == nil {
+	if execWorker == nil || execCooldown == nil || execAllFailed == nil || execSolo == nil || intakes != 2 {
 		t.Fatalf("executions: %+v", report.Executions)
 	}
-	if len(exec7.Attempts) != 2 {
-		t.Fatalf("launch 7 attempts: %+v", exec7.Attempts)
+	// The real fallback shape: adjacent launches (7→8) with incrementing
+	// attempts, one execution.
+	if len(execWorker.Attempts) != 2 ||
+		execWorker.Attempts[0].Launch.Launch != 7 || execWorker.Attempts[0].Launch.Attempt != 1 ||
+		execWorker.Attempts[1].Launch.Launch != 8 || execWorker.Attempts[1].Launch.Attempt != 2 {
+		t.Fatalf("worker lineage attempts: %+v", execWorker.Attempts)
 	}
-	if exec7.Attempts[0].Outcome != p.CredentialOutcomeFailed ||
-		exec7.Selection.Outcome != p.CredentialOutcomeConfirmed {
-		t.Fatalf("launch 7 outcomes: %+v", exec7.Attempts)
+	if execWorker.Attempts[0].Outcome != p.CredentialOutcomeFailed ||
+		execWorker.Selection.Outcome != p.CredentialOutcomeConfirmed {
+		t.Fatalf("worker outcomes: %+v", execWorker.Attempts)
 	}
-	if exec7.Selection.Kind != p.CredentialSelectionFailureSwitch ||
-		exec7.Selection.SwitchReason == "" {
-		t.Fatalf("launch 7 switch evidence: %+v", exec7.Selection)
+	if execWorker.Selection.Kind != p.CredentialSelectionFailureSwitch ||
+		execWorker.Selection.SwitchReason == "" {
+		t.Fatalf("worker switch evidence: %+v", execWorker.Selection)
 	}
-	if exec7.FailureClass != p.UsageRuntimeFailureRateLimited {
-		t.Fatalf("launch 7 class: %q", exec7.FailureClass)
+	if execWorker.FailureClass != p.UsageRuntimeFailureRateLimited {
+		t.Fatalf("worker class: %q", execWorker.FailureClass)
+	}
+	if execWorker.EndOutcome != "ok" {
+		t.Fatalf("worker terminal summary: %q %q", execWorker.EndOutcome, execWorker.EndCause)
 	}
 	// The retry never became a second switch record: the first attempt
 	// stays a plain initial selection.
-	if exec7.Attempts[0].Kind != p.CredentialSelectionInitial || exec7.Attempts[0].SwitchReason != "" {
-		t.Fatalf("launch 7 first attempt: %+v", exec7.Attempts[0])
+	if execWorker.Attempts[0].Kind != p.CredentialSelectionInitial || execWorker.Attempts[0].SwitchReason != "" {
+		t.Fatalf("worker first attempt: %+v", execWorker.Attempts[0])
 	}
 	// Request anchors: per-record, union derivable, never rewritten.
 	anchor := rt1197Fact(rt1197Session, "req-7b").Key()
-	if len(exec7.Selection.RequestKeys) != 1 || exec7.Selection.RequestKeys[0] != anchor {
-		t.Fatalf("launch 7 final anchors: %+v", exec7.Selection.RequestKeys)
+	if len(execWorker.Selection.RequestKeys) != 1 || execWorker.Selection.RequestKeys[0] != anchor {
+		t.Fatalf("worker final anchors: %+v", execWorker.Selection.RequestKeys)
 	}
-	if len(exec7.Attempts[0].RequestKeys) != 0 {
-		t.Fatalf("launch 7 first attempt must keep its own (empty) anchors: %+v", exec7.Attempts[0].RequestKeys)
+	if len(execWorker.Attempts[0].RequestKeys) != 0 {
+		t.Fatalf("worker first attempt must keep its own (empty) anchors: %+v", execWorker.Attempts[0].RequestKeys)
 	}
-	if exec7.PlanID == "" || exec7.PlanName != rt1197Plan {
-		t.Fatalf("launch 7 plan citation: %q %q", exec7.PlanID, exec7.PlanName)
-	}
-
-	// Launch 8: cooldown skip is its own class with its own evidence.
-	if exec8.Selection.Kind != p.CredentialSelectionCooldownSkip ||
-		exec8.FailureClass != p.UsageRuntimeFailureCooldownSkipped ||
-		len(exec8.Selection.Skipped) != 1 {
-		t.Fatalf("launch 8: %+v class %q", exec8.Selection, exec8.FailureClass)
+	if execWorker.PlanID == "" || execWorker.PlanName != rt1197Plan {
+		t.Fatalf("worker plan citation: %q %q", execWorker.PlanID, execWorker.PlanName)
 	}
 
-	// Launch 9: all candidates failed, cause unclassified — generic error,
-	// never upgraded to success, never re-labelled with an invented cause.
-	if exec9.FailureClass != p.UsageRuntimeFailureError ||
-		exec9.Selection.Outcome != p.CredentialOutcomeFailed {
-		t.Fatalf("launch 9: class %q outcome %q", exec9.FailureClass, exec9.Selection.Outcome)
+	// Launch 9: cooldown skip is its own class with its own evidence.
+	if execCooldown.Selection.Kind != p.CredentialSelectionCooldownSkip ||
+		execCooldown.FailureClass != p.UsageRuntimeFailureCooldownSkipped ||
+		len(execCooldown.Selection.Skipped) != 1 {
+		t.Fatalf("cooldown execution: %+v class %q", execCooldown.Selection, execCooldown.FailureClass)
+	}
+
+	// worker-3: the primary failed 429, the backup ended in a recorded
+	// timeout — the TERMINAL summary cause decides the class, and the
+	// primary's switch reason stays on the trace evidence.
+	if execAllFailed.FailureClass != p.UsageRuntimeFailureTimeout ||
+		execAllFailed.EndOutcome != "timeout" || execAllFailed.EndCause != "context deadline exceeded" ||
+		execAllFailed.Selection.Outcome != p.CredentialOutcomeFailed {
+		t.Fatalf("worker-3: class %q end %q/%q outcome %q", execAllFailed.FailureClass, execAllFailed.EndOutcome, execAllFailed.EndCause, execAllFailed.Selection.Outcome)
+	}
+	if execAllFailed.Selection.SwitchReason != "rate_limit: upstream 429" {
+		t.Fatalf("worker-3 switch trace must keep the primary cause: %+v", execAllFailed.Selection)
+	}
+
+	// solo: a first launch with no backup and an explicit but unclassified
+	// end cause — generic error, never an invented class.
+	if execSolo.FailureClass != p.UsageRuntimeFailureError ||
+		execSolo.EndOutcome != "error" || execSolo.EndCause == "" ||
+		len(execSolo.Attempts) != 1 {
+		t.Fatalf("solo: %+v class %q end %q/%q", execSolo.Selection, execSolo.FailureClass, execSolo.EndOutcome, execSolo.EndCause)
 	}
 
 	// Intake is its own source: same grouping, own record namespace, never
-	// attached to a runner device.
-	if execIntake.Selection.RecordChannel != "web" || execIntake.Selection.Device != "" {
-		t.Fatalf("intake execution: %+v", execIntake.Selection)
+	// attached to a runner device. The two conversations stay two
+	// executions — record contexts never merge.
+	convs := map[string]bool{}
+	for i := range report.Executions {
+		e := report.Executions[i]
+		if e.Selection.Source != p.CredentialSourceIntake {
+			continue
+		}
+		if e.Selection.Device != "" || e.Selection.RecordChannel != "web" {
+			t.Fatalf("intake execution: %+v", e.Selection)
+		}
+		convs[e.Selection.RecordConversation] = true
+	}
+	if len(convs) != 2 {
+		t.Fatalf("intake conversations must stay separate: %+v", report.Executions)
 	}
 	for _, rn := range report.Runners {
 		for _, d := range rn.Defaults {
@@ -562,6 +678,33 @@ func TestUsageRuntimeHistory1197(t *testing.T) {
 				t.Fatalf("intake must not hang on a runner: %+v", d)
 			}
 		}
+	}
+
+	// The call marker decides: one marked model call merges across a
+	// launch gap; differently marked fallback attempts stay separate even
+	// though they are adjacent.
+	marked, distinct := 0, 0
+	for i := range report.Executions {
+		e := report.Executions[i]
+		if e.Selection.Launch.Member != "marked" {
+			continue
+		}
+		if len(e.Attempts) == 2 {
+			marked++
+			if e.Attempts[0].CallID == "call-42" &&
+				(e.Attempts[0].Launch.Launch != 20 || e.Attempts[1].Launch.Launch != 25) {
+				t.Fatalf("marked lineage: %+v", e.Attempts)
+			}
+			if e.Attempts[0].CallID == "call-43" &&
+				(e.Attempts[0].Launch.Launch != 26 || e.Attempts[1].Launch.Launch != 27) {
+				t.Fatalf("marked lineage: %+v", e.Attempts)
+			}
+			continue
+		}
+		distinct++
+	}
+	if marked != 2 || distinct != 0 {
+		t.Fatalf("call-marker grouping: merged=%d single=%d exec=%+v", marked, distinct, report.Executions)
 	}
 
 	// Member historical association: same proven project/issue/member,
@@ -573,8 +716,11 @@ func TestUsageRuntimeHistory1197(t *testing.T) {
 	if m.Model != "actual-x" {
 		t.Fatalf("worker live fact must stay its own: %+v", m.MemberSnapshot)
 	}
-	if m2 := rt1197FindMember(t, report, "worker-2"); m2.CredentialID != rt1197Cred("b") {
-		t.Fatalf("worker-2 credential join: %+v", m2)
+	// worker-2's archived record cites runner B's device — another
+	// Runner's record never fills runner A's live member, whatever the
+	// same-named model looks like.
+	if m2 := rt1197FindMember(t, report, "worker-2"); m2.CredentialID != "" || m2.CredentialState != "" {
+		t.Fatalf("cross-Runner record must not join the live member: %+v", m2)
 	}
 	if g := rt1197FindMember(t, report, "ghost"); g.CredentialState != "" || g.CredentialID != "" || g.CredentialReason != "" {
 		t.Fatalf("ghost must stay unproven: %+v", g)
@@ -673,6 +819,52 @@ func TestUsageRuntimeHistory1197(t *testing.T) {
 	for _, d := range brokenRep.Details {
 		if d.PlanID != "" || d.PlanName != "" {
 			t.Fatalf("plan failure must uncite every row: %+v", d)
+		}
+	}
+}
+
+func TestUsageRuntimeTeamReadFailure1197(t *testing.T) {
+	t.Parallel()
+	s, h, _ := rt1197Fixture(t)
+	// The team journal query fails alone: the indexed log read's archive
+	// index is unreadable, while the independent Intake executions source
+	// path stays intact.
+	if err := os.RemoveAll(filepath.Join(s.root, "issuearchive")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.root, "issuearchive"), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := rt1197Get(t, h, "?history=1", true)
+	if w.Code != http.StatusOK {
+		t.Fatalf("journal-degraded read: %d %s", w.Code, w.Body.String())
+	}
+	report := rt1197Decode(t, w)
+	if src := rt1197Source(t, report, p.UsageRuntimeSourceNameExecutions); src.State != p.UsageRuntimeSourceOK {
+		t.Fatalf("executions source must survive a failed team read: %+v", src)
+	}
+	journalGap, intakeCount, teamCount := false, 0, 0
+	for _, gap := range report.Gaps {
+		if gap.Scope == "journal:query" && gap.Reason != "" {
+			journalGap = true
+		}
+	}
+	for i := range report.Executions {
+		switch report.Executions[i].Selection.Source {
+		case p.CredentialSourceIntake:
+			intakeCount++
+		case p.CredentialSourceTeam:
+			teamCount++
+		}
+	}
+	if !journalGap || intakeCount != 2 || teamCount != 0 {
+		t.Fatalf("failed team read must gap and keep the Intake executions: gap=%v intake=%d team=%d gaps=%+v", journalGap, intakeCount, teamCount, report.Gaps)
+	}
+	// Without the team records there is no positive run evidence: the
+	// member archived joins stay empty, never filled from a name.
+	for _, id := range []string{"worker", "worker-2"} {
+		if m := rt1197FindMember(t, report, id); m.CredentialID != "" || m.CredentialState != "" {
+			t.Fatalf("no team records, no archived join: %s %+v", id, m)
 		}
 	}
 }

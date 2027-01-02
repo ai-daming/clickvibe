@@ -48,11 +48,14 @@ func runtimeRunnerDefaults(rec credentialReportRecord, plans map[string]runtimeP
 
 // runtimeTeamView projects one live team view: the exact /api/status team
 // facts and snapshot, each member joined with its current-config default
-// and — when the history read proved one — its last archived credential
-// fact. The member id is the identity id the Team binds; a scope the fold
-// cannot resolve (an unregistered runner, an unknown identity) leaves the
-// default empty: unknown, never guessed.
-func (s *Server) runtimeTeamView(tv teamView, memberCreds map[string]p.CredentialRef, plans map[string]runtimePlanRef) p.UsageRuntimeTeam {
+// and — when the history read proved one AND the archived record provably
+// belongs to this very run (same session, instance and Runner) — its last
+// archived credential fact. A member's roster ID is a per-run label, never
+// an identity: the identity tier resolves only through the snapshot's own
+// public logical identity (the frozen specialist definition ID); a member
+// without that evidence gets the proven project/runner scope default, and
+// unknown stays unknown, never guessed from a member name.
+func (s *Server) runtimeTeamView(tv teamView, memberCreds map[string]p.CredentialRef, memberSels map[string]p.CredentialSelection, plans map[string]runtimePlanRef) p.UsageRuntimeTeam {
 	out := p.UsageRuntimeTeam{
 		Project:    tv.Project,
 		Issue:      tv.Issue,
@@ -71,15 +74,21 @@ func (s *Server) runtimeTeamView(tv teamView, memberCreds map[string]p.Credentia
 	for _, m := range tv.Snapshot.Members {
 		member := p.UsageRuntimeMember{MemberSnapshot: m}
 		// Current-config default: the same authoritative fold, attributed
-		// to the most specific contributing tier. A CURRENT fact — never
-		// back-dated onto an older launch's record.
-		if model, _, tier, err := s.effectiveModelTiered(tv.Project, tv.RunnerID, m.ID); err == nil && model != nil {
+		// to the most specific contributing tier. The identity tier needs
+		// the snapshot's explicit identity evidence; a member name is never
+		// an identity. Without that evidence the project/runner scope
+		// default still resolves — a CURRENT fact, never back-dated onto an
+		// older launch's record.
+		if model, _, tier, err := s.memberEffectiveModel(tv.Project, tv.RunnerID, m.Identity); err == nil && model != nil {
 			member.Default = model.Model
 			member.DefaultTier = tier
 		}
-		// Last archived credential fact of the same proven
-		// project/issue/member: present only when a history read proved it.
-		if cred, ok := memberCreds[tv.Project+"\x00"+tv.Issue+"\x00"+m.ID]; ok {
+		// Last archived credential fact, only when the archived record
+		// provably belongs to THIS run: same project/issue, same session,
+		// same instance and — when the record names a device — the same
+		// Runner. An old run's or another Runner's same-named member never
+		// fills this run's live member.
+		if cred, ok := memberCreds[tv.Project+"\x00"+tv.Issue+"\x00"+m.ID]; ok && runtimeMemberRunProven(tv, m, memberSels[tv.Project+"\x00"+tv.Issue+"\x00"+m.ID]) {
 			member.CredentialState = cred.State
 			member.CredentialID = cred.ID
 			member.CredentialReason = cred.Reason
@@ -92,4 +101,39 @@ func (s *Server) runtimeTeamView(tv teamView, memberCreds map[string]p.Credentia
 		out.Members = append(out.Members, member)
 	}
 	return out
+}
+
+// memberEffectiveModel resolves one snapshot member's current-config
+// default: with explicit identity evidence through the identity fold,
+// without it through the project/runner scope fold only.
+func (s *Server) memberEffectiveModel(project, runner, identity string) (*p.IdentityModel, string, string, error) {
+	if identity != "" {
+		if model, scope, tier, err := s.effectiveModelTiered(project, runner, identity); err == nil && model != nil {
+			return model, scope, tier, nil
+		}
+	}
+	return s.effectiveScopeModel(project, runner)
+}
+
+// runtimeMemberRunProven reports whether the member's last archived team
+// credential record provably belongs to the live team's run: the record
+// must carry this run's session and instance, and its device — when
+// recorded — must be this team's Runner. A fact without that positive
+// evidence joins nothing: an old run or another Runner's same-named member
+// is never presented as this member's credential.
+func runtimeMemberRunProven(tv teamView, m p.MemberSnapshot, sel p.CredentialSelection) bool {
+	snap := tv.Snapshot
+	if snap == nil || snap.Session == "" || sel.Source != p.CredentialSourceTeam {
+		return false
+	}
+	if sel.Project != tv.Project || sel.Issue != tv.Issue || sel.Launch.Member != m.ID {
+		return false
+	}
+	if sel.Launch.Session != snap.Session || sel.Launch.Instance == "" || sel.Launch.Instance != snap.Instance {
+		return false
+	}
+	if sel.Device != "" && tv.RunnerID != "" && sel.Device != tv.RunnerID {
+		return false
+	}
+	return true
 }

@@ -151,6 +151,11 @@ func (t *team) sampleLocked(now time.Time, used time.Duration, paused bool) *pro
 			Activity:     m.activity,
 			ContextBytes: m.contextBytes,
 			Rotations:    m.histGen,
+			// The public logical identity (#1197): the frozen specialist
+			// definition ID is the only identity the Team can prove for this
+			// member instance. A plain role member has none — its roster ID is
+			// a per-run label, never read back as an identity.
+			Identity: specialistIdentity(m),
 			// Current-model facts (#832): only what this member's in-flight
 			// launch explicitly names. endLaunchObservation clears them the
 			// moment the CLI exits — ahead of archive, log and journal — so a

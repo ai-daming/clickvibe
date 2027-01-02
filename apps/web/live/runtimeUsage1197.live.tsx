@@ -94,16 +94,17 @@ it('opens a grouped rate-limit recovery and locates its deduplicated request thr
   expect(requests).toContainEqual({ path: '/api/usage/runtime', status: 200 })
   expect(requests).toContainEqual({ path: historyPath, status: 200 })
   await waitFor(() => expect(requests).toContainEqual({ path: '/api/model-quota-plans', status: 200 }))
-  const launch7 = historyReports[0].executions.filter(({ selection }) =>
+  const workerLineage = historyReports[0].executions.filter(({ selection }) =>
     selection.project === project && selection.issue === issue && selection.device === runner &&
-    selection.launch.session === session && selection.launch.member === member && selection.launch.launch === 7,
+    selection.launch.session === session && selection.launch.member === member &&
+    selection.launch.launch === 8,
   )
-  expect(launch7).toHaveLength(1)
-  expect(launch7[0].attempts?.map(({ launch, kind, outcome }) => [launch.launch, launch.attempt, kind, outcome])).toEqual([
+  expect(workerLineage).toHaveLength(1)
+  expect(workerLineage[0].attempts?.map(({ launch, kind, outcome }) => [launch.launch, launch.attempt, kind, outcome])).toEqual([
     [7, 1, 'initial', 'failed'],
-    [7, 2, 'failure-switch', 'confirmed'],
+    [8, 2, 'failure-switch', 'confirmed'],
   ])
-  expect(launch7[0].selection.request_keys).toContain(`codex\x1f${session}\x1freq:${requestId}`)
+  expect(workerLineage[0].selection.request_keys).toContain(`codex\x1f${session}\x1freq:${requestId}`)
   const historyReads = requests.filter(({ path }) => path === historyPath).length
   await user.click(screen.getByRole('button', { name: '刷新实时运行' }))
   await waitFor(() => expect(requests.filter(({ path }) => path === '/api/usage/runtime')).toHaveLength(2))

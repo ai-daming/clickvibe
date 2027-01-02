@@ -230,7 +230,7 @@ type UsageRuntimeCandidate struct {
 // order, each candidate plan-cited. ReportedAt is the reporting node's own
 // latest report timestamp (RFC 3339; empty = the source did not date it).
 type UsageRuntimeDefault struct {
-	CredentialUsage // flattens scope/role/project/identity; Candidates overridden below
+	CredentialUsage                         // flattens scope/role/project/identity; Candidates overridden below
 	Candidates      []UsageRuntimeCandidate `json:"candidates,omitempty"`
 	ReportedAt      string                  `json:"reported_at,omitempty"`
 }
@@ -263,6 +263,16 @@ type UsageRuntimeExecution struct {
 	// (UsageRuntimeFailure*). Empty = the record proves no failure class:
 	// missing evidence is never inferred as normal.
 	FailureClass string `json:"failure_class,omitempty"`
+	// EndOutcome/EndCause are the FINAL attempt's own launch-summary
+	// terminal facts (JournalSummary Outcome/Cause, team source only): the
+	// launch's recorded end, classified for the display verdict. They keep
+	// the terminal cause distinguishable from the primary's switch reason
+	// (which stays on the earlier attempt record verbatim) — a primary 429
+	// whose backup ended in a timeout reads timeout here, and a first
+	// launch with no backup carries its own recorded end. Empty = the
+	// summary did not record it; nothing is inferred.
+	EndOutcome string `json:"end_outcome,omitempty"`
+	EndCause   string `json:"end_cause,omitempty"`
 }
 
 // UsageRuntimeReport is the admin-only response of GET /api/usage/runtime.

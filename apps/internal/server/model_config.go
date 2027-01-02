@@ -319,6 +319,48 @@ func (s *Server) effectiveModelTiered(project, runner, id string) (*p.IdentityMo
 	return nil, "", "", fmt.Errorf("%w: %q", ErrIdentityNotFound, id)
 }
 
+// effectiveScopeModel resolves the same authoritative fold WITHOUT an
+// identity tier: the project default against the runner/global defaults —
+// the proven project/runner scope facts for a member with no explicit
+// identity evidence. The attribution names the most specific contributing
+// tier (project or runner/global), the same vocabulary the identity reads
+// use; nothing configured anywhere returns nils: unknown, never guessed.
+func (s *Server) effectiveScopeModel(project, runner string) (*p.IdentityModel, string, string, error) {
+	if _, ok := s.projects[project]; !ok {
+		return nil, "", "", fmt.Errorf("%w: project %q", ErrIdentityNotFound, project)
+	}
+	s.identitiesLock()
+	defer s.identitiesUnlock()
+	cat, err := s.loadIdentitiesLocked()
+	if err != nil {
+		return nil, "", "", err
+	}
+	var runnerDefault *p.IdentityModel
+	runnerConfigured := false
+	if runner != "" {
+		if !runnerIDPattern.MatchString(runner) {
+			return nil, "", "", fmt.Errorf("%w: runner %q", ErrIdentityNotFound, runner)
+		}
+		s.runnersMu.Lock()
+		_, registered := s.runners[runner]
+		s.runnersMu.Unlock()
+		if !registered {
+			return nil, "", "", fmt.Errorf("%w: runner %q is not registered", ErrIdentityNotFound, runner)
+		}
+		runnerConfigured = cat.RunnerDefaults[runner] != nil
+		runnerDefault = effectiveRunnerDefault(cat, runner)
+	}
+	resolved := p.ResolveTieredModel(cat.GlobalDefault, runnerDefault, cat.Projects[project].Default)
+	if resolved == nil {
+		return nil, "", "", fmt.Errorf("%w: no project or device default configured", ErrIdentityNotFound)
+	}
+	scope := p.CredentialScopeDevice
+	if !credentialModelEqual(resolved, p.ResolveTieredModel(cat.GlobalDefault, runnerDefault)) {
+		scope = p.CredentialScopeProject
+	}
+	return resolved.Clone(), scope, runtimeTierLabel(scope, runnerConfigured), nil
+}
+
 // runtimeTierLabel renders a credential scope attribution as the
 // UsageRuntimeTier label: identity and project pass through; device splits
 // into runner when the runner tier carries its own configured default and

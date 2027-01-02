@@ -8,6 +8,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/connector"
 )
 
 // Issue #1197 workbench serve fixture: hosts the exact runtime-usage
@@ -30,15 +32,17 @@ import (
 //     runner 0123456789abcdef (a second runner fedcba9876543210 reports the
 //     same-named model with a different credential — exact runner/scope).
 //   - launch 7 (member worker): attempt 1 initial, failed with recorded
-//     cause "rate_limit: upstream 429"; attempt 2 failure-switch to backup,
-//     outcome confirmed. The confirmed request anchors exactly one usage
-//     fact, RequestID req-7b (tokens 100 in / 20 out).
-//   - launch 8 (member worker-2): cooldown-skip (skipped position 0,
+//     cause "rate_limit: upstream 429"; the fallback is its own actual
+//     launch 8, attempt 2 failure-switch to backup, outcome confirmed. The
+//     confirmed request anchors exactly one usage fact, RequestID req-7b
+//     (tokens 100 in / 20 out).
+//   - launch 9 (member worker-2): cooldown-skip (skipped position 0,
 //     "cooling down until 02:05 after 429"), outcome unreported.
-//   - launch 9 (member worker-3, instance inst-b): both candidates failed,
-//     unclassified cause → failure class error.
-//   - launch 10: selection citation whose bytes never landed → bounded gap.
-//   - launches 11/12 (member rot): same request key claimed with two
+//   - launches 10/11 (member worker-3, instance inst-b): primary 429, the
+//     fallback ended timeout — terminal class timeout; launch 12 (member
+//     solo): first launch with no backup, unclassified cause → error.
+//   - launch 13: selection citation whose bytes never landed → bounded gap.
+//   - launches 14/15 (member rot): same request key claimed with two
 //     different credentials → per-request attribution stays unknown.
 //   - confirmed plan "Pro 计划" over runner A's credential only.
 //   - intake: its own source, conversation conv-1197, key key-1197, one
@@ -49,7 +53,15 @@ func TestUsageRuntimeServe1197(t *testing.T) {
 		t.Skip("RUNTIME_USAGE_SERVE_ADDR not set")
 	}
 	s, _, _ := rt1197Fixture(t)
-	h := s.Handler(credentialRunnerToken, "admin", "pw", &deskProbe{})
+	// The production handler assembly: the same connector the Server wires
+	// in cmd/clickvibe-server (connector.New + s.Handler), so the Web live
+	// adapter drives the real project list and console routes — not a test
+	// stub.
+	ui, err := connector.New(s, connector.Config{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("connector: %v", err)
+	}
+	h := s.Handler(credentialRunnerToken, "admin", "pw", ui)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("listen %s: %v", addr, err)

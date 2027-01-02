@@ -84,6 +84,13 @@ type launchSelection struct {
 	// key is absent — never invented from a name.
 	Recognized credrecog.Evidence
 	Ref        protocol.CredentialRef
+	// Call is the round loop's own marker for the ONE model call this
+	// launch belongs to: the non-sensitive label every fallback attempt of
+	// the same candidate loop carries, so the archived fallback records
+	// stay joinable as one execution by direct producer evidence — never
+	// by time or adjacency guessing. Empty = the producer did not mark it
+	// (an old archive): absence is honest, never inferred.
+	Call string
 	// outer locator: the archived record's own project/issue and the team
 	// session key, so a selection quoted alone stays joinable.
 	Project string
@@ -143,8 +150,8 @@ func WithDevice(device string) RunOption {
 // pre-cooldown order, and only the cooled-down candidates strictly before
 // it — one that cooled after this candidate's position is not a skip this
 // attempt provably passed.
-func selectionForCandidate(candArgv []string, posOf map[string]int, cooledSkips []protocol.CredentialSkip, startedAt time.Time) launchSelection {
-	sel := launchSelection{Position: posOf[modelKey(candArgv)], StartedAt: startedAt}
+func selectionForCandidate(candArgv []string, posOf map[string]int, cooledSkips []protocol.CredentialSkip, startedAt time.Time, call string) launchSelection {
+	sel := launchSelection{Position: posOf[modelKey(candArgv)], StartedAt: startedAt, Call: call}
 	for _, skip := range cooledSkips {
 		if skip.Position < sel.Position {
 			sel.Skipped = append(sel.Skipped, skip)
@@ -263,6 +270,7 @@ func selectionRecord(sel launchSelection, attempt int, sw launchSwitch, counts u
 	}
 	rec.Skipped = append(rec.Skipped, sel.Skipped...)
 	rec.PreviousProvider, rec.PreviousModel, rec.SwitchReason = sw.PreviousProvider, sw.PreviousModel, sw.SwitchReason
+	rec.CallID = sel.Call
 	rec.CLI, rec.Model, rec.Provider = sel.Recognized.CLI, sel.Recognized.Model, sel.Recognized.Provider
 	if !sel.StartedAt.IsZero() {
 		rec.OccurredAt = sel.StartedAt.Format(time.RFC3339)
@@ -311,6 +319,7 @@ func spooledSelection(spoolDir string) (launchSelection, bool) {
 	}
 	sel := launchSelection{
 		Position:   rec.CandidatePosition,
+		Call:       rec.CallID,
 		Skipped:    append([]protocol.CredentialSkip(nil), rec.Skipped...),
 		Recognized: credrecog.Evidence{CLI: rec.CLI, Model: rec.Model, Provider: rec.Provider},
 		Ref:        rec.Credential,

@@ -5,15 +5,26 @@ package server
 // reads back the #1194 records the producers archived — the Team launch's
 // selection sidecar through its journal summary citation, and the Intake
 // call's own selection field as its own source — and groups the records of
-// ONE launch lineage into one execution using the producers' own identity
-// fields (session, member, delegation, launch, instance). Attempt differs
-// inside one lineage: a switch-induced retry is one execution's later
-// attempt, never a second execution and never a second switch. A reused
-// session (new instance or new launch number) and a separate delegation
-// are separate executions, by proven identity rather than by name.
+// ONE model call into one execution using the producers' own evidence.
 //
-// Bounds: the team side reads the newest journal summary events through the
-// existing indexed log query (Limit), the intake side reads its own
+// One execution is one launch lineage. The producers mark it themselves:
+// a Team round's fallback candidates carry the round's own non-sensitive
+// call marker (CredentialSelection.CallID) on every attempt, so the same
+// model call's launches — adjacent launch numbers, incrementing attempt
+// ordinals — stay one execution by direct evidence. Records without the
+// marker (old archives) merge only under the conservative legacy rule:
+// the same proven identity (session, member, delegation, instance,
+// device, record context) plus a strictly incrementing attempt next to a
+// failure-switch record. Anything else — a reused session, a new
+// instance, a separate delegation, another record context — is a separate
+// execution, by proven identity rather than by name or by time.
+//
+// A failed team query never suppresses the independent Intake source: the
+// failed read is recorded as a bounded gap and every readable Intake
+// execution survives; per-scope read failures become bounded gaps too.
+//
+// Bounds: the team side reads the newest journal summary events through
+// the existing indexed log query (Limit), the intake side reads its own
 // existing archive path, and the merged executions are capped to the most
 // recent ones; the cap and the truncation are stated on the executions
 // source itself. A plain live refresh never calls any of this.
@@ -61,50 +72,71 @@ func (s *Server) runtimePlanIndex() (map[string]runtimePlanRef, error) {
 	return out, nil
 }
 
-// runtimeExecKey is one launch lineage: the producers' own identity fields
-// of a JournalUsageLaunch minus the attempt ordinal. Records that differ in
-// any of these never share an execution — that difference is exactly a
-// reused session, a switch-induced new lineage or a separate delegation,
-// and only the evidence itself decides.
+// runtimeExecKey is one proven execution identity: the producers' own
+// identity fields of a JournalUsageLaunch plus the record's outer locator
+// (device, record channel/conversation/key). The launch and attempt
+// ordinals stay out — they differ between the fallback launches of one
+// model call — but everything else that differs makes a different
+// execution: a reused session, a new run instance, a separate delegation,
+// another Runner device or another record context never share an
+// execution.
 type runtimeExecKey struct {
-	source, project, issue, session, member, instance string
-	delegation, launch                                int
+	source, project, issue, session, member, instance    string
+	delegation                                           int
+	device, recordChannel, recordConversation, recordKey string
 }
 
 func runtimeExecKeyOf(sel p.CredentialSelection) runtimeExecKey {
 	return runtimeExecKey{
-		source:     sel.Source,
-		project:    sel.Project,
-		issue:      sel.Issue,
-		session:    sel.Launch.Session,
-		member:     sel.Launch.Member,
-		instance:   sel.Launch.Instance,
-		delegation: sel.Launch.Delegation,
-		launch:     sel.Launch.Launch,
+		source:             sel.Source,
+		project:            sel.Project,
+		issue:              sel.Issue,
+		session:            sel.Launch.Session,
+		member:             sel.Launch.Member,
+		instance:           sel.Launch.Instance,
+		delegation:         sel.Launch.Delegation,
+		device:             sel.Device,
+		recordChannel:      sel.RecordChannel,
+		recordConversation: sel.RecordConversation,
+		recordKey:          sel.RecordKey,
 	}
 }
 
+// runtimeAttempt is one archived selection record with its own launch
+// summary when the team source proved one — the summary's terminal
+// Outcome/Cause classify the execution's end without new collection.
+type runtimeAttempt struct {
+	sel p.CredentialSelection
+	sum *p.JournalSummary
+}
+
 // runtimeMemberCred is one member's last archived credential fact with the
-// provenance that decides "last": the record's own time and attempt.
+// provenance that decides "last": the record's own time and attempt, plus
+// the record itself for the live join's run evidence.
 type runtimeMemberCred struct {
 	ref     p.CredentialRef
 	recency int64
 	attempt int
+	sel     p.CredentialSelection
 }
 
 // collectRuntimeExecutions reads the bounded recent execution evidence.
 // memberCreds maps "project\x00issue\x00member" to the member's LAST
 // archived team selection credential — the same proven project/issue/
 // member, last fact wins, never merged with the live snapshot. A failed
-// team query fails the executions source (returned error); per-scope read
-// failures become bounded gaps and every readable execution survives.
-func (s *Server) collectRuntimeExecutions(ctx context.Context, plans map[string]runtimePlanRef) (execs []p.UsageRuntimeExecution, memberCreds map[string]p.CredentialRef, truncated bool, gaps []p.LogGap, err error) {
+// team query is a bounded gap and the independent Intake source still
+// contributes; per-scope read failures become bounded gaps and every
+// readable execution survives.
+func (s *Server) collectRuntimeExecutions(ctx context.Context, plans map[string]runtimePlanRef) (execs []p.UsageRuntimeExecution, memberCreds map[string]p.CredentialRef, memberSels map[string]p.CredentialSelection, truncated bool, gaps []p.LogGap, err error) {
 	execs = []p.UsageRuntimeExecution{}
 	creds := map[string]runtimeMemberCred{}
 	// Team side: the newest journal summaries through the indexed query.
+	// A failed query is this source's own bounded gap: the Intake side is
+	// an independent read and never loses its data to it.
 	es, qerr := s.LogsQuery(ctx, p.LogQuery{Kind: p.JournalKind, Limit: runtimeJournalEventBound})
 	if qerr != nil {
-		return execs, memberCreds, false, gaps, qerr
+		gaps = append(gaps, p.LogGap{Scope: "journal:query", Reason: Safe(qerr)})
+		execs, memberCreds, memberSels = []p.UsageRuntimeExecution{}, map[string]p.CredentialRef{}, map[string]p.CredentialSelection{}
 	}
 	type scopeKey struct{ project, issue string }
 	groups := map[scopeKey][]p.Event{}
@@ -120,35 +152,44 @@ func (s *Server) collectRuntimeExecutions(ctx context.Context, plans map[string]
 		}
 		groups[k] = append(groups[k], e)
 	}
-	byKey := map[runtimeExecKey][]p.CredentialSelection{}
+	byKey := map[runtimeExecKey][]runtimeAttempt{}
 	for _, k := range order {
 		_, launches, g := s.readTeamLaunches(ctx, groups[k], k.project, k.issue, true)
 		gaps = append(gaps, g...)
 		for i := range launches {
-			if l := launches[i]; l.sel != nil {
-				runtimeAddSelection(byKey, creds, *l.sel)
+			l := launches[i]
+			if l.sel == nil {
+				continue
 			}
+			sum := l.sum
+			runtimeAddSelection(byKey, creds, *l.sel, &sum)
 		}
 	}
 	// Intake side: its own existing archive path, its own source label.
 	_, isels, ig := s.collectIntakeUsage(ctx, true)
 	gaps = append(gaps, ig...)
 	for i := range isels {
-		runtimeAddSelection(byKey, creds, isels[i].sel)
+		runtimeAddSelection(byKey, creds, isels[i].sel, nil)
 	}
-	// One execution per lineage; attempts in time order, final selection
-	// last. Executions newest first, undated last; capped to the bound.
+	// One execution per proven model call; attempts in time order, final
+	// selection last. Executions newest first, undated last; capped to the
+	// bound.
 	for _, attempts := range byKey {
 		runtimeSortAttempts(attempts)
-		final := attempts[len(attempts)-1]
-		e := p.UsageRuntimeExecution{Selection: final, Attempts: attempts}
-		if final.Credential.State == p.CredentialStateIdentified {
-			if pl, ok := plans[final.Credential.ID]; ok {
-				e.PlanID, e.PlanName = pl.id, pl.name
+		for _, group := range runtimeGroupLineage(attempts) {
+			final := group[len(group)-1]
+			e := p.UsageRuntimeExecution{Selection: final.sel, Attempts: selOnly(group)}
+			if final.sum != nil {
+				e.EndOutcome, e.EndCause = final.sum.Outcome, final.sum.Cause
 			}
+			if final.sel.Credential.State == p.CredentialStateIdentified {
+				if pl, ok := plans[final.sel.Credential.ID]; ok {
+					e.PlanID, e.PlanName = pl.id, pl.name
+				}
+			}
+			e.FailureClass = runtimeFailureClass(final, group)
+			execs = append(execs, e)
 		}
-		e.FailureClass = runtimeFailureClass(final, attempts)
-		execs = append(execs, e)
 	}
 	sort.SliceStable(execs, func(a, b int) bool {
 		return runtimeRecency(execs[a].Selection.OccurredAt) > runtimeRecency(execs[b].Selection.OccurredAt)
@@ -158,24 +199,72 @@ func (s *Server) collectRuntimeExecutions(ctx context.Context, plans map[string]
 		truncated = true
 	}
 	memberCreds = map[string]p.CredentialRef{}
+	memberSels = map[string]p.CredentialSelection{}
 	for ck, c := range creds {
 		memberCreds[ck] = c.ref
+		memberSels[ck] = c.sel
 	}
-	return execs, memberCreds, truncated, gaps, nil
+	return execs, memberCreds, memberSels, truncated, gaps, nil
 }
 
-// runtimeAddSelection files one archived selection record under its launch
-// lineage and, for team records, refreshes the member's last known
+// selOnly strips the summaries back off a grouped lineage for the wire.
+func selOnly(group []runtimeAttempt) []p.CredentialSelection {
+	out := make([]p.CredentialSelection, 0, len(group))
+	for i := range group {
+		out = append(out, group[i].sel)
+	}
+	return out
+}
+
+// runtimeGroupLineage splits one identity's time-ordered attempts into the
+// executions the producers' own evidence proves. The call marker is the
+// direct anchor: records marked as the same model call stay together, and
+// two different non-empty markers never merge. Unmarked records (old
+// archives) merge only under the conservative legacy rule — a strictly
+// incrementing attempt whose record carries failure-switch evidence, at
+// the same or a later launch number. A restart (attempt 1 again, or a
+// fallback record with no switch evidence) always starts a new execution;
+// a missing archive or a new run instance never crosses one.
+func runtimeGroupLineage(attempts []runtimeAttempt) [][]runtimeAttempt {
+	var groups [][]runtimeAttempt
+	for _, a := range attempts {
+		if n := len(groups); n > 0 && runtimeSameCall(groups[n-1], a) {
+			groups[n-1] = append(groups[n-1], a)
+			continue
+		}
+		groups = append(groups, []runtimeAttempt{a})
+	}
+	return groups
+}
+
+// runtimeSameCall reports whether next provably continues prev's model
+// call: a matching non-empty call marker on both records, or — only when
+// at least one record has no marker — the conservative legacy evidence of
+// one fallback step (attempt ordinal +1, same or later launch, and the
+// next record's own failure-switch evidence).
+func runtimeSameCall(prev []runtimeAttempt, next runtimeAttempt) bool {
+	last := prev[len(prev)-1]
+	if prev[0].sel.CallID != "" && next.sel.CallID != "" {
+		return prev[0].sel.CallID == next.sel.CallID
+	}
+	return next.sel.Launch.Attempt == last.sel.Launch.Attempt+1 &&
+		next.sel.Launch.Launch >= last.sel.Launch.Launch &&
+		(next.sel.SwitchReason != "" || next.sel.PreviousProvider != "" ||
+			next.sel.PreviousModel != "" || next.sel.Kind == p.CredentialSelectionFailureSwitch)
+}
+
+// runtimeAddSelection files one archived selection record under its proven
+// identity and, for team records, refreshes the member's last known
 // credential fact: the record's own time decides, an exact tie breaks on
 // the attempt ordinal, and an unparsable stamp never beats a dated one.
-func runtimeAddSelection(byKey map[runtimeExecKey][]p.CredentialSelection, creds map[string]runtimeMemberCred, sel p.CredentialSelection) {
+func runtimeAddSelection(byKey map[runtimeExecKey][]runtimeAttempt, creds map[string]runtimeMemberCred, sel p.CredentialSelection, sum *p.JournalSummary) {
 	k := runtimeExecKeyOf(sel)
-	byKey[k] = append(byKey[k], sel)
+	byKey[k] = append(byKey[k], runtimeAttempt{sel: sel, sum: sum})
 	if sel.Source != p.CredentialSourceTeam {
 		return
 	}
 	ck := sel.Project + "\x00" + sel.Issue + "\x00" + sel.Launch.Member
-	cur := runtimeMemberCred{ref: sel.Credential, recency: runtimeRecency(sel.OccurredAt), attempt: sel.Launch.Attempt}
+	cur := runtimeMemberCred{ref: sel.Credential, recency: runtimeRecency(sel.OccurredAt), attempt: sel.Launch.Attempt, sel: sel}
 	if prev, ok := creds[ck]; ok && runtimeCredOlder(cur, prev) {
 		return
 	}
@@ -202,33 +291,45 @@ func runtimeRecency(stamp string) int64 {
 	return -1
 }
 
-// runtimeSortAttempts orders one execution's attempt records in time order
+// runtimeSortAttempts orders one identity's attempt records in time order
 // (undated and unparsable stamps keep the archive's own attempt order).
-func runtimeSortAttempts(attempts []p.CredentialSelection) {
+func runtimeSortAttempts(attempts []runtimeAttempt) {
 	sort.SliceStable(attempts, func(a, b int) bool {
-		ra, rb := runtimeRecency(attempts[a].OccurredAt), runtimeRecency(attempts[b].OccurredAt)
+		ra, rb := runtimeRecency(attempts[a].sel.OccurredAt), runtimeRecency(attempts[b].sel.OccurredAt)
 		if ra != rb {
 			return ra < rb
 		}
-		return attempts[a].Launch.Attempt < attempts[b].Launch.Attempt
+		return attempts[a].sel.Launch.Attempt < attempts[b].sel.Launch.Attempt
 	})
 }
 
 // runtimeFailureClass names the failure the records' OWN evidence states.
-// The newest recorded cause wins: the final attempt's switch cause, then
-// its skipped causes, then the earlier attempts' in reverse order. A
-// cooldown-skip final states cooldown; a terminal failure whose cause the
-// archive never classified states the generic error — and a record with no
-// failure evidence at all (unknown outcome, unreported or confirmed
-// consumption) states no class: missing evidence is never inferred as
-// normal.
-func runtimeFailureClass(final p.CredentialSelection, attempts []p.CredentialSelection) string {
-	if final.Kind == p.CredentialSelectionCooldownSkip {
+// The terminal verdict comes first: the final attempt's launch summary —
+// the same launch the final selection belongs to — records how that
+// launch actually ended, so a first launch with no backup and an explicit
+// timeout reads timeout, and a primary 429 whose backup ended in a
+// timeout reads timeout, never the primary's cause. The primary's switch
+// reason stays on its own attempt record for the trace-back. Only when
+// the terminal summary classifies nothing does the evidence scan decide:
+// the newest recorded switch/skip cause, then a failed outcome — and a
+// record with no failure evidence at all (unknown outcome, unreported or
+// confirmed consumption) states no class: missing evidence is never
+// inferred as normal.
+func runtimeFailureClass(final runtimeAttempt, attempts []runtimeAttempt) string {
+	if final.sel.Kind == p.CredentialSelectionCooldownSkip {
 		return p.UsageRuntimeFailureCooldownSkipped
+	}
+	if final.sum != nil {
+		if c := runtimeCauseClass(final.sum.Cause); c != "" {
+			return c
+		}
+		if c := runtimeEndOutcomeClass(final.sum.Outcome); c != "" {
+			return c
+		}
 	}
 	reasons := make([]string, 0, len(attempts)*2)
 	for i := len(attempts) - 1; i >= 0; i-- {
-		a := attempts[i]
+		a := attempts[i].sel
 		if a.SwitchReason != "" {
 			reasons = append(reasons, a.SwitchReason)
 		}
@@ -241,7 +342,21 @@ func runtimeFailureClass(final p.CredentialSelection, attempts []p.CredentialSel
 			return c
 		}
 	}
-	if final.Outcome == p.CredentialOutcomeFailed {
+	if final.sel.Outcome == p.CredentialOutcomeFailed {
+		return p.UsageRuntimeFailureError
+	}
+	return ""
+}
+
+// runtimeEndOutcomeClass maps a launch summary's recorded end outcome to a
+// failure class. Only the outcomes that name the failure themselves map:
+// ok and failover are not terminal failures, and an outcome the evidence
+// does not classify stays unclassified for the caller's scan.
+func runtimeEndOutcomeClass(outcome string) string {
+	switch outcome {
+	case "timeout", "watchdog":
+		return p.UsageRuntimeFailureTimeout
+	case "error":
 		return p.UsageRuntimeFailureError
 	}
 	return ""

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -3065,6 +3066,13 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	// The bounded redacted cause of the previous candidate's failure: it
 	// becomes the next candidate's fallback switch reason (#645).
 	var lastSwitchCause string
+	// The round's own one-model-call marker (#1194 grouping evidence): a
+	// non-sensitive per-member label every fallback attempt of THIS loop
+	// carries, so the archived attempts stay provably one execution even
+	// though each candidate is its own actual launch (the launch sequence
+	// advances per candidate and the attempt ordinal restarts at 1 on the
+	// next round). Allocated once before the loop, under the team mutex.
+	callMarker := strconv.Itoa(t.nextEvidenceSeq("call", m.id))
 	for i, candArgv := range ready {
 		// Every attempt enters with a fresh team inbox: the previous failed
 		// attempt's read and unconfirmed claims, and anything queued since,
@@ -3131,7 +3139,7 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		// the pre-cooldown order and only the cooled candidates strictly
 		// before it — one that cooled after this round's position is not a
 		// skip this attempt provably passed.
-		session.sel = selectionForCandidate(candArgv, posOf, cooledSkips, time.Now())
+		session.sel = selectionForCandidate(candArgv, posOf, cooledSkips, time.Now(), callMarker)
 		out, stdout, err := session.run(candArgv, m.wt, in, sw)
 		// The session's mailbox closes with the run itself: on failure its
 		// read claims return to the inbox front, in order, before anything

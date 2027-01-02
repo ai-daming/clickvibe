@@ -90,6 +90,13 @@ export function ExecutionFacts({ execution }: { execution: UsageRuntimeExecution
         最终观测：{executionOutcome(execution)}
         {' · '}{attempts.length} 条尝试记录
       </p>
+      {execution.end_outcome && (
+        <p className="break-words text-xs text-inkMuted">
+          终止结果 {execution.end_outcome}
+          {execution.end_cause && ` · 终止原因 ${execution.end_cause}`}
+          {' · 主用切换原因保留在各尝试记录中'}
+        </p>
+      )}
       <ol className="space-y-2">
         {attempts.map((attempt, index) => (
           <li key={index} className="rounded border border-line p-2">
