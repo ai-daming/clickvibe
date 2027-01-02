@@ -458,9 +458,9 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 	started := time.Now()
 	err := exe.Run()
 	ended := time.Now()
-	ackSeen := false
+	ackRes := verifyAckUncertain
 	if ack != nil {
-		ackSeen = ack.settled()
+		ackRes = ack.settled()
 	}
 	if exe.Process == nil {
 		// The sandbox process itself never launched, so there is no
@@ -477,14 +477,21 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 		EndedAt:   ended.UTC(),
 	}
 	if err == nil {
-		if ack != nil && !ackSeen {
+		if ack != nil && ackRes != verifyAckSeen {
 			// A zero exit without the acknowledgement breaks the launch
 			// contract and cannot happen under it; the conservative outcome
-			// keeps the receipt non-replayable instead of guessing.
+			// keeps the receipt non-replayable instead of guessing. An
+			// uncertain collection (a retained writer or a read failure) is
+			// named as such — it is never dressed up as either an
+			// acknowledgement or a proven no-start.
 			res.Outcome = p.PlatformVerifyFailed
 			code := 0
 			res.ExitCode = &code
-			res.Cause = verifyLaunchPrefix + "the launch exited zero without the runner-owned isolation acknowledgement"
+			if ackRes == verifyAckCleanEOF {
+				res.Cause = verifyLaunchPrefix + "the launch exited zero without the runner-owned isolation acknowledgement"
+			} else {
+				res.Cause = verifyLaunchPrefix + "the launch exited zero and its acknowledgement stayed undetermined (the acknowledgement pipe never settled)"
+			}
 			return res
 		}
 		// The process really exited zero; a shutdown racing the end cannot
@@ -510,10 +517,37 @@ func runVerifyPrepared(ctx context.Context, work string, boxed, env []string, cm
 	// refusal. The one case the acknowledgement cannot separate — a boundary
 	// that was applied but whose original argv then failed to exec — stays
 	// the conservative executed failure below.
-	if ack != nil && !ackSeen {
-		return refusedBeforeStartVerifyCommand(cmd, verifyLaunchPrefix+
-			"the sandbox wrapper refused to apply the filesystem isolation; the command never started: "+
-			p.DiagnosticTail(out.String()))
+	if ack != nil && ackRes != verifyAckSeen {
+		if ackRes == verifyAckCleanEOF {
+			// The pipe reached EOF without any marker and the reads stayed
+			// healthy: the launch resolved with no acknowledgement ever
+			// written. The candidate provably never started, so the result
+			// is untested and replayable. The cause names the proven fact —
+			// a launch that exited before the acknowledgement — and keeps
+			// the diagnostic; only when the diagnostic itself shows the
+			// wrapper's own sandbox_apply refusal is it labelled as such.
+			diag := p.DiagnosticTail(out.String())
+			if strings.Contains(out.String(), "sandbox_apply") {
+				return refusedBeforeStartVerifyCommand(cmd, verifyLaunchPrefix+
+					"the sandbox wrapper refused to apply the filesystem isolation; the command never started: "+diag)
+			}
+			return refusedBeforeStartVerifyCommand(cmd, verifyLaunchPrefix+
+				"the launch exited before the runner-owned isolation acknowledgement; the command never started: "+diag)
+		}
+		// An uncertain collection can mean a surviving descendant still
+		// holds the inherited writer or the pipe read failed. Unknown
+		// execution is never turned into a replayable no-start: the
+		// conservative outcome keeps the command's own executed failure
+		// with its real window and exit.
+		res.Outcome = p.PlatformVerifyFailed
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			code := exit.ExitCode()
+			res.ExitCode = &code
+		}
+		res.Cause = fmt.Sprintf("the launch exited abnormally and its acknowledgement stayed undetermined (the acknowledgement pipe never settled): %v: %s",
+			err, p.DiagnosticTail(out.String()))
+		return res
 	}
 	res.Outcome = p.PlatformVerifyFailed
 	var exit *exec.ExitError
