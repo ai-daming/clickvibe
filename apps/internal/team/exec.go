@@ -1084,6 +1084,10 @@ func checkCommand(argv []string) string {
 }
 
 func (t *team) checks(ctx context.Context, wt, phase string) error {
+	return t.checksWith(sandboxCommand, ctx, wt, phase)
+}
+
+func (t *team) checksWith(build isolatedCommand, ctx context.Context, wt, phase string) error {
 	journal := t.evidenceJournalOf()
 	t.mu.Lock()
 	baseline, project := t.job.Base, t.job.Project
@@ -1192,7 +1196,7 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		} else {
 			meta.Env = home.env
 		}
-		output, err := t.runCheckEvidence(cctx, argv, wt, journal, ident, meta)
+		output, err := t.runCheckEvidenceWith(build, cctx, argv, wt, journal, ident, meta)
 		if !isService && cctx.Err() != nil {
 			err = cctx.Err()
 		}

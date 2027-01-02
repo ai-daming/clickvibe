@@ -386,6 +386,7 @@ func TestServiceCheckEngineNeverStartedIsUnexecuted(t *testing.T) {
 
 func TestServiceCheckTimeoutKeepsBoundedPhaseAndCleansUp(t *testing.T) {
 	tm, sink, journal, repo, stateDir := serviceCheckFixture(t)
+	tm.launch = journal
 	base := headSHA(t, repo)
 	ctx, cancel := context.WithTimeout(WithServiceState(t.Context(), stateDir), 4*time.Second)
 	defer cancel()
@@ -393,10 +394,23 @@ func TestServiceCheckTimeoutKeepsBoundedPhaseAndCleansUp(t *testing.T) {
 	stub := &stubServicePrepare{run: run}
 	stubServicePrepareFor(t, stub)
 	argv := []string{protocol.ServiceCheckMarker, "alpine:3", "sleep", "5"}
+	tm.job.Project.Checks = [][]string{argv}
+	tm.job.Project.Services = map[string]protocol.Service{"cache": {Image: "redis:7-alpine"}}
 
-	out, err := tm.runCheckEvidence(ctx, argv, repo, journal, checkEvidenceIdent(1), serviceCheckMeta(0, "review", base, nil))
-	if err == nil || !strings.Contains(err.Error(), "timeout") {
-		t.Fatalf("a timed-out container check must fail with a readable reason: err=%v out=%q", err, out)
+	snapshotRead := false
+	build := func(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
+		if len(argv) >= 2 && argv[len(argv)-2] == "rev-parse" && argv[len(argv)-1] == "HEAD" {
+			snapshotRead = true
+		}
+		return sandboxCommand(ctx, argv, dir, writable, env, duplex)
+	}
+	err := tm.checksWith(build, ctx, repo, "review")
+	const timeoutCause = "task services check execution: timeout"
+	if err == nil || !strings.Contains(err.Error(), timeoutCause) {
+		t.Fatalf("a timed-out container check must keep its execution phase: %v", err)
+	}
+	if !snapshotRead || !sink.hasEvent("check", timeoutCause) {
+		t.Fatalf("the batch must use the supplied snapshot builder and emit the phased failure")
 	}
 	js, _ := checkEvidenceSummary(t, sink)
 	if js.Outcome != CheckTimeout {
@@ -406,8 +420,8 @@ func TestServiceCheckTimeoutKeepsBoundedPhaseAndCleansUp(t *testing.T) {
 		t.Fatalf("the bounded cause must keep the timeout reason: %q", js.Cause)
 	}
 	report := checkEvidenceReport(t, checkEvidenceBody(t, tm, js, "bodies/report.json"))
-	if report.TimeoutMS == nil || *report.TimeoutMS <= 0 {
-		t.Fatalf("the bounded timeout budget must be recorded: %+v", report.TimeoutMS)
+	if report.Commit != base || report.TimeoutMS == nil || *report.TimeoutMS <= 0 {
+		t.Fatalf("the observed commit and bounded timeout budget must be recorded: %+v", report)
 	}
 	events := run.eventLog()
 	if len(events) == 0 || events[len(events)-1] != "close" {

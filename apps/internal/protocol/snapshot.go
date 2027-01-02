@@ -24,7 +24,13 @@ type TeamSnapshot struct {
 }
 
 type MemberSnapshot struct {
-	ID             string `json:"id"`
+	ID string `json:"id"`
+	// Identity is the member's frozen specialist definition ID — the only
+	// public logical identity the Team can prove for this member instance
+	// (the same ID the specialist section cites). A plain role member has
+	// none: the member's own roster ID is a per-run label, never an
+	// identity, and must not be read as one.
+	Identity       string `json:"identity,omitempty"`
 	Role           string `json:"role"`
 	State          string `json:"state"`              // queued, running, idle, stopped
 	Activity       string `json:"activity,omitempty"` // tool name or command summary, never arguments or output

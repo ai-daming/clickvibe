@@ -249,7 +249,16 @@ type CredentialSelection struct {
 	PreviousProvider  string           `json:"previous_provider,omitempty"` // failure-switch: candidate that failed immediately before, when known
 	PreviousModel     string           `json:"previous_model,omitempty"`    // failure-switch: model that failed immediately before, when known
 	SwitchReason      string           `json:"switch_reason,omitempty"`     // failure-switch: bounded redacted cause
-	Outcome           string           `json:"outcome"`                     // CredentialOutcome*
+	// CallID is the producer's own non-sensitive marker for the ONE model
+	// call this record belongs to (#1194 grouping evidence): a Team round's
+	// fallback candidates launch as adjacent launches with incrementing
+	// attempts, and this marker is the direct same-round anchor that keeps
+	// them one execution without time or adjacency guessing. A record whose
+	// source never grouped its fallbacks (old archives) leaves it empty —
+	// absence is honest, never inferred. Never a secret, never a prompt
+	// reference; an opaque bounded producer label only.
+	CallID  string `json:"call_id,omitempty"`
+	Outcome string `json:"outcome"` // CredentialOutcome*
 	// Outer locator (#645 dimensions): where this record was archived, so
 	// a selection quoted independently of its details stays joinable to
 	// the outer project/issue/device and record context. Every field is

@@ -7,29 +7,18 @@ package team
 // typed fact; every text-reading caller keeps the exact former line.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 )
-
-func gitIn(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com",
-		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
-	}
-	return strings.TrimSpace(string(out))
-}
 
 func TestCheckMissingErrorKeepsFailureLineWithDescriptionLocationAndCommit(t *testing.T) {
 	clearToolchainTestEnv(t)
@@ -46,20 +35,19 @@ func TestCheckMissingErrorKeepsFailureLineWithDescriptionLocationAndCommit(t *te
 	if err := os.MkdirAll(wt, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	gitIn(t, wt, "init", "-q")
-	gitIn(t, wt, "checkout", "-q", "-b", "main")
+	gitOut2(t, wt, "init", "-q", "-b", "main")
 	if err := os.WriteFile(filepath.Join(wt, "f.txt"), []byte("f\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gitIn(t, wt, "add", "f.txt")
-	gitIn(t, wt, "commit", "-q", "-m", "base")
-	observed := gitIn(t, wt, "rev-parse", "HEAD")
+	gitOut2(t, wt, "add", "f.txt")
+	gitOut2(t, wt, "commit", "-q", "-m", "base")
+	observed := gitOut2(t, wt, "rev-parse", "HEAD")
 	tk.models.TimeoutSeconds = 30
 	defer tk.releaseCacheLease()
 
 	// No managed cache is configured: the exact-pinned entry provably has
 	// no satisfying toolchain, so the check fails before anything starts.
-	err := tk.checks(t.Context(), wt, "review")
+	err := tk.checksWith(fixtureSnapshotGit(t, wt), t.Context(), wt, "review")
 	if err == nil {
 		t.Fatal("an unsatisfiable pinned entry must fail the checks phase")
 	}
@@ -82,5 +70,23 @@ func TestCheckMissingErrorKeepsFailureLineWithDescriptionLocationAndCommit(t *te
 	var missing *execprep.MissingError
 	if !errors.As(err, &missing) || missing != cm.missing {
 		t.Fatalf("unwrap must still reach the typed missing error: %v", err)
+	}
+}
+
+// fixtureSnapshotGit runs the real version reads in test-owned directories.
+// The evidence tests can exercise Git and the readback without requiring a
+// nested sandbox. Any other launch is a test failure.
+func fixtureSnapshotGit(t *testing.T, dirs ...string) isolatedCommand {
+	t.Helper()
+	readHead := append(append([]string{"git"}, privateGitOverrides...), "rev-parse", "HEAD")
+	readStatus := append(append([]string{"git"}, privateGitOverrides...), "status", "--porcelain")
+	return func(ctx context.Context, argv []string, dir string, _ []string, env []string, _ bool) (*exec.Cmd, func() error, error) {
+		t.Helper()
+		if !slices.Contains(dirs, dir) || !(slices.Equal(argv, readHead) || slices.Equal(argv, readStatus)) {
+			t.Fatalf("unexpected snapshot launch: %v in %s", argv, dir)
+		}
+		cmd := newCommand(ctx, argv, dir, env)
+		cmd.Env = env
+		return cmd, func() error { return nil }, nil
 	}
 }

@@ -222,12 +222,12 @@ func TestSelectionForCandidatePositions(t *testing.T) {
 		// configured position is not a skip this attempt passed.
 		{Position: 3, Reason: "later position"},
 	}
-	sel := selectionForCandidate(tertiary, posOf, cooled, start)
+	sel := selectionForCandidate(tertiary, posOf, cooled, start, "")
 	if sel.Position != 2 || len(sel.Skipped) != 2 || sel.Skipped[0].Position != 0 || sel.Skipped[1].Position != 1 {
 		t.Fatalf("selection = %+v", sel)
 	}
 	// A plain first attempt in configured order: initial, nothing skipped.
-	if sel2 := selectionForCandidate(primary, posOf, nil, start); sel2.Position != 0 || len(sel2.Skipped) != 0 {
+	if sel2 := selectionForCandidate(primary, posOf, nil, start, ""); sel2.Position != 0 || len(sel2.Skipped) != 0 {
 		t.Fatalf("initial selection = %+v", sel2)
 	}
 	// Old team vs new team: the same "attempt 1" under two different held
@@ -236,10 +236,10 @@ func TestSelectionForCandidatePositions(t *testing.T) {
 	// current primary.
 	oldOrder := map[string]int{modelKey(primary): 0, modelKey(backup): 1}
 	newOrder := map[string]int{modelKey(backup): 0, modelKey(primary): 1}
-	if selectionForCandidate(primary, oldOrder, nil, start).Position != 0 {
+	if selectionForCandidate(primary, oldOrder, nil, start, "").Position != 0 {
 		t.Fatal("old order: primary is position 0")
 	}
-	if selectionForCandidate(primary, newOrder, nil, start).Position != 1 {
+	if selectionForCandidate(primary, newOrder, nil, start, "").Position != 1 {
 		t.Fatal("new order: primary is position 1")
 	}
 }
@@ -780,5 +780,25 @@ echo done
 	}
 	if bound2.Credential.ID == boundID {
 		t.Fatal("a newly provisioned state must not reuse the previous launch's credential ID")
+	}
+}
+
+// The round loop's call marker (#1197 grouping evidence): the marker the
+// loop hands selectionForCandidate travels into the spooled wire record —
+// every fallback attempt of one model call carries the same non-sensitive
+// label, and an unmarked selection stays honest (no call_id).
+func TestSelectionRecordCarriesCallMarker(t *testing.T) {
+	sel := selectionForCandidate([]string{"cli", "--model", "m"}, map[string]int{"m": 0}, nil, time.Now(), "42")
+	sel.Ref = protocol.CredentialRef{State: protocol.CredentialStateIdentified, Subject: protocol.CredentialSubjectAPIKey, ID: "cvv1-test"}
+	rec := selectionRecord(sel, 1, launchSwitch{}, usageCounts{}, nil)
+	if rec.CallID != "42" {
+		t.Fatalf("call marker lost: %+v", rec)
+	}
+	if err := rec.Validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+	unmarked := selectionRecord(launchSelection{Ref: sel.Ref}, 1, launchSwitch{}, usageCounts{}, nil)
+	if unmarked.CallID != "" {
+		t.Fatalf("unmarked record invented a call id: %+v", unmarked)
 	}
 }

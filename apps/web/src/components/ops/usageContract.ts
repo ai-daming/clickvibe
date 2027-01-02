@@ -1,3 +1,5 @@
+import { isCredentialSelection, type CredentialSelectionView } from './usageRuntimeContract'
+
 // Contract mirror and strict parser for the real /api/usage response
 // (protocol.UsageReport / UsageRow / UsageDetail / usage.Fact, issue #646).
 // Unknown or omitted fields stay unknown: nil token sums and nil cost
@@ -105,6 +107,11 @@ export interface UsageDetailView {
   record_digest?: string
   record_rel?: string
   record_attempt?: number
+  credential_selection?: string
+  credential_attribution?: string
+  credential_attribution_reason?: string
+  plan_id?: string
+  plan_name?: string
   fact: UsageFactView
 }
 
@@ -114,6 +121,7 @@ export interface UsageReportView {
   rows: UsageRowView[]
   details: UsageDetailView[]
   gaps: UsageGapView[]
+  selections?: CredentialSelectionView[]
 }
 
 function strVal(v: unknown): string | undefined {
@@ -270,6 +278,11 @@ function normalizeDetail(raw: unknown): UsageDetailView | null {
     record_digest: strVal(raw.record_digest),
     record_rel: strVal(raw.record_rel),
     record_attempt: attempt as number | undefined,
+    credential_selection: strVal(raw.credential_selection),
+    credential_attribution: strVal(raw.credential_attribution),
+    credential_attribution_reason: strVal(raw.credential_attribution_reason),
+    plan_id: strVal(raw.plan_id),
+    plan_name: strVal(raw.plan_name),
     fact,
   }
 }
@@ -320,6 +333,7 @@ export function normalizeUsageReport(raw: unknown): UsageReportView | null {
     rows,
     details,
     gaps,
+    selections: Array.isArray(raw.selections) ? raw.selections.filter(isCredentialSelection) : undefined,
   }
 }
 

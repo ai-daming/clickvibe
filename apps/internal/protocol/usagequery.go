@@ -216,6 +216,18 @@ type UsageDetail struct {
 	CredentialSelection         string `json:"credential_selection,omitempty"`
 	CredentialAttribution       string `json:"credential_attribution,omitempty"`
 	CredentialAttributionReason string `json:"credential_attribution_reason,omitempty"`
+	// Admin plan citation (#1197, additive; empty on every non-admin
+	// surface). PlanID/PlanName cite the confirmed #1196 plan that contains
+	// THIS request's own attributed credential — a CURRENT, re-checkable
+	// association looked up at read time through the existing plan store,
+	// never evidence that the plan already covered the credential when the
+	// request ran. The lookup follows the request's proven attribution
+	// alone, so a rotated request whose attribution is unknown never
+	// inherits another attempt's plan. A credential outside every
+	// confirmed plan, an unprovable attribution and a failed plan read all
+	// leave the fields empty: unproven, never guessed.
+	PlanID   string `json:"plan_id,omitempty"`
+	PlanName string `json:"plan_name,omitempty"`
 }
 
 // UsageReport is one usage read: the full aggregation over the matching
