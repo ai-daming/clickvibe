@@ -28,7 +28,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
@@ -50,13 +49,6 @@ type durableJournal struct {
 	// not archive an interrupted launch must never re-derive the dead
 	// launch's identities for its own fresh launches.
 	inst string
-	// pendingSel holds the actual launch's credential-selection facts
-	// (#1194) delivered by SpoolSelection before exec, consumed by the
-	// next SpoolNative of the same identity. A recovery rescan never
-	// calls SpoolSelection, so its spoolNativeCapture runs without a
-	// selection and never fabricates one.
-	selMu      sync.Mutex
-	pendingSel map[LaunchIdent]launchSelection
 }
 
 // newDurableJournal builds the journal a team attaches at construction.
@@ -64,7 +56,7 @@ type durableJournal struct {
 // claim left behind, so a resumed run never loses native evidence and
 // never double-logs it.
 func newDurableJournal(t *team) LaunchJournal {
-	j := &durableJournal{t: t, inst: hexID(8), pendingSel: map[LaunchIdent]launchSelection{}}
+	j := &durableJournal{t: t, inst: hexID(8)}
 	j.recover()
 	return j
 }
@@ -76,24 +68,20 @@ func newDurableJournal(t *team) LaunchJournal {
 // skipped candidates and the start time land in the spool's selection.json
 // the moment they exist, with the credential unknown (recognition has not
 // run — nothing is provable about provisioning before the CLI starts) and
-// the outcome unknown with no request count. The harvest-time SpoolNative
-// then binds the recognized credential and the request evidence over the
-// same file; a recovery rescan preserves the pre-exec record's proven
-// facts as they are.
+// the outcome unknown with no request count. BindLaunchCredential then
+// binds the recognized credential over the same durable file immediately
+// before exec, and SpoolNative carries the request evidence over it; a
+// recovery rescan preserves the pre-exec record's proven facts as they
+// are. The durable file is the selection's only state: the journal keeps
+// no in-memory copy of it.
 func (j *durableJournal) SpoolSelection(id LaunchIdent, sel launchSelection, sw launchSwitch) error {
 	sel.Ident = id
 	sel.Project, sel.Issue = j.t.job.Project.Name, j.t.job.Issue.ID
 	sel.Session = j.t.session
-	// The credential is not yet observable: recognition runs against the
-	// launch's own post-provisioning state at SpoolNative time. The zero
+	// The credential is not yet observable here: recognition binds at
+	// BindLaunchCredential time, immediately before exec. The zero
 	// evidence derives the fixed unknown reference — never a guess.
 	sel.Ref = sel.Recognized.Ref(j.t.credKey)
-	j.selMu.Lock()
-	if j.pendingSel == nil {
-		j.pendingSel = map[LaunchIdent]launchSelection{}
-	}
-	j.pendingSel[id] = sel
-	j.selMu.Unlock()
 	if j.t.dir == "" {
 		return nil
 	}
@@ -107,6 +95,29 @@ func (j *durableJournal) SpoolSelection(id LaunchIdent, sel launchSelection, sw 
 	}
 	_, err = writeSpoolFile(j.spoolDir(id), selectionName, body)
 	return err
+}
+
+// BindLaunchCredential recognizes the credential actually in effect for
+// one launch (#1194) and binds it durably before exec. It runs immediately
+// before the CLI process starts — after provisioning (privateCLI's env
+// login mapping), Codex auth refresh and every launch preparation that can
+// change the credential inputs — against the launch's own post-provisioning
+// private CLI state and the effective exec argv. Recognition here reads the
+// state exactly as provisioned, never the ambient configuration: whatever
+// identity is provable at this moment is what the record names, and an
+// identity that cannot be proven stays unknown with its fixed reason.
+//
+// The bound credential is written into the spool's selection.json at once,
+// so a crash mid-launch leaves the confirmed launch identifier durable —
+// with the outcome still unknown and no request claimed. Harvest and
+// recovery never re-recognize: a credential the CLI or another writer
+// changed during the run stays the one bound at launch.
+func (j *durableJournal) BindLaunchCredential(id LaunchIdent, argv []string, stateDir string) error {
+	if stateDir == "" || j.t.dir == "" {
+		return nil // no private state or spool: the record stays unknown
+	}
+	ev := credrecog.RecognizeIn(argv, stateDir)
+	return bindSelectionCredential(j.spoolDir(id), ev, j.t.credKey)
 }
 
 // recover re-attempts the handoff of every spool a previous crash of this
@@ -299,19 +310,17 @@ func (j *durableJournal) SpoolNative(id LaunchIdent, argv []string, stateDir str
 		plan.SwitchReason = sw[0].SwitchReason
 	}
 	// The selection facts (#1194): the round loop delivered them before
-	// exec; recognition now reads the launch's own post-provisioning
-	// private CLI state so the credential actually in effect is what the
-	// record names, and the redacted ref is derived with the Runner's
-	// operations-channel key (unknown/key-missing when absent — never
-	// invented). Recovery rescans never carry a pending selection.
-	j.selMu.Lock()
-	sel, ok := j.pendingSel[id]
-	delete(j.pendingSel, id)
-	j.selMu.Unlock()
-	if ok {
+	// exec and the credential was bound durably at BindLaunchCredential
+	// time, immediately before the CLI started — against the launch's own
+	// post-provisioning state and the effective exec argv. The spool's
+	// own selection.json is the selection's only state: harvest carries
+	// the request evidence over that durable record and never
+	// re-recognizes, so a credential the CLI or another writer changed
+	// during the run stays the one bound at launch. A spool without a
+	// selection record (a journal without the pre-exec writes, a recovery
+	// rescan) never fabricates one.
+	if sel, ok := spooledSelection(dir); ok {
 		sel.Ident = id
-		sel.Recognized = credrecog.RecognizeIn(argv, stateDir)
-		sel.Ref = sel.Recognized.Ref(j.t.credKey)
 		plan.Sel = &sel
 	}
 	_, err := spoolNativeCapture(dir, plan, rawStdout)

@@ -289,7 +289,17 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		received()
 	}
 	var threadID string
+	bind := func() {
+		// The credential-selection binding (#1194): immediately before the
+		// CLI process starts, after provisioning and every launch
+		// preparation that can change the credential inputs — against the
+		// effective exec argv and the launch's own post-provisioning private
+		// state. What is provable here is what the archived selection names,
+		// whatever the CLI changes during the run.
+		s.team.bindLaunchCredential(span, args, state)
+	}
 	stdout, err := func() (string, error) {
+		bind()
 		if dpx != nil {
 			_, err := runModelIsolatedMode(launchCtx, args, argv, dir, "", env, ep.Env, extractor, spanCapture(span), notify, nil, dpx.send, s.readOnlyDir)
 			extractor.flushLine()
@@ -327,6 +337,9 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 				}
 			}
 		}
+		// The fallback launch binds its own credential immediately before
+		// its actual exec, against the same post-provisioning state.
+		bind()
 		return runModelIsolatedMode(launchCtx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
 			// Streaming stdout/stderr is progress: the member watchdog observes
 			// the process itself, not only its tool calls, so a chatty CLI that

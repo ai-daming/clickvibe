@@ -48,13 +48,16 @@ type launchSelection struct {
 	Position  int                       // configured 0-based position of the candidate that runs
 	Skipped   []protocol.CredentialSkip // cooled-down candidates before it, in configured order
 	StartedAt time.Time                 // when this launch actually started
-	// Recognized is the #1193 recognition of the credential actually in
-	// effect for this launch, read against its own post-provisioning
-	// private CLI state (credrecog.RecognizeIn); Ref the redacted
-	// conclusion derived with the Runner's operations-channel key. Both
-	// are filled by the journal from the launch argv and state dir; the
-	// ref stays unknown (key-missing) when recognition or the key is
-	// absent — never invented from a name.
+	// Recognized/Ref mirror the credential the journal bound durably into
+	// the spool's selection.json before exec (#1194): the #1193 recognition
+	// of the credential actually in effect for this launch, read against
+	// its own post-provisioning private CLI state (credrecog.RecognizeIn)
+	// at BindLaunchCredential time — immediately before exec, after
+	// provisioning and every launch preparation that can change the
+	// credential inputs — and its redacted conclusion derived with the
+	// Runner's operations-channel key. They are never re-derived at
+	// harvest; the ref stays unknown (key-missing) when recognition or the
+	// key is absent — never invented from a name.
 	Recognized credrecog.Evidence
 	Ref        protocol.CredentialRef
 	// outer locator: the archived record's own project/issue and the team
@@ -225,6 +228,77 @@ func writeSelectionFacts(spoolDir string, sel launchSelection, attempt int, sw l
 		return err
 	}
 	_, err = writeSpoolFile(spoolDir, selectionName, body)
+	return err
+}
+
+// spooledSelection reads the spool's durable selection record back into
+// the launchSelection the request-evidence carry needs. The record is the
+// selection's only state: every field is what the pre-exec writes proven —
+// the configured position, the skips, the start time, the credential bound
+// before exec with its redacted ref, and the recognized labels. A spool
+// without a selection record (a journal without the pre-exec writes, a
+// recovery rescan) reports none: nothing is fabricated.
+func spooledSelection(spoolDir string) (launchSelection, bool) {
+	body, err := os.ReadFile(filepath.Join(spoolDir, selectionName))
+	if err != nil {
+		return launchSelection{}, false
+	}
+	var rec protocol.CredentialSelection
+	if err := json.Unmarshal(body, &rec); err != nil {
+		return launchSelection{}, false
+	}
+	sel := launchSelection{
+		Position:   rec.CandidatePosition,
+		Skipped:    append([]protocol.CredentialSkip(nil), rec.Skipped...),
+		Recognized: credrecog.Evidence{CLI: rec.CLI, Model: rec.Model, Provider: rec.Provider},
+		Ref:        rec.Credential,
+		Project:    rec.Project,
+		Issue:      rec.Issue,
+		Session:    rec.RecordKey,
+	}
+	if rec.OccurredAt != "" {
+		if ts, err := time.Parse(time.RFC3339, rec.OccurredAt); err == nil {
+			sel.StartedAt = ts
+		}
+	}
+	return sel, true
+}
+
+// bindSelectionCredential durably patches the spooled pre-exec selection
+// record with the credential recognized immediately before exec: the
+// redacted ref, the recognized CLI/provider/model labels. The proven
+// configured facts (position, skips, kind, start time) and the record's
+// outcome are untouched — the outcome stays unknown until real request or
+// lifecycle evidence classifies it, and no request count appears. A record
+// whose credential is already identified is never rewritten: the first
+// binding before exec is the one the launch owns. No record in the spool
+// (a journal without the pre-exec write, a recovery-only path) is nothing
+// to bind.
+func bindSelectionCredential(spoolDir string, ev credrecog.Evidence, key []byte) error {
+	body, err := os.ReadFile(filepath.Join(spoolDir, selectionName))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var rec protocol.CredentialSelection
+	if err := json.Unmarshal(body, &rec); err != nil {
+		return err
+	}
+	if rec.Credential.State == protocol.CredentialStateIdentified {
+		return nil
+	}
+	rec.Credential = ev.Ref(key)
+	rec.CLI, rec.Provider, rec.Model = ev.CLI, ev.Provider, ev.Model
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	bound, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = writeSpoolFile(spoolDir, selectionName, bound)
 	return err
 }
 

@@ -58,8 +58,9 @@ func selPlan(state string, attempt int, sel launchSelection) nativeCapturePlan {
 	p.Launch = LaunchIdent{Session: "sess", Member: "api", Deleg: 1, Launch: 3, Attempt: attempt, Inst: "run-a"}
 	p.Attempt = attempt
 	sel.Ident = p.Launch
-	// The journal fills recognition at SpoolNative time; the spool tests do
-	// the same against the same state fixture.
+	// The journal binds recognition before exec (BindLaunchCredential); the
+	// spool tests carry the same pre-bound conclusion against the same
+	// state fixture.
 	sel.Recognized = credrecog.RecognizeIn([]string{"pi", "-p"}, state)
 	sel.Ref = sel.Recognized.Ref(nil)
 	p.Sel = &sel
@@ -320,6 +321,26 @@ func TestSelectionJournalSidecarRidesHandoff(t *testing.T) {
 		preRec.Requests != nil || preRec.Credential.State != protocol.CredentialStateUnknown {
 		t.Fatalf("pre-exec selection record = %+v", preRec)
 	}
+	// The credential binding (#1194): immediately before exec, against the
+	// launch's own post-provisioning state and the effective argv. The
+	// proven configured facts stay untouched; the credential becomes
+	// durable before the CLI ever starts.
+	if err := j.BindLaunchCredential(id, []string{"codex", "exec", "-m", "gpt-5"}, state); err != nil {
+		t.Fatal(err)
+	}
+	bound := requireSelection(t, j.spoolDir(id))
+	if bound.Kind != protocol.CredentialSelectionCooldownSkip || bound.CandidatePosition != 1 ||
+		len(bound.Skipped) != 1 || bound.Outcome != protocol.CredentialOutcomeUnknown ||
+		bound.Requests != nil || bound.Credential.State != protocol.CredentialStateIdentified {
+		t.Fatalf("pre-exec bound selection record = %+v", bound)
+	}
+	// The credential the launch owns is now fixed. A writer that changes
+	// the private state after the binding — the CLI's own auth refresh or
+	// any other writer — never reassigns this record: harvest keeps the
+	// bound credential, it never re-recognizes.
+	if err := os.WriteFile(filepath.Join(state, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-rotated-midrun-fixture"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := j.SpoolNative(id, []string{"codex", "exec", "-m", "gpt-5"}, state, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -383,6 +404,11 @@ func TestSelectionJournalSidecarRidesHandoff(t *testing.T) {
 	credID := rec.Credential.ID
 	if len(credID) != len(protocol.CredentialIDPrefix)+1+64 || credID[:len(protocol.CredentialIDPrefix)] != protocol.CredentialIDPrefix || credID[len(protocol.CredentialIDPrefix)] != '-' {
 		t.Fatalf("credential ID shape = %q", rec.Credential.ID)
+	}
+	// The archived credential is the one bound before exec, not the state
+	// the writer rotated after it.
+	if bound.Credential.ID != credID {
+		t.Fatalf("harvest reassigned the credential: bound %q, archived %q", bound.Credential.ID, credID)
 	}
 	if rec.CLI != "codex" || rec.Model != "gpt-5" {
 		t.Fatalf("labels = %s/%s", rec.CLI, rec.Model)
@@ -563,5 +589,196 @@ func TestSelectionRecoveryPreservesPreExecRecord(t *testing.T) {
 		len(rec.Skipped) != 2 || rec.Outcome != protocol.CredentialOutcomeUnknown ||
 		rec.Requests != nil || rec.Credential.State != protocol.CredentialStateUnknown {
 		t.Fatalf("preserved selection = %+v", rec)
+	}
+}
+
+func TestSelectionBoundCredentialSurvivesMidRunRotation(t *testing.T) {
+	// The launch's credential is bound durably immediately before exec,
+	// against the state that actual provisioning prepared (real
+	// privateCLI + real environment precedence, no ambient fallback, no
+	// external provider). The fixture CLI then runs for real: it writes a
+	// genuine pi session with request usage and rotates the private
+	// credential the way a CLI auth refresh — or any other writer — would,
+	// after the binding. The archived selection keeps the bound credential
+	// with its own request evidence; a later launch provisions a fresh
+	// state and binds the newly provisioned credential's ID.
+	tm, _, _, _ := productionClaimTeam(t)
+	tm.credKey = protocol.DeriveCredentialIDKey([]byte("server-master-secret-0123456789abcdef"))
+	j := &durableJournal{t: tm, inst: "run-a"}
+	tm.launch = j
+	m := tm.members["api"]
+
+	// Actual prepare/provision with real environment precedence: the host
+	// identity source is empty (no ambient configuration to fall back to)
+	// and the documented provider env key is the only credential — exactly
+	// what provisionPiEnvLogin maps into the fresh private state at
+	// privateCLI's shared boundary.
+	host := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", host)
+	const launchKey = "sk-ant-bound-launch-0000000000000000000001"
+	t.Setenv("ANTHROPIC_API_KEY", launchKey)
+
+	argv := []string{"pi", "-p", "--provider", "anthropic", "--model", "anthropic/claude-sonnet-4"}
+	_, state, _, err := privateCLI(tm.dir, argv)
+	if err != nil || state == "" {
+		t.Fatalf("privateCLI: %q %v", state, err)
+	}
+	// Provisioning really happened: the env login landed in the fresh
+	// state's own auth.json, and the empty host source contributed nothing.
+	prov, err := os.ReadFile(filepath.Join(state, "auth.json"))
+	if err != nil || !bytes.Contains(prov, []byte(launchKey)) {
+		t.Fatalf("provisioned auth.json did not map the launch env login: %q %v", prov, err)
+	}
+	if entries, _ := os.ReadDir(host); len(entries) != 0 {
+		t.Fatalf("the empty host identity source must contribute nothing: %v", entries)
+	}
+
+	// The real local CLI fixture: writes one pi session with real usage,
+	// then rotates the private credential — after the binding below.
+	fixture := filepath.Join(t.TempDir(), "pi")
+	script := `#!/bin/sh
+set -eu
+state="$1"
+sess_dir="$state/sessions/slug"
+mkdir -p "$sess_dir"
+now_iso="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+now_ms="$(date +%s)000"
+sess="$sess_dir/$(date -u +%Y-%m-%d)_rot.jsonl"
+printf '{"type":"session","version":3,"id":"sess-rot","timestamp":"%s","cwd":"/work"}\n' "$now_iso" > "$sess"
+printf '{"type":"message","id":"m1","parentId":null,"timestamp":"%s","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"api":"openai-completions","provider":"anthropic","model":"claude-fixture","usage":{"input":3,"output":2},"stopReason":"stop","responseId":"resp_rot","timestamp":%s}}\n' "$now_iso" "$now_ms" >> "$sess"
+printf '{"anthropic":{"type":"api_key","key":"sk-ant-rotated-midrun-0000000000000000002"}}\n' > "$state/auth.json"
+echo done
+`
+	if err := os.WriteFile(fixture, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	span := tm.startLaunch(m, append([]string{fixture}, append(argv[1:], state)...), 1, "in", state, launchSwitch{}, launchSelection{Position: 0, StartedAt: time.Now().Add(-time.Minute)})
+	if span == nil {
+		t.Fatal("startLaunch returned no span")
+	}
+	// Before the binding: the proven configured facts with the credential
+	// unknown — nothing about provisioning was provable at SpoolSelection.
+	pre := requireSelection(t, j.spoolDir(span.ident))
+	if pre.Credential.State != protocol.CredentialStateUnknown || pre.Requests != nil {
+		t.Fatalf("pre-bind selection = %+v", pre)
+	}
+
+	// Bind immediately before exec, against the provisioned state and the
+	// effective argv — the moment the identity is provable.
+	tm.bindLaunchCredential(span, span.argv, state)
+	bound := requireSelection(t, j.spoolDir(span.ident))
+	if bound.Credential.State != protocol.CredentialStateIdentified ||
+		bound.Credential.Subject != protocol.CredentialSubjectAPIKey ||
+		bound.CLI != "pi" || bound.Outcome != protocol.CredentialOutcomeUnknown ||
+		bound.Requests != nil {
+		t.Fatalf("bound selection = %+v", bound)
+	}
+	boundID := bound.Credential.ID
+	if boundID == "" {
+		t.Fatal("the bound credential carries no redacted ID")
+	}
+
+	// The fixture runs for real: usage lands, the credential rotates.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, fixture, state)
+	cmd.Stdout = &span.capture.out
+	cmd.Stderr = &span.capture.err
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("fixture CLI: %v", err)
+	}
+	rot, err := os.ReadFile(filepath.Join(state, "auth.json"))
+	if err != nil || !bytes.Contains(rot, []byte("sk-ant-rotated-midrun")) {
+		t.Fatalf("fixture did not rotate the credential: %q %v", rot, err)
+	}
+
+	if !tm.harvestLaunch(span, state) {
+		t.Fatal("a captured source must let cleanup proceed")
+	}
+	harvested := requireSelection(t, j.spoolDir(span.ident))
+	if harvested.Credential.ID != boundID || harvested.Credential.State != protocol.CredentialStateIdentified {
+		t.Fatalf("harvest reassigned the credential: %+v (bound %q)", harvested.Credential, boundID)
+	}
+	if harvested.Outcome != protocol.CredentialOutcomeConfirmed || harvested.Requests == nil ||
+		*harvested.Requests != 1 || len(harvested.RequestKeys) != 1 {
+		t.Fatalf("harvested selection = %+v", harvested)
+	}
+	preDigest := spoolDigest(t, j.spoolDir(span.ident), selectionName)
+	tm.finishLaunch(span, LaunchOK, "", "done", false)
+
+	// The archived record keeps the bound credential with the prior
+	// request; the rotated key's identity appears nowhere.
+	sink := tm.sink.(*memSink)
+	archived := false
+	sink.mu.Lock()
+	events := append([]protocol.Event(nil), sink.events...)
+	sink.mu.Unlock()
+	for _, e := range events {
+		if e.Kind != protocol.JournalKind {
+			continue
+		}
+		var js protocol.JournalSummary
+		if json.Unmarshal([]byte(e.Text), &js) != nil || js.Launch != span.ident.Launch {
+			continue
+		}
+		for _, en := range js.Files {
+			if en.Rel != selectionName {
+				continue
+			}
+			// An ok launch rewrites nothing after harvest: the archived
+			// record is exactly the harvested bound record.
+			if en.Digest != preDigest {
+				t.Fatalf("archived selection digest %s differs from the harvested record %s", en.Digest, preDigest)
+			}
+			body, _ := readPublishedOriginal(t, sink.artifactRoot, en.Digest)
+			var rec protocol.CredentialSelection
+			if err := json.Unmarshal(body, &rec); err != nil || rec.Validate() != nil {
+				t.Fatalf("archived selection parse: %q %v", body, err)
+			}
+			if rec.Credential.ID != boundID || rec.Outcome != protocol.CredentialOutcomeConfirmed ||
+				rec.Requests == nil || *rec.Requests != 1 {
+				t.Fatalf("archived selection = %+v (bound %q)", rec, boundID)
+			}
+			// The mid-run rotated credential is a different identity: derive
+			// its redacted ref from a state that holds only it, and never
+			// accept it as this launch's bound ID.
+			rotState := t.TempDir()
+			if err := os.WriteFile(filepath.Join(rotState, "auth.json"), []byte(`{"anthropic":{"type":"api_key","key":"sk-ant-rotated-midrun-0000000000000000002"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rotRef := credrecog.RecognizeIn([]string{"pi", "-p", "--provider", "anthropic"}, rotState).Ref(tm.credKey)
+			if rotRef.ID != "" && rotRef.ID == rec.Credential.ID {
+				t.Fatal("the archived record names the mid-run rotated credential")
+			}
+			archived = true
+		}
+	}
+	if !archived {
+		for _, e := range events {
+			if e.Kind == protocol.JournalKind {
+				t.Logf("journal event: %s", e.Text)
+			}
+		}
+		t.Fatal("the selection was not archived with the launch")
+	}
+
+	// A later launch: the environment itself rotates, privateCLI provisions
+	// a fresh state generation from it, and the binding names the newly
+	// provisioned credential — never the previous launch's ID.
+	const nextKey = "sk-ant-next-launch-0000000000000000000003"
+	t.Setenv("ANTHROPIC_API_KEY", nextKey)
+	_, state2, _, err := privateCLI(tm.dir, argv)
+	if err != nil || state2 == "" {
+		t.Fatalf("privateCLI (next): %q %v", state2, err)
+	}
+	span2 := tm.startLaunch(m, append([]string{fixture}, append(argv[1:], state2)...), 1, "in", state2, launchSwitch{}, launchSelection{Position: 0, StartedAt: time.Now()})
+	tm.bindLaunchCredential(span2, span2.argv, state2)
+	bound2 := requireSelection(t, j.spoolDir(span2.ident))
+	if bound2.Credential.State != protocol.CredentialStateIdentified || bound2.Credential.ID == "" {
+		t.Fatalf("next launch binding = %+v", bound2.Credential)
+	}
+	if bound2.Credential.ID == boundID {
+		t.Fatal("a newly provisioned state must not reuse the previous launch's credential ID")
 	}
 }
