@@ -199,6 +199,32 @@ func quotaTestReport(t *testing.T, view CredentialAdminView, id string) *p.Crede
 	return nil
 }
 
+func quotaTestGroupedObservations(t *testing.T, view CredentialAdminView, report *p.CredentialReport) {
+	t.Helper()
+	var count int
+	for _, group := range view.Credentials {
+		for _, grouped := range group.Quota {
+			if grouped.Node != report.Node {
+				continue
+			}
+			count++
+			matched := false
+			for _, obs := range report.QuotaObservations {
+				if obs.CredentialID == group.ID && reflect.DeepEqual(obs, grouped.CredentialQuotaObservation) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				t.Fatalf("admin group %s quota did not match the observation for node %s", group.ID, report.Node)
+			}
+		}
+	}
+	if count != len(report.QuotaObservations) {
+		t.Fatalf("admin groups listed %d observations for node %s, want %d", count, report.Node, len(report.QuotaObservations))
+	}
+}
+
 func quotaTestFresh(t *testing.T, observations []p.CredentialQuotaObservation, id, tier string, start time.Time, want []p.CredentialQuotaWindow) {
 	t.Helper()
 	for _, obs := range observations {
@@ -311,6 +337,7 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 
 	view := quotaTestAdmin(t, srv, "", true)
 	report := quotaTestReport(t, view, runnerID)
+	quotaTestGroupedObservations(t, view, report)
 	if len(view.Credentials) != 3 || len(report.QuotaObservations) != 3 {
 		t.Fatalf("want observations for all three service bindings, got %d groups, %d observations", len(view.Credentials), len(report.QuotaObservations))
 	}
@@ -361,7 +388,9 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 		if !reflect.DeepEqual(quotaTestReport(t, current, runnerID), report) {
 			t.Fatal("Intake observation changed the Runner's last snapshot")
 		}
-		return quotaTestReport(t, current, "intake").QuotaObservations
+		intakeReport := quotaTestReport(t, current, "intake")
+		quotaTestGroupedObservations(t, current, intakeReport)
+		return intakeReport.QuotaObservations
 	}
 	rateLimited.Store(true)
 	failed := reportIntake()
