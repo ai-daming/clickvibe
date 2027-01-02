@@ -266,11 +266,11 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 	selInWork := work != "" && linuxPathContains(work, selClean)
 	if selInWork {
 		if !(linuxPathContains(work, selReal) || linuxSystemRuntime(selReal) || mb.covers(selReal)) {
-			return LinuxTool{}, fmt.Errorf("linux tool selected %q resolves outside the worktree to %q and is not an authorized tool", selClean, selReal)
+			return LinuxTool{}, &ToolPolicyError{fmt.Sprintf("linux tool selected %q resolves outside the worktree to %q and is not an authorized tool", selClean, selReal)}
 		}
 	} else {
 		if !trustedSelection && !linuxSelectedUnderTrusted(selClean, selReal, toolPath, authorizedRoots) {
-			return LinuxTool{}, fmt.Errorf("linux tool selected %q is outside the trusted tool directories, worktree and authorized roots", selClean)
+			return LinuxTool{}, &ToolPolicyError{fmt.Sprintf("linux tool selected %q is outside the trusted tool directories, worktree and authorized roots", selClean)}
 		}
 		pickedRoot := ""
 		for _, root := range findRootCandidatesForExe(selReal) {

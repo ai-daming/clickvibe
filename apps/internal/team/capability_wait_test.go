@@ -642,3 +642,47 @@ func TestCapabilityWaitEndToEndNoMatchThroughRun(t *testing.T) {
 		})
 	}
 }
+
+// The retired entry/platform-verify empty probe (#1187) is refused before
+// the handoff gates and the live fact query: even when the handoff
+// preconditions are unmet and an old Runner reports the entry ready, the
+// note is the direct cv_platform_verify instruction, no live query runs
+// and no durable wait is recorded. An empty summary still gets the same
+// refusal, not the generic argument error.
+func TestCapabilityWaitRefusesLegacyPlatformVerifyBeforeGates(t *testing.T) {
+	tm, _, _ := pvFixture(t)
+	cur := curPlatform()
+	old := loginRunnerOn("rqold", "zhipu", p.CapabilityUnavailable, "", cur)
+	pp, _ := p.ParseRunnerPlatform(cur)
+	old.Capabilities.Entries = []p.EntryCapability{{ID: "platform-verify", State: p.CapabilityReady}}
+	sink := &capabilitySink{memSink: &memSink{}, self: "rqself",
+		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{old}}}
+	tm.sink = sink
+	op := capabilityOperation(p.CapabilityKindEntry, "platform-verify")
+	got, note := tm.capabilityWait(t.Context(), op)
+	if got.Wait != nil || got.Status != "" {
+		t.Fatalf("durable wait recorded for the retired entry: %+v", got)
+	}
+	if !strings.Contains(note, "retired") || !strings.Contains(note, "cv_platform_verify") {
+		t.Fatalf("refusal must direct the Lead to cv_platform_verify, got: %s", note)
+	}
+	if strings.Contains(note, "already reports") || strings.Contains(note, "architecture") || strings.Contains(note, "amd64") || strings.Contains(note, "arm64") {
+		t.Fatalf("refusal must not suggest this Runner or an alternative architecture: %s", note)
+	}
+	if sink.queries != 0 {
+		t.Fatalf("live fact query ran for the retired entry: %d", sink.queries)
+	}
+	// An empty summary is still the legacy refusal, not the argument error.
+	got, note = tm.capabilityWait(t.Context(), operation{
+		Capability: &p.CapabilityRequirement{Kind: p.CapabilityKindEntry, ID: "platform-verify"}})
+	if !strings.Contains(note, "cv_platform_verify") {
+		t.Fatalf("empty summary must keep the legacy refusal, got: %s", note)
+	}
+	if got.Wait != nil {
+		t.Fatalf("durable wait recorded: %+v", got)
+	}
+	if sink.queries != 0 {
+		t.Fatalf("live fact query ran: %d", sink.queries)
+	}
+	_ = pp
+}

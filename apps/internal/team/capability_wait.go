@@ -102,6 +102,14 @@ func (t *team) handoffGate(ctx context.Context) string {
 // requirement; every diagnosable conclusion — match, absence or unknown —
 // returns the wait itself and never spins the idle loop.
 func (t *team) capabilityWait(ctx context.Context, op operation) (p.Result, string) {
+	// The retired entry/platform-verify empty probe (#1187) must never
+	// enter a wait again: refuse before the handoff gates and the live
+	// fact query with a direct instruction to run the actual
+	// cv_platform_verify tool. No alternative architecture is suggested and
+	// no durable wait is recorded.
+	if op.Capability.IsLegacyPlatformVerify() {
+		return p.Result{}, "The entry platform-verify capability wait is retired: run the required check now with the cv_platform_verify tool (goos, optional goarch, commands, scope); it claims a matching authorized Runner itself."
+	}
 	if op.Capability == nil || op.Capability.Validate() != nil || strings.TrimSpace(op.Summary) == "" {
 		return p.Result{}, "Name the required capability (kind model-login or entry with its restricted id) and summarize the required check after saving work."
 	}
@@ -280,7 +288,10 @@ const (
 // runnerCapabilityState reads one requirement's observed state from one
 // Runner's capability block through the shared protocol matcher: one
 // shared fact source for Server and Team. An absent block, provider or
-// entry stays unknown: it is never ready and never unavailable.
+// entry stays unknown: it is never ready and never unavailable. The
+// retired entry/platform-verify empty probe (#1187) never matches: an old
+// Runner's reported readiness for it reads as unknown, so it can neither
+// satisfy a wait nor drive a ready suggestion.
 func runnerCapabilityState(cap *p.RunnerCapabilities, req *p.CapabilityRequirement) string {
 	return p.CapabilityState(cap, req)
 }

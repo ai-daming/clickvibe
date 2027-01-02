@@ -160,11 +160,10 @@ func TestCapabilityContextReachesFirstLeadPromptOnly(t *testing.T) {
 	}
 }
 
-// The real platform-verify entry flows through the existing cv_wait: the
-// tool accepts {kind: entry, id: platform-verify}, the classifier treats
-// an unknown state as unknown (never absence) and the durable wait
-// carries the requirement verbatim.
-func TestCapabilityWaitRealEntryPlatformVerify(t *testing.T) {
+// The retired entry/platform-verify empty probe (#1187): the real tool
+// path refuses the cv_wait call with a direct instruction to use the
+// actual cv_platform_verify tool, and no durable wait is recorded.
+func TestCapabilityWaitRealEntryPlatformVerifyRefused(t *testing.T) {
 	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
@@ -173,59 +172,69 @@ func TestCapabilityWaitRealEntryPlatformVerify(t *testing.T) {
 	j.Platforms = []string{cur}
 	sink := &capabilitySink{memSink: &memSink{repo: repo}, self: "cur",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			ctxRunner("cur", cur, nil), // entry state unreported here: unknown
+			ctxRunner("cur", cur, nil),
 		}}}
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_wait","arguments":{"capability":{"kind":"entry","id":"platform-verify"},"summary":"needs a real platform-verify entry on another Runner"}}`})
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	got, err := Run(ctx, j, p.Models{Lead: lead, TimeoutSeconds: 15}, dir, sink)
-	if err != nil || got.Status != "wait" || got.Wait == nil {
-		t.Fatalf("result %+v %v", got, err)
+	if err == nil {
+		t.Fatalf("legacy cv_wait must not resolve into a wait, got %+v", got)
 	}
-	if got.Wait.Capability == nil || got.Wait.Capability.Kind != "entry" || got.Wait.Capability.ID != "platform-verify" {
-		t.Fatalf("entry capability not carried: %+v", got.Wait)
+	if got.Wait != nil {
+		t.Fatalf("durable wait recorded for the retired entry: %+v", got)
 	}
-	if !strings.Contains(got.Wait.Reason, "unknown") || strings.Contains(got.Wait.Reason, "cannot resolve") {
-		t.Errorf("unknown entry state must stay unknown, got: %s", got.Wait.Reason)
+	// The real path must abort the idle loop instead of returning a wait;
+	// the exact refusal wording is pinned by the direct unit test.
+	if !strings.Contains(err.Error(), "cv_wait") {
+		t.Errorf("expected the idle-loop abort after repeated refusals, got: %v", err)
 	}
 }
 
-// Final protocol (#1064 runner wave): the note enumerates the real
-// platform-verify Entries observation — ready entries count as ready both
-// for this Runner and elsewhere, unknown ones stay unknown — and the
-// shared protocol matcher drives the wait classifier, so a Runner whose
-// entry block reports platform-verify ready flows through the existing
-// cv_wait as a measured match.
+// The retired entry/platform-verify empty probe (#1187): an old Runner's
+// reported readiness is hidden from the Lead context on both sides — this
+// Runner and elsewhere — while model login and Intake behavior stay
+// unchanged, and the shared matcher reads the old entry as unknown.
 func TestCapabilityContextFinalProtocolEntries(t *testing.T) {
 	cur := curPlatform()
 	entryCap := func(state, reason string) *p.RunnerCapabilities {
 		pp, _ := p.ParseRunnerPlatform(cur)
 		return &p.RunnerCapabilities{Platform: &pp,
-			Entries: []p.EntryCapability{{ID: "platform-verify", State: state, Reason: reason}}}
+			Entries:     []p.EntryCapability{{ID: "platform-verify", State: state, Reason: reason}},
+			ModelLogins: []p.ModelLoginCapability{{ID: "zhipu", State: p.CapabilityReady}},
+			Intake:      &p.IntakeCapability{State: p.CapabilityReady}}
 	}
+	legacy := entryCap(p.CapabilityReady, "")
+	legacy.Intake = &p.IntakeCapability{State: p.CapabilityReady}
 	facts := p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-		{ID: "self", Capabilities: entryCap(p.CapabilityReady, "")},
-		{ID: "alt", Capabilities: entryCap(p.CapabilityUnknown, p.CapabilityReasonProbeFailed)},
+		{ID: "self", Capabilities: legacy},
+		{ID: "alt", Capabilities: entryCap(p.CapabilityReady, "")},
 	}}
 	got := capabilityContextText(facts, "self", cur)
-	if !strings.Contains(got, "ready entry(ies): platform-verify") {
-		t.Errorf("current Runner's ready entry missing:\n%s", got)
+	if strings.Contains(got, "platform-verify") {
+		t.Errorf("old reported platform-verify readiness must stay hidden:\n%s", got)
 	}
-	if strings.Contains(got, "Entry(ies) reported ready elsewhere") {
-		t.Errorf("unknown elsewhere must not appear ready:\n%s", got)
+	if !strings.Contains(got, "ready entry(ies): intake") {
+		t.Errorf("Intake ready must still be shown for this Runner:\n%s", got)
 	}
-	// The shared matcher matches the entry by exact id and keeps unknown
-	// unknown on both sides.
+	if !strings.Contains(got, "Entry(ies) reported ready elsewhere: intake") {
+		t.Errorf("Intake ready elsewhere must still be shown:\n%s", got)
+	}
+	if !strings.Contains(got, "ready model login(s): zhipu") {
+		t.Errorf("model login readiness must stay unchanged:\n%s", got)
+	}
+	// The shared matcher keeps the retired entry unknown — never ready —
+	// while other capabilities keep their explicit reports.
 	req := &p.CapabilityRequirement{Kind: p.CapabilityKindEntry, ID: "platform-verify"}
-	if got := runnerCapabilityState(facts.Runners[0].Capabilities, req); got != p.CapabilityReady {
-		t.Errorf("shared matcher: current entry %q", got)
+	if got := runnerCapabilityState(legacy, req); got != p.CapabilityUnknown {
+		t.Errorf("shared matcher: legacy platform-verify %q, want unknown", got)
 	}
-	if got := runnerCapabilityState(facts.Runners[1].Capabilities, req); got != p.CapabilityUnknown {
-		t.Errorf("shared matcher: probed-unknown entry %q", got)
+	if got := runnerCapabilityState(legacy, &p.CapabilityRequirement{Kind: p.CapabilityKindEntry, ID: "intake"}); got != p.CapabilityReady {
+		t.Errorf("intake must keep its explicit report via the shared matcher: %q", got)
 	}
-	if got := runnerCapabilityState(entryCap(p.CapabilityReady, ""), &p.CapabilityRequirement{Kind: p.CapabilityKindEntry, ID: "intake"}); got != p.CapabilityUnknown {
-		t.Errorf("intake must stay unknown via the shared matcher: %q", got)
+	if got := runnerCapabilityState(legacy, &p.CapabilityRequirement{Kind: p.CapabilityKindModelLogin, ID: "zhipu"}); got != p.CapabilityReady {
+		t.Errorf("model login must keep its explicit report via the shared matcher: %q", got)
 	}
 }
 

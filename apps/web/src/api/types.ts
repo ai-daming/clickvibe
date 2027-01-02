@@ -811,16 +811,6 @@ export interface IntakeCapabilityView {
   reason?: CapabilityReason
 }
 
-// One additional entry's observed availability (mirrors the
-// protocol entries array). The trusted entry id set is fixed; the
-// "intake" entry is only ever carried by the dedicated intake field and
-// is rejected as malformed inside entries.
-export interface EntryCapabilityView {
-  id: string
-  state: CapabilityState
-  reason?: CapabilityReason
-}
-
 // Issue #1079: observations for AI CLI probes, discovered models and the
 // two custom-path classes. These use the literal available/unavailable/
 // unknown vocabulary (distinct from #1064's ready state). Unknown carries
@@ -890,7 +880,6 @@ export interface RunnerCapabilitiesView {
   platform?: { goos: string; goarch: string }
   model_logins?: ModelLoginCapabilityView[]
   intake?: IntakeCapabilityView
-  entries?: EntryCapabilityView[]
   // #1079 additive blocks; absent stays unknown/not reported.
   cli_tools?: CLIToolObservationView[]
   model_catalog?: CLIModelsView[]

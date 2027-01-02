@@ -4,7 +4,6 @@ import type {
   CLIToolObservationView,
   CapabilityReason,
   CapabilityState,
-  EntryCapabilityView,
   IntakeCapabilityView,
   ModelLoginCapabilityView,
   ObservationReason,
@@ -22,14 +21,6 @@ import type {
 // degrade locally to unknown and are reported, never rendered as facts.
 
 export const MODEL_LOGIN_IDS = ['zhipu', 'openai', 'anthropic'] as const
-export const INTAKE_ENTRY_ID = 'intake' as const
-// Trusted additional entry ids (mirrors the Runner wire contract). The
-// dedicated Intake field is the only carrier of the "intake" id.
-export const ENTRY_IDS = ['platform-verify'] as const
-
-export const ENTRY_LABELS: Record<(typeof ENTRY_IDS)[number], string> = {
-  'platform-verify': '平台核验命令启动',
-}
 
 // Issue #1079: trusted AI CLI identifiers and custom path classes.
 export const CLI_TOOL_NAMES = ['codex', 'claude', 'pi'] as const
@@ -280,38 +271,14 @@ export function normalizeRunnerCapabilities(raw: unknown): NormalizedRunnerCapab
     else capabilities.intake = observation
   }
 
-  if (raw.entries !== undefined && raw.entries !== null) {
-    if (!Array.isArray(raw.entries)) {
-      invalidFields.push('入口能力')
-    } else {
-      const seen = new Set<string>()
-      const list: EntryCapabilityView[] = []
-      let dropped = false
-      for (const item of raw.entries) {
-        if (!isRecord(item) || typeof item.id !== 'string') {
-          dropped = true
-          continue
-        }
-        const id = item.id
-        if (
-          !(ENTRY_IDS as readonly string[]).includes(id) ||
-          id === INTAKE_ENTRY_ID ||
-          seen.has(id)
-        ) {
-          dropped = true
-          continue
-        }
-        const observation = parseObservation(item)
-        if (!observation) {
-          dropped = true
-          continue
-        }
-        seen.add(id)
-        list.push({ id, ...observation })
-      }
-      if (dropped) invalidFields.push('入口能力')
-      if (list.length > 0 || !dropped) capabilities.entries = list
-    }
+  // #1187: accept the retired heartbeat entry from older servers/Runner
+  // versions without projecting it into the console capability model.
+  const entries = raw.entries
+  if (entries !== undefined && entries !== null && (
+    !Array.isArray(entries) || entries.length > 1 ||
+    entries.some(item => !isRecord(item) || item.id !== 'platform-verify' || !parseObservation(item))
+  )) {
+    invalidFields.push('入口能力')
   }
 
   if (raw.cli_tools !== undefined && raw.cli_tools !== null) {
@@ -456,13 +423,6 @@ export function listProbeHealth(
   }
   const intake = capabilities.intake
   if (intake) chips.push({ label: 'Intake', state: intake.state, reason: intake.reason })
-  for (const entry of capabilities.entries ?? []) {
-    chips.push({
-      label: ENTRY_LABELS[entry.id as (typeof ENTRY_IDS)[number]] ?? entry.id,
-      state: entry.state,
-      reason: entry.reason,
-    })
-  }
   return chips
 }
 
@@ -494,21 +454,4 @@ export function formatIntake(
   historical = false,
 ): string {
   return capabilityObservationText(intake, historical)
-}
-
-export function formatEntries(
-  entries: EntryCapabilityView[] | undefined,
-  historical = false,
-): string {
-  if (entries === undefined) return '未知'
-  if (entries.length === 0) {
-    return historical ? '最近上报未观测到附加入口' : '无（已观测）'
-  }
-  return entries
-    .map(entry => {
-      const label =
-        ENTRY_LABELS[entry.id as (typeof ENTRY_IDS)[number]] ?? entry.id
-      return `${label}：${capabilityObservationText(entry, historical)}`
-    })
-    .join(' · ')
 }

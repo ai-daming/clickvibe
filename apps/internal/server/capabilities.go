@@ -172,6 +172,26 @@ func isRunnerOnline(rec runnerRecord, now time.Time) bool {
 	return now.Before(rec.lastSeen.Add(runnerOfflineAfter))
 }
 
+// retireLegacyPlatformVerifyEntries drops Entries observations for the
+// retired entry/platform-verify empty probe from a projected capability
+// block (#1187). An old Runner's report stays accepted and stored as
+// received; only the projection changes, so no console or Lead fact view
+// presents the retired probe as a live capability. Model logins, intake,
+// other entries and every other reported fact are kept.
+func retireLegacyPlatformVerifyEntries(caps *p.RunnerCapabilities) {
+	if caps == nil || len(caps.Entries) == 0 {
+		return
+	}
+	kept := make([]p.EntryCapability, 0, len(caps.Entries))
+	for _, e := range caps.Entries {
+		if e.ID == p.PlatformVerifyEntry {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	caps.Entries = kept
+}
+
 func effectiveRunnerPlatform(rec runnerRecord, caps *p.RunnerCapabilities) string {
 	if caps != nil && caps.Platform != nil {
 		if plat, ok := p.ParseRunnerPlatform(caps.Platform.String()); ok {
@@ -193,6 +213,7 @@ func (s *Server) onlineCapabilityEntriesAt(now time.Time) []onlineCapabilityEntr
 			continue
 		}
 		caps := cloneRunnerCapabilities(rec.snap.Capabilities)
+		retireLegacyPlatformVerifyEntries(caps)
 		out = append(out, onlineCapabilityEntry{
 			ID:           id,
 			Capabilities: caps,
