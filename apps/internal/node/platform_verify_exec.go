@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,6 +64,28 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 			"attempt scratch: "+p.DiagnosticTail(err.Error()), nil)
 	}
 	defer os.RemoveAll(scratch)
+	// A configured managed cache seeds the attempt's private HOME from this
+	// project's baseline. Commands are member supplied, so this path only
+	// reads the baseline and never promotes artifacts back into it.
+	if project := req.Binding.Project; project != "" {
+		if cachePath := gocache.FromContext(ctx); cachePath != "" {
+			var closeHome func()
+			var perr error
+			ctx, closeHome, perr = prepareVerifyProjectHome(ctx, cachePath, project, work, scratch)
+			if closeHome != nil {
+				defer closeHome()
+			}
+			if perr != nil {
+				logger := c.bgLog
+				if logger == nil {
+					logger = slog.Default()
+				}
+				logger.Warn("platform verify project HOME prepare failed",
+					"request", req.RequestID,
+					"err", p.ExecutionDiagnosticSummary(perr.Error(), p.PlatformVerifyMaxGapRunes))
+			}
+		}
+	}
 	env, toolPath, err := verifyAttemptEnv(work, scratch)
 	if err != nil {
 		return untestedVerifyReceipt(req, claim, p.DiagnosticTail(err.Error()), nil)
@@ -310,7 +333,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	if err != nil {
 		return refusedBeforeStartVerifyCommand(cmd, verifyIsolationPrefix+err.Error())
 	}
-	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, toolPath, readable)
+	boxed, err := verifySandboxArgv(pctx, argv, work, []string{scratch}, toolPath, readable)
 	if err != nil {
 		// A deterministic policy refusal of the requested command itself
 		// (procenv.ToolPolicyError: an unauthorized selected executable,
@@ -361,7 +384,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 			}
 			restoreLaunch[0] = exe0
 		}
-		restoreBoxed, rerr := verifySandboxArgv(restoreLaunch, work, []string{scratch}, toolPath, readable)
+		restoreBoxed, rerr := verifySandboxArgv(pctx, restoreLaunch, work, []string{scratch}, toolPath, readable)
 		if rerr != nil {
 			return preStartVerifyCommand(cmd, verifyPrepPrefix,
 				"dependency restore filesystem isolation unavailable: "+rerr.Error()+"; original command did not run")

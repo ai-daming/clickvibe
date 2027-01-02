@@ -368,6 +368,7 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 	if err != nil {
 		return fsbox.Spec{}, nil, nil, err
 	}
+	applySandboxHomeOverlay(ctx, &spec)
 	return spec, runArgv, boxedEnv, nil
 }
 

@@ -95,20 +95,9 @@ func toolEnvPrivateHome(tmp string) string {
 	return home
 }
 
-// toolchainPrivateEnv is the environment for a provisioned run: a private
-// HOME plus explicit config/cache/state paths under it, so ambient XDG,
-// Go and npm user-config overrides cannot write outside the task's private
-// tree. Dependency cache variables from memberEnv (GOMODCACHE, GOCACHE,
-// npm_config_cache, ...) are deliberately not overridden.
-func toolchainPrivateEnv(tool toolenv.Tool, tmp string) (string, []string) {
-	return toolchainPrivateEnvTools([]toolenv.Tool{tool}, tmp)
-}
-
-// toolchainPrivateEnvTools composes one private task environment for all
-// selected tool families without duplicating the shared HOME/XDG/TMPDIR
-// entries when a command needs more than one managed release.
-func toolchainPrivateEnvTools(tools []toolenv.Tool, tmp string) (string, []string) {
-	home := toolEnvPrivateHome(tmp)
+// toolchainHomeEnv composes environment additions for the selected releases
+// under the same task identity already granted to the command.
+func toolchainHomeEnv(tools []toolenv.Tool, home, tmp string) []string {
 	config := filepath.Join(home, ".config")
 	add := []string{
 		"HOME=" + home,
@@ -143,7 +132,7 @@ func toolchainPrivateEnvTools(tools []toolenv.Tool, tmp string) (string, []strin
 			)
 		}
 	}
-	return home, add
+	return add
 }
 
 // toolEnvNormalized normalizes a probed version for comparison: leading

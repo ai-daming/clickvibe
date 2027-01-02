@@ -345,6 +345,7 @@ func (t *team) sharedPrepareRequest(argv []string, wt, tmp string, env, extraWri
 		Argv:           argv,
 		Worktree:       wt,
 		Tmp:            tmp,
+		Home:           taskEnvValue(env, "HOME"),
 		Env:            env,
 		ExtraWritable:  extraWritable,
 		ExtraFamilies:  extra,

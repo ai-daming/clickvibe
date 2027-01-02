@@ -191,6 +191,7 @@ func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv [
 		Argv:          append([]string(nil), argv...),
 		Worktree:      work,
 		Tmp:           scratch,
+		Home:          filepath.Join(scratch, "home"),
 		Env:           env,
 		ExtraWritable: []string{scratch},
 		ExtraFamilies: extra,
@@ -204,26 +205,32 @@ func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv [
 	})
 }
 
-// verifyReadGrants grants selected managed releases and, on macOS, the
-// verified runtime root of a selected host Go distribution. Go needs its
-// compiler and standard library alongside the executable.
+// verifyReadGrants grants read access to selected managed releases and
+// the verified runtime files of selected macOS host tools.
 func verifyReadGrants(prepared execprep.Result, work, scratch string) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
 	for _, sel := range prepared.Selections {
-		root := sel.Release
-		if runtime.GOOS == "darwin" && sel.Tool == toolenv.Go && sel.Source == execprep.SourceHost {
+		var reads []string
+		switch {
+		case sel.Release != "":
+			reads = []string{sel.Release}
+		case runtime.GOOS == "darwin" && sel.Tool == toolenv.Go && sel.Source == execprep.SourceHost:
 			if goRoot, ok := procenv.GoRootForExe(sel.Entry); ok {
 				validated, err := procenv.TrustedToolDirs([]string{goRoot}, work, []string{scratch})
 				if err != nil {
 					return nil, fmt.Errorf("verify sandbox host Go root: %w", err)
 				}
-				root = validated[0]
+				reads = []string{sel.Entry, validated[0]}
 			}
+		default:
+			reads = team.SandboxHostToolReads(sel)
 		}
-		if root != "" && !seen[root] {
-			seen[root] = true
-			out = append(out, root)
+		for _, root := range reads {
+			if root != "" && !seen[root] {
+				seen[root] = true
+				out = append(out, root)
+			}
 		}
 	}
 	return out, nil

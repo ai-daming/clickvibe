@@ -38,9 +38,6 @@ import (
 // from a test that drives memberEnv and the toolchain entry.
 func clearToolchainTestEnv(t *testing.T) {
 	t.Helper()
-	for _, spec := range gocache.ToolCacheSpecs {
-		t.Setenv(spec.Env, "")
-	}
 	for _, k := range []string{
 		"MAVEN_OPTS", "GOCACHE", "GOENV", "GOTOOLCHAIN", "GOPATH", "GOBIN", "GOTMPDIR",
 		"GOWORK", "GO111MODULE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
@@ -509,7 +506,7 @@ func TestToolchainReleaseWriteRefused(t *testing.T) {
 		if err := os.MkdirAll(inner, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		env := []string{"TMPDIR=" + tmp, "npm_config_cache=" + inner}
+		env := []string{"TMPDIR=" + tmp, "CV_ARTIFACT_DIR=" + inner}
 		_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, wt, tmp, env, nil)
 		closeFn()
 		if err == nil || !strings.Contains(err.Error(), "covers the managed release") {
@@ -1087,7 +1084,7 @@ echo "home=$HOME"
 echo "xdg=$XDG_CONFIG_HOME"
 echo "npmrc=$NPM_CONFIG_USERCONFIG"
 echo "tmp=$TMPDIR"
-echo "npmcache=$npm_config_cache"
+echo "npmcache=${npm_config_cache:-}"
 mkdir -p "$XDG_CONFIG_HOME" "$HOME/.cache" 2>/dev/null && echo config_mkdir=ok || echo config_mkdir=denied
 touch "$HOME/home-write" 2>/dev/null && echo home_write=ok || echo home_write=denied
 touch "$XDG_CONFIG_HOME/config-write" 2>/dev/null && echo config_write=ok || echo config_write=denied
@@ -1097,7 +1094,7 @@ mv "$release" "$release.moved" 2>/dev/null && echo release_rename=ok || echo rel
 touch "$root/tamper" 2>/dev/null && echo ancestor_write=ok || echo ancestor_write=denied
 mv "$root" "$root.moved" 2>/dev/null && echo ancestor_rename=ok || echo ancestor_rename=denied
 touch sandbox-ok 2>/dev/null && echo workdir_write=ok || echo workdir_write=denied
-touch "$npm_config_cache/dep-cache-probe" 2>/dev/null && echo dep_cache_write=ok || echo dep_cache_write=denied
+touch "$XDG_CACHE_HOME/dep-cache-probe" 2>/dev/null && echo dep_cache_write=ok || echo dep_cache_write=denied
 `
 	release := writeFakeRelease(t, root, spec, script)
 	before := fakeReleaseTreeDigest(t, release)
@@ -1131,13 +1128,21 @@ touch "$npm_config_cache/dep-cache-probe" 2>/dev/null && echo dep_cache_write=ok
 	}
 	text := out
 	privateTmp := filepath.Join(teamDir, "tmp", "@checks")
-	privateHome := filepath.Join(privateTmp, "home")
+	privateHome := filepath.Join(teamDir, "home", "@checks")
+	// On Linux the boundary pins the managed home at the short box alias,
+	// so the environment the boxed command sees spells HOME-derived values
+	// with it; elsewhere the host spelling is the only spelling. The file
+	// assertions below always read the host backing directory.
+	wantHome := privateHome
+	if runtime.GOOS == "linux" {
+		wantHome = "/home/checks"
+	}
 	for _, want := range []string{
-		"home=" + privateHome,
-		"xdg=" + filepath.Join(privateHome, ".config"),
-		"npmrc=" + filepath.Join(privateHome, ".npmrc"),
+		"home=" + wantHome,
+		"xdg=" + filepath.Join(wantHome, ".config"),
+		"npmrc=" + filepath.Join(wantHome, ".npmrc"),
 		"tmp=" + privateTmp,
-		"npmcache=" + filepath.Join(root, "npm"),
+		"npmcache=\n",
 		"config_mkdir=ok",
 		"home_write=ok",
 		"config_write=ok",
@@ -1168,8 +1173,8 @@ touch "$npm_config_cache/dep-cache-probe" 2>/dev/null && echo dep_cache_write=ok
 	if _, err := os.Stat(filepath.Join(privateHome, "home-write")); err != nil {
 		t.Fatalf("private HOME write missing: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "npm", "dep-cache-probe")); err != nil {
-		t.Fatalf("shared dependency cache write missing: %v", err)
+	if _, err := os.Stat(filepath.Join(privateHome, ".cache", "dep-cache-probe")); err != nil {
+		t.Fatalf("private dependency cache write missing: %v", err)
 	}
 }
 
@@ -1223,35 +1228,56 @@ printf '%s' "$marker" > "$XDG_CONFIG_HOME/project-state.txt"
 		if err != nil {
 			t.Fatalf("project %s check failed: %v\n%s", name, err, out)
 		}
+		// The @checks member home backs each sandbox at its own host path;
+		// on Linux the boundary displays it under the same short box alias
+		// in every independent sandbox, so the precise spellings below are
+		// platform-aware while the marker files are always verified in the
+		// host backing directory.
+		hostHome := filepath.Join(dir, "home", "@checks")
+		wantHome := hostHome
+		if runtime.GOOS == "linux" {
+			wantHome = "/home/checks"
+		}
 		home, ok := toolEnvLookupFromOutput(out, "home=")
 		if !ok {
 			t.Fatalf("project %s output missing home:\n%s", name, out)
+		}
+		if home != wantHome {
+			t.Fatalf("project %s displayed HOME = %q, want %q", name, home, wantHome)
 		}
 		userconfig, ok := toolEnvLookupFromOutput(out, "userconfig=")
 		if !ok {
 			t.Fatalf("project %s output missing userconfig:\n%s", name, out)
 		}
-		if got, _ := os.ReadFile(filepath.Join(home, "state.txt")); string(got) != marker {
-			t.Fatalf("project %s HOME state=%q, want %q", name, got, marker)
-		}
-		if got, _ := os.ReadFile(userconfig); string(got) != "marker="+marker+"\n" {
-			t.Fatalf("project %s user config=%q, want marker %s", name, got, marker)
+		if userconfig != filepath.Join(wantHome, ".npmrc") {
+			t.Fatalf("project %s displayed user config = %q, want %q", name, userconfig, filepath.Join(wantHome, ".npmrc"))
 		}
 		xdg, _ := toolEnvLookupFromOutput(out, "xdg=")
-		if got, _ := os.ReadFile(filepath.Join(xdg, "project-state.txt")); string(got) != marker {
+		if xdg != filepath.Join(wantHome, ".config") {
+			t.Fatalf("project %s displayed XDG config = %q, want %q", name, xdg, filepath.Join(wantHome, ".config"))
+		}
+		if got, _ := os.ReadFile(filepath.Join(hostHome, "state.txt")); string(got) != marker {
+			t.Fatalf("project %s HOME state=%q, want %q", name, got, marker)
+		}
+		if got, _ := os.ReadFile(filepath.Join(hostHome, ".npmrc")); string(got) != "marker="+marker+"\n" {
+			t.Fatalf("project %s user config=%q, want marker %s", name, got, marker)
+		}
+		if got, _ := os.ReadFile(filepath.Join(hostHome, ".config", "project-state.txt")); string(got) != marker {
 			t.Fatalf("project %s XDG config=%q, want marker %s", name, got, marker)
 		}
-		return home, userconfig
+		return hostHome, filepath.Join(hostHome, ".npmrc")
 	}
 
 	homeA, cfgA := runProject("a", "project-a")
 	homeB, cfgB := runProject("b", "project-b")
 	homeC, cfgC := runProject("c", "project-c")
+	// Three independent sandboxes may display the same box alias, but the
+	// backing HOME directories and npmrc files must be disjoint host paths.
 	if homeA == homeB || homeA == homeC || homeB == homeC {
-		t.Fatalf("projects must not share HOME: %q %q %q", homeA, homeB, homeC)
+		t.Fatalf("projects must not share a HOME backing directory: %q %q %q", homeA, homeB, homeC)
 	}
 	if cfgA == cfgB || cfgA == cfgC || cfgB == cfgC {
-		t.Fatalf("projects must not share user config: %q %q %q", cfgA, cfgB, cfgC)
+		t.Fatalf("projects must not share a user config backing file: %q %q %q", cfgA, cfgB, cfgC)
 	}
 	if after := fakeReleaseTreeDigest(t, release); after != before {
 		t.Fatalf("shared release changed across projects:\nbefore:\n%s\nafter:\n%s", before, after)

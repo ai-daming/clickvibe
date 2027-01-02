@@ -253,7 +253,7 @@ func TestPlatformVerifyProvisionedNodeRunsInCheckout(t *testing.T) {
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"--version\" ]; then echo v22.14.0; exit 0; fi\n" +
 		"if [ \"$1\" = \"probe.js\" ]; then\n" +
-		"  [ \"$PWD\" = " + shQuoted(work) + " ] || exit 12\n" +
+		"  [ \"$(pwd -P)\" = " + shQuoted(work) + " ] || exit 12\n" +
 		"  [ -f probe.js ] || exit 13\n" +
 		"  [ \"$HOME\" != " + shQuoted(hostHome) + " ] || exit 14\n" +
 		"  echo verified-probe\n" +

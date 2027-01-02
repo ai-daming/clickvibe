@@ -12,7 +12,18 @@ import (
 
 const roleIsolationScript = `#!/bin/sh
 set -eu
-for d in "." "$HOME" "$TMPDIR" "$CV_ARTIFACT_DIR" "$GOCACHE" "$GOMODCACHE" "$npm_config_cache" "$PIP_CACHE_DIR" "$PLAYWRIGHT_BROWSERS_PATH"; do
+# The managed environment must have dropped every per-tool cache override:
+# absence (unset), not merely an empty value.
+for k in GOMODCACHE npm_config_cache PIP_CACHE_DIR PLAYWRIGHT_BROWSERS_PATH; do
+  if eval "test \"\${$k+x}\" = x"; then echo "set $k"; exit 1; fi
+done
+# With the overrides gone, each tool resolves its own documented default
+# inside the member HOME: go/pkg/mod, .npm, XDG pip cache and the platform
+# Playwright browsers root. Every one must be writable private storage.
+pw="$XDG_CACHE_HOME/ms-playwright"
+if [ "$(uname -s)" = Darwin ]; then pw="$HOME/Library/Caches/ms-playwright"; fi
+for d in "." "$HOME" "$TMPDIR" "$CV_ARTIFACT_DIR" "$GOCACHE" \
+  "$HOME/go/pkg/mod" "$HOME/.npm" "$XDG_CACHE_HOME/pip" "$pw"; do
   test -n "$d"
   mkdir -p "$d"
   printf x > "$d/.probe-$$"
@@ -86,7 +97,7 @@ func testRoleFilesystemIsolation(t *testing.T, cachePath string) {
 		must(err)
 		envs[m] = env
 		members = append(members, m)
-		marked = append(marked, m.wt, envValue(env, "TMPDIR"), envValue(env, "CV_ARTIFACT_DIR"))
+		marked = append(marked, m.wt, envValue(env, "TMPDIR"), envValue(env, "CV_ARTIFACT_DIR"), envValue(env, "HOME"))
 	}
 	unrelated := filepath.Join(sandboxBoundaryTempDir(t), "unrelated")
 	must(os.MkdirAll(unrelated, 0o755))
@@ -102,7 +113,8 @@ func testRoleFilesystemIsolation(t *testing.T, cachePath string) {
 		ro := []string{repo, unrelated}
 		for _, peer := range members {
 			if peer != m {
-				ro = append(ro, peer.wt, envValue(envs[peer], "TMPDIR"), envValue(envs[peer], "CV_ARTIFACT_DIR"))
+				ro = append(ro, peer.wt, envValue(envs[peer], "TMPDIR"), envValue(envs[peer], "CV_ARTIFACT_DIR"),
+					envValue(envs[peer], "HOME"))
 			}
 		}
 		m.argv = append([]string{script}, ro...)

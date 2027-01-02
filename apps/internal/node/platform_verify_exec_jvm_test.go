@@ -123,7 +123,7 @@ func TestVerifyCommandRealJavaConsumesManagedHome(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		readable = []string{jdkRoot}
 	}
-	boxed, err := verifySandboxArgv([]string{java, "-XshowSettings:properties", "-version"}, work, []string{scratch}, toolPath, readable)
+	boxed, err := verifySandboxArgv(t.Context(), []string{java, "-XshowSettings:properties", "-version"}, work, []string{scratch}, toolPath, readable)
 	if err != nil {
 		t.Fatalf("filesystem isolation unavailable: %v", err)
 	}

@@ -45,8 +45,10 @@ func canonicalVersion(tool toolenv.Tool, version string) string {
 // npm user-config overrides cannot write outside the task's private tree.
 // Dependency cache variables from the caller's environment (GOMODCACHE,
 // GOCACHE, npm_config_cache, ...) are deliberately not overridden.
-func privateEnv(tool toolenv.Tool, tmp string) (string, []string) {
-	home := privateHome(tmp)
+func privateEnv(tool toolenv.Tool, home, tmp string) []string {
+	if !filepath.IsAbs(home) {
+		home = privateHome(tmp)
+	}
 	config := filepath.Join(home, ".config")
 	add := []string{
 		"HOME=" + home,
@@ -74,7 +76,7 @@ func privateEnv(tool toolenv.Tool, tmp string) (string, []string) {
 			"COREPACK_HOME="+filepath.Join(home, ".cache", "node", "corepack"),
 		)
 	}
-	return home, add
+	return add
 }
 
 // privateHome creates and returns the task-private home directory under

@@ -90,7 +90,7 @@ func (t *team) runCheckTestPlan(build isolatedCommand, ctx context.Context, wt s
 	r.env = append(r.env, "CV_CHECK_PLAN_PATH="+planFile)
 	started := time.Now().Truncate(time.Second)
 	ident.Seq = t.nextCheckEvidenceSeq(ident.Member)
-	planMeta := checkEvidenceRun{Index: meta.Index, Phase: meta.Phase + "-plan", Baseline: meta.Baseline, StageEnv: r.env, StageDir: dir}
+	planMeta := checkEvidenceRun{Index: meta.Index, Phase: meta.Phase + "-plan", Baseline: meta.Baseline, StageEnv: r.env, StageDir: dir, Env: meta.Env}
 	if _, err := t.runCheckEvidenceWith(build, ctx, meta.Config.Plan, wt, journal, ident, planMeta); err != nil {
 		return fmt.Errorf("test plan command failed: %w", err)
 	}
