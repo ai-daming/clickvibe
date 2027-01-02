@@ -126,20 +126,21 @@ type Server struct {
 	// every Server writer sharing the same working repository, independent
 	// of the per-project decision lock and the keyed issue locks. Lock
 	// order is keyed issue lock, then project compatibility gate, then
-	// repository refresh lock, then leases — never reverse.
-	locks      map[string]*projectLock
-	keyLocks   keyedLocks
-	repoLocks  sync.Map // repository path -> *sync.Mutex
-	cursorMu   sync.Mutex
-	cursor     int
-	laneTurn   bool // the last handed-out job was a queue verification
-	waitsMu    sync.Mutex
-	waits      map[string]waitNote // most recent admission failure, display only
-	envMu      sync.Mutex
-	envRunners map[string]envRunnerFact // latest authenticated poll environment per runner, #1027
-	leases     sync.Mutex
-	active     map[string]*lease
-	archive    sync.Mutex
+	// repository refresh lock, then the claim writer, then the lease table.
+	locks       map[string]*projectLock
+	keyLocks    keyedLocks
+	repoLocks   sync.Map // repository path -> *sync.Mutex
+	cursorMu    sync.Mutex
+	cursor      int
+	laneTurn    bool // the last handed-out job was a queue verification
+	waitsMu     sync.Mutex
+	waits       map[string]waitNote // most recent admission failure, display only
+	envMu       sync.Mutex
+	envRunners  map[string]envRunnerFact // latest authenticated poll environment per runner, #1027
+	leaseWrites keyedLocks
+	leases      sync.Mutex
+	active      map[string]*lease
+	archive     sync.Mutex
 	// auditMu serializes the durable audit preservation spool and its
 	// recovery; lock order is auditMu -> archive, never the reverse.
 	auditMu sync.Mutex
@@ -217,6 +218,10 @@ type Server struct {
 	// runSaveFault makes the next run-timing decision save fail, so a test
 	// can exercise durable residue recovery and idempotent retry.
 	runSaveFault func(project, issue string) error
+	// beforePersistLease, when set by a test, runs at the very beginning
+	// of every lease persist: it may delay or fail the write before any
+	// bytes move (#1218). Nil in production.
+	beforePersistLease func(*lease) error
 	// itemEventReadHook, when set by a test, observes each visible issue
 	// event record the list runtime batch reads; nil in production.
 	itemEventReadHook       func(project, issue string)
@@ -447,7 +452,12 @@ func (s *Server) repoLock(pr p.Project) *sync.Mutex {
 	return lk.(*sync.Mutex)
 }
 func (s *Server) persist(l *lease) error {
-	return s.atomicWrite(filepath.Join(s.root, "leases", l.Job.Claim+".json"), l)
+	if hook := s.beforePersistLease; hook != nil {
+		if err := hook(l); err != nil {
+			return err
+		}
+	}
+	return s.atomicWrite(leasePath(s.root, l.Job.Claim), l)
 }
 func (s *Server) owner(name, id string) string {
 	key, _, _ := s.ownership(name, id)
@@ -538,21 +548,23 @@ func (s *Server) current(key string, renew bool) (p.Job, error) {
 }
 
 func (s *Server) currentLease(key string, renew bool) (lease, error) {
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	l := s.active[key]
-	if l == nil || l.Released {
+	if renew {
+		unlock := s.lockLeaseWrite(key)
+		defer unlock()
+	}
+	l, ok := s.leaseSnapshot(key)
+	if !ok || l.Released {
 		return lease{}, ErrStale
 	}
 	if !s.now().Before(l.Until) {
 		return lease{}, errLeaseExpired
 	}
 	if renew {
-		if err := s.renewLeaseLocked(l, runnerIdentity{}); err != nil {
+		if err := s.renewLease(&l, runnerIdentity{}); err != nil {
 			return lease{}, err
 		}
 	}
-	return *l, nil
+	return l, nil
 }
 
 // locked resolves the claim's job and holds its issue write lock (under
@@ -608,16 +620,18 @@ func (s *Server) locked(ctx context.Context, key string) (p.Job, func(), error) 
 	return j, unlock, nil
 }
 
-// Caller holds mu. Announce the result only once the project decision
-// has been saved and the claim has actually been released.
+// Caller holds the issue's authority. Announce the result only once the
+// project decision has been saved and the claim has actually been
+// released. The ownership change serializes on the claim's own writer;
+// the writer is released before the announcement side effects.
 func (s *Server) release(ctx context.Context, key string, issue p.Issue, d *decision) error {
 	if key == "" {
 		return nil
 	}
-	s.leases.Lock()
-	lptr := s.active[key]
-	if lptr == nil {
-		s.leases.Unlock()
+	unlockLease := s.lockLeaseWrite(key)
+	l, ok := s.leaseSnapshot(key)
+	if !ok {
+		unlockLease()
 		return nil
 	}
 	// The real terminal time is written only by afterMerge, once the
@@ -625,17 +639,16 @@ func (s *Server) release(ctx context.Context, key string, issue p.Issue, d *deci
 	// release never rewrites it — the issue parameter here is the
 	// claim-time copy and a later stamp would shift the archival clock —
 	// it only withdraws the mark when this release is not terminal.
-	project := lptr.Job.Project.Name
+	project := l.Job.Project.Name
 	if !(d.Hold == "closed" && d.Delivery != nil &&
 		d.Delivery.Pending == "" && d.Wait == nil && d.Proposal == nil) {
 		s.clearIssueEnd(project, issue.ID)
 	}
-	l := *lptr
 	if !leaseHasTiming(&l) {
 		// Starting phase only: no execution was counted and no decision
 		// write is needed; drop the claim directly.
-		err := s.dropLeaseLocked(key)
-		s.leases.Unlock()
+		err := s.dropLeaseCommitted(key)
+		unlockLease()
 		if err != nil {
 			return err
 		}
@@ -645,33 +658,33 @@ func (s *Server) release(ctx context.Context, key string, issue p.Issue, d *deci
 	}
 	// Mark the lease unusable while its timing is settled so a heartbeat
 	// that does not hold the issue lock cannot renew or extend it.
-	lptr.Released = true
+	lv := l
+	l.Released = true
+	s.publishLease(&l)
 	end := s.now()
-	if l.Until.Before(end) {
-		end = l.Until
+	if lv.Until.Before(end) {
+		end = lv.Until
 	}
-	s.leases.Unlock()
 
 	// Fold this round into the decision BEFORE removing the lease. The
 	// idempotent RunSettled marker keeps an ambiguous save recoverable; a
 	// failed save keeps the lease as an expired residue instead of losing
 	// the round or blocking the delivery that already saved its state.
-	if settled, err := s.settleRunDecision(ctx, l.Job.Project, l.Job.Issue.ID, &l, end); err != nil {
+	if settled, err := s.settleRunDecision(ctx, lv.Job.Project, lv.Job.Issue.ID, &lv, end); err != nil {
 		slog.Warn("run timing settlement failed", "project", project, "issue", issue.ID, "err", Safe(err))
-		s.revokeLeaseTombstone(key, lptr, end)
+		s.revokeLeaseTombstone(key, end)
 	} else {
 		if d != nil {
 			*d = settled
 		}
-		s.leases.Lock()
-		err := s.dropLeaseLocked(key)
-		s.leases.Unlock()
-		if err != nil {
-			s.revokeLeaseTombstone(key, lptr, end)
+		if err := s.dropLeaseCommitted(key); err != nil {
+			s.revokeLeaseTombstone(key, end)
+			unlockLease()
 			return err
 		}
 	}
-	err := s.announceRelease(key, l, issue, d)
+	unlockLease()
+	err := s.announceRelease(key, lv, issue, d)
 	s.releaseTerminalBranchAfter(d, project, issue.ID)
 	return err
 }
@@ -1353,9 +1366,12 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 }
 
 // admit creates the lease, the archive origin routing and the active
-// entry for one handed-out job. Caller holds the issue's keyed lock; the
-// lease table's own lock serializes competing admissions of the same
-// issue, and a live lease for it is refused with ErrStale.
+// entry for one handed-out job. Caller holds the issue's keyed lock, so
+// competing admissions of the same issue are already serialized; the old
+// claim's own writer synchronizes this replacement with any pending
+// renewal on that claim before the old timer is settled. A live lease
+// for the issue is refused with ErrStale, and the new claim is never
+// written before the authority allows it.
 func (s *Server) admit(ctx context.Context, j p.Job) error {
 	name, id := j.Project.Name, j.Issue.ID
 	s.clearIssueEnd(name, id)
@@ -1380,59 +1396,52 @@ func (s *Server) admit(ctx context.Context, j p.Job) error {
 	if err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles}); err != nil {
 		return err
 	}
-	var replaced *lease
-	for {
-		s.leases.Lock()
-		var old *lease
-		for _, candidate := range s.active {
-			if !candidate.matchesIssue(name, id) {
-				continue
-			}
-			if !candidate.Released && s.now().Before(candidate.Until) {
-				s.leases.Unlock()
-				return ErrStale
-			}
-			old = candidate
+	var oldKey string
+	s.leases.Lock()
+	now = s.now()
+	for key, candidate := range s.active {
+		if !candidate.matchesIssue(name, id) {
+			continue
 		}
-		if old == nil {
-			if err := s.persist(l); err != nil {
-				s.leases.Unlock()
-				return err
-			}
-			s.active[j.Claim] = l
-			s.leases.Unlock()
-			break
-		}
-		s.leases.Unlock()
-		// Save the old round BEFORE replacing its lease, outside the lease
-		// table lock so other projects' heartbeats stay independent of this
-		// Git decision write. Caller holds the issue's keyed lock; the old
-		// lease is verified again under the table lock before replacement.
-		if _, err := s.settleRunDecision(ctx, old.Job.Project, id, old, old.Until); err != nil {
-			return err
-		}
-		s.leases.Lock()
-		if s.active[old.Job.Claim] != old {
+		if !candidate.Released && now.Before(candidate.Until) {
 			s.leases.Unlock()
 			return ErrStale
 		}
-		if !old.Released && s.now().Before(old.Until) {
-			s.leases.Unlock()
-			return ErrStale
-		}
-		if err := s.replaceLeaseLocked(old, l); err != nil {
-			s.leases.Unlock()
-			return err
-		}
-		s.active[j.Claim] = l
-		replaced = old
-		s.leases.Unlock()
-		break
+		oldKey = key
 	}
-	if replaced != nil && replaced.Started {
-		it := p.Item{Project: name, Issue: replaced.Job.Issue}
-		s.progressChanged(name, replaced.Job.Issue, false)
-		s.announce(replaced.Job.Claim, "finish", it, "#"+id+" 原 Team 的领取权已过期，本轮尚未确认交付。")
+	s.leases.Unlock()
+	if oldKey == "" {
+		// The issue lock excludes another admission. The new claim's
+		// writer covers its creation up to publication.
+		unlock := s.lockLeaseWrite(j.Claim)
+		defer unlock()
+		return s.saveLease(l)
+	}
+
+	unlockOld, err := s.lockLeaseWriteContext(ctx, oldKey)
+	if err != nil {
+		return err
+	}
+	// A heartbeat that began before expiry may have committed while
+	// admission waited for the old claim's writer.
+	old, ok := s.leaseSnapshot(oldKey)
+	if !ok || !old.matchesIssue(name, id) || (!old.Released && s.now().Before(old.Until)) {
+		unlockOld()
+		return ErrStale
+	}
+	if _, err := s.settleRunDecision(ctx, old.Job.Project, id, &old, old.Until); err != nil {
+		unlockOld()
+		return err
+	}
+	err = s.replaceLease(&old, l)
+	unlockOld()
+	if err != nil {
+		return err
+	}
+	if old.Started {
+		it := p.Item{Project: name, Issue: old.Job.Issue}
+		s.progressChanged(name, old.Job.Issue, false)
+		s.announce(old.Job.Claim, "finish", it, "#"+id+" 原 Team 的领取权已过期，本轮尚未确认交付。")
 	}
 	return nil
 }
@@ -1460,7 +1469,9 @@ func (s *Server) issue(ctx context.Context, key string) (p.Issue, error) {
 	issue, err := s.hosts[j.Project.Name].Get(ctx, j.Issue.ID)
 	issue.CreatedAt = issue.CreatedAt.UTC()
 	if err == nil && ctx.Err() == nil {
-		s.recordIssuedVersion(key, j, issue)
+		if ierr := s.recordIssuedVersion(key, j, issue); ierr != nil {
+			return p.Issue{}, ierr
+		}
 	}
 	return issue, err
 }

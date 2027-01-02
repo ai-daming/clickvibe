@@ -132,8 +132,9 @@ func decodeSnapshot(body io.Reader, token, password string) *p.TeamSnapshot {
 	return &snap
 }
 
-// mergeBinding folds one accepted Runner snapshot into the claim's
-// ever-observed member identity binding under the lease lock. The tick is
+// mergeBinding folds one accepted Runner snapshot into a lease candidate's
+// ever-observed member identity binding. The caller clones the binding
+// maps before handing the candidate over. The tick is
 // the authenticated Runner's roster assertion; the request's board fields
 // are never consulted here. A member id the sanitizer redacted carries no
 // trustworthy shape, so it never binds, and the first registered role is
@@ -151,30 +152,36 @@ func mergeBinding(l *lease, snap *p.TeamSnapshot) bool {
 
 // Renewal has already succeeded. Empty, legacy null, malformed or oversized
 // bodies leave the last valid snapshot and binding alone. The body is read
-// and decoded before the lease lock is taken.
+// and decoded before acquiring the claim writer. If binding persistence
+// fails, retain the previous snapshot and log the error. The renewal
+// already succeeded.
 func (s *Server) setSnapshot(key string, body io.Reader, token, password string) {
 	snap := decodeSnapshot(body, token, password)
 	if snap == nil {
 		return
 	}
-	s.leases.Lock()
-	l := s.active[key]
-	if l == nil || l.Released || !s.now().Before(l.Until) {
-		s.leases.Unlock()
+	unlock := s.lockLeaseWrite(key)
+	defer unlock()
+	cur, ok := s.leaseSnapshot(key)
+	if !ok || cur.Released || !s.now().Before(cur.Until) {
 		return
 	}
-	l.snapshot, l.observed = snap, s.now()
-	if mergeBinding(l, snap) {
-		if err := s.persist(l); err != nil {
-			slog.Error("board binding persist failed", "err", Safe(err))
+	n := cloneLeaseBindings(cur)
+	n.snapshot, n.observed = snap, s.now()
+	if mergeBinding(&n, snap) {
+		if err := s.saveLease(&n); err != nil {
+			slog.Error("board binding persist failed", "session", p.RunSession(key), "err", strings.ReplaceAll(Safe(err), key, "[claim]"))
+			return
 		}
-	}
-	if l.Started {
-		s.progressChanged(l.Job.Project.Name, l.Job.Issue, true)
 	} else {
-		s.notifyEvents(l.Job.Project.Name, l.Job.Issue.ID)
+		// The snapshot is memory-only when no binding changed.
+		s.publishLease(&n)
 	}
-	s.leases.Unlock()
+	if n.Started {
+		s.progressChanged(n.Job.Project.Name, n.Job.Issue, true)
+	} else {
+		s.notifyEvents(n.Job.Project.Name, n.Job.Issue.ID)
+	}
 }
 
 // bindSnapshot folds one explicit registration push into the binding
@@ -186,15 +193,18 @@ func (s *Server) bindSnapshot(key string, body io.Reader, token, password string
 	if snap == nil {
 		return
 	}
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	l := s.active[key]
-	if l == nil || l.Released || !s.now().Before(l.Until) {
+	unlock := s.lockLeaseWrite(key)
+	defer unlock()
+	cur, ok := s.leaseSnapshot(key)
+	if !ok || cur.Released || !s.now().Before(cur.Until) {
 		return
 	}
-	if mergeBinding(l, snap) {
-		if err := s.persist(l); err != nil {
-			slog.Error("board binding persist failed", "err", Safe(err))
-		}
+	n := cloneLeaseBindings(cur)
+	if !mergeBinding(&n, snap) {
+		return
+	}
+	// Another registration push can retry a failed binding write.
+	if err := s.saveLease(&n); err != nil {
+		slog.Error("board binding persist failed", "session", p.RunSession(key), "err", strings.ReplaceAll(Safe(err), key, "[claim]"))
 	}
 }

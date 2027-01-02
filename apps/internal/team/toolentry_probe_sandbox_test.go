@@ -131,7 +131,7 @@ func TestHostJDKSandboxedProbeSelectsAndRecordsCauses(t *testing.T) {
 	refusingSandboxStandin(t, "unusable")
 	t.Setenv("PATH", emptyHostPath(t))
 
-	base := t.TempDir()
+	base := canonicalFixtureDir(t)
 	unusable := filepath.Join(base, "unusable-jdk")
 	good := filepath.Join(base, "good-jdk")
 	javaOut := "#!/bin/sh\nif [ \"$1\" = -version ]; then echo 'openjdk version \"21.0.5\"' >&2; fi\n"

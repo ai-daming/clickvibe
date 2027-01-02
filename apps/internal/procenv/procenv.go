@@ -240,11 +240,17 @@ func CredentialEntry(key string) bool {
 // TEMP/TMP, and the XDG state/config/cache/data directories inside the
 // managed home. HOME itself stays the managed home, so a process that
 // ignores XDG still writes under it instead of the personal home. The JVM
-// system property user.home is pinned to the same managed home
-// (jvmHomeEnv): the JVM derives it from the account database, never from
-// HOME, so every managed process that may run a JVM child — member model
-// invocation, handoff relaunch, project check, queue re-verification,
-// platform verification, Intake — carries the same one rule.
+// system properties are pinned through one JAVA_TOOL_OPTIONS entry
+// (jvmEnv): user.home is pinned to the managed home on every platform —
+// the JVM derives it from the account database, never from HOME — and on
+// darwin java.io.tmpdir is pinned to the managed tmp, because the macOS
+// JVM takes its runtime temp directory from
+// confstr(_CS_DARWIN_USER_TEMP_DIR) (/var/folders/.../T), never from
+// TMPDIR, and the sandbox denies that host temp root (#1217). Linux keeps
+// the JVM's native /tmp default: the Linux sandbox provides the
+// task-private /tmp itself. Every managed process that may run a JVM
+// child — member model invocation, handoff relaunch, project check, queue
+// re-verification, platform verification, Intake — carries the same rules.
 //
 // Existing directories are kept; neither the managed directories nor any
 // explicitly authorized host cache is deleted or taken over (design §5).
@@ -271,7 +277,7 @@ func Prepare(home, tmp string) ([]string, error) {
 		"XDG_CACHE_HOME=" + xdg(".cache"),
 		"XDG_STATE_HOME=" + xdg(".local/state"),
 		"XDG_DATA_HOME=" + xdg(".local/share"),
-		jvmHomeEnv(home),
+		jvmEnv(home, tmp),
 	}, nil
 }
 

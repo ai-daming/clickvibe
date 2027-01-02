@@ -283,7 +283,7 @@ func TestTeamLinuxTransientToolDirectoryUpdateDoesNotFailLaunch(t *testing.T) {
 }
 
 func TestTeamLinuxTrustedProfileLinksOnly(t *testing.T) {
-	hostState := t.TempDir()
+	hostState := sandboxBoundaryTempDir(t)
 	auth := filepath.Join(hostState, "auth.json")
 	if err := os.WriteFile(auth, []byte(`{"OPENAI_API_KEY":"fixture"}`), 0o600); err != nil {
 		t.Fatal(err)

@@ -234,33 +234,35 @@ func (s *Server) linkProposalQuestion(ctx context.Context, j p.Job, question str
 // Keep only a reference to the unanswered Issue comment, scoped to this claim.
 // A late receipt from an earlier question must never clear the next one.
 func (s *Server) setQuestion(key, answered, question string) {
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	l := s.active[key]
-	if l == nil || l.Released || l.QuestionID == question || (answered != "" && l.QuestionID != answered) {
+	unlock := s.lockLeaseWrite(key)
+	defer unlock()
+	cur, ok := s.leaseSnapshot(key)
+	if !ok || cur.Released || cur.QuestionID == question || (answered != "" && cur.QuestionID != answered) {
 		return
 	}
+	n := cur
 	now := s.now().UTC()
 	if question != "" {
 		// An open Lead question stops the execution clock even though the
 		// lease stays retained for the running Team.
-		closeLeaseRun(l, now)
-		l.QuestionID = question
+		closeLeaseRun(&n, now)
+		n.QuestionID = question
 	} else {
-		l.QuestionID = ""
-		if l.Started || l.Job.Queue != nil {
-			l.RunTracked = true
+		n.QuestionID = ""
+		if n.Started || n.Job.Queue != nil {
+			n.RunTracked = true
 		}
 		// The answer resumes the clock from this instant, never charging
 		// the waiting interval.
-		openLeaseRun(l, now)
+		openLeaseRun(&n, now)
 	}
-	s.progressChanged(l.Job.Project.Name, l.Job.Issue, false)
-	// The comment has already been delivered. Never invite a duplicate write
-	// on a display failure. The next heartbeat persists the same lease again.
-	if err := s.persist(l); err != nil {
+	// The comment is already delivered. Publish the question and run clock
+	// even if the write fails so the next renewal can persist them.
+	if err := s.persist(&n); err != nil {
 		slog.Error("save Lead question reference", "session", p.RunSession(key), "err", strings.ReplaceAll(Safe(err), key, "[claim]"))
 	}
+	s.publishLease(&n)
+	s.progressChanged(n.Job.Project.Name, n.Job.Issue, false)
 }
 
 // notifySink books one asynchronous notification for a channel and returns
@@ -431,14 +433,14 @@ func (s *Server) announce(key, when string, it p.Item, text string) {
 // Record the actual start with the live claim so replays and restarts
 // neither re-announce nor grant an expired Team any rights.
 func (s *Server) started(key string) error {
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	l := s.active[key]
+	unlock := s.lockLeaseWrite(key)
+	defer unlock()
+	cur, ok := s.leaseSnapshot(key)
 	now := s.now()
-	if l == nil || l.Released || l.Started || !now.Before(l.Until) {
+	if !ok || cur.Released || cur.Started || !now.Before(cur.Until) {
 		return nil
 	}
-	n := *l
+	n := cur
 	n.Started = true
 	n.RunTracked = true
 	if n.Job.Queue != nil && !n.RunAt.IsZero() {
@@ -449,15 +451,14 @@ func (s *Server) started(key string) error {
 	} else {
 		n.RunAt = time.Time{}
 	}
-	if err := s.persist(&n); err != nil {
+	if err := s.saveLease(&n); err != nil {
 		return err
 	}
-	*l = n
-	it := p.Item{Project: l.Job.Project.Name, Issue: l.Job.Issue, Status: "running"}
+	it := p.Item{Project: n.Job.Project.Name, Issue: n.Job.Issue, Status: "running"}
 	s.progressChanged(it.Project, it.Issue, true)
 	team := "Team"
-	if l.RunnerName != "" {
-		team = l.RunnerName + " 上的 Team"
+	if cur.RunnerName != "" {
+		team = cur.RunnerName + " 上的 Team"
 	}
 	s.announce(key, "start", it, "✅ Issue #"+it.Issue.ID+" 已由 "+team+" 领取，开始干活了。")
 	return nil
