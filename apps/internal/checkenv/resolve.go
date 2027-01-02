@@ -2,6 +2,7 @@ package checkenv
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path"
 	"sort"
@@ -16,19 +17,14 @@ import (
 //   - nearest ancestor .node-version / .python-version constrains the
 //     matching interpreter family;
 //   - nearest ancestor go.mod's go directive constrains `go`;
-//   - nearest ancestor .java-version and literal build.gradle Java
-//     compatibility declarations constrain the JDK for java/javac and
-//     Gradle Wrapper entries; a literal Gradle Exec task invoking Python
-//     that processResources depends on constrains Python for the wrapper
-//     task graph entry that reaches processResources;
 //   - nearest ancestor package.json's engines (node, npm, os, cpu) and
 //     packageManager constrain the matching tool/package-manager entry. A
 
 //	  packageManager for one manager never applies to another manager's
 //	  entry (root pnpm does not override an npm entry);
 //	- the lock file matching the entry's package manager, in the entry's
-//	  directory or an ancestor, is recorded; a missing one is an unknown,
-//	  not a failed constraint;
+//	  directory or an ancestor, is recorded; a missing one is no fact and
+//	  no unknown (#1222), not a failed constraint;
 //	- a script named by the argv (shell, Python, .mjs/.js) is traced
 //	  statically and bounded: known tool invocations on its top-level
 //	  lines derive facts with the script's file origin. A shell script
@@ -48,15 +44,9 @@ import (
 //	  member after an already matched member is dead, so its body —
 //	  including any platform guard inside it — yields no fact. A braceless
 //	  guard scopes its single next significant statement, not itself.
-//	  A process.platform / process.arch guard on that proven path is
-//	  a hard platform constraint only when a mismatch provably terminates
-//	  — the guard's own consequence statement (same-line remainder, or a
-//	  braceless guard's next significant line) throws or exits, and the
-//	  throw is not recovered by a local catch clause (a guard inside a
-//	  try with catch does not provably terminate) — and only
-//	  when the comparisons are joined by `||` (an `&&` guard proves no
-//	  single dimension hard); a non-terminating comparison stays an
-//	  explicit unknown; unmatched or absent selections stay unknown.
+//	  A process.platform / process.arch guard on that proven path yields no
+//	  fact and no unknown (#1222): platform routing is judged only from the
+//	  declared engines facts at dispatch time (issue #1022).
 //	  Argv bindings are scope-respecting: a binding declared inside a
 //	  function body selects guards only within that function, never
 //	  across same-named identifiers in other scopes. A terminating
@@ -87,9 +77,12 @@ import (
 // as facts, not conflicts.
 //
 // Everything else — gradle/make-style tools, conditional branches, anything
-// requiring execution — is recorded as Unknown (unparsed) for the Team to
-// supplement. Unknowns never block claiming and are never reported as
-// missing hard constraints. Conflicts list every source's fact, per step.
+// requiring execution — proves nothing statically: it yields no fact and,
+// since #1222, no unknown noise either. The command runs as configured
+// under the trusted environment and the project's own configuration.
+// Unknowns (truncated or errored bounded reads) never block claiming and
+// are never reported as missing hard constraints. Conflicts list every
+// source's fact, per step.
 //
 // The result is derived fresh per snapshot; callers re-resolve after any
 // version file, command, directory, uncommitted change or synthesized
@@ -233,10 +226,6 @@ func (r *resolver) resolveArgv(e Entry, argv []string, dir string) {
 		r.goEntry(e, dir)
 	case "python", "python3":
 		r.pythonEntry(e, prog, dir)
-	case "java", "javac":
-		r.javaEntry(e, dir)
-	case "gradle", "gradlew":
-		r.gradleEntry(e, argv, dir)
 	case "bash", "sh":
 		switch {
 		case len(argv) > 2 && argv[1] == "-c":
@@ -245,6 +234,11 @@ func (r *resolver) resolveArgv(e Entry, argv []string, dir string) {
 			r.traceArg(e, argv[1], 0, dir, nil)
 		}
 	default:
+		// Any other program — java, gradlew, cargo, make, a project script —
+		// runs exactly as configured under the trusted environment. Static
+		// guessing retired (#1222): no declaration is invented for it and no
+		// unparsed noise is recorded; the deterministic command and manifest
+		// rules above stay the only fact sources.
 		r.traceArg(e, argv[0], 0, dir, nil)
 	}
 }
@@ -253,11 +247,13 @@ func (r *resolver) resolveArgv(e Entry, argv []string, dir string) {
 // one of the conservative static forms parsed by ParseSimpleCommand: a
 // single bare command, or `cd <literal-path> && <single command>`. Anything
 // else (variables, pipes, command substitution, compound statements) is
-// dynamic cwd — an explicit unknown, never a guess.
+// dynamic cwd — it proves nothing statically and yields nothing (#1222).
 func (r *resolver) shDashC(e Entry, cmd, dir string) {
 	tokens, workdir, ok := ParseSimpleCommand(cmd, dir)
 	if !ok {
-		r.addUnknown(e, "-c", UnknownUnparsed, "")
+		// A dynamic shell command (variables, pipes, command substitution,
+		// compound statements) proves nothing statically (#1222): no fact,
+		// no unknown noise — the command runs as configured.
 		return
 	}
 	r.resolveArgv(e, tokens, workdir)
@@ -294,18 +290,17 @@ func (r *resolver) nodeEntry(e Entry, prog, dir string, traced bool) {
 	// The invocation itself is provable whatever the declarations say:
 	// record the family for the shared execution-preparation metadata.
 	r.recordInvoked(e, "node")
-	// Nearest ancestor version file is a hard constraint; a missing one is
-	// an unknown, never a failed hard constraint.
+	// Nearest ancestor version file is a hard constraint. A missing one is
+	// not a fact and not an unknown (#1222): the file was never declared,
+	// so guessing its absence is exactly the static noise this package no
+	// longer produces. The managed default release applies.
 	if v, st, file := r.nearestFile(e, dir, ".node-version"); st == readOK {
 		r.addFact(e, file, Fact{Kind: FactHard, Tool: "node", Constraint: firstField(v)})
-	} else if st == readMissing {
-		r.addUnknown(e, "node", UnknownMissing, nearestPath(dir, ".node-version"))
 	}
 	// package.json engines and packageManager.
 	r.packageJSON(e, dir, prog, traced)
 	// Lock file matched to the entry's package manager. Different managers
-	// keep different locks; a missing lock is an unknown, never a failed
-	// hard constraint. A plain `node` entry picks no lock itself.
+	// keep different locks. A plain `node` entry picks no lock itself.
 	lock := map[string]string{
 		"npm": "package-lock.json", "npx": "package-lock.json",
 		"pnpm": "pnpm-lock.yaml", "yarn": "yarn.lock",
@@ -315,8 +310,6 @@ func (r *resolver) nodeEntry(e Entry, prog, dir string, traced bool) {
 	}
 	if _, st, file := r.nearestFile(e, dir, lock); st == readOK {
 		r.addFact(e, file, Fact{Kind: FactHard, Tool: prog, Constraint: "lockfile " + file})
-	} else if st == readMissing && !traced {
-		r.addUnknown(e, prog, UnknownMissing, nearestPath(dir, lock))
 	}
 }
 
@@ -327,21 +320,17 @@ func (r *resolver) nodeEntry(e Entry, prog, dir string, traced bool) {
 func (r *resolver) packageJSON(e Entry, dir, prog string, traced bool) {
 	p := nearestPath(dir, "package.json")
 	src, st := r.readFile(e, p)
-	if st != readOK {
-		if st == readMissing && !traced {
-			r.addUnknown(e, "", UnknownMissing, p)
+	if st == readOK {
+		if pkg, err := decodePackageJSON(src); err == nil {
+			if pkg.Engines.Node != "" {
+				r.addFact(e, p, Fact{Kind: FactHard, Tool: "node", Constraint: pkg.Engines.Node})
+			}
+			if pkg.Engines.NPM != "" {
+				r.addFact(e, p, Fact{Kind: FactHard, Tool: "npm", Constraint: pkg.Engines.NPM})
+			}
+			r.addEngineListFact(e, p, "os", pkg.Engines.OS)
+			r.addEngineListFact(e, p, "cpu", pkg.Engines.CPU)
 		}
-	} else if pkg, err := decodePackageJSON(src); err != nil {
-		r.addUnknown(e, "", UnknownUnparsed, p)
-	} else {
-		if pkg.Engines.Node != "" {
-			r.addFact(e, p, Fact{Kind: FactHard, Tool: "node", Constraint: pkg.Engines.Node})
-		}
-		if pkg.Engines.NPM != "" {
-			r.addFact(e, p, Fact{Kind: FactHard, Tool: "npm", Constraint: pkg.Engines.NPM})
-		}
-		r.addEngineListFact(e, p, "os", pkg.Engines.OS)
-		r.addEngineListFact(e, p, "cpu", pkg.Engines.CPU)
 	}
 	// packageManager pins only its own manager's entries, and pnpm/corepack
 	// resolve it up the workspace tree: walk ancestors for the nearest
@@ -355,9 +344,10 @@ func (r *resolver) packageJSON(e Entry, dir, prog string, traced bool) {
 // addEngineListFact records an engines os/cpu list as one set-valued hard
 // fact: the elements are alternatives (npm set semantics), not mutually
 // exclusive pins. An exclusion list (every element prefixed "!") keeps
-// the exclusion semantics in the constraint; a mixed inclusion/exclusion
-// list or a non-token element cannot be interpreted statically and stays
-// an unknown.
+// the exclusion semantics in the constraint. A mixed inclusion/exclusion
+// list or a non-token element is not a machine-checkable condition: it
+// yields no fact and no unknown (#1222) — dispatch matching (issue #1022)
+// judges only provable conditions, never a guessed one.
 func (r *resolver) addEngineListFact(e Entry, p, dim string, vals []string) {
 	if len(vals) == 0 {
 		return
@@ -371,7 +361,6 @@ func (r *resolver) addEngineListFact(e Entry, p, dim string, vals []string) {
 	set := make([]string, 0, len(vals))
 	for _, v := range vals {
 		if excl != strings.HasPrefix(v, "!") || !plainToken(strings.TrimPrefix(v, "!")) {
-			r.addUnknown(e, "platform", UnknownUnparsed, p)
 			return
 		}
 		set = append(set, strings.TrimPrefix(v, "!"))
@@ -387,6 +376,42 @@ func (r *resolver) addEngineListFact(e Entry, p, dim string, vals []string) {
 // packageManagerUp walks dir's ancestors for the nearest package.json with
 // a packageManager field. It returns the manager, its version and the file.
 type decl struct{ file, value string }
+
+// pkgEnginesDecl is the package.json engines object the resolver interprets.
+type pkgEnginesDecl struct {
+	Node string   `json:"node"`
+	NPM  string   `json:"npm"`
+	OS   []string `json:"os"`
+	CPU  []string `json:"cpu"`
+}
+
+// packageJSONDecl is the one package.json shape the resolver interprets.
+type packageJSONDecl struct {
+	Engines        pkgEnginesDecl `json:"engines"`
+	PackageManager string         `json:"packageManager"`
+}
+
+// decodePackageJSON decodes package.json source once for the resolver's
+// packageJSON rule.
+func decodePackageJSON(src string) (packageJSONDecl, error) {
+	var pkg packageJSONDecl
+	err := json.Unmarshal([]byte(src), &pkg)
+	return pkg, err
+}
+
+// splitPackageManager splits a packageManager field ("pnpm@10.34.10") into
+// manager and version; a leading "@" scope ("@scope/pkg@1") is kept with
+// the manager name, and the version is empty when no "@version" follows.
+func splitPackageManager(field string) (manager, version string, ok bool) {
+	if field == "" {
+		return "", "", false
+	}
+	at := strings.LastIndex(field, "@")
+	if at <= 0 {
+		return field, "", true
+	}
+	return field[:at], field[at+1:], true
+}
 
 func (r *resolver) packageManagerUp(dir string) (string, decl, bool) {
 	d := dir
@@ -411,15 +436,10 @@ func (r *resolver) packageManagerUp(dir string) (string, decl, bool) {
 // directive.
 func (r *resolver) goEntry(e Entry, dir string) {
 	r.recordInvoked(e, "go")
-	src, st, file := r.nearestFile(e, dir, "go.mod")
-	if st == readOK {
+	if src, st, file := r.nearestFile(e, dir, "go.mod"); st == readOK {
 		if v, ok := goDirective(src); ok {
 			r.addFact(e, file, Fact{Kind: FactHard, Tool: "go", Constraint: v})
-		} else {
-			r.addUnknown(e, "go", UnknownUnparsed, file)
 		}
-	} else if st == readMissing {
-		r.addUnknown(e, "go", UnknownMissing, nearestPath(dir, "go.mod"))
 	}
 }
 
@@ -445,9 +465,11 @@ func (r *resolver) pythonEntry(e Entry, prog, dir string) {
 }
 
 // traceArg statically traces a script argument when it names a traceable
-// file in the snapshot; otherwise the program is recorded as unparsed so
-// the Team can supplement it. args are the argv tokens after the script
-// path, used to match a simple branch guard in a traced .mjs/.js file.
+// file in the snapshot. Anything else — gradle, make, go run of generated
+// code, anything dynamic — proves nothing statically (#1222): it yields no
+// fact and no unknown noise; the command runs as configured. args are the
+// argv tokens after the script path, used to match a simple branch guard in
+// a traced .mjs/.js file.
 func (r *resolver) traceArg(e Entry, arg string, depth int, dir string, args []string) {
 	if r.budget <= 0 || depth > maxTraceDepth {
 		return
@@ -458,16 +480,13 @@ func (r *resolver) traceArg(e Entry, arg string, depth int, dir string, args []s
 		strings.HasSuffix(prog, ".py"), strings.HasSuffix(prog, ".mjs"),
 		strings.HasSuffix(prog, ".js"):
 		r.traceScript(e, arg, dir, args)
-	default:
-		// gradle, make, go run of generated code, anything dynamic: not a
-		// rule failure — an explicit unknown for Team-level review.
-		r.addUnknown(e, prog, UnknownUnparsed, "")
 	}
 }
 
 // traceScript reads a script file and derives facts from its top-level
 // known-tool invocations. It never executes the script and stops at the
-// bounded line and file budgets. Unreadable scripts become unknowns.
+// bounded line and file budgets. A read that fails or truncates records
+// its unknown; a script the copy lacks proves nothing.
 func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
 	// The argv is written from a cwd: resolve the argument against the
 	// (possibly cd-derived) dir first, then the entry's Dir, then the
@@ -482,8 +501,7 @@ func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
 	r.budget--
 	src, st := r.readFile(e, p)
 	if st == readMissing {
-		r.addUnknown(e, "", UnknownMissing, p)
-		return
+		return // a script the copy does not contain proves nothing (#1222)
 	}
 	if st != readOK {
 		return // truncated/error already recorded
@@ -553,7 +571,6 @@ func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
 				// A relative cd with an unknown cwd stays unknown.
 			default:
 				cwdKnown = false
-				r.addUnknown(e, "cwd", UnknownUnparsed, p)
 			}
 			if tail != "" {
 				run(tail)
@@ -585,9 +602,9 @@ func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
 	// exits its own scope and an inner close never pops an outer one.
 	// Quoted text and command substitutions (`$(...)`) never open a
 	// group. A line this scanner cannot scope (an unterminated quote or
-	// a stray close) narrows to an explicit unknown and stops deriving
+	// a stray close) stops deriving
 	// directory facts: it derives no directory-relative facts rather
-	// than wrong ones.
+	// than wrong ones, and no unknown noise (#1222).
 	var groups shellGroupState
 	scoped := true
 	var runSegments func(seg string)
@@ -613,8 +630,9 @@ func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
 		}
 		acts, ok := groups.scanLine(line)
 		if !ok {
+			// A line this scanner cannot scope proves no directory-relative
+			// fact (#1222): derivation stops, no unknown noise.
 			scoped = false
-			r.addUnknown(e, "cwd", UnknownUnparsed, p)
 			for range groups.depth() {
 				pop()
 			}
@@ -646,9 +664,8 @@ func isScriptDirIdiom(tok string) bool {
 // identifier is argv-bound (`ident = process.argv[N]`) and the entry's
 // token at that position equals the literal; function bodies are never
 // treated as entry control flow. Declarations under an unmatched or
-// unprovable branch are skipped, not negated. A script with selector
-// guards none of which is argv-bound and matched leaves the branch
-// dimension explicitly unknown for Team review.
+// unprovable branch are skipped, not negated: they yield no fact and no
+// unknown noise (#1222).
 func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 	// Comments and template-literal text are never code. code[i] is line
 	// i's code-only text (comments and template text removed); live[i]
@@ -842,11 +859,6 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		}
 		return true
 	}
-	type guardRecord struct {
-		ident          string
-		bound, matched bool
-	}
-	var guards []guardRecord
 	for i := range lines {
 		line := strings.TrimSpace(code[i])
 		if !live[i] {
@@ -902,17 +914,13 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 						matched = false // superseded by an earlier chain member
 					}
 					chainMatch[condPre] = matched
-					guards = append(guards, guardRecord{ident, bound, matched})
 					stack = append(stack, region{pre: condPre, lit: lit, matched: matched, braceless: braceless && !matched})
 					if matched {
-						// A provably selected branch carries no branch
-						// unknown — the condition is proven, not guessed.
+						// A provably selected branch is on the entry's path.
 						continue
 					}
 				}
-				if !classified {
-					r.addUnknown(e, "branch", UnknownUnparsed, p)
-				} else if rest != "" && !strings.Contains(rest, "{") {
+				if classified && rest != "" && !strings.Contains(rest, "{") {
 					// A classified, provably unmatched member's inline
 					// consequence is the whole body: no region waits for a
 					// body, and the next statement stays on the entry's path.
@@ -1048,12 +1056,10 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 			earlierMatched := chainMatch[chainPre]
 			if earlierMatched {
 				matched = false
-				guards = append(guards, guardRecord{ident, bound, false})
 				stack = append(stack, region{pre: chainPre, lit: lit, dead: true})
 				continue
 			}
 			chainMatch[chainPre] = matched
-			guards = append(guards, guardRecord{ident, bound, matched})
 			stack = append(stack, region{pre: chainPre, lit: lit, matched: matched})
 			continue
 		}
@@ -1075,12 +1081,13 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 			stack = append(stack, region{pre: depth[i], fn: fn, matched: !fn})
 			continue
 		}
-		// A platform guard `if` is fully handled by jsPlatformGuard below
-		// (its own fact or unknown); it opens no generic branch region.
-		// A `try {` block opens a region: its body executes normally, but a
-		// `throw` inside it is recovered by a following catch clause, so a
-		// platform guard inside a try-with-catch provably does NOT terminate
-		// on mismatch — the consequence must stay an explicit unknown.
+		// A platform guard `if` (a direct process.platform/arch comparison)
+		// opens no generic branch region: platform routing comes only from
+		// declared engines facts (#1222), while the guard body's own provable
+		// statements stay on the entry's path. A `try {` block opens a
+		// region: its body executes normally, but a `throw` inside it is
+		// recovered by a following catch clause, so a terminating statement
+		// inside a try never proves the rest of the entry unreachable.
 		if t := strings.TrimPrefix(strings.TrimSpace(line), "export "); t == "try {" || strings.HasPrefix(t, "try {") {
 			stack = append(stack, region{pre: depth[i], matched: true, tryOpen: true})
 			continue
@@ -1091,8 +1098,8 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 				// provably dead (body skipped, no unknown), `true` is
 				// provably on the path. Any other non-selector condition is
 				// an unproven branch: the body is skipped, not negated, and
-				// the branch stays an explicit unknown. A condition spanning
-				// several lines is not classified — no region opens.
+				// yields no fact and no unknown noise (#1222). A condition
+				// spanning several lines is not classified — no region opens.
 				// A braceless guard's body is its next significant statement;
 				// the region must cover that line, not close on it.
 				braceless := !strings.Contains(line, "{")
@@ -1104,8 +1111,9 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 					stack = append(stack, region{pre: depth[i], matched: true, braceless: braceless})
 					continue
 				default:
+					// An unproven branch: the body is skipped, not negated,
+					// and yields no fact and no unknown noise (#1222).
 					stack = append(stack, region{pre: depth[i], matched: false, braceless: braceless})
-					r.addUnknown(e, "branch", UnknownUnparsed, p)
 					continue
 				}
 			}
@@ -1113,48 +1121,11 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		if !onPath(i) {
 			continue
 		}
-		// A direct runtime platform comparison on a selected, provably
-		// reachable line is a hard platform constraint with the script as
-		// origin only when a mismatch provably terminates: the guard's own
-		// consequence statement (same-line remainder, or for a braceless
-		// guard the next significant line) throws or exits. An `&&` chain
-		// of comparisons does not prove each dimension individually hard —
-		// only an `||` (or single) guard does. A non-terminating comparison
-		// stays an explicit unknown for Team review.
-		if facts, conj, saw := jsPlatformGuard(line); saw {
-			caught := false
-			for _, f := range stack {
-				if f.tryOpen && f.caught {
-					caught = true
-				}
-			}
-			// The catch clause of an enclosing try appears after the throw in
-			// a single pass: scan forward inside each enclosing try block for
-			// its `} catch` before trusting a terminating throw.
-			for _, f := range stack {
-				if !f.tryOpen || caught {
-					continue
-				}
-				for j := i + 1; j < len(code); j++ {
-					if after[j] < f.pre {
-						break
-					}
-					// The catch line's after-depth stays pre+1 (its `}` closes
-					// the try, its `{` opens the catch), so the prefix decides.
-					if strings.HasPrefix(strings.TrimSpace(code[j]), "} catch") {
-						caught = true
-						break
-					}
-				}
-			}
-			if len(facts) > 0 && (conj == "" || conj == "||") && jsGuardTerminates(code, i) && !caught {
-				for _, pf := range facts {
-					r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: pf})
-				}
-			} else {
-				r.addUnknown(e, "platform", UnknownUnparsed, p)
-			}
-		}
+		// Static script-source platform guessing is retired (#1222): a line's
+		// process.platform/arch comparison yields no fact and no unknown —
+		// dispatch-time platform matching (#1022) judges only the declared
+		// engines facts. A traced line that invokes python through a simple
+		// form still statically requires a Python interpreter.
 		if jsExecsPython(line) {
 			r.pythonEntry(e, "python3", path.Dir(p))
 		}
@@ -1169,30 +1140,6 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 			r.goEntry(e, path.Dir(p))
 		case "python", "python3":
 			r.pythonEntry(e, programName(fields[0]), path.Dir(p))
-		}
-	}
-	// Branch selection: if the script has selector guards but none is
-	// argv-bound and matched by this entry, the branch dimension is
-	// explicitly unknown — never a hard fact the entry may not reach.
-	if len(guards) > 0 {
-		matched := false
-		for _, g := range guards {
-			if g.bound && g.matched {
-				matched = true
-			}
-		}
-		if !matched {
-			tool := ""
-			for _, g := range guards {
-				if !g.bound {
-					tool = g.ident // an unprovably bound selector variable
-					break
-				}
-			}
-			if tool == "" && len(args) > 0 {
-				tool = args[0]
-			}
-			r.addUnknown(e, tool, UnknownUnparsed, p)
 		}
 	}
 }
@@ -1372,80 +1319,13 @@ stripped:
 	return "", "", false
 }
 
-// nextSignificantLine returns the next non-empty, non-comment line after
-// index i — the continuation line of an if statement whose guard ends the
-// line — or "".
-func nextSignificantLine(lines []string, i int) string {
-	for j := i + 1; j < len(lines); j++ {
-		t := strings.TrimSpace(lines[j])
-		if t == "" || strings.HasPrefix(t, "//") {
-			continue
-		}
-		return t
-	}
-	return ""
-}
-
-// jsTerminates was replaced by jsGuardTerminates (provable ownership of
-// the terminating statement and conjunction semantics).
-
-// jsGuardTerminates reports whether the platform guard opening on line i
-// provably terminates on mismatch: the guard's own consequence statement —
-// the same-line remainder after the condition's closing parenthesis (for a
-// block, the block's first significant statement; for a braceless guard
-// with no same-line consequence, the next significant line) — is exactly a
-// `throw ...` or `process.exit(...)` statement. Unrelated statements later
-// in the enclosing block never count.
-func jsGuardTerminates(lines []string, i int) bool {
-	line := lines[i]
-	open := strings.Index(line, "(")
-	if open < 0 {
-		return false
-	}
-	// Find the closing parenthesis that matches the guard's condition.
-	closeIdx := -1
-	for j, n := open+1, 1; j < len(line); j++ {
-		switch line[j] {
-		case '(':
-			n++
-		case ')':
-			n--
-			if n == 0 {
-				closeIdx = j
-			}
-		}
-		if closeIdx >= 0 {
-			break
-		}
-	}
-	if closeIdx < 0 {
-		return false
-	}
-	rest := strings.TrimSpace(line[closeIdx+1:])
-	rest = strings.TrimPrefix(rest, "{") // block form: first statement decides
-	if rest != "" {
-		return jsIsTerminating(rest)
-	}
-	return jsIsTerminating(nextSignificantLine(lines, i))
-}
-
-// jsIsTerminating reports whether s is exactly a terminating statement: a
-// `throw ...` or `process.exit(...)` expression. A statement starting with
-// anything else (console.warn, awaits, assignments) is not provable.
-func jsIsTerminating(s string) bool {
-	t := strings.TrimSpace(s)
-	return strings.HasPrefix(t, "throw ") || strings.HasPrefix(t, "throw(") ||
-		strings.HasPrefix(t, "process.exit(")
-}
-
 // jsPlatformGuard inspects an `if` guard line for process.platform /
-// process.arch comparisons. It returns the provable hard constraints, how
-// they are joined ("" single comparison, "||" disjunction — each
-// comparison alone triggers the consequence, so each dimension is provably
-// hard on termination — "&&" conjunction, or "mixed" both), and whether
-// the condition contains any platform comparison at all, including shapes
-// it cannot prove (non-literal operands, ===, conjunctions, mixed joins).
-// Only `if` statements are branch guards; any other statement is not.
+// process.arch comparisons, including shapes it cannot prove (non-literal
+// operands, ===, conjunctions, mixed joins). Platform routing is retired
+// from script sources (#1222): the guard only decides that such an `if`
+// opens no generic branch region, so its body's provable statements stay
+// on the entry's path. Only `if` statements are branch guards; any other
+// statement is not.
 func jsPlatformGuard(line string) (facts []string, conj string, saw bool) {
 	cond, ok := jsIfCondition(line)
 	if !ok {

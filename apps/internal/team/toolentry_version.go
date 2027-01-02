@@ -1,10 +1,14 @@
 package team
 
-// Requested-version selection for the Runner command entry (#1030): turns
-// the declared hard facts of one tool family into one exact release token
-// or compatibility line for host compatibility checks and provision.Acquire.
+// Requested-version selection for the Runner command entry (#1030, #1222):
+// turns the declared hard facts of one tool family into one exact release
+// token or compatibility line for host compatibility checks, plus the
+// comparator constraints the concrete selected host must satisfy.
 // Declarations that cannot be resolved to one authorized request stay an
-// explicit error instead of guessing a release.
+// explicit error instead of guessing a release. An absent declaration
+// never invents a default version: the actual host tool is the choice, so
+// the empty request means "any host the probe proves usable", with any
+// declared comparator ranges still enforced.
 
 import (
 	"fmt"
@@ -77,6 +81,12 @@ func chooseRequestedVersion(tool toolenv.Tool, constraints []string) (string, []
 			raw = appendUnique(raw, c)
 		}
 	}
+	if len(raw) == 0 {
+		// No declaration for this command: the actual host tool is the
+		// choice (#1222). No default version is required merely because
+		// nothing is declared.
+		return "", nil, nil
+	}
 	// Go and Node.js declarations are facts from the nearest go.mod go
 	// directive, .node-version and engines.node. A three-part numeric token
 	// names one exact published release; a one- or two-part numeric token
@@ -86,9 +96,6 @@ func chooseRequestedVersion(tool toolenv.Tool, constraints []string) (string, []
 	// lines alone are merged to their most specific member.
 	switch tool {
 	case toolenv.Go:
-		if len(raw) == 0 {
-			return defaultGoVersion, nil, nil
-		}
 		var exact, lines []string
 		for _, c := range raw {
 			v := strings.TrimPrefix(c, "v")
@@ -118,9 +125,6 @@ func chooseRequestedVersion(tool toolenv.Tool, constraints []string) (string, []
 		}
 		return line, nil, nil
 	case toolenv.Node:
-		if len(raw) == 0 {
-			return defaultNodeVersion, nil, nil
-		}
 		var exact, lines, ranges []string
 		for _, c := range raw {
 			v := strings.TrimPrefix(c, "v")
@@ -154,19 +158,10 @@ func chooseRequestedVersion(tool toolenv.Tool, constraints []string) (string, []
 			return exact[0], nil, nil
 		}
 		if len(lines) == 0 {
-			// Range-only declarations: the default stays when every range
-			// accepts it; otherwise no exact release is authorized here.
-			ok := true
-			for _, r := range ranges {
-				if !versionSatisfiesConstraint(defaultNodeVersion, r) {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return defaultNodeVersion, nil, nil
-			}
-			return "", nil, fmt.Errorf("node: cannot select an exact release satisfying %q; declare an exact version in .node-version or package.json engines.node", strings.Join(ranges, ", "))
+			// Range-only declarations: no exact release is chosen here; the
+			// ranges stay deterministic constraints the concrete host must
+			// satisfy at every selection point.
+			return "", ranges, nil
 		}
 		line, err := combineVersionLines(lines)
 		if err != nil {
@@ -184,9 +179,6 @@ func chooseRequestedVersion(tool toolenv.Tool, constraints []string) (string, []
 		}
 		return line, ranges, nil
 	case toolenv.JDK:
-		if len(raw) == 0 {
-			return defaultJDKVersion, nil, nil
-		}
 		var vals []string
 		for _, c := range raw {
 			if !isNumericVersionString(c) {
@@ -199,9 +191,6 @@ func chooseRequestedVersion(tool toolenv.Tool, constraints []string) (string, []
 		}
 		return vals[0], nil, nil
 	case toolenv.Python:
-		if len(raw) == 0 {
-			return defaultPythonVersion, nil, nil
-		}
 		var vals []string
 		for _, c := range raw {
 			v := c
@@ -234,11 +223,11 @@ func chooseRequestedVersion(tool toolenv.Tool, constraints []string) (string, []
 		if chosen != "" {
 			return chosen, nil, nil
 		}
+		// Only generic "3" declarations: the actual host Python 3 is the
+		// choice; the bare "3" line stays the request so a stable host on
+		// the 3 line satisfies it.
 		return defaultPythonVersion, nil, nil
 	case toolenv.Pnpm:
-		if len(raw) == 0 {
-			return "", nil, fmt.Errorf("pnpm: project does not declare an exact packageManager version for this command (expected e.g. \"packageManager\": \"pnpm@10.34.10\"); cannot select an authorized release")
-		}
 		var exact []string
 		for _, c := range raw {
 			if !isNumericVersionString(c) {

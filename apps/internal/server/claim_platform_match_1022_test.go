@@ -94,9 +94,12 @@ func TestPlatformDispatchBlock(t *testing.T) {
 		t.Fatalf("undeclared without conditions must not block: %q", got)
 	}
 
-	// Unknowns never block a dispatch, declared or not.
+	// Unknowns never block a dispatch, declared or not. Since #1222 the
+	// retained unknown causes are real bounded-read failures only — the
+	// unparsed kind (script-source guessing noise) is retired — and both
+	// stay non-gating.
 	unknowns := checkenv.Snapshot{Unknowns: []checkenv.Unknown{
-		{Tool: "platform", Cause: checkenv.UnknownUnparsed, Origin: checkenv.Origin{File: "scripts/run.mjs", Entry: 1}},
+		{Tool: "platform", Cause: checkenv.UnknownTruncated, Origin: checkenv.Origin{File: "web/package.json", Entry: 1}},
 	}}
 	if got := platformDispatchBlock(unknowns, p.RunnerPlatform{}, false); got != "" {
 		t.Fatalf("unknowns must not block: %q", got)

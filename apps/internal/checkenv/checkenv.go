@@ -55,8 +55,8 @@ type File struct {
 }
 
 // ErrNotFound reports that the path does not exist in the snapshot. The
-// caller records an unknown fact with Cause missing — not a failed hard
-// constraint.
+// caller treats the file as absent: no fact is derived from it (#1222) —
+// it is never a failed hard constraint.
 var ErrNotFound = errors.New("checkenv: file not found in snapshot")
 
 // FactKind distinguishes the authority of one derived fact.
@@ -92,21 +92,24 @@ type Fact struct {
 	Origin     Origin
 }
 
-// UnknownCause classifies why a step's fact is unknown.
+// UnknownCause classifies why a bounded read left a fact unknown. Static
+// guessing is retired (#1222): content that no deterministic rule applies
+// to yields no fact and no unknown at all — the unknown kinds cover only
+// real bounded-read failures.
 type UnknownCause string
 
 const (
-	UnknownMissing   UnknownCause = "missing"   // declared file absent in the snapshot
 	UnknownTruncated UnknownCause = "truncated" // bounded read hit its cap
 	UnknownError     UnknownCause = "error"     // read or decode failure
-	UnknownUnparsed  UnknownCause = "unparsed"  // content read fine but no rule applied
 )
 
-// Unknown is one step fact that could not be established — a missing,
-// truncated or errored read, or content no rule could parse. Unknowns are
-// recorded here, never as a Fact kind, so "not yet known" is never
-// misreported as a missing requirement and never blocks claiming or reduces
-// the real checks.
+// Unknown is one step fact a bounded read could not establish — a
+// truncated or errored read. Unknowns are recorded here, never as a Fact
+// kind, so "not yet known" is never misreported as a missing requirement
+// and never blocks claiming or reduces the real checks. Uncovered build
+// files and custom scripts produce nothing at all: the entry runs as
+// configured under the trusted environment and the project's own
+// configuration (#1222).
 type Unknown struct {
 	Tool   string
 	Cause  UnknownCause

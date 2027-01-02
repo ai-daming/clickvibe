@@ -122,10 +122,14 @@ func TestPrepareHostSelectsOnlyAuthorizedControlledDirs(t *testing.T) {
 	_, err := Prepare(context.Background(), Request{
 		Argv: []string{"go", "version"}, Worktree: wt, Tmp: tmp,
 		Env: []string{"PATH=" + allowedEmpty},
+		Cache: func() (string, string, string) {
+			t.Fatal("host-only preparation consulted a managed release cache")
+			return "", "", ""
+		},
 	})
 	me := requireMissing(t, err)
-	if me.Stage != StageCache {
-		t.Fatalf("unauthorized ambient host must fall through to the missing cache gap, got %+v", me)
+	if me.Stage != StageHostEntry || !me.CurrentlyMissingTool() || me.Version != "" {
+		t.Fatalf("unauthorized ambient host must leave a missing host entry without an invented version, got %+v", me)
 	}
 
 	// A relative PATH entry is not an authorized controlled directory.
@@ -138,7 +142,7 @@ func TestPrepareHostSelectsOnlyAuthorizedControlledDirs(t *testing.T) {
 		Argv: []string{"go", "version"}, Worktree: wt, Tmp: tmp,
 		Env: []string{"PATH=rel/bin:."},
 	})
-	if me := requireMissing(t, err); me.Stage != StageCache {
+	if me := requireMissing(t, err); me.Stage != StageHostEntry {
 		t.Fatalf("relative PATH entries must not select a host, got %+v", me)
 	}
 
@@ -149,7 +153,7 @@ func TestPrepareHostSelectsOnlyAuthorizedControlledDirs(t *testing.T) {
 		Argv: []string{"go", "version"}, Worktree: wtWithTool, Tmp: tmp,
 		Env: []string{"PATH=" + wtWithTool},
 	})
-	if me := requireMissing(t, err); me.Stage != StageCache {
+	if me := requireMissing(t, err); me.Stage != StageHostEntry {
 		t.Fatalf("worktree PATH entry must not select a host, got %+v", me)
 	}
 
@@ -613,14 +617,14 @@ func TestPrepareNPMConstraintMissingCompanionIsPrestartGap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// No managed cache means the host's missing bundled npm cannot be
-	// replaced; it must not silently accept the host.
+	// A host that cannot verify its required npm companion must be refused
+	// before launch without claiming a deterministic host lookup failure.
 	_, err = Prepare(context.Background(), Request{
 		Argv: []string{"npm", "ci"}, Worktree: wt, Tmp: tmp,
 		Env: []string{"PATH=" + hostBin}, Requirement: req,
 	})
 	me := requireMissing(t, err)
-	if me.Stage != StageCache {
-		t.Fatalf("host without companion npm + no cache = %+v, want cache gap before any download", me)
+	if me.Stage != StageNPM || me.CurrentlyMissingTool() || !strings.Contains(me.Error(), "no companion npm") {
+		t.Fatalf("host without a verified npm companion must report the npm failure: %+v", me)
 	}
 }

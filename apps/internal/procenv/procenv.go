@@ -509,7 +509,7 @@ func ExecutableLookup(name string, path []string) (string, error) {
 			return resolveWindowsAbsolute(name)
 		}
 		if err := checkExecutable(name); err != nil {
-			return "", fmt.Errorf("executable lookup: %s: %v", name, err)
+			return "", fmt.Errorf("executable lookup: %s: %w", name, err)
 		}
 		return name, nil
 	}
@@ -531,7 +531,7 @@ func ExecutableLookup(name string, path []string) (string, error) {
 			return candidate, nil
 		}
 	}
-	return "", fmt.Errorf("executable lookup: %q not found in controlled PATH (%d directories)", name, len(dirs))
+	return "", fmt.Errorf("executable lookup: %q %w (%d directories)", name, ErrToolNotFound, len(dirs))
 }
 
 // checkExecutable reports whether p is a regular file the process can
@@ -558,8 +558,8 @@ func checkExecutable(p string) error {
 	return nil
 }
 
-// errNotFoundInPath is the shared not-found cause for the Windows lookup.
-var errNotFoundInPath = errors.New("not found in controlled PATH")
+// ErrToolNotFound indicates that executable lookup exhausted the controlled PATH.
+var ErrToolNotFound = errors.New("not found in controlled PATH")
 
 // readDirNames returns the entry names of an absolute directory, or nil
 // when the directory cannot be read. Names are returned as the operating
@@ -687,7 +687,7 @@ func searchWindowsPath(name string, dirs []string) (string, error) {
 			return p, nil
 		}
 	}
-	return "", fmt.Errorf("executable lookup: %q %v (%d directories)", name, errNotFoundInPath, len(dirs))
+	return "", fmt.Errorf("executable lookup: %q %w (%d directories)", name, ErrToolNotFound, len(dirs))
 }
 
 // resolveWindowsAbsolute resolves an absolute Windows executable name: an
@@ -702,5 +702,5 @@ func resolveWindowsAbsolute(name string) (string, error) {
 	if p, ok := findWindowsInDir(dir, base, windowsSuffixes()); ok {
 		return p, nil
 	}
-	return "", fmt.Errorf("executable lookup: %s: %v", name, errNotFoundInPath)
+	return "", fmt.Errorf("executable lookup: %s: %w", name, ErrToolNotFound)
 }

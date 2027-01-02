@@ -20,18 +20,21 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
-// fakeGoVersion is what the fixture go launcher prints; it must name
+// fakeNodeVersion is what the fixture node launcher prints; it must name
 // exactly the fixture version and the running host's platform.
-func fakeGoVersion(v string) string {
-	return fmt.Sprintf("go version go%s %s/%s\n", v, runtime.GOOS, runtime.GOARCH)
+func fakeNodeVersion(v string) string {
+	return "v" + v + "\n"
 }
 
 // fixtureSource builds a distSource whose "download" is a locally built
-// tar.gz containing a runnable go launcher script, with a matching
+// tar.gz containing a runnable node launcher script, with a matching
 // checksum — no network anywhere.
 func fixtureSource(t *testing.T, version string, hosts map[string]bool) (distSource, string) {
 	t.Helper()
-	launcher := "#!/bin/sh\nif [ \"$1\" = version ]; then cat <<'EOF'\n" + fakeGoVersion(version) + "EOF\nfi\nexit 0\n"
+	launcher := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--version\" ]; then echo v" + version + "; exit 0; fi\n" +
+		"if [ \"$1\" = \"-p\" ]; then echo " + nodePlatformOS(runtime.GOOS) + ":" + nodeArch(runtime.GOARCH) + "; exit 0; fi\n" +
+		"exit 0\n"
 	var buf bytes.Buffer
 	gw := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gw)
@@ -44,9 +47,9 @@ func fixtureSource(t *testing.T, version string, hosts map[string]bool) (distSou
 			t.Fatal(err)
 		}
 	}
-	add("go/bin/go", launcher, 0o755)
-	add("go/README.txt", "fixture\n", 0o644)
-	add("go/doc/sub.txt", "nested\n", 0o644)
+	add("node/bin/node", launcher, 0o755)
+	add("node/README.txt", "fixture\n", 0o644)
+	add("node/doc/sub.txt", "nested\n", 0o644)
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -54,14 +57,14 @@ func fixtureSource(t *testing.T, version string, hosts map[string]bool) (distSou
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(buf.Bytes())
-	artifact := fmt.Sprintf("go%s.%s-%s.tar.gz", version, runtime.GOOS, runtime.GOARCH)
+	artifact := fmt.Sprintf("node-v%s-%s-%s.tar.gz", version, nodeArtifactOS(runtime.GOOS), nodeArch(runtime.GOARCH))
 	fetched := 0
 	src := distSource{
 		hosts: hosts,
 		artifactName: func(v, goos, goarch string) string {
-			return fmt.Sprintf("go%s.%s-%s.tar.gz", v, goos, goarch)
+			return fmt.Sprintf("node-v%s-%s-%s.tar.gz", v, nodeArtifactOS(goos), nodeArch(goarch))
 		},
-		artifactURL: func(a string) string { return "https://go.dev/dl/" + a },
+		artifactURL: func(a string) string { return "https://nodejs.org/dist/v" + version + "/" + a },
 		checksum: func(ctx context.Context, a string) (string, error) {
 			if a != artifact {
 				return "", fmt.Errorf("fixture: unexpected artifact %s", a)
@@ -93,7 +96,7 @@ func pinFixture(t *testing.T, versions ...string) {
 	t.Helper()
 	srcs := map[string]distSource{}
 	for _, v := range versions {
-		src, _ := fixtureSource(t, v, goHosts)
+		src, _ := fixtureSource(t, v, nodeHosts)
 		srcs[v] = src
 	}
 	oldSrc, oldProbe := sourceFor, probeFn
@@ -124,28 +127,28 @@ func newToolsLayout(t *testing.T) gocache.Layout {
 
 func TestAcquirePublishesVerifiesAndReuses(t *testing.T) {
 	const v = "1.27.4"
-	src, _ := fixtureSource(t, v, goHosts)
+	src, _ := fixtureSource(t, v, nodeHosts)
 	pinSource(t, src)
 	layout := newToolsLayout(t)
 
-	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer inst.Close()
-	if inst.Dir != toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Go, Version: v}) {
+	if inst.Dir != toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Node, Version: v}) {
 		t.Fatalf("unexpected dir %s", inst.Dir)
 	}
 	// The launcher is executable and runs (real subprocess, no stub).
-	out, err := runProbe(context.Background(), filepath.Join(toolenv.BinDir(inst.Dir), "go"), "version")
+	out, err := runProbe(context.Background(), filepath.Join(toolenv.BinDir(inst.Dir), "node"), "--version")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.TrimSpace(out); got != strings.TrimSpace(fakeGoVersion(v)) {
-		t.Fatalf("published launcher printed %q, want %q", got, strings.TrimSpace(fakeGoVersion(v)))
+	if got := strings.TrimSpace(out); got != strings.TrimSpace(fakeNodeVersion(v)) {
+		t.Fatalf("published launcher printed %q, want %q", got, strings.TrimSpace(fakeNodeVersion(v)))
 	}
 	// Manifest matches the request.
-	if err := toolenv.Validate(inst.Dir, toolenv.Spec{Tool: toolenv.Go, Version: v}, runtime.GOOS, runtime.GOARCH); err != nil {
+	if err := toolenv.Validate(inst.Dir, toolenv.Spec{Tool: toolenv.Node, Version: v}, runtime.GOOS, runtime.GOARCH); err != nil {
 		t.Fatal(err)
 	}
 	// Published modes are tightened read-only.
@@ -186,7 +189,7 @@ func TestAcquirePublishesVerifiesAndReuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(20 * time.Millisecond)
-	inst2, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	inst2, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +208,7 @@ func TestAcquirePublishesVerifiesAndReuses(t *testing.T) {
 
 func TestAcquireConcurrentSameVersionPublishesOnce(t *testing.T) {
 	const v = "1.27.4"
-	src, _ := fixtureSource(t, v, goHosts)
+	src, _ := fixtureSource(t, v, nodeHosts)
 	pinSource(t, src)
 	layout := newToolsLayout(t)
 
@@ -216,7 +219,7 @@ func TestAcquireConcurrentSameVersionPublishesOnce(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
+			inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: v})
 			if err != nil {
 				errs[i] = err
 				return
@@ -254,13 +257,13 @@ func TestAcquireConcurrentSameVersionPublishesOnce(t *testing.T) {
 func TestAcquireDifferentVersionsCoexist(t *testing.T) {
 	pinFixture(t, "1.27.4", "1.26.9")
 	layout := newToolsLayout(t)
-	inst1, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: "1.27.4"})
+	inst1, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: "1.27.4"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer inst1.Close()
 
-	inst2, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: "1.26.9"})
+	inst2, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: "1.26.9"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,21 +278,21 @@ func TestAcquireDifferentVersionsCoexist(t *testing.T) {
 
 func TestAcquireRefusesToOverwriteCorruptRelease(t *testing.T) {
 	const v = "1.27.4"
-	src, _ := fixtureSource(t, v, goHosts)
+	src, _ := fixtureSource(t, v, nodeHosts)
 	pinSource(t, src)
 	layout := newToolsLayout(t)
-	releaseDir := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	releaseDir := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err := os.MkdirAll(releaseDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := toolenv.WriteManifest(releaseDir, toolenv.Manifest{Tool: toolenv.Go, Version: "9.9.9", OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil {
+	if err := toolenv.WriteManifest(releaseDir, toolenv.Manifest{Tool: toolenv.Node, Version: "9.9.9", OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil {
 		t.Fatal(err)
 	}
 	guard := filepath.Join(releaseDir, "guard.txt")
 	if err := os.WriteFile(guard, []byte("do not touch\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	_, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err == nil {
 		t.Fatal("acquire must refuse an existing mismatching release directory")
 	}
@@ -303,10 +306,10 @@ func TestAcquireRefusesToOverwriteCorruptRelease(t *testing.T) {
 
 func TestAcquireCleansStaleStagingAndRecovers(t *testing.T) {
 	const v = "1.27.4"
-	src, _ := fixtureSource(t, v, goHosts)
+	src, _ := fixtureSource(t, v, nodeHosts)
 	pinSource(t, src)
 	layout := newToolsLayout(t)
-	releaseDir := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	releaseDir := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	parent := filepath.Dir(releaseDir)
 	// Leftover of an interrupted preparation of exactly this version,
 	// tightened read-only before the interruption: the retry must still
@@ -331,7 +334,7 @@ func TestAcquireCleansStaleStagingAndRecovers(t *testing.T) {
 	if err := os.MkdirAll(sibling, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err != nil {
 		t.Fatalf("acquire must recover after an interrupted preparation: %v", err)
 	}
@@ -346,7 +349,7 @@ func TestAcquireCleansStaleStagingAndRecovers(t *testing.T) {
 
 func TestAcquireChecksumMismatchFailsCleanly(t *testing.T) {
 	const v = "1.27.4"
-	src, _ := fixtureSource(t, v, goHosts)
+	src, _ := fixtureSource(t, v, nodeHosts)
 	// Corrupt the published checksum: the downloaded archive no longer
 	// matches, so nothing may be extracted or published.
 	sum := sha256.Sum256([]byte("not the archive"))
@@ -355,8 +358,8 @@ func TestAcquireChecksumMismatchFailsCleanly(t *testing.T) {
 	_ = old
 	pinSource(t, src)
 	layout := newToolsLayout(t)
-	releaseDir := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Go, Version: v})
-	_, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	releaseDir := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Node, Version: v})
+	_, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err == nil {
 		t.Fatal("checksum mismatch must fail the acquire")
 	}
@@ -370,30 +373,30 @@ func TestAcquireChecksumMismatchFailsCleanly(t *testing.T) {
 
 func TestAcquireUnlistedChecksumAndBadSpecFail(t *testing.T) {
 	layout := newToolsLayout(t)
-	src, _ := fixtureSource(t, "1.27.4", goHosts)
+	src, _ := fixtureSource(t, "1.27.4", nodeHosts)
 	src.checksum = func(ctx context.Context, a string) (string, error) {
 		return "", fmt.Errorf("official checksum of %s is not listed in the listing", a)
 	}
 	pinSource(t, src)
-	if _, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: "1.27.4"}); err == nil || !strings.Contains(err.Error(), "not listed") {
+	if _, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: "1.27.4"}); err == nil || !strings.Contains(err.Error(), "not listed") {
 		t.Fatalf("unlisted artifact must fail with the specific reason, got %v", err)
 	}
-	if _, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: "../evil"}); err == nil {
+	if _, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: "../evil"}); err == nil {
 		t.Fatal("path-unsafe version must be refused")
 	}
-	if _, err := Acquire(context.Background(), gocache.Layout{Path: "/tmp/x", Managed: false}, toolenv.Spec{Tool: toolenv.Go, Version: "1.27.4"}); err == nil {
+	if _, err := Acquire(context.Background(), gocache.Layout{Path: "/tmp/x", Managed: false}, toolenv.Spec{Tool: toolenv.Node, Version: "1.27.4"}); err == nil {
 		t.Fatal("unmanaged layout must be refused")
 	}
 }
 
 func TestAcquireHonoursContextCancellation(t *testing.T) {
 	const v = "1.27.4"
-	src, _ := fixtureSource(t, v, goHosts)
+	src, _ := fixtureSource(t, v, nodeHosts)
 	pinSource(t, src)
 	layout := newToolsLayout(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := Acquire(ctx, layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	_, err := Acquire(ctx, layout, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err == nil {
 		t.Fatal("cancelled acquire must fail")
 	}
@@ -401,7 +404,7 @@ func TestAcquireHonoursContextCancellation(t *testing.T) {
 		t.Fatalf("failure must keep the context cause: %v", err)
 	}
 	// A failed acquire leaves nothing published, and a retry succeeds.
-	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err != nil {
 		t.Fatalf("retry after failure must recover: %v", err)
 	}
@@ -410,7 +413,7 @@ func TestAcquireHonoursContextCancellation(t *testing.T) {
 
 func TestPerReleaseLockExcludes(t *testing.T) {
 	layout := newToolsLayout(t)
-	spec := toolenv.Spec{Tool: toolenv.Go, Version: "1.27.4"}
+	spec := toolenv.Spec{Tool: toolenv.Node, Version: "1.27.4"}
 	releaseDir := toolenv.HostDir(layout.Path, spec)
 	l1, err := acquireReleaseLock(context.Background(), releaseDir, spec, time.Second)
 	if err != nil {
@@ -436,10 +439,10 @@ func TestPerReleaseLockExcludes(t *testing.T) {
 
 func TestCloseReleasesSharedLease(t *testing.T) {
 	const v = "1.27.4"
-	src, _ := fixtureSource(t, v, goHosts)
+	src, _ := fixtureSource(t, v, nodeHosts)
 	pinSource(t, src)
 	layout := newToolsLayout(t)
-	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
+	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: v})
 	if err != nil {
 		t.Fatal(err)
 	}

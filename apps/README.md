@@ -37,6 +37,8 @@ cp examples/intake.json intake.json
 3. 编辑 [runner.json 示例](examples/runner.json)。设置绝对路径 `runtime`，将 `server` 指向 Server 地址。可选的 `name` 用于区分运行态中的 Runner，默认使用主机名。Linux 需安装 bubblewrap（Ubuntu 使用 `sudo apt install bubblewrap`）并允许 Runner 用户运行 `/usr/bin/bwrap`，macOS 需有 `/usr/bin/sandbox-exec`。隔离不可用时执行失败。三个角色各自拥有可写的 Git 副本、临时目录和产物目录，主仓库与同伴副本只读。网络仍按项目授权使用。Codex 示例的 `--sandbox runner` 仅用于 Runner 配置，由 Runner 承担文件写隔离，不能直接用于 Codex CLI 或 Intake。原有 `read-only` 和 `workspace-write` 配置会继续叠加原生限制，不支持嵌套沙箱时需更新配置。在 `--sandbox runner` 配置下，Codex 会话自动改走 Codex App Server（`app-server --stdio`），支持运行中对活动轮的追加输入（turn/steer）；其他 Codex 配置或协议不可用时保持原有 `exec` 路径。也可以使用 Pi 或 Claude Code。每个参数独占数组一项。Agent 用自然语言沟通，派工、发信、读写留言板、交付和正式评审调用工具。自定义命令需要接入[团队工具](internal/team/README.md)。单纯打印文字或 JSON 无法请求操作。
 4. Server 与 Runner 通过环境变量共享一个随机值 `CV_SERVER_TOKEN`；Server 与 Intake 共享另一个独立随机值 `CV_INTAKE_TOKEN`，它与 Runner 令牌、控制台密码互不相同，也不传给 Runner；只有 Server 需要 `CV_ADMIN_PASSWORD`。若上一个终端 `export` 过这些变量，本终端的子进程会继承旧值并传给错误的进程，因此示例先用 `unset` 清空再读入。每个值只传给需要的进程，进程均不要求把凭据写入 JSON。
 
+项目自行声明依赖准备。正式检查按 `projects[].checks` 的顺序在同一工作树中运行，宿主检查共享项目托管 HOME。以前依赖自动还原 npm 锁文件的项目，可把 `[["npm", "ci"], ["npm", "test"]]` 写入 `checks`，或把安装和测试放进一个项目脚本。其他包管理器也使用项目自己的命令。Runner 的 `toolchain_paths` 可提供受信任的工具目录，例如预装的 Node.js 或 JDK 的 `bin` 目录。这些目录在任务沙箱中只读。
+
 ```bash
 unset CV_SERVER_TOKEN CV_INTAKE_TOKEN CV_ADMIN_PASSWORD
 read -rs -p 'Runner token: ' CV_SERVER_TOKEN

@@ -1,11 +1,14 @@
 // Preview derivation for the first-repository import (Issue #1028). The
 // preview is derived live from the actual repository entry — target branch,
 // adoption label, history scope, approval rules and existing checks — and
-// the check suggestions come from the #1020 actual fixed-entry analysis
-// (checkenv.Resolve over detected entry files): every suggestion carries its
-// file provenance and is adopted only on the customer's explicit
-// confirmation. Nothing here executes repository code; reads are bounded
-// file reads and read-only Git queries through the run's verified Git.
+// the check suggestions come from explicit supported entry manifests
+// (go.mod, package.json scripts.test). Static toolchain-guessing is
+// retired (#1222): a suggestion names only the check command and the
+// manifest it was detected in — never a runtime version requirement. The
+// runtime environment is judged and provisioned at claim and check time
+// from the same manifests and the trusted toolchain configuration.
+// Nothing here executes repository code; reads are bounded file reads and
+// read-only Git queries through the run's verified Git.
 package bootstrap
 
 import (
@@ -18,7 +21,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -27,44 +29,24 @@ import (
 // and without all_new_issues gets "clickvibe".
 const defaultAdoptionLabel = "clickvibe"
 
-// fileReader adapts one checkout's files to checkenv.Reader: exact bounded
-// reads of real files, never execution.
-type fileReader string
-
-func (dir fileReader) Read(_ context.Context, path string) (checkenv.File, error) {
-	data, err := os.ReadFile(filepath.Join(string(dir), filepath.FromSlash(path)))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return checkenv.File{}, checkenv.ErrNotFound
-		}
-		return checkenv.File{}, err
-	}
-	return checkenv.File{Data: data, Complete: true}, nil
-}
-
 // checkSuggestion is one evidence-backed check suggestion the customer may
-// adopt. Facts keep their file provenance from the #1020 analysis.
+// adopt. Origin names the explicit manifest the entry was detected in; no
+// runtime requirement is claimed (#1222).
 type checkSuggestion struct {
 	Argv   []string
-	Facts  []string
 	Origin string // the actual entry file the suggestion was detected in
 }
 
-// detectCheckSuggestions inspects the checkout's actual entry files and
-// resolves each candidate entry through the #1020 fixed-entry analysis.
-// Only declared, well-known entries are proposed; everything not covered is
-// simply absent from the suggestions, never guessed.
+// detectCheckSuggestions inspects the checkout's explicit supported entry
+// manifests. Only declared, well-known entries are proposed; everything
+// not covered is simply absent from the suggestions, never guessed.
 func detectCheckSuggestions(ctx context.Context, checkout string) []checkSuggestion {
 	var out []checkSuggestion
 	if _, err := os.Stat(filepath.Join(checkout, "go.mod")); err == nil {
-		sug := resolveSuggestion(ctx, checkout, []string{"go", "test", "./..."})
-		sug.Origin = "go.mod"
-		out = append(out, sug)
+		out = append(out, checkSuggestion{Argv: []string{"go", "test", "./..."}, Origin: "go.mod"})
 	}
 	if argv, ok := packageJSONTestEntry(checkout); ok {
-		sug := resolveSuggestion(ctx, checkout, argv)
-		sug.Origin = "package.json scripts.test"
-		out = append(out, sug)
+		out = append(out, checkSuggestion{Argv: argv, Origin: "package.json scripts.test"})
 	}
 	return out
 }
@@ -85,26 +67,8 @@ func packageJSONTestEntry(checkout string) ([]string, bool) {
 	return []string{"npm", "test"}, true
 }
 
-// resolveSuggestion runs the #1020 analysis over one candidate entry and
-// renders the declared facts with their file provenance.
-func resolveSuggestion(ctx context.Context, checkout string, argv []string) checkSuggestion {
-	sug := checkSuggestion{Argv: argv}
-	snap := checkenv.Resolve(ctx, fileReader(checkout), []checkenv.Entry{{Index: 0, Argv: argv, Dir: "."}})
-	for _, f := range snap.StepFacts(0) {
-		origin := "the entry itself"
-		if f.Origin.File != "" {
-			origin = f.Origin.File
-		}
-		sug.Facts = append(sug.Facts, fmt.Sprintf("%s %s (from %s)", f.Tool, f.Constraint, origin))
-	}
-	for _, u := range snap.Unknowns {
-		if u.Origin.Entry != 0 {
-			continue
-		}
-		sug.Facts = append(sug.Facts, fmt.Sprintf("%s: unknown (%s)", u.Tool, u.Cause))
-	}
-	return sug
-}
+// resolveSuggestion ran the #1020 analysis over one candidate entry; the
+// fact/unknown claims it carried retired with the static guessing (#1222).
 
 // derivePreview builds the full preview the customer confirms: target
 // branch, adoption label, history scope, approval rules, existing checks
@@ -245,9 +209,6 @@ func (p importPreview) render(out io.Writer) {
 		fmt.Fprintf(&b, "  check suggestions (adopted only if you confirm below):\n")
 		for _, s := range p.suggested {
 			fmt.Fprintf(&b, "    - %s (detected from %s)\n", strings.Join(s.Argv, " "), s.Origin)
-			for _, f := range s.Facts {
-				fmt.Fprintf(&b, "        %s\n", f)
-			}
 		}
 	}
 	fmt.Fprintf(&b, "  approval rules:  independent review, delivery gates and protected paths keep the project defaults; no branch-wide manual merge approval is added\n")

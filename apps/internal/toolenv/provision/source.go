@@ -4,15 +4,19 @@
 // Nothing here derives a URL from repository content or caller input: the
 // only variable part is the spec's version, which is validated to be a
 // single path-safe token before it reaches this file.
+//
+// Runtime project checks never download: this supply layer serves only the
+// independently consented platform lifecycle — the bootstrap install of
+// Node.js (the model CLI runtime), Git and gh (#1222). Language toolchains
+// (Go, JDK, Python, pnpm) are no provisioned families; runtime preparation
+// resolves them host-only through the trusted tool directories and the
+// controlled PATH.
 package provision
 
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/sha512"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -51,10 +55,6 @@ type distSource struct {
 // python-build-standalone release listing is the largest, a few MB).
 const maxMetadataBytes = 32 << 20
 
-// goHosts: go.dev serves both the artifact (via a redirect) and the
-// checksum JSON; dl.google.com is the official redirect target.
-var goHosts = map[string]bool{"go.dev": true, "dl.google.com": true}
-
 // nodeHosts: nodejs.org serves artifacts and SHASUMS256.txt directly.
 var nodeHosts = map[string]bool{"nodejs.org": true}
 
@@ -88,23 +88,8 @@ const (
 // combinations with a specific reason.
 func officialSource(spec toolenv.Spec) (distSource, error) {
 	switch spec.Tool {
-	case toolenv.Go:
-		if !exactGoReleaseToken(strings.TrimPrefix(spec.Version, "v")) {
-			return distSource{}, fmt.Errorf("go %s: pinned source requires an exact published release token; a compatibility line must be resolved first", spec.Version)
-		}
-		return distSource{
-			hosts: goHosts,
-			artifactName: func(v, goos, goarch string) string {
-				return goArtifactName(v, goos, goarch)
-			},
-			artifactURL: func(artifact string) string {
-				return "https://go.dev/dl/" + artifact
-			},
-			checksum:       goChecksum,
-			checksumSource: "https://go.dev/dl/?mode=json&include=all",
-		}, nil
 	case toolenv.Node:
-		if !exactGoReleaseToken(strings.TrimPrefix(spec.Version, "v")) {
+		if !exactReleaseToken(strings.TrimPrefix(spec.Version, "v")) {
 			return distSource{}, fmt.Errorf("node %s: pinned source requires an exact published release token; a compatibility line must be resolved first", spec.Version)
 		}
 		return distSource{
@@ -198,14 +183,8 @@ func officialSource(spec toolenv.Spec) (distSource, error) {
 			},
 			checksumSource: checksumDoc,
 		}, nil
-	case toolenv.JDK:
-		return jdkSource(spec)
-	case toolenv.Python:
-		return pythonSource(spec)
-	case toolenv.Pnpm:
-		return pnpmSource(spec)
 	default:
-		return distSource{}, fmt.Errorf("tool %q is not a supported managed tool family", spec.Tool)
+		return distSource{}, fmt.Errorf("tool %q is not a consented bootstrap supply family (node, git, gh); runtime checks resolve language toolchains host-only", spec.Tool)
 	}
 }
 
@@ -270,33 +249,6 @@ func nodeArch(goarch string) string {
 	return ""
 }
 
-// goChecksum resolves an artifact's official sha256 from go.dev's release
-// listing JSON.
-func goChecksum(ctx context.Context, artifact string) (string, error) {
-	data, err := fetchLimited(ctx, "https://go.dev/dl/?mode=json&include=all", goHosts, maxChecksumBytes)
-	if err != nil {
-		return "", err
-	}
-	var releases []struct {
-		Version string `json:"version"`
-		Files   []struct {
-			Filename string `json:"filename"`
-			SHA256   string `json:"sha256"`
-		} `json:"files"`
-	}
-	if err := json.Unmarshal(data, &releases); err != nil {
-		return "", fmt.Errorf("parse official checksum listing https://go.dev/dl/?mode=json&include=all: %w", err)
-	}
-	for _, rel := range releases {
-		for _, f := range rel.Files {
-			if f.Filename == artifact {
-				return f.SHA256, nil
-			}
-		}
-	}
-	return "", fmt.Errorf("official checksum of %s is not listed in https://go.dev/dl/?mode=json&include=all (version not published or not a release build)", artifact)
-}
-
 // shasumsEntry finds "<sha256>  <artifact>" in a SHASUMS256.txt body.
 func shasumsEntry(body, artifact string) (string, bool) {
 	for _, line := range strings.Split(body, "\n") {
@@ -325,30 +277,11 @@ func (s distSource) fetchHTTP(ctx context.Context, urlStr, dest string, limit in
 	})
 }
 
-// verifySum checks a downloaded archive against the official checksum.
-// A raw 64-hex digest is SHA-256 (Go, Node.js, Temurin, Python build
-// standalone); an npm-style "sha512-<base64>" integrity value is verified
-// with SHA-512. Malformed or foreign digests are refused before hashing.
+// verifySum checks a downloaded archive against the official SHA-256
+// digest of its pinned origin. Malformed or foreign digests are refused
+// before hashing.
 func verifySum(path, wantSum, checksumSource string) error {
-	algo := "sha256"
-	wantHex := wantSum
-	if encoded, ok := strings.CutPrefix(wantSum, "sha512-"); ok {
-		raw, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil || len(raw) != sha512.Size {
-			return fmt.Errorf("official checksum %q from %s is not a valid sha512 integrity digest, refusing", wantSum, checksumSource)
-		}
-		algo = "sha512"
-		wantHex = hex.EncodeToString(raw)
-	} else if strings.HasPrefix(wantSum, "sha512:") {
-		wantHex = strings.TrimPrefix(wantSum, "sha512:")
-		if len(wantHex) != sha512.Size*2 {
-			return fmt.Errorf("official checksum %q from %s is not a valid sha512 digest, refusing", wantSum, checksumSource)
-		}
-		if _, err := hex.DecodeString(wantHex); err != nil {
-			return fmt.Errorf("official checksum %q from %s is not a valid sha512 digest, refusing", wantSum, checksumSource)
-		}
-		algo = "sha512"
-	} else if !isHex64(wantSum) {
+	if !isHex64(wantSum) {
 		return fmt.Errorf("official checksum %q from %s is not a sha256 digest, refusing", wantSum, checksumSource)
 	}
 	f, err := os.Open(path)
@@ -356,23 +289,12 @@ func verifySum(path, wantSum, checksumSource string) error {
 		return fmt.Errorf("open downloaded archive: %w", err)
 	}
 	defer f.Close()
-	var h io.Writer
-	var sum func() []byte
-	if algo == "sha512" {
-		hh := sha512.New()
-		h = hh
-		sum = func() []byte { return hh.Sum(nil) }
-	} else {
-		hh := sha256.New()
-		h = hh
-		sum = func() []byte { return hh.Sum(nil) }
-	}
+	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return fmt.Errorf("hash downloaded archive: %w", err)
 	}
-	got := hex.EncodeToString(sum())
-	if got != wantHex {
-		return fmt.Errorf("checksum mismatch: downloaded archive (%s) hashes to %s but official listing %s says %s, refusing to extract", algo, got, checksumSource, wantHex)
+	if got := hex.EncodeToString(h.Sum(nil)); got != wantSum {
+		return fmt.Errorf("checksum mismatch: downloaded archive hashes to %s but official listing %s says %s, refusing to extract", got, checksumSource, wantSum)
 	}
 	return nil
 }

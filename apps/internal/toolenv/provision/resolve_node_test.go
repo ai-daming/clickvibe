@@ -1,10 +1,11 @@
 package provision
 
-// Fixture metadata tests for Go/Node.js compatibility-line resolution
+// Fixture metadata tests for Node.js compatibility-line resolution
 // (review finding F1): a short declaration resolves to the highest exact
 // stable published release for the host platform and never produces a
 // bare-name archive token. No network: responses come through the shared
-// stub transport.
+// stub transport. Node.js, Git and gh are the only consented bootstrap
+// supply families (#1222); language toolchains are refused by Acquire.
 
 import (
 	"context"
@@ -16,22 +17,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
-func goMetadataBody() string {
-	return `[
-  {"version": "go1.28.0", "files": [
-    {"filename": "go1.28.0.src.tar.gz"},
-    {"filename": "go1.28.0.linux-amd64.tar.gz"}
-  ]},
-  {"version": "go1.27.4", "files": [
-    {"filename": "go1.27.4.linux-amd64.tar.gz"},
-    {"filename": "go1.27.4.darwin-arm64.tar.gz"}
-  ]},
-  {"version": "go1.27.0", "files": [
-    {"filename": "go1.27.0.linux-amd64.tar.gz"}
-  ]}
-]`
-}
-
 func nodeMetadataBody() string {
 	return `[
   {"version": "v26.13.0", "lts": false, "files": ["linux-x64", "osx-arm64-tar"]},
@@ -41,37 +26,6 @@ func nodeMetadataBody() string {
   {"version": "v22.0.0-rc.1", "lts": false, "files": ["linux-x64"]},
   {"version": "v24.4.0", "lts": false, "files": ["linux-x64"]}
 ]`
-}
-
-func TestResolveGoMetadataCompatibilityLine(t *testing.T) {
-	tr := &stubTransport{mode: "ok", body: goMetadataBody()}
-	stubClient(t, tr)
-	got, err := resolveGoVersion(context.Background(), toolenv.Spec{Tool: toolenv.Go, Version: "1.27"}, "linux", "amd64")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "1.27.4" {
-		t.Fatalf("Go line 1.27 resolved to %q, want highest published 1.27.4", got)
-	}
-	// An exact token passes through untouched: no metadata request.
-	attempts := tr.attempts.Load()
-	got, err = resolveGoVersion(context.Background(), toolenv.Spec{Tool: toolenv.Go, Version: "1.27.4"}, "linux", "amd64")
-	if err != nil || got != "1.27.4" {
-		t.Fatalf("Go exact request = %q, %v", got, err)
-	}
-	if tr.attempts.Load() != attempts {
-		t.Fatal("an exact Go token must resolve without fetching metadata")
-	}
-	// A line with no published artifact for the platform stays explicit.
-	_, err = resolveGoVersion(context.Background(), toolenv.Spec{Tool: toolenv.Go, Version: "1.26"}, "linux", "amd64")
-	if err == nil || !strings.Contains(err.Error(), "1.26") || !strings.Contains(err.Error(), "retry") {
-		t.Fatalf("unmatched Go line error = %v", err)
-	}
-	// A request below the resolved token can never yield a bare line name.
-	_, err = resolveGoVersion(context.Background(), toolenv.Spec{Tool: toolenv.Go, Version: "1.27"}, "plan9", "amd64")
-	if err == nil || !strings.Contains(err.Error(), "plan9/amd64") {
-		t.Fatalf("unsupported Go platform error = %v", err)
-	}
 }
 
 func TestResolveNodeMetadataCompatibilityLine(t *testing.T) {
@@ -108,23 +62,11 @@ func TestResolveNodeMetadataCompatibilityLine(t *testing.T) {
 
 func TestOfficialSourceRefusesCompatibilityLine(t *testing.T) {
 	// Defense in depth: even if a line reached the pinned source, no
-	// bare-name archive can be constructed for Go or Node.js.
-	for _, spec := range []toolenv.Spec{
-		{Tool: toolenv.Go, Version: "1.27"},
-		{Tool: toolenv.Node, Version: "22"},
-	} {
-		if _, err := officialSource(spec); err == nil || !strings.Contains(err.Error(), "exact published release token") {
-			t.Errorf("officialSource(%+v) error = %v, want exact-token refusal", spec, err)
-		}
+	// bare-name archive can be constructed for Node.js.
+	if _, err := officialSource(toolenv.Spec{Tool: toolenv.Node, Version: "22"}); err == nil || !strings.Contains(err.Error(), "exact published release token") {
+		t.Errorf("officialSource(node 22) error = %v, want exact-token refusal", err)
 	}
-	src, err := officialSource(toolenv.Spec{Tool: toolenv.Go, Version: "1.27.4"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := src.artifactName("1.27.4", "linux", "amd64"); got != "go1.27.4.linux-amd64.tar.gz" {
-		t.Fatalf("Go artifact name = %q", got)
-	}
-	src, err = officialSource(toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"})
+	src, err := officialSource(toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,34 +78,52 @@ func TestOfficialSourceRefusesCompatibilityLine(t *testing.T) {
 	}
 }
 
-func TestAcquireResolvesShortGoNodeLineThroughCacheOrMetadata(t *testing.T) {
+// Language toolchains are no provisioned families: Acquire refuses them
+// before any cache or network work, naming the host-only repair path.
+func TestAcquireRefusesLanguageToolchains(t *testing.T) {
+	layout := newToolsLayout(t)
+	for _, spec := range []toolenv.Spec{
+		{Tool: toolenv.Go, Version: "1.27.4"},
+		{Tool: toolenv.JDK, Version: "21"},
+		{Tool: toolenv.Python, Version: "3"},
+		{Tool: toolenv.Pnpm, Version: "10.34.10"},
+	} {
+		_, err := Acquire(context.Background(), layout, spec)
+		if err == nil || !strings.Contains(err.Error(), "host-only") || !strings.Contains(err.Error(), "toolchain_paths") {
+			t.Errorf("Acquire(%+v) error = %v, want the host-only toolchain_paths refusal", spec, err)
+		}
+	}
+}
+
+func TestAcquireResolvesShortNodeLineThroughCacheOrMetadata(t *testing.T) {
 	// The reuse path accepts a cached exact release on the same line with
 	// no network; the metadata path stores the resolved exact token.
 	layout := newToolsLayout(t)
-	tr := &stubTransport{mode: "ok", body: goMetadataBody()}
+	tr := &stubTransport{mode: "ok", body: nodeMetadataBody()}
 	stubClient(t, tr)
-	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: "1.27"})
-	if err == nil || !strings.Contains(err.Error(), "checksum") {
-		// The fixture listing publishes no sha256, so the acquire must fail
-		// at checksum verification instead of ever downloading or reusing
-		// something unverified.
-		t.Fatalf("Acquire(Go 1.27) without a real release = %v", err)
+	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: "22"})
+	if err == nil || !strings.Contains(err.Error(), "not listed") {
+		// The fixture metadata resolves 22.14.0, but the SHASUMS listing is
+		// the same fixture document, so the acquire must fail at checksum
+		// resolution instead of ever downloading or reusing something
+		// unverified.
+		t.Fatalf("Acquire(node 22) without a real release = %v", err)
 	}
 	_ = inst
 	// Publish a valid exact release on the line manually; Acquire must
 	// reuse it without any metadata request.
 	root := layout.Path
-	dir := toolenv.HostDir(root, toolenv.Spec{Tool: toolenv.Go, Version: "1.27.4"})
+	dir := toolenv.HostDir(root, toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"})
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := toolenv.WriteManifest(dir, toolenv.Manifest{Tool: toolenv.Go, Version: "1.27.4", OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil {
+	if err := toolenv.WriteManifest(dir, toolenv.Manifest{Tool: toolenv.Node, Version: "22.14.0", OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil {
 		t.Fatal(err)
 	}
 	release := dir
-	tr2 := &stubTransport{mode: "ok", body: goMetadataBody()}
+	tr2 := &stubTransport{mode: "ok", body: nodeMetadataBody()}
 	stubClient(t, tr2)
-	inst, fresh, err := acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: "1.27"})
+	inst, fresh, err := acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: "22"})
 	if err != nil {
 		t.Fatal(err)
 	}

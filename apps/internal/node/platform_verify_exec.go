@@ -86,14 +86,16 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 			}
 		}
 	}
-	env, toolPath, err := verifyAttemptEnv(work, scratch)
+	snapshot := c.toolchainDirs(Config{ToolchainPaths: c.toolchainPaths})
+	trustedDirs, err := procenv.TrustedToolDirs(snapshot.Dirs, work, []string{scratch})
 	if err != nil {
 		return untestedVerifyReceipt(req, claim, p.DiagnosticTail(err.Error()), nil)
 	}
-	// The runner's managed shared tool cache is validated, owned and leased
-	// once per attempt; a refused or unconfigured cache never downloads.
-	cache, closeCache := verifyToolCache(gocache.FromContext(ctx), work, scratch)
-	defer closeCache()
+	ctx = context.WithValue(ctx, verifyTrustedToolDirsKey{}, trustedDirs)
+	env, toolPath, err := verifyAttemptEnv(work, scratch, trustedDirs...)
+	if err != nil {
+		return untestedVerifyReceipt(req, claim, p.DiagnosticTail(err.Error()), nil)
+	}
 	results := make([]p.PlatformVerifyCommandResult, 0, len(req.Commands))
 	var gaps []string
 	ranAny := false
@@ -112,7 +114,7 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 			gaps = append(gaps, "not started on this platform: "+cmd.Name)
 			continue
 		}
-		res := runVerifyCommand(ctx, work, scratch, env, toolPath, cmd, cache, min(left, verifyCommandTimeout))
+		res := runVerifyCommand(ctx, work, scratch, env, toolPath, cmd, nil, min(left, verifyCommandTimeout))
 		if res.Outcome != p.PlatformVerifyUntested {
 			if !ranAny {
 				startedAt = res.StartedAt
@@ -159,18 +161,21 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 // PATH of absolute authorized tool directories with real executable lookup,
 // and the managed HOME/TMPDIR/XDG entries pointing into the attempt's own
 // scratch root. The host environment itself is never handed to the command.
-func verifyAttemptEnv(work, scratch string) (env, toolPath []string, err error) {
+func verifyAttemptEnv(work, scratch string, trustedDirs ...string) (env, toolPath []string, err error) {
 	entries, err := procenv.Prepare(filepath.Join(scratch, "home"), filepath.Join(scratch, "tmp"))
 	if err != nil {
 		return nil, nil, fmt.Errorf("managed verification environment: %w", err)
 	}
-	toolPath = procenv.ControlledPath(work, nil, filepath.SplitList(os.Getenv("PATH")))
+	toolPath = procenv.ControlledPath(work, trustedDirs, filepath.SplitList(os.Getenv("PATH")))
 	env = procenv.BaseEnv(os.Environ(), toolPath)
 	for _, key := range []string{"HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
 		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"} {
 		env = verifyEnvWithout(env, key)
 	}
 	env = append(env, entries...)
+	if _, javaHome := procenv.TrustedToolRuntimeRoots(trustedDirs, work, []string{scratch}); javaHome != "" {
+		env = append(env, "JAVA_HOME="+javaHome)
+	}
 	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C"), toolPath, nil
 }
 
@@ -284,8 +289,8 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	}
 	// One absolute bound starts here, at the beginning of preparation, and
 	// covers requirement resolution, host probing, release acquisition,
-	// the companion-npm probe, the locked restore and the original command
-	// together — never a fresh window per stage on top of the lease.
+	// the companion-npm probe and the original command together — never a
+	// fresh window per stage on top of the lease.
 	deadline := time.Now().Add(bound)
 	pctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -316,6 +321,10 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	if len(argv) > 0 && argv[0] == cmd.Argv[0] {
 		exe0, lookupErr := lookupVerifyExecutable(argv[0], work, toolPath)
 		if lookupErr != nil {
+			if errors.Is(lookupErr, procenv.ErrToolNotFound) {
+				return failedBeforeStartVerifyCommand(cmd, "tool lookup "+cmd.Argv[0]+": "+lookupErr.Error()+
+					". Install the command in a Runner toolchain_paths directory or declare its setup in the verification commands")
+			}
 			// The diagnostic names the requested tool exactly as it was
 			// asked for (a checkout-relative ./tool keeps its relative
 			// form) and goes through the same sanitization as the phase,
@@ -333,6 +342,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	if err != nil {
 		return refusedBeforeStartVerifyCommand(cmd, verifyIsolationPrefix+err.Error())
 	}
+	readable = append(readable, verifyTrustedToolDirs(ctx)...)
 	boxed, err := verifySandboxArgv(pctx, argv, work, []string{scratch}, toolPath, readable)
 	if err != nil {
 		// A deterministic policy refusal of the requested command itself
@@ -352,69 +362,12 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 		}
 		return refusedBeforeStartVerifyCommand(cmd, verifyIsolationPrefix+err.Error())
 	}
-	// A provably authorized npm consumer entry whose current lockfile is
-	// not installed in this fresh candidate plans one locked restore. It
-	// runs through the same prepared toolchain, environment and sandbox
-	// identity as the requested command; on success the original command
-	// runs directly once, and on failure the original command does not run
-	// and the preparation failure is reported separately (no retry loop).
-	restoreArgv, restoreDir, planErr := execprep.LockedNPMInstall(pctx, work, entry)
-	if planErr != nil {
-		return failedBeforeStartVerifyCommand(cmd, "dependency preparation plan: "+planErr.Error())
-	}
-	if !slices.Equal(restoreArgv, cmd.Argv) {
-		if len(restoreArgv) == 0 {
-			return preStartVerifyCommand(cmd, verifyPrepPrefix, "dependency restore planner returned no argv; original command did not run")
-		}
-		if filepath.Clean(restoreDir) != filepath.Clean(work) {
-			return preStartVerifyCommand(cmd, verifyPrepPrefix,
-				fmt.Sprintf("dependency restore directory %s differs from the requested command working directory %s; original command did not run", restoreDir, work))
-		}
-		restoreLaunch := append([]string(nil), restoreArgv...)
-		// The restore runs the selected npm only when the requested entry's
-		// own family was pinned; extra/wrapper families must not replace the
-		// restore argv's explicit command.
-		if len(accepted.Launch) > 0 && accepted.Launch[0] != cmd.Argv[0] {
-			restoreLaunch[0] = accepted.Launch[0]
-		} else {
-			exe0, lookupErr := lookupVerifyExecutable(restoreLaunch[0], work, toolPath)
-			if lookupErr != nil {
-				return preStartVerifyCommand(cmd, verifyPrepPrefix,
-					"dependency restore tool lookup "+restoreLaunch[0]+": "+lookupErr.Error()+"; original command did not run")
-			}
-			restoreLaunch[0] = exe0
-		}
-		restoreBoxed, rerr := verifySandboxArgv(pctx, restoreLaunch, work, []string{scratch}, toolPath, readable)
-		if rerr != nil {
-			return preStartVerifyCommand(cmd, verifyPrepPrefix,
-				"dependency restore filesystem isolation unavailable: "+rerr.Error()+"; original command did not run")
-		}
-		restoreRes := runVerifyPrepared(pctx, work, restoreBoxed, cmdEnv, p.PlatformVerifyCommand{Name: "npm-restore", Argv: restoreArgv}, deadline, bound)
-		restore := verifyRestoreEvidence(restoreArgv, restoreRes)
-		if restoreRes.Outcome != p.PlatformVerifyPassed {
-			detail := fmt.Sprintf("dependency restore %s", strings.Join(restoreArgv, " "))
-			if restoreRes.ExitCode != nil {
-				detail += fmt.Sprintf(" (exit %d)", *restoreRes.ExitCode)
-			}
-			if restoreRes.Cause != "" {
-				detail += ": " + restoreRes.Cause
-			}
-			detail += "; original command did not run"
-			res := preStartVerifyCommand(cmd, verifyPrepPrefix, detail)
-			res.Restore = restore
-			return res
-		}
-		if !time.Now().Before(deadline) || ctx.Err() != nil {
-			res := preStartVerifyCommand(cmd, verifyPrepPrefix,
-				"verification bound elapsed during dependency restore "+strings.Join(restoreArgv, " ")+" before the command started; original command did not run")
-			res.Restore = restore
-			return res
-		}
-		res := runVerifyPrepared(pctx, work, boxed, cmdEnv, cmd, deadline, bound)
-		res.Restore = restore
-		res.Tools = tools
-		return res
-	}
+	// Dependency preparation is the project's own business: the requested
+	// command (or an explicit install entry configured ahead of it) sets up
+	// what it needs, with no platform-planned hidden reinstall ahead of it.
+	// The requested command runs directly once under the prepared toolchain,
+	// environment and sandbox identity; a missing dependency surfaces as
+	// that command's own real exit, never as a planner refusal.
 	res := runVerifyPrepared(pctx, work, boxed, cmdEnv, cmd, deadline, bound)
 	res.Tools = tools
 	return res
@@ -441,24 +394,6 @@ func verifyToolEvidence(accepted execprep.Result) []p.PlatformVerifyToolEvidence
 		})
 	}
 	return tools
-}
-
-// verifyRestoreEvidence renders the real outcome of one locked restore that
-// ran in the candidate checkout as separate optional receipt evidence. The
-// restore's own window and exit stay visible even when the requested
-// command is untested because the restore failed or the bound elapsed.
-func verifyRestoreEvidence(argv []string, res p.PlatformVerifyCommandResult) *p.PlatformVerifyRestoreEvidence {
-	if res.StartedAt.IsZero() || res.EndedAt.IsZero() {
-		return nil
-	}
-	return &p.PlatformVerifyRestoreEvidence{
-		Argv:      append([]string(nil), argv...),
-		Outcome:   res.Outcome,
-		StartedAt: res.StartedAt,
-		EndedAt:   res.EndedAt,
-		ExitCode:  res.ExitCode,
-		Cause:     res.Cause,
-	}
 }
 
 // runVerifyPrepared launches one already isolated command under the shared

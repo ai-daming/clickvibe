@@ -535,23 +535,6 @@ func isNodeRoot(dir string) bool {
 	return packageNamed(filepath.Join(dir, "lib", "node_modules", "npm", "package.json"), "npm")
 }
 
-// isJDKRoot verifies a JDK layout: release with JAVA_VERSION, lib/modules
-// and bin/java. Only an explicitly trusted selection or authorized root can
-// reach this marker; it is never inferred from an arbitrary request path.
-func isJDKRoot(dir string) bool {
-	if !regularExecutable(filepath.Join(dir, "bin", "java")) {
-		return false
-	}
-	if _, err := os.Stat(filepath.Join(dir, "lib", "modules")); err != nil {
-		return false
-	}
-	raw, err := readSmallFile(filepath.Join(dir, "release"), 4096)
-	if err != nil {
-		return false
-	}
-	return strings.Contains(string(raw), `JAVA_VERSION="`)
-}
-
 type codexPackageMarker struct {
 	LayoutVersion int    `json:"layoutVersion"`
 	Entrypoint    string `json:"entrypoint"`

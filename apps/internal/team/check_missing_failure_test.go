@@ -57,8 +57,8 @@ func TestCheckMissingErrorKeepsFailureLineWithDescriptionLocationAndCommit(t *te
 	tk.models.TimeoutSeconds = 30
 	defer tk.releaseCacheLease()
 
-	// No managed cache is configured: the exact-pinned entry provably has
-	// no satisfying toolchain, so the check fails before anything starts.
+	// The installed host fails the declared pin, so the check fails before
+	// anything starts.
 	err := tk.checks(t.Context(), wt, "review")
 	if err == nil {
 		t.Fatal("an unsatisfiable pinned entry must fail the checks phase")
@@ -67,7 +67,7 @@ func TestCheckMissingErrorKeepsFailureLineWithDescriptionLocationAndCommit(t *te
 	if !ok {
 		t.Fatalf("the failure must keep the typed pre-start fact, got %T: %v", err, err)
 	}
-	if cm.index != 0 || cm.missing.Stage != execprep.StageCache {
+	if cm.index != 0 || cm.missing.Stage != execprep.StageSpec {
 		t.Fatalf("typed fact not bound to the exact check: index=%d stage=%s", cm.index, cm.missing.Stage)
 	}
 	// The text is the phase's historical failure line: description, the

@@ -118,16 +118,19 @@ func TestResolvePnpmGradlePythonAndPlatform(t *testing.T) {
 
 	wantFact(t, s, Fact{Kind: FactHard, Tool: "pnpm", Constraint: "10.34.10",
 		Origin: Origin{File: "package.json", Entry: 0}})
-	// Gradle-style dynamic entry: unknown unparsed, never a failed hard
-	// constraint, left for the Team's in-copy review.
-	var unparsed *Unknown
-	for i := range s.Unknowns {
-		if s.Unknowns[i].Cause == UnknownUnparsed && s.Unknowns[i].Tool == "gradle" {
-			unparsed = &s.Unknowns[i]
+	// Gradle-style dynamic entry: static guessing retired (#1222) — it
+	// yields no fact and no unparsed unknown noise, and never a failed
+	// hard constraint. The entry runs as configured under the trusted
+	// environment.
+	for _, f := range s.Facts {
+		if f.Origin.Entry == 1 {
+			t.Fatalf("gradle entry must stay fact-free: %+v", f)
 		}
 	}
-	if unparsed == nil || unparsed.Origin.Entry != 1 {
-		t.Fatalf("gradle unknown: %+v (all %+v)", unparsed, s.Unknowns)
+	for _, u := range s.Unknowns {
+		if u.Origin.Entry == 1 {
+			t.Fatalf("gradle entry must produce no unknown noise: %+v", u)
+		}
 	}
 	// The Python resource script is a statically traceable tool requirement.
 	wantFact(t, s, Fact{Kind: FactHard, Tool: "python", Constraint: "python3",
@@ -229,19 +232,18 @@ func TestResolveReDerivesAfterChangesAndKeepsUnknowns(t *testing.T) {
 		}
 	}
 
-	// Lock file removed: unknown missing, not a failed hard constraint.
+	// Lock file removed: no fact and no unknown noise (#1222) — the file
+	// was never a declaration of absence; npm itself reports the missing
+	// lock at run time.
 	delete(files, "apps/web/package-lock.json")
 	s = Resolve(ctx, &mapReader{files: files}, []Entry{
 		{Index: 0, Argv: []string{"npm", "ci"}, Dir: "apps/web"},
 	})
-	found := false
-	for _, u := range unknownsFor(s, UnknownMissing) {
-		if u.Tool == "npm" && u.Origin.File == "apps/web/package-lock.json" && u.Origin.Entry == 0 {
-			found = true
+	noFactTool(t, s, "npm")
+	for _, u := range s.Unknowns {
+		if u.Origin.File == "apps/web/package-lock.json" {
+			t.Fatalf("missing lock must produce no unknown: %+v", u)
 		}
-	}
-	if !found {
-		t.Fatalf("missing lock unknown: %+v", s.Unknowns)
 	}
 
 	// Truncated read: unknown truncated, not missing, no fact.
@@ -270,21 +272,18 @@ func TestResolveReDerivesAfterChangesAndKeepsUnknowns(t *testing.T) {
 		t.Fatalf("error unknown: %+v", s.Unknowns)
 	}
 
-	// Work directory change moves the lock expectation to the new subtree.
+	// Work directory change moves the lock expectation to the new subtree:
+	// no lock reachable from apps/admin means no npm fact and no unknown.
 	files["apps/web/package.json"] = `{}`
 	files["apps/admin/package.json"] = `{}`
 	s = Resolve(ctx, &mapReader{files: files}, []Entry{
 		{Index: 0, Argv: []string{"npm", "ci"}, Dir: "apps/admin"},
 	})
-	noFactTool(t, s, "npm") // no lock reachable from apps/admin
-	found = false
-	for _, u := range unknownsFor(s, UnknownMissing) {
-		if u.Tool == "npm" && u.Origin.File == "apps/admin/package-lock.json" {
-			found = true
+	noFactTool(t, s, "npm")
+	for _, u := range s.Unknowns {
+		if u.Origin.File == "apps/admin/package-lock.json" {
+			t.Fatalf("work-dir change must produce no unknown: %+v", u)
 		}
-	}
-	if !found {
-		t.Fatalf("work-dir change unknown: %+v", s.Unknowns)
 	}
 }
 
@@ -309,18 +308,14 @@ func TestResolveIgnoresUnselectedSources(t *testing.T) {
 	}
 }
 
-// Missing version file: an unknown missing, never a hard fact.
-func TestResolveMissingNodeVersionIsUnknown(t *testing.T) {
-	r := &mapReader{files: map[string]string{"package-lock.json": `{}`}}
+// Missing version file: no fact and no unknown noise (#1222) — the file
+// was never declared, so guessing its absence is exactly the static noise
+// this package no longer produces. The managed default release applies.
+func TestResolveMissingNodeVersionYieldsNothing(t *testing.T) {
+	r := &mapReader{files: map[string]string{}}
 	s := Resolve(context.Background(), r, []Entry{{Index: 0, Argv: []string{"npm", "ci"}, Dir: "."}})
-	found := false
-	for _, u := range unknownsFor(s, UnknownMissing) {
-		if u.Tool == "node" && u.Origin.File == ".node-version" && u.Origin.Entry == 0 {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("missing node-version unknown: %+v", s.Unknowns)
+	if len(s.Facts) != 0 || len(s.Unknowns) != 0 {
+		t.Fatalf("missing version file must yield nothing, got facts %+v unknowns %+v", s.Facts, s.Unknowns)
 	}
 }
 
@@ -346,18 +341,13 @@ func TestResolveShDashCLiteralCd(t *testing.T) {
 		}
 	}
 
-	// Dynamic command: variables and chaining leave the cwd unknown.
+	// Dynamic command: variables and chaining prove nothing statically —
+	// no fact and no unparsed noise (#1222); the command runs as configured.
 	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
 		{Index: 0, Argv: []string{"sh", "-c", "cd $1 && npm ci"}, Dir: "."},
 	})
-	found := false
-	for _, u := range s.Unknowns {
-		if u.Cause == UnknownUnparsed && u.Tool == "-c" && u.Origin.Entry == 0 {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("dynamic sh -c must stay unparsed, got %+v", s.Unknowns)
+	if len(s.Facts) != 0 || len(s.Unknowns) != 0 {
+		t.Fatalf("dynamic sh -c must yield nothing, got facts %+v unknowns %+v", s.Facts, s.Unknowns)
 	}
 	noFactTool(t, s, "npm")
 }
@@ -391,28 +381,24 @@ go build ./cmd/x
 	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.27.4",
 		Origin: Origin{File: "apps/go.mod", Entry: 0}})
 
-	// Dynamic cd: cwd unknown, no directory-relative facts.
+	// Dynamic cd: no directory-relative facts and no unparsed noise
+	// (#1222) — later commands run as configured.
 	files["apps/build.sh"] = "#!/bin/sh\ncd \"$DIR\" && npm ci\n"
 	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
 		{Index: 0, Argv: []string{"./build.sh"}, Dir: "apps"},
 	})
-	found := false
-	for _, u := range s.Unknowns {
-		if u.Cause == UnknownUnparsed && u.Tool == "cwd" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("dynamic cd must leave cwd unknown, got %+v", s.Unknowns)
+	if len(s.Unknowns) != 0 {
+		t.Fatalf("dynamic cd must produce no unknown noise, got %+v", s.Unknowns)
 	}
 	noFactTool(t, s, "npm")
 }
 
 // Regression: a .mjs entry script is branch-aware only for the simple
 // `command === "literal"` guard matched by the entry's first extra argv
-// token. A direct process.platform/process.arch !== check inside the
-// matched branch is a hard platform constraint; other branches (install,
-// frontend) do not inherit it, and an unmatched selection stays unknown.
+// token, so the matched branch's own tool invocations still trace
+// deterministically. Script-source platform conditions are retired
+// (#1222): no branch — matched or not — yields a platform fact or an
+// unknown, and an unmatched selection stays silent.
 func TestResolveJSBranchGuardPlatform(t *testing.T) {
 	script := `import fs from "node:fs";
 const command = process.argv[2];
@@ -431,37 +417,37 @@ if (command === "verify") {
 		"tools/runtime-control.mjs": script,
 		"runtime-control.mjs":       script,
 	}
-	// packaging entry selects "package": platform hard facts from the
-	// script guard itself, plus the python invocation it performs.
+	// packaging entry selects "package": the python invocation it performs
+	// is a deterministic traced tool requirement, but the script's platform
+	// guard yields no fact and no unknown (#1222).
 	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
 		{Index: 0, Argv: []string{"node", "tools/runtime-control.mjs", "package", "/tmp/x.tar.gz"}, Dir: "."},
 	})
-	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
-		Origin: Origin{File: "tools/runtime-control.mjs", Entry: 0}})
-	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=x64",
-		Origin: Origin{File: "tools/runtime-control.mjs", Entry: 0}})
+	noFactTool(t, s, "platform")
+	noFactTool(t, s, "python")
+	for _, u := range s.Unknowns {
+		if u.Tool == "platform" {
+			t.Fatalf("script platform guard must produce no unknown: %+v", u)
+		}
+	}
 
-	// install entry: same script, different selection — no platform fact
-	// is inherited from the unreachable package branch.
+	// install entry: same script, different selection — the package
+	// branch's python invocation is not inherited, and no platform fact
+	// or unknown appears.
 	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
 		{Index: 0, Argv: []string{"node", "runtime-control.mjs", "install"}, Dir: "."},
 	})
 	noFactTool(t, s, "platform")
+	noFactTool(t, s, "python")
 
-	// Unmatched selection: the branch dimension stays explicitly unknown.
+	// Unmatched selection: no unknown noise (#1222) and no platform fact.
 	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
 		{Index: 0, Argv: []string{"node", "runtime-control.mjs", "other"}, Dir: "."},
 	})
-	found := false
-	for _, u := range s.Unknowns {
-		if u.Cause == UnknownUnparsed && u.Tool == "other" && u.Origin.Entry == 0 {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("unmatched branch must stay unparsed, got %+v", s.Unknowns)
-	}
 	noFactTool(t, s, "platform")
+	if len(s.Unknowns) != 0 {
+		t.Fatalf("unmatched selection must stay silent, got %+v", s.Unknowns)
+	}
 }
 
 // Regression on the real MamaMate design-snapshot shape (aa4ea37, excerpts
@@ -507,27 +493,16 @@ if (command === "verify-workspace") {
 		Origin: Origin{File: "package.json", Entry: 0}})
 	wantFact(t, s, Fact{Kind: FactHard, Tool: "pnpm", Constraint: "lockfile pnpm-lock.yaml",
 		Origin: Origin{File: "pnpm-lock.yaml", Entry: 0}})
-	// Entry 2 selects the package branch: the direct platform guard is a
-	// hard constraint from the script itself; entry 3 (install) gets none.
-	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
-		Origin: Origin{File: "tools/runtime-control.mjs", Entry: 2}})
-	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=x64",
-		Origin: Origin{File: "tools/runtime-control.mjs", Entry: 2}})
+	// Entry 2 selects the package branch: script-source platform guessing
+	// is retired (#1222) — the guard yields no platform fact for any entry,
+	// and entry 3 (install) inherits nothing.
 	for _, f := range s.Facts {
-		if f.Tool == "platform" && f.Origin.Entry == 3 {
-			t.Fatalf("install entry must not inherit package-branch platform: %+v", s.Facts)
+		if f.Tool == "platform" {
+			t.Fatalf("script-source platform facts must stay retired: %+v", s.Facts)
 		}
 	}
-	// gradle is dynamic: unparsed unknown, left for Team review, never a
-	// failed hard constraint.
-	found := false
-	for _, u := range s.Unknowns {
-		if u.Cause == UnknownUnparsed && u.Tool == "gradlew" && u.Origin.Entry == 1 {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("gradlew must stay unparsed, got %+v", s.Unknowns)
+	if len(s.Unknowns) != 0 {
+		t.Fatalf("gradlew and script branches must produce no unknown noise (#1222), got %+v", s.Unknowns)
 	}
 }
 
@@ -602,20 +577,12 @@ done
 		}
 	}
 	// The sh -c deterministic form now parses — no -c unknown; entry 3's
-	// missing root lockfile is a missing unknown, not a failure.
+	// missing root lockfile yields no fact and no unknown (#1222): the
+	// check itself reports the missing lock at run time.
 	for _, u := range s.Unknowns {
-		if u.Tool == "-c" {
-			t.Fatalf("deterministic sh -c must parse, got unknown %+v", s.Unknowns)
+		if u.Tool == "-c" || u.Origin.Entry == 3 {
+			t.Fatalf("deterministic sh -c must parse and a missing lock must stay silent, got unknown %+v", s.Unknowns)
 		}
-	}
-	foundLock := false
-	for _, u := range s.Unknowns {
-		if u.Cause == UnknownMissing && u.Tool == "npm" && u.Origin.File == "package-lock.json" && u.Origin.Entry == 3 {
-			foundLock = true
-		}
-	}
-	if !foundLock {
-		t.Fatalf("expected root lockfile missing unknown, got %+v", s.Unknowns)
 	}
 }
 
@@ -623,6 +590,9 @@ done
 // exact os pins on the same step are a provably empty intersection and
 // must conflict with both sources named; an os pin next to a cpu pin or
 // next to a version pin is a different dimension and never conflicts.
+// With script-source platform guessing retired (#1222), both os sources
+// are declared manifests: the entry's own nearest engines and the engines
+// of a sub-directory the traced shell script provably cds into.
 func TestResolvePlatformDimensionConflicts(t *testing.T) {
 	base := map[string]string{
 		".node-version": "26.13.0\n",
@@ -639,19 +609,20 @@ func TestResolvePlatformDimensionConflicts(t *testing.T) {
 	}
 	entry := []Entry{{Index: 0, Argv: []string{"npm", "ci"}, Dir: "apps/web"}}
 
-	// Same os dimension, disjoint exact pins from two same-level sources
-	// (the traced script's direct platform guard and the entry's nearest
-	// package.json engines): conflict naming both files.
-	script := `if (process.platform !== "win32")
-  throw Error("windows only");
-`
+	// Same os dimension, disjoint exact pins from two manifest sources (the
+	// entry's nearest package.json engines and the engines of a
+	// sub-directory the traced shell script provably cds into): conflict
+	// naming both files.
 	files := map[string]string{
-		".node-version":         "26.13.0\n",
-		"apps/web/package.json": `{"engines":{"os":["linux"]}}`,
-		"apps/web/tool.mjs":     script,
+		".node-version":          "26.13.0\n",
+		"package.json":           `{"engines":{"os":["linux"]}}`,
+		"package-lock.json":      `{}`,
+		"tool.sh":                "#!/bin/sh\nnpm ci\ncd tool\nnpm ci\n",
+		"tool/package.json":      `{"engines":{"os":["win32"]}}`,
+		"tool/package-lock.json": `{}`,
 	}
 	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
-		{Index: 0, Argv: []string{"node", "tool.mjs", "run"}, Dir: "apps/web"},
+		{Index: 0, Argv: []string{"sh", "tool.sh"}, Dir: "."},
 	})
 	if len(s.Conflicts) != 1 || len(s.Conflicts[0].Facts) != 2 {
 		t.Fatalf("disjoint os pins must conflict, got %+v", s.Conflicts)
@@ -759,12 +730,12 @@ go build -o dist/x ./cmd/x
 		Origin: Origin{File: "apps/go.mod", Entry: 0}})
 }
 
-// Lead counterexample 2 (46f8e9a3, js): a process.platform comparison
-// yields a hard Linux condition only when mismatch provably terminates
-// (throw / process.exit) inside the branch selected by the entry's argv.
-// A non-terminating comparison (console.warn) never produces a hard
-// condition — it stays an explicit unknown; the plain install command of
-// the real runtime-control script carries no production platform limit.
+// Lead counterexample 2, migrated to #1222: a process.platform comparison
+// in script source is no longer a constraint source at all. Whatever the
+// consequence shape — a terminating throw, a console.warn continue, or a
+// variable operand — the traced script yields no platform fact and no
+// unknown: dispatch-time platform matching (#1022) reads only declared
+// engines facts, and the entry runs as configured.
 func TestResolveJSTerminationRequired(t *testing.T) {
 	script := `const command = process.argv[2];
 if (command === "package") {
@@ -784,52 +755,28 @@ if (command === "package") {
 		".node-version":     "26.13.0\n",
 		"tools/control.mjs": script,
 	}
-	// package: the guard terminates on mismatch — hard platform facts.
+	for _, sel := range []string{"package", "install", "audit"} {
+		s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+			{Index: 0, Argv: []string{"node", "tools/control.mjs", sel}, Dir: "."},
+		})
+		noFactTool(t, s, "platform")
+		for _, u := range s.Unknowns {
+			if u.Tool == "platform" {
+				t.Fatalf("%s: script platform condition must produce no unknown: %+v", sel, u)
+			}
+		}
+	}
 	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
 		{Index: 0, Argv: []string{"node", "tools/control.mjs", "package"}, Dir: "."},
-	})
-	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
-		Origin: Origin{File: "tools/control.mjs", Entry: 0}})
-	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=x64",
-		Origin: Origin{File: "tools/control.mjs", Entry: 0}})
-
-	// install: the comparison only warns — never a hard condition, and
-	// the unprovable termination is recorded as an explicit unknown.
-	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
-		{Index: 0, Argv: []string{"node", "tools/control.mjs", "install"}, Dir: "."},
-	})
-	for _, f := range s.Facts {
-		if f.Tool == "platform" && f.Kind == FactHard {
-			t.Fatalf("non-terminating comparison must not be a hard condition: %+v", s.Facts)
-		}
-	}
-	found := false
-	for _, u := range s.Unknowns {
-		if u.Cause == UnknownUnparsed && u.Tool == "platform" && u.Origin.File == "tools/control.mjs" && u.Origin.Entry == 0 {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("non-terminating platform comparison must stay an unknown, got %+v", s.Unknowns)
-	}
-
-	// audit: the comparison is against a variable, not a literal — the
-	// constraint cannot be determined, so it stays unknown, not hard.
-	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
-		{Index: 0, Argv: []string{"node", "tools/control.mjs", "audit"}, Dir: "."},
 	})
 	noFactTool(t, s, "platform")
 }
 
-// Lead counterexamples (ceb0dca5 lead verification, TestLead1020HardEvidence):
-// four shapes whose platform condition cannot be proven from the entry must
-// not produce hard platform facts. Each subtest failed against the pre-fix
-// resolver (see artifacts/1020-f1-narrow-before-ea1eb7b7.log) and passes
-// after narrowing to provable recognition. The positive — the real MamaMate
-// runtime-control.mjs package guard (|| of both comparisons, next-line
-// throw, argv-bound selector) — stays hard, install/typecheck stay free of
-// platform facts, and a top-level guard after unmatched branches still
-// applies (scope restored).
+// Lead counterexamples (ceb0dca5 lead verification), migrated to #1222:
+// every shape that once narrowed platform recognition now yields nothing
+// at all — no hard platform fact and no explicit unknown — because
+// script-source platform guessing is retired. The traced tool
+// invocations inside provably reachable branches keep working.
 func TestResolveJSUnprovenPlatformGuards(t *testing.T) {
 	entry := func(script string) Snapshot {
 		files := map[string]string{
@@ -840,62 +787,62 @@ func TestResolveJSUnprovenPlatformGuards(t *testing.T) {
 			{Index: 0, Argv: []string{"node", "tools/control.mjs", "package"}, Dir: "."},
 		})
 	}
+	assertNoPlatform := func(s Snapshot) {
+		t.Helper()
+		noFactTool(t, s, "platform")
+		for _, u := range s.Unknowns {
+			if u.Tool == "platform" {
+				t.Fatalf("script platform condition must produce no unknown: %+v", u)
+			}
+		}
+	}
 
 	t.Run("arbitrary-selector-not-argv", func(t *testing.T) {
 		// The guard variable is not bound to process.argv, so no argv token
-		// can prove the branch selected — the guard is not an entry condition.
-		s := entry(`const mode = detectMode();
+		// can prove the branch selected — and the guard itself proves
+		// nothing either (#1222).
+		assertNoPlatform(entry(`const mode = detectMode();
 if (mode === "package") {
   if (process.platform !== "linux") throw Error("linux only");
 }
-`)
-		noFactTool(t, s, "platform")
+`))
 	})
 
 	t.Run("unrelated-next-throw", func(t *testing.T) {
-		// The guard's consequence is the same-line console.warn; the throw on
-		// the next line is a separate top-level statement of the selected
-		// branch, not the guard's mismatch termination.
-		s := entry(`const command = process.argv[2];
+		assertNoPlatform(entry(`const command = process.argv[2];
 if (command === "package") {
   if (process.platform !== "linux") console.warn("unverified host platform, continuing");
   throw Error("package requires an explicit archive path");
 }
-`)
-		noFactTool(t, s, "platform")
+`))
 	})
 
 	t.Run("guard-conjunction", func(t *testing.T) {
-		// With && the mismatch termination fires only when both comparisons
-		// fail; neither os nor cpu alone is provably hard. Only an || guard
-		// (the real MamaMate package shape) proves each dimension.
-		s := entry(`const command = process.argv[2];
+		assertNoPlatform(entry(`const command = process.argv[2];
 if (command === "package") {
   if (process.platform !== "linux" && process.arch !== "x64") throw Error("unsupported host");
 }
-`)
-		noFactTool(t, s, "platform")
+`))
 	})
 
 	t.Run("uninvoked-function", func(t *testing.T) {
 		// The guard lives inside a function the entry never provably calls;
 		// static tracing must not treat its body as entry control flow.
-		s := entry(`function buildArchive() {
+		assertNoPlatform(entry(`function buildArchive() {
   if (process.platform !== "linux") throw Error("linux only");
 }
 const command = process.argv[2];
 if (command === "package") {
   console.log("packaging");
 }
-`)
-		noFactTool(t, s, "platform")
+`))
 	})
 
-	t.Run("positive-real-shape-and-scope-restore", func(t *testing.T) {
-		// The real MamaMate package branch (|| guard, next-line throw) is
-		// hard on both dimensions; an unmatched earlier branch does not leak,
-		// and a top-level guard after the chain still applies (scope restored
-		// on branch exit).
+	t.Run("terminating-guards-yield-nothing", func(t *testing.T) {
+		// Even the once-hard shapes — an || guard with a next-line throw,
+		// and a top-level guard after the chain — yield no platform fact
+		// and no unknown (#1222); the python invocation in the matched
+		// branch still traces.
 		s := entry(`const command = process.argv[2];
 if (command === "install") {
   await checkWorkspace(runtimeRoot);
@@ -906,33 +853,7 @@ if (command === "install") {
 }
 if (process.platform !== "linux") throw Error("all commands need linux");
 `)
-		wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
-			Origin: Origin{File: "tools/control.mjs", Entry: 0}})
-		wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=x64",
-			Origin: Origin{File: "tools/control.mjs", Entry: 0}})
-		// install argv on the same script: no package-branch platform facts,
-		// but the top-level guard still applies — branch exit restored scope.
-		files := map[string]string{
-			".node-version": "26.13.0\n",
-			"tools/control.mjs": `const command = process.argv[2];
-if (command === "install") {
-  if (process.platform !== "win32") console.warn("unverified host, continuing");
-} else if (command === "package") {
-  if (process.platform !== "linux") throw Error("linux only");
-}
-if (process.platform !== "linux") throw Error("all commands need linux");
-`,
-		}
-		s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
-			{Index: 0, Argv: []string{"node", "tools/control.mjs", "install"}, Dir: "."},
-		})
-		for _, f := range s.Facts {
-			if f.Tool == "platform" && f.Constraint != "os=linux" {
-				t.Fatalf("unselected package branch leaked or warn became hard: %+v", s.Facts)
-			}
-		}
-		wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
-			Origin: Origin{File: "tools/control.mjs", Entry: 0}})
+		assertNoPlatform(s)
 	})
 }
 
@@ -1021,57 +942,65 @@ func TestResolveVersionRangeAndSetConflicts(t *testing.T) {
 		t.Fatalf("an os list and a cpu list are two facts, got %d: %+v", platform, s.Facts)
 	}
 
-	// Disjoint set vs exact pin from a terminating script guard: conflict.
-	guard := `if (process.platform !== "win32")
-  throw Error("windows only");
-`
+	// Disjoint set vs exact pin from two declared manifest sources (the
+	// root engines and a provable sub-directory npm invocation's engines):
+	// conflict. With script-source platform guessing retired (#1222),
+	// every platform fact comes from a manifest.
 	files := map[string]string{
-		".node-version": "26.13.0\n",
-		"package.json":  `{"engines":{"os":["linux","darwin"]}}`,
-		"tool.mjs":      guard,
+		".node-version":          "26.13.0\n",
+		"package.json":           `{"engines":{"os":["linux","darwin"]}}`,
+		"package-lock.json":      `{}`,
+		"tool.sh":                "#!/bin/sh\nnpm ci\ncd tool\nnpm ci\n",
+		"tool/package.json":      `{"engines":{"os":["win32"]}}`,
+		"tool/package-lock.json": `{}`,
 	}
 	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
-		{Index: 0, Argv: []string{"node", "tool.mjs", "run"}, Dir: "."},
+		{Index: 0, Argv: []string{"sh", "tool.sh"}, Dir: "."},
 	})
 	if len(s.Conflicts) != 1 || len(s.Conflicts[0].Facts) != 2 {
 		t.Fatalf("disjoint os set vs pin must conflict, got %+v", s.Conflicts)
 	}
 
 	// Overlapping set vs pin: no provable conflict.
-	files["package.json"] = `{"engines":{"os":["linux","darwin"]}}`
-	files["tool.mjs"] = `if (process.platform !== "linux")
-  throw Error("linux only");
-`
+	files["tool/package.json"] = `{"engines":{"os":["linux"]}}`
 	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
-		{Index: 0, Argv: []string{"node", "tool.mjs", "run"}, Dir: "."},
+		{Index: 0, Argv: []string{"sh", "tool.sh"}, Dir: "."},
 	})
 	if len(s.Conflicts) != 0 {
 		t.Fatalf("overlapping os set and pin must not conflict, got %+v", s.Conflicts)
 	}
 
-	// An exclusion list never produces a provable conflict verdict.
+	// An exclusion list beside a satisfying inclusion list never produces
+	// a provable conflict verdict, and the manifest facts stay recorded.
 	files["package.json"] = `{"engines":{"os":["!win32"]}}`
+	files["tool/package.json"] = `{"engines":{"os":["linux"]}}`
 	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
-		{Index: 0, Argv: []string{"node", "tool.mjs", "run"}, Dir: "."},
+		{Index: 0, Argv: []string{"sh", "tool.sh"}, Dir: "."},
 	})
 	if len(s.Conflicts) != 0 {
 		t.Fatalf("exclusion list must not produce a conflict verdict, got %+v", s.Conflicts)
 	}
-	if len(s.Facts) == 0 {
-		t.Fatalf("exclusion list fact must still be recorded: %+v", s.Facts)
+	platform = 0
+	for _, f := range s.Facts {
+		if f.Tool == "platform" {
+			platform++
+		}
+	}
+	if platform != 2 {
+		t.Fatalf("both manifest os facts must stay recorded, got %+v", s.Facts)
 	}
 }
 
-// The actual MamaMate aa4ea37 entry point: the Lead-supplied verbatim
-// excerpt of apps/mamamate-dsh-host/runtime-control.mjs (see
+// The actual MamaMate aa4ea37 entry point, migrated to #1222: the
+// verbatim excerpt of apps/mamamate-dsh-host/runtime-control.mjs (see
 // acceptance/1020-aa4ea37-runtime-entry.txt). The selector is a
-// destructured binding `const [command, value, expectedFile] =
-// process.argv.slice(2)`, all branching lives inside `async function
+// destructured argv binding, all branching lives inside `async function
 // main()`, and the file executes it via the run-as-main idiom
-// `main().catch(...)`. The `package` command carries the production
-// platform guard (|| + next-line throw) — hard os=linux cpu=x64; the
-// `install` command carries no platform constraint. The selector variable
-// must not stay an unparsed unknown once provably argv-bound.
+// `main().catch(...)`. The `package` command's production platform guard
+// yields no fact and no unknown (#1222) — platform routing is judged only
+// from declared engines facts at dispatch time — while the matched
+// branch's python invocation still traces deterministically, and no
+// selector variable ever stays an unparsed unknown.
 func TestResolveMamaMateVerbatimEntry(t *testing.T) {
 	// Verbatim entry-point excerpt (acceptance/1020-aa4ea37-runtime-entry.txt).
 	verbatim := `async function main() {
@@ -1149,30 +1078,24 @@ if (
 	}
 
 	// package: the actual production packaging entry — the platform guard
-	// is provably selected and provably terminating: hard on both dims.
+	// yields no platform fact and no unknown (#1222); the matched branch's
+	// python invocation is still a deterministic traced tool requirement.
 	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
 		{Index: 0, Argv: []string{"node", "apps/mamamate-dsh-host/runtime-control.mjs", "package", "/tmp/mamamate-dsh-runtime.tar.gz"}, Dir: "."},
 	})
-	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
-		Origin: Origin{File: "apps/mamamate-dsh-host/runtime-control.mjs", Entry: 0}})
-	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=x64",
-		Origin: Origin{File: "apps/mamamate-dsh-host/runtime-control.mjs", Entry: 0}})
-	// The selector is provably argv-bound — not an unparsed unknown.
+	noFactTool(t, s, "platform")
 	for _, u := range s.Unknowns {
 		if u.Tool == "command" || u.Tool == "platform" {
-			t.Fatalf("provably bound selector and terminating guard must not stay unknown: %+v", s.Unknowns)
+			t.Fatalf("provably bound selector and the retired platform guard must not stay unknown: %+v", s.Unknowns)
 		}
 	}
+	noFactTool(t, s, "python")
 
-	// install: the actual host-install entry — no production platform fact.
+	// install: the actual host-install entry — no platform fact either.
 	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
 		{Index: 0, Argv: []string{"node", "runtime-control.mjs", "install"}, Dir: "apps/mamamate-dsh-host"},
 	})
-	for _, f := range s.Facts {
-		if f.Tool == "platform" {
-			t.Fatalf("install entry must carry no platform fact: %+v", s.Facts)
-		}
-	}
+	noFactTool(t, s, "platform")
 	for _, u := range s.Unknowns {
 		if u.Tool == "command" {
 			t.Fatalf("provably bound selector must not stay unknown: %+v", s.Unknowns)
@@ -1180,9 +1103,10 @@ if (
 	}
 }
 
-// Structural guards for the platform-recognition shape, each a small
-// verifiable form: only `if` guards with provably terminating literal
-// comparisons produce hard platform facts.
+// Structural guards for the retired platform-recognition shape (#1222):
+// every small verifiable form — a comparison outside an `if`, an `&&`
+// guard, a === comparison, an unreachable binding — yields no hard
+// platform fact and no unknown at all.
 func TestResolveJSPlatformGuardShape(t *testing.T) {
 	resolve := func(script string) Snapshot {
 		return Resolve(context.Background(), &mapReader{files: map[string]string{
@@ -1192,81 +1116,50 @@ func TestResolveJSPlatformGuardShape(t *testing.T) {
 			{Index: 0, Argv: []string{"node", "tools/control.mjs", "package"}, Dir: "."},
 		})
 	}
-	hasHardPlatform := func(s Snapshot) bool {
-		for _, f := range s.Facts {
-			if f.Kind == FactHard && f.Tool == "platform" {
-				return true
-			}
-		}
-		return false
-	}
-	hasPlatformUnknown := func(s Snapshot) bool {
+	assertNothingPlatform := func(s Snapshot) {
+		t.Helper()
+		noFactTool(t, s, "platform")
 		for _, u := range s.Unknowns {
 			if u.Tool == "platform" {
-				return true
+				t.Fatalf("script platform condition must produce no unknown: %+v", u)
 			}
 		}
-		return false
 	}
 
 	t.Run("comparison-outside-if-not-a-guard", func(t *testing.T) {
-		// A platform comparison outside an `if` guard is not a branch
-		// condition — never a hard fact.
-		s := resolve(`const command = process.argv[2];
+		assertNothingPlatform(resolve(`const command = process.argv[2];
 if (command === "package") {
   console.assert(process.platform !== "linux", "host os");
 }
-`)
-		if hasHardPlatform(s) {
-			t.Fatalf("non-if comparison must not be hard: %+v", s.Facts)
-		}
+`))
 	})
 
-	t.Run("conjunction-stays-explicit-unknown", func(t *testing.T) {
-		// An && guard proves no single dimension; it must surface as an
-		// explicit unknown, not silently vanish.
-		s := resolve(`const command = process.argv[2];
+	t.Run("conjunction-yields-nothing", func(t *testing.T) {
+		assertNothingPlatform(resolve(`const command = process.argv[2];
 if (command === "package") {
   if (process.platform !== "linux" && process.arch !== "x64") throw Error("unsupported host");
 }
-`)
-		if hasHardPlatform(s) {
-			t.Fatalf("&& guard must not be hard: %+v", s.Facts)
-		}
-		if !hasPlatformUnknown(s) {
-			t.Fatalf("&& guard must stay an explicit unknown: %+v", s.Unknowns)
-		}
+`))
 	})
 
-	t.Run("positive-comparison-stays-unknown", func(t *testing.T) {
-		// A === comparison's meaning depends on surrounding control flow —
-		// unprovable, so unknown, never hard.
-		s := resolve(`const command = process.argv[2];
+	t.Run("positive-comparison-yields-nothing", func(t *testing.T) {
+		assertNothingPlatform(resolve(`const command = process.argv[2];
 if (command === "package") {
   if (process.platform === "win32") throw Error("windows only");
 }
-`)
-		if hasHardPlatform(s) {
-			t.Fatalf("=== comparison must not be hard: %+v", s.Facts)
-		}
-		if !hasPlatformUnknown(s) {
-			t.Fatalf("=== comparison must stay an explicit unknown: %+v", s.Unknowns)
-		}
+`))
 	})
 
 	t.Run("binding-inside-uninvoked-function-unprovable", func(t *testing.T) {
 		// An argv binding inside a function the entry never provably calls
 		// is not a reachable binding: its guard stays unprovable.
-		s := resolve(`function hidden() {
+		assertNothingPlatform(resolve(`function hidden() {
   const command = process.argv[2];
   if (command === "package") {
     if (process.platform !== "linux") throw Error("linux only");
   }
 }
 console.log("ready");
-`)
-		if hasHardPlatform(s) {
-			t.Fatalf("unreachable binding must not prove a branch: %+v", s.Facts)
-		}
+`))
 	})
 }

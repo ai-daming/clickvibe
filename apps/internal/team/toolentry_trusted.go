@@ -43,18 +43,3 @@ func replaceToolPATH(env, path []string) []string {
 	item := "PATH=" + strings.Join(path, string(filepath.ListSeparator))
 	return append(overrideEnv(env, []string{item}), item)
 }
-
-// removeConfiguredToolPath keeps the assembled managed environment for
-// member shell calls. Those calls apply the live directory snapshot anew.
-func removeConfiguredToolPath(env, dirs []string) []string {
-	if len(dirs) == 0 {
-		return env
-	}
-	var path []string
-	for _, entry := range filepath.SplitList(toolEnvPath(env)) {
-		if !containsString(dirs, entry) {
-			path = append(path, entry)
-		}
-	}
-	return replaceToolPATH(env, path)
-}

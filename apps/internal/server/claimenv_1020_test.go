@@ -92,8 +92,8 @@ func TestRenderEnvSnapshotKeepsOrigins(t *testing.T) {
 			Origin: checkenv.Origin{File: ".node-version", Entry: 0},
 		}},
 		Unknowns: []checkenv.Unknown{{
-			Tool: "node", Cause: checkenv.UnknownMissing,
-			Origin: checkenv.Origin{File: "missing/.node-version", Entry: 1},
+			Tool: "node", Cause: checkenv.UnknownTruncated,
+			Origin: checkenv.Origin{File: "big/.node-version", Entry: 1},
 		}},
 		Conflicts: []checkenv.Conflict{{
 			Facts: []checkenv.Fact{
@@ -106,7 +106,7 @@ func TestRenderEnvSnapshotKeepsOrigins(t *testing.T) {
 	line := p.Diagnostic(renderEnvSnapshot(snapshot))
 	for _, want := range []string{
 		"node kind=hard constraint=20.11.0 file=.node-version entry=0",
-		"unknown node cause=missing file=missing/.node-version entry=1",
+		"unknown node cause=truncated file=big/.node-version entry=1",
 	} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("diagnostic %q lacks %q", line, want)

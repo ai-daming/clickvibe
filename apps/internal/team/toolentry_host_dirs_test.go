@@ -136,6 +136,7 @@ func TestHostToolConfiguredDirVersionMustSatisfyRequest(t *testing.T) {
 	t.Setenv("PATH", pathDir)
 
 	tk, wt, tmp := unitToolchainTeamWithDirs(t, "", []string{oldDir})
+	writeTextFile(t, filepath.Join(wt, ".node-version"), execprep.DefaultNodeVersion+"\n", 0o600)
 	launch, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "--version"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
 	if err != nil {
 		t.Fatal(err)

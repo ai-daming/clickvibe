@@ -137,8 +137,13 @@ type Request struct {
 	// Cache supplies the managed shared tool cache. nil behaves like an
 	// unconfigured cache and never downloads.
 	Cache CacheSource
-	// Acquire provisions a release. nil uses the production
-	// provision.Acquire; tests may replace it.
+	// Acquire provisions a managed release for a family the host cannot
+	// serve. Production execution preparation is host-only (#1222): runtime
+	// project checks never download, so they leave this nil and a family
+	// with no usable host is a typed missing-tool gap. Only the explicitly
+	// consented platform lifecycle (the Node release acceptance flow) and
+	// tests set Acquire to enable the managed supply path; with Acquire
+	// set, the caller's Cache/Normalize/Guard seams apply unchanged.
 	Acquire func(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error)
 	// Normalize canonicalizes a directory the same way the caller's
 	// sandbox does (symlink-refusing real path). Required whenever Cache
@@ -212,14 +217,12 @@ type Result struct {
 }
 
 // Prepare resolves the managed toolchain for one command. It never starts
-// the command and never runs any of its work: the only side effects are
-// cache entries acquired for an accepted family. An error is a typed
-// *MissingError; nothing is started and nothing was downloaded for a
-// refused family, cache or guard.
+// the command and never runs any of its work. Preparation is host-only
+// unless the caller explicitly supplies Acquire: the only side effects are
+// host probes (and, behind an explicit Acquire, cache entries acquired for
+// an accepted family). An error is a typed *MissingError; nothing is
+// started and nothing was downloaded for a refused family, cache or guard.
 func Prepare(ctx context.Context, req Request) (Result, error) {
-	if req.Acquire == nil {
-		req.Acquire = provision.Acquire
-	}
 	families, err := requestedFamilies(req)
 	if err != nil {
 		return Result{}, err
@@ -355,7 +358,8 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 	// usable the recorded causes follow into the managed fallback's error.
 	attempts := &hostAttempts{}
 	selected, hardErr := (*hostSelection)(nil), error(nil)
-	for _, cand := range req.hostCandidates(bin) {
+	candidates := req.hostCandidates(bin)
+	for _, cand := range candidates {
 		selected, hardErr = tryHostCandidate(ctx, req, tool, bin, exe, command, cand, attempts)
 		if selected != nil || hardErr != nil {
 			break
@@ -364,13 +368,39 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 	if hardErr != nil {
 		return Selection{}, nil, hardErr
 	}
+	if selected == nil && req.Acquire == nil {
+		// An exhausted lookup can prove a missing host entry. A candidate
+		// which was found but refused does not prove absence or say
+		// anything about the Runner's cache configuration.
+		target := ""
+		if req.Requirement != nil {
+			if c, ok := req.Requirement(tool, ""); ok {
+				target = c.Version
+			}
+		}
+		cause := fmt.Errorf("no usable host %s in the trusted tool directories or controlled PATH. Install the tool in a Runner toolchain_paths directory or declare its setup in the project checks", bin)
+		if causes := attempts.join(); causes != "" {
+			cause = fmt.Errorf("%w; host candidates: %s", cause, causes)
+		}
+		stage := StageHostEntry
+		if len(candidates) != 0 {
+			stage = StageSpec
+		}
+		if attempts.npmRejected {
+			stage = StageNPM
+		}
+		return Selection{}, nil, &MissingError{
+			Tool: tool, Version: target, Stage: stage, Command: command, Err: cause,
+		}
+	}
 	target := DefaultVersion(tool)
 	line := false
 	var versionConstraints, npmConstraints []string
 	if selected == nil {
-		// No usable host candidate: recompute the release target as if no
-		// host were available (the compatible default, the compatibility
-		// line or the minimal release in range) before provisioning.
+		// No usable host candidate and the caller enabled managed supply:
+		// recompute the release target as if no host were available (the
+		// compatible default, the compatibility line or the minimal release
+		// in range) before provisioning.
 		if req.Requirement != nil {
 			if c, ok := req.Requirement(tool, ""); ok {
 				if c.Version != "" {
@@ -394,9 +424,13 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 	}
 	hostNPMRejected := attempts.npmRejected
 	if selected != nil {
+		additions := selected.env
+		if selected.release != "" {
+			additions = privateEnv(tool, req.Home, req.Tmp)
+		}
 		return Selection{
 			Tool: tool, Version: target, ActualVersion: selected.version, NPMVersion: selected.npmVersion,
-			Source: selected.source, Entry: selected.entry, Release: selected.release, Env: selected.env,
+			Source: selected.source, Entry: selected.entry, Release: selected.release, Env: additions,
 		}, nil, nil
 	}
 	// No usable host binary (or no candidate that satisfies the requested

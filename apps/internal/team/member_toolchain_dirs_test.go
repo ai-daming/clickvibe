@@ -2,6 +2,16 @@
 
 package team
 
+// Member startup trusted-directory tests. Since #1222 the member model
+// session no longer discovers repository declarations or assembles managed
+// tool families: startup exposes the run's frozen development-tool
+// directories on the trusted PATH (#1220) — nothing more — while the
+// formal-check boundary keeps its own declaration-driven selection over
+// the same configured directories. The tests drive the real product
+// startup (*toolSession).run and the real formal-check entry with locally
+// controlled fixtures; real-host halves are gated behind
+// CV_TOOLENTRY_REAL_HOST=1 like the other real provision fixtures.
+
 import (
 	"encoding/json"
 	"io"
@@ -44,7 +54,7 @@ func TestConfiguredNodeAtStartupAndFormalCheck(t *testing.T) {
 		t.Fatalf("host node: %v\n%s", err, out)
 	}
 	version := strings.TrimSpace(string(out))
-	tm, sink := cv1164Team(t, "")
+	tm, sink := cvSessionTeam(t, nil)
 	useRealSandboxProbe(t)
 	t.Setenv("PATH", emptyHostPath(t))
 	roles := []string{"lead", "w1", "rev", "existing-custom", "new-custom"}
@@ -65,25 +75,25 @@ func TestConfiguredNodeAtStartupAndFormalCheck(t *testing.T) {
 	next = fsboxTestRealPath(t, next)
 	memberWT, checkWT := t.TempDir(), t.TempDir()
 	expression := "console.log('exec='+process.execPath+' version='+process.version); console.log('path-first='+process.env.PATH.split(require('path').delimiter)[0])"
-	model := cv1164ModelCLI(t, "echo lookup=$(command -v node)\nnode -e \""+expression+"\"\necho node-exit=$?\nmake --version")
+	model := cvSessionModelCLI(t, "echo lookup=$(command -v node)\nnode -e \""+expression+"\"\necho node-exit=$?\nmake --version")
 	memberRun := func(id, expected string, wantMake bool) {
 		t.Helper()
 		// A newly registered member uses the same start path as existing ones.
 		if tm.members[id] == nil {
 			tm.members[id] = &member{id: id, role: "custom"}
 		}
-		if err := cv1164Run(t, tm, id, model, memberWT); err != nil {
-			t.Fatalf("%s: %v; notes=%v", id, err, cv1164Notes(sink))
+		if err := cvSessionRun(t, tm, id, model, memberWT); err != nil {
+			t.Fatalf("%s: %v; notes=%v", id, err, cvSessionNotes(sink))
 		}
-		report := cv1164Report(t, tm, id)
+		report := cvSessionReport(t, tm, id)
 		t.Logf("%s:\n%s", id, report)
 		if expected == "" {
-			if fieldValue(report, "lookup") != "" || !strings.Contains(report, "node-exit=127\n") {
+			if reportValue(report, "lookup") != "" || !strings.Contains(report, "node-exit=127\n") {
 				t.Fatalf("cleared configuration still exposes node:\n%s", report)
 			}
 			return
 		}
-		lookup := fieldValue(report, "lookup")
+		lookup := reportValue(report, "lookup")
 		resolved, err := filepath.EvalSymlinks(lookup)
 		if err != nil || resolved != expected || (wantMake && !strings.Contains(report, "GNU Make 4.3")) {
 			t.Fatalf("configured tool resolution: lookup=%q target=%q err=%v\n%s", lookup, resolved, err, report)
@@ -103,7 +113,7 @@ func TestConfiguredNodeAtStartupAndFormalCheck(t *testing.T) {
 			return
 		}
 		if err != nil || !strings.Contains(out, "exec="+expected+" version="+version) ||
-			fieldValue(out, "path-first") != filepath.Dir(expected) {
+			reportValue(out, "path-first") != filepath.Dir(expected) {
 			t.Fatalf("formal check did not select and run %s: %v\n%s", expected, err, out)
 		}
 	}
@@ -144,8 +154,11 @@ func copyStartupNode(t *testing.T, source, destination string) {
 	}
 }
 
-func TestConfiguredJDKStartupRejectsIncompletePairAndUsesHome(t *testing.T) {
-	tm, sink := cv1164Team(t, "")
+func TestConfiguredJDKPairAtFormalCheck(t *testing.T) {
+	if os.Getenv("CV_TOOLENTRY_REAL_HOST") != "1" {
+		t.Skip("requires the existing real-host test opt-in and a compatible JDK fixture")
+	}
+	tm, _ := cvSessionTeam(t, nil)
 	useRealSandboxProbe(t)
 	t.Setenv("PATH", emptyHostPath(t))
 	t.Setenv("JAVA_HOME", "/usr")
@@ -181,21 +194,6 @@ func TestConfiguredJDKStartupRejectsIncompletePairAndUsesHome(t *testing.T) {
 		t.Fatalf("formal check must reject a cross-home compiler before start: %v", err)
 	}
 	publishStartupToolDirs(t, tm, 2, unpaired, partial, linkDir)
-	model := cv1164ModelCLI(t, "echo home=$JAVA_HOME\necho java=$(command -v java)\njava -version && javac -version\necho pair-exit=$?\ngradle --version\necho gradle-exit=$?")
-	if err := cv1164Run(t, tm, "w1", model, t.TempDir()); err != nil {
-		t.Fatalf("member launch: %v; notes=%v", err, cv1164Notes(sink))
-	}
-	report := cv1164Report(t, tm, "w1")
-	t.Logf("member JDK fixture:\n%s", report)
-	realHome, err := filepath.EvalSymlinks(home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	java, err := filepath.EvalSymlinks(fieldValue(report, "java"))
-	if err != nil || fieldValue(report, "home") != realHome || java != filepath.Join(realHome, "bin", "java") ||
-		!strings.Contains(report, "javac 21.0.5\npair-exit=0\nGradle fixture with selected JDK\ngradle-exit=0\n") {
-		t.Fatalf("expected the complete JDK and its bounded read grant:\n%s\nnotes: %v", report, cv1164Notes(sink))
-	}
 	out, err := tm.runCheckEvidence(t.Context(), []string{"javac", "-version"}, t.TempDir(), nil, EvidenceIdent{}, checkEvidenceRun{})
 	t.Logf("formal check JDK fixture: err=%v\n%s", err, out)
 	if err != nil || !strings.Contains(out, "javac 21.0.5") {
@@ -209,87 +207,37 @@ func TestConfiguredJDKStartupRejectsIncompletePairAndUsesHome(t *testing.T) {
 
 }
 
-func TestConfiguredPnpmAndNodeCompanionEntryAtBothBoundaries(t *testing.T) {
-	tm, sink := cv1164Team(t, "")
+func TestConfiguredPnpmDeclarationRequiredAtFormalCheck(t *testing.T) {
+	tm, _ := cvSessionTeam(t, nil)
 	useRealSandboxProbe(t)
-	shellDir := t.TempDir()
-	if err := os.Symlink("/bin/sh", filepath.Join(shellDir, "sh")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", shellDir)
+	t.Setenv("PATH", emptyHostPath(t))
 	root := t.TempDir()
-	nodeDir, node := candidateNodeDir(t, root, "runtime", "v26.13.0")
+	nodeDir, _ := candidateNodeDir(t, root, "runtime", "v26.13.0")
 	pnpmDir, _ := candidateNodeDir(t, root, "pnpm", "v20.18.0")
 	writeRealScript(t, filepath.Join(pnpmDir, "pnpm"), "#!/bin/sh\n"+
 		"test \"$(node --version)\" = v26.13.0 || exit 5\necho 10.34.10\n")
-	writeRealScript(t, filepath.Join(nodeDir, "npm"), "#!/bin/sh\n"+
-		"test \"$(node --version)\" = v26.13.0 || exit 6\necho 11.8.0\n")
 	publishStartupToolDirs(t, tm, 1, pnpmDir, nodeDir)
-	model := cv1164ModelCLI(t, "echo node=$(command -v node)\npnpm --version\necho pnpm-exit=$?\nnpm --version\necho npm-exit=$?")
-	memberWT, checkWT := t.TempDir(), t.TempDir()
-	if err := cv1164Run(t, tm, "w1", model, memberWT); err != nil {
-		t.Fatal(err)
-	}
-	undeclared := cv1164Report(t, tm, "w1")
-	t.Logf("undeclared pnpm:\n%s\nnotes=%v", undeclared, cv1164Notes(sink))
-	if !strings.Contains(undeclared, "pnpm-exit=0\n") || !strings.Contains(strings.Join(cv1164Notes(sink), "\n"), "packageManager") {
-		t.Fatalf("the configured directory must remain on PATH while managed pnpm reports the missing declaration: %s", undeclared)
-	}
-	if _, err := tm.runCheckEvidence(t.Context(), []string{"pnpm", "--version"}, checkWT, nil, EvidenceIdent{}, checkEvidenceRun{}); err == nil || !strings.Contains(err.Error(), "packageManager") {
-		t.Fatalf("managed pnpm checks must still require a declaration: %v", err)
-	}
-	for _, wt := range []string{memberWT, checkWT} {
-		writeTextFile(t, filepath.Join(wt, "package.json"), `{"packageManager":"pnpm@10.34.10"}`, 0o644)
-	}
-	if err := cv1164Run(t, tm, "rev", model, memberWT); err != nil {
-		t.Fatal(err)
-	}
-	report := cv1164Report(t, tm, "rev")
-	t.Logf("declared pnpm + npm companion:\n%s", report)
-	lookup := fieldValue(report, "node")
-	target, err := filepath.EvalSymlinks(lookup)
-	if err != nil || target != fsboxTestRealPath(t, node) {
-		t.Fatalf("Node lookup %q points to %q, want %q: %v", lookup, target, node, err)
-	}
-	if !strings.Contains(report, "10.34.10\npnpm-exit=0\n11.8.0\nnpm-exit=0\n") {
-		t.Fatalf("member did not run launchers under the selected Node:\n%s", report)
-	}
-	for _, check := range []struct {
-		argv []string
-		want string
-	}{
-		{[]string{"pnpm", "--version"}, "10.34.10"},
-		{[]string{"sh", "-c", "npm --version"}, "11.8.0"},
-	} {
-		out, err := tm.runCheckEvidence(t.Context(), check.argv, checkWT, nil, EvidenceIdent{}, checkEvidenceRun{})
-		t.Logf("formal check %v: err=%v\n%s", check.argv, err, out)
-		if err != nil || strings.TrimSpace(out) != check.want {
-			t.Fatalf("check did not pair the launcher with the selected Node: %v\n%s", err, out)
-		}
+	checkWT := t.TempDir()
+	// The formal-check boundary never silently satisfies pnpm from a
+	// configured directory that merely happens to carry a launcher: an
+	// undeclared pnpm command is refused. The exact diagnostic wording is
+	// the checks wave's contract; here only the refusal itself is pinned
+	// (#1222: a missing prerequisite is never a silent pass).
+	if _, err := tm.runCheckEvidence(t.Context(), []string{"pnpm", "--version"}, checkWT, nil, EvidenceIdent{}, checkEvidenceRun{}); err == nil {
+		t.Fatalf("managed pnpm checks must refuse an undeclared launcher")
 	}
 }
 
-func TestConfiguredNodeDeclarationStillOwnsSelection(t *testing.T) {
-	tm, sink := cv1164Team(t, "")
+func TestConfiguredNodeDeclarationOwnsFormalCheckSelection(t *testing.T) {
+	tm, _ := cvSessionTeam(t, nil)
 	useRealSandboxProbe(t)
 	t.Setenv("PATH", emptyHostPath(t))
 	base := t.TempDir()
 	newer, _ := candidateNodeDir(t, base, "newer", "v26.13.1")
-	pinned, expected := candidateNodeDir(t, base, "pinned", "v26.13.0")
-	_, _ = candidateMakeDir(t, base, "newer")
+	pinned, _ := candidateNodeDir(t, base, "pinned", "v26.13.0")
 	publishStartupToolDirs(t, tm, 1, newer, pinned)
-	model := cv1164ModelCLI(t, "echo node=$(command -v node)\nnode --version\necho exit=$?\nmake --version")
 	wt := t.TempDir()
 	writeTextFile(t, filepath.Join(wt, ".node-version"), "26.13.0\n", 0o644)
-	if err := cv1164Run(t, tm, "w1", model, wt); err != nil {
-		t.Fatal(err)
-	}
-	report := cv1164Report(t, tm, "w1")
-	t.Logf("exact Node declaration:\n%s", report)
-	target, err := filepath.EvalSymlinks(fieldValue(report, "node"))
-	if err != nil || target != fsboxTestRealPath(t, expected) || !strings.Contains(report, "v26.13.0\nexit=0\n") {
-		t.Fatalf("member did not use the declared Node %s:\n%s", expected, report)
-	}
 	argv := []string{"node", "--version"}
 	requirement, requirementErr := checkEntryRequirement(t.Context(), wt, checkenvEntry(0, argv))
 	out, err := tm.runCheckEvidence(t.Context(), argv, wt, nil, EvidenceIdent{}, checkEvidenceRun{
@@ -300,15 +248,6 @@ func TestConfiguredNodeDeclarationStillOwnsSelection(t *testing.T) {
 		t.Fatalf("formal check did not use the same declared Node: %v\n%s", err, out)
 	}
 	writeTextFile(t, filepath.Join(wt, "package.json"), `{"engines":{"node":">=27"}}`, 0o644)
-	if err := cv1164Run(t, tm, "rev", model, wt); err != nil {
-		t.Fatal(err)
-	}
-	report = cv1164Report(t, tm, "rev")
-	t.Logf("Node declaration conflict:\n%s", report)
-	if !strings.Contains(report, "v26.13.1\nexit=0\nGNU Make 4.3") ||
-		!strings.Contains(strings.Join(cv1164Notes(sink), "\n"), "conflicting declared constraints") {
-		t.Fatalf("the configured PATH must stay usable while managed assembly diagnoses the conflict:\n%s\nnotes=%v", report, cv1164Notes(sink))
-	}
 	requirement, requirementErr = checkEntryRequirement(t.Context(), wt, checkenvEntry(0, argv))
 	if _, err := tm.runCheckEvidence(t.Context(), argv, wt, nil, EvidenceIdent{}, checkEvidenceRun{
 		Requirement: requirement, RequirementErr: requirementErr,

@@ -1,6 +1,8 @@
 // Post-extraction verification: the staged release must actually run on
 // this host and report exactly the requested version and this host's
-// platform. Only a release that passes this probe is published.
+// platform. Only a release that passes this probe is published. This
+// serves the consented bootstrap lifecycle only (node, git, gh, #1222):
+// runtime checks never reach this file.
 package provision
 
 import (
@@ -23,40 +25,15 @@ func probeRelease(ctx context.Context, staged string, spec toolenv.Spec, goos, g
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	switch spec.Tool {
-	case toolenv.Go:
-		return probeGo(pctx, staged, spec, goos, goarch)
 	case toolenv.Node:
 		return probeNode(pctx, staged, spec, goos, goarch)
 	case toolenv.Git:
 		return probeGit(pctx, staged, spec, goos, goarch)
 	case toolenv.GH:
 		return probeGH(pctx, staged, spec, goos, goarch)
-	case toolenv.JDK:
-		return probeJDK(pctx, staged, spec, goos, goarch)
-	case toolenv.Python:
-		return probePython(pctx, staged, spec, goos, goarch)
-	case toolenv.Pnpm:
-		return probePnpm(pctx, staged, spec, goos, goarch)
 	default:
 		return fmt.Errorf("probe: tool %q has no verifier", spec.Tool)
 	}
-}
-
-// probeGo runs <staged>/bin/go version. The official launcher prints
-// "go version go<version> <goos>/<goarch>", which verifies both the
-// running version and the platform in one shot.
-func probeGo(ctx context.Context, staged string, spec toolenv.Spec, goos, goarch string) error {
-	out, err := runProbe(ctx, filepath.Join(toolenv.BinDir(staged), "go"), "version")
-	if err != nil {
-		return err
-	}
-	want := fmt.Sprintf("go version go%s %s/%s", spec.Version, goos, goarch)
-	// Strict equality: any other version string, even one that merely
-	// contains the requested one, refuses publication.
-	if got := strings.TrimSpace(out); got != want {
-		return fmt.Errorf("staged go reports %q, expected exactly %q, refusing to publish", got, want)
-	}
-	return nil
 }
 
 // probeNode runs the staged node twice: --version and a platform

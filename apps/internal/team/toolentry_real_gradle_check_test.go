@@ -338,7 +338,7 @@ func TestRealGradleWrapperCompileCheckFromConfiguredJDKDir(t *testing.T) {
 	memberArgv := append([]string{cliBin, memberID, memberWt},
 		"compileJava", "compileTestJava", "--no-daemon")
 	if _, _, err := newSession(memberCtx, tk, tk.members[memberID], false).run(memberArgv, memberWt, "", launchSwitch{}); err != nil {
-		t.Fatalf("member real Gradle build (second cwd, real session-member launch) failed: %v", err)
+		t.Fatalf("member real Gradle build (second cwd, real session-member launch) failed: %v\n%s", err, memberGradleReport(t, tk, memberID))
 	}
 	memberReport := memberGradleReport(t, tk, memberID)
 	if code := memberGradleExit(memberReport); code != "0" {

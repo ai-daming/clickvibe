@@ -229,10 +229,10 @@ func TestShasumsEntry(t *testing.T) {
 func TestFetchLimitedRefusesNonOfficialSources(t *testing.T) {
 	// Plain http and non-official hosts are refused before any network
 	// request leaves the process.
-	if _, err := fetchLimited(context.Background(), "http://go.dev/dl/x", goHosts, 100); err == nil || !strings.Contains(err.Error(), "refusing non-official") {
+	if _, err := fetchLimited(context.Background(), "http://nodejs.org/dist/x", nodeHosts, 100); err == nil || !strings.Contains(err.Error(), "refusing non-official") {
 		t.Fatalf("http source must be refused: %v", err)
 	}
-	if _, err := fetchLimited(context.Background(), "https://mirror.example.com/go.tar.gz", goHosts, 100); err == nil || !strings.Contains(err.Error(), "refusing non-official") {
+	if _, err := fetchLimited(context.Background(), "https://mirror.example.com/node.tar.gz", nodeHosts, 100); err == nil || !strings.Contains(err.Error(), "refusing non-official") {
 		t.Fatalf("non-official host must be refused: %v", err)
 	}
 	// A running https-less server is unreachable by policy, proving the

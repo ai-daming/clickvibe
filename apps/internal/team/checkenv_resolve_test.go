@@ -125,7 +125,7 @@ func TestLogCheckEnvSnapshotIsAdvisoryNotCheck(t *testing.T) {
 	sink := &memSink{}
 	tm := &team{sink: sink}
 	snap := checkenv.Snapshot{
-		Unknowns: []checkenv.Unknown{{Tool: "-c", Cause: checkenv.UnknownUnparsed, Origin: checkenv.Origin{Entry: 0}}},
+		Unknowns: []checkenv.Unknown{{Tool: "node", Cause: checkenv.UnknownError, Origin: checkenv.Origin{File: ".node-version", Entry: 0}}},
 	}
 	tm.logCheckEnvSnapshot("/wt", snap)
 	sink.mu.Lock()
@@ -172,7 +172,7 @@ func TestLogCheckEnvSnapshotSectionsAreBoundedAndAttributed(t *testing.T) {
 			{Kind: checkenv.FactHard, Tool: "node", Constraint: "26.13.0", Origin: checkenv.Origin{File: ".node-version", Entry: 0}},
 			{Kind: checkenv.FactRecommended, Tool: "npm", Constraint: ">=10", Origin: checkenv.Origin{File: "apps/web/package.json", Entry: 0}},
 		},
-		Unknowns: []checkenv.Unknown{{Tool: "npm", Cause: checkenv.UnknownMissing, Origin: checkenv.Origin{File: "apps/web/package-lock.json", Entry: 0}}},
+		Unknowns: []checkenv.Unknown{{Tool: "npm", Cause: checkenv.UnknownTruncated, Origin: checkenv.Origin{File: "apps/web/package-lock.json", Entry: 0}}},
 		Conflicts: []checkenv.Conflict{{
 			Facts: []checkenv.Fact{
 				{Kind: checkenv.FactHard, Tool: "node", Constraint: "26.13.0", Origin: checkenv.Origin{File: ".node-version", Entry: 0}},
@@ -186,7 +186,7 @@ func TestLogCheckEnvSnapshotSectionsAreBoundedAndAttributed(t *testing.T) {
 	for _, want := range []string{
 		"entry 0: node 26.13.0 (from .node-version)",
 		"non-gating environment facts",
-		"unknown (missing, from apps/web/package-lock.json)",
+		"unknown (truncated, from apps/web/package-lock.json)",
 		"environment fact conflicts",
 		"declared root vs CI example",
 	} {

@@ -22,9 +22,8 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
-	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
-	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 	"slices"
 )
 
@@ -35,17 +34,15 @@ func TestPrepareToolchainWrappedShellExtraFamily(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture harness is Unix-shaped")
 	}
-	cachePath := filepath.Join(t.TempDir(), "tools")
-	root := ensureToolsLayout(t, cachePath)
-	stubProvision(t, func(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		release := writeFakeRelease(t, root, spec, "#!/bin/sh\nexec /bin/echo released \"$@\"\n")
-		return &provision.Installation{Dir: release}, nil
-	})
-	tk, wt, tmp := unitToolchainTeam(t, cachePath)
+	// Host-only (#1222): the provably invoked node family resolves through
+	// the launch env's controlled PATH.
+	nodeBin := filepath.Join(t.TempDir(), "node-bin")
+	writeHostTool(t, nodeBin, "node", "#!/bin/sh\necho released \"$@\"\n")
+	tk, wt, tmp := unitToolchainTeam(t, "")
 	if err := os.WriteFile(filepath.Join(wt, "run.sh"), []byte("#!/bin/sh\nnode -p 'process.version'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	env := []string{"PATH=" + emptyHostPath(t), "TMPDIR=" + tmp}
+	env := []string{"PATH=" + nodeBin, "TMPDIR=" + tmp}
 	families := CheckEntryFamilies(context.Background(), wt, checkenv.Entry{Index: -1, Argv: []string{"bash", "run.sh"}, Dir: "."})
 	if len(families) != 1 || families[0] != toolenv.Node {
 		t.Fatalf("CheckEntryFamilies(bash run.sh) = %v, want [node]", families)
@@ -60,14 +57,14 @@ func TestPrepareToolchainWrappedShellExtraFamily(t *testing.T) {
 	}
 	found := false
 	for _, sel := range res.Selections {
-		if sel.Tool == toolenv.Node && sel.Source == "managed" {
+		if sel.Tool == toolenv.Node && sel.Source == execprep.SourceHost {
 			found = true
 		}
 	}
 	if !found {
 		t.Fatalf("node family not prepared: %+v", res.Selections)
 	}
-	// The additions put the prepared node release bin on the child PATH
+	// The additions put the selected node bin on the child PATH
 	// without touching the wrapper.
 	path, _ := toolEnvLookup(res.Additions, "PATH")
 	if path == "" {
@@ -89,28 +86,17 @@ func TestModelLauncherNodeShebangEmptyPath(t *testing.T) {
 	if err != nil {
 		t.Skip("no host node for the fixture interpreter")
 	}
-	cachePath := filepath.Join(t.TempDir(), "tools")
-	root := ensureToolsLayout(t, cachePath)
-	// The managed release's node entry is the real host interpreter copied
-	// into the release tree, so the fixture runs a real interpreter without
-	// any download and without leaving the granted tree: the Linux fsbox
-	// boundary is default-deny (#1017), so a dispatch to an ungranted host
-	// path would fail inside the sandbox.
-	stubProvision(t, func(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		release := writeFakeRelease(t, root, spec, "#!/bin/sh\n")
-		bin := filepath.Join(toolenv.BinDir(release), "node")
-		if err := os.Remove(bin); err != nil {
-			t.Fatal(err)
-		}
-		if err := copyFileReal(bin, realNode); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(bin, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		return &provision.Installation{Dir: release}, nil
-	})
+	// The trusted tool directory carries the host interpreter: the launch
+	// env PATH is explicitly empty, so the shebang's `env node` dispatch
+	// must resolve through the prepared additions (the frozen
+	// toolchain_paths snapshot), never the ambient environment.
+	realNode, err = filepath.EvalSymlinks(realNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeBin := filepath.Dir(realNode)
 	dir := t.TempDir()
+	tk := &team{dir: dir, job: protocol.Job{ToolchainDirs: &protocol.ToolchainDirs{Dirs: []string{nodeBin}}}}
 	launcher := filepath.Join(dir, "model-cli")
 	if err := os.WriteFile(launcher, []byte("#!/usr/bin/env node\nprocess.stdout.write('model-launcher-node-ok:' + process.version);\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -132,7 +118,11 @@ func TestModelLauncherNodeShebangEmptyPath(t *testing.T) {
 	}
 
 	env := []string{"PATH=", "TMPDIR=" + dir, "HOME=" + filepath.Join(dir, "auth-home"), "CLAUDE_CONFIG_DIR=" + filepath.Join(dir, "auth-home")}
-	res, err := (&team{dir: dir, cachePath: cachePath}).prepareToolchain(context.Background(), []string{launcher}, dir, dir, env, nil, families, nil)
+	launchCtx, env, err := tk.prepareToolchainEnv(t.Context(), dir, dir, env, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := tk.prepareToolchain(launchCtx, []string{launcher}, dir, dir, env, nil, families, nil)
 	if err != nil {
 		t.Fatalf("prepareToolchain: %v", err)
 	}
@@ -151,7 +141,7 @@ func TestModelLauncherNodeShebangEmptyPath(t *testing.T) {
 		t.Fatalf("model identity config env lost: %v", env)
 	}
 	var out bytes.Buffer
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(withToolReadGrants(launchCtx, res.Selections), 60*time.Second)
 	defer cancel()
 	if _, err := runModelIsolated(ctx, res.Launch, nil, dir, "", env, nil, &out, nil, nil, nil, nil); err != nil {
 		t.Fatalf("real sandbox launch: %v", err)
@@ -169,13 +159,11 @@ func TestShellEntryWrappedProgram(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture harness is Unix-shaped")
 	}
-	cachePath := filepath.Join(t.TempDir(), "tools")
-	root := ensureToolsLayout(t, cachePath)
-	stubProvision(t, func(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-		release := writeFakeRelease(t, root, spec, "#!/bin/sh\nexec /bin/echo wrapped-go \"$@\"\n")
-		return &provision.Installation{Dir: release}, nil
-	})
-	tk, wt, tmp := unitToolchainTeam(t, cachePath)
+	// Host-only (#1222): the provably invoked go family resolves through
+	// the launch env's controlled PATH.
+	goBin := filepath.Join(t.TempDir(), "go-bin")
+	writeHostTool(t, goBin, "go", "#!/bin/sh\necho wrapped-go \"$@\"\n")
+	tk, wt, tmp := unitToolchainTeam(t, "")
 	if err := os.WriteFile(filepath.Join(wt, "wrap.sh"), []byte("#!/bin/sh\ngo version\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +172,7 @@ func TestShellEntryWrappedProgram(t *testing.T) {
 	if len(families) != 1 || families[0] != toolenv.Go {
 		t.Fatalf("checkEntryFamilies = %v, want [go]", families)
 	}
-	env := []string{"PATH=" + emptyHostPath(t), "TMPDIR=" + tmp}
+	env := []string{"PATH=" + goBin, "TMPDIR=" + tmp}
 	res, err := tk.prepareToolchain(context.Background(), argv, wt, tmp, env, nil, families, nil)
 	if err != nil {
 		t.Fatalf("prepareToolchain: %v", err)
@@ -195,7 +183,7 @@ func TestShellEntryWrappedProgram(t *testing.T) {
 	}
 	found := false
 	for _, sel := range res.Selections {
-		if sel.Tool == toolenv.Go && sel.Source == "managed" {
+		if sel.Tool == toolenv.Go && sel.Source == execprep.SourceHost {
 			found = true
 		}
 	}

@@ -114,10 +114,17 @@ func sandboxArgvEnvReadOnly(_ context.Context, argv []string, dir string, writab
 func sandboxArgvCommandReadGrantReadOnly(ctx context.Context, argv []string, dir string, writable, readable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
 	dirs := trustedToolDirsFromContext(ctx)
 	if len(dirs) > 0 && len(argv) > 0 {
-		if err := checkConfiguredToolTarget(ctx, argv[0], env, dirs); err != nil {
+		runtimes, javaHome := procenv.TrustedToolRuntimeRoots(dirs, dir, writable)
+		runtimeReads := append(append([]string(nil), toolReadGrants(ctx)...), runtimes...)
+		if err := CheckConfiguredToolTarget(argv[0], env, dirs, runtimeReads); err != nil {
 			return nil, nil, nil, err
 		}
 		readable = append(append([]string(nil), readable...), dirs...)
+		readable = append(readable, runtimes...)
+		if envEntryValue(env, "JAVA_HOME") == "" && javaHome != "" {
+			java := []string{"JAVA_HOME=" + javaHome}
+			env = append(overrideEnv(env, java), java...)
+		}
 	}
 	grants := append(sandboxReadOnlyFromContext(ctx), readable...)
 	// A service project launch (#1221) records its state path in the launch
@@ -130,7 +137,9 @@ func sandboxArgvCommandReadGrantReadOnly(ctx context.Context, argv []string, dir
 	return boxed, append([]string(nil), argv...), env, nil
 }
 
-func checkConfiguredToolTarget(ctx context.Context, program string, env, dirs []string) error {
+// CheckConfiguredToolTarget enforces the trusted-directory symlink policy
+// before a selected executable is granted to the macOS sandbox.
+func CheckConfiguredToolTarget(program string, env, dirs, runtimeReads []string) error {
 	path, _ := envEntry(env, "PATH")
 	entry, err := procenv.ExecutableLookup(program, filepath.SplitList(path))
 	if err != nil {
@@ -144,7 +153,7 @@ func checkConfiguredToolTarget(ctx context.Context, program string, env, dirs []
 		if err != nil {
 			return fmt.Errorf("trusted tool dirs: sandbox selection: executable target is unavailable")
 		}
-		for _, grant := range append(append([]string(nil), dirs...), toolReadGrants(ctx)...) {
+		for _, grant := range append(append([]string(nil), dirs...), runtimeReads...) {
 			if containsPath(grant, real) {
 				return nil
 			}

@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -201,16 +200,6 @@ type toolSession struct {
 	conclIdent    EvidenceIdent     // the formal conclusion record's preallocated identity; Seq 0 otherwise
 	execBodies    map[string]string // cv_exec's run bodies (exit report, full stdout); nil otherwise
 	execGaps      []string          // cv_exec's capture gaps (version, start, interruption, drain); nil otherwise
-
-	// The launch's assembled member environment (member base plus the
-	// declared-toolchain additions) and its selections. Written once in run
-	// before the model process starts and only read by the tool handler
-	// afterwards, so concurrent cv_exec calls are read-only safe; both are
-	// per-launch values that die with the session — the next member turn
-	// reassembles from the current declarations. nil without launch
-	// assembly (handoff, idle board, review reply).
-	memberLaunchEnv  []string
-	memberLaunchSels []execprep.Selection
 
 	handoff         *memberHandoffCapture
 	contextLaunch   memberContextLaunch
@@ -421,21 +410,6 @@ func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSessio
 		mb.ping()
 	}
 	return &toolSession{ctx: ctx, team: t, me: m, gen: gen, nativeEpoch: nativeEpoch, reply: reply, defs: memberTools(t, m, reply), prog: newProgressTracker(), receipts: map[string]receipt{}, mb: mb}
-}
-
-// execEnv returns the member environment cv_exec runs under. A session
-// that launched with declared-toolchain assembly reuses the environment
-// already assembled for that launch — the same PATH/JAVA_HOME/GOTOOLCHAIN
-// additions and selected read-only grants the member process sees — without
-// re-resolving, re-probing or re-provisioning anything (#1164): an earlier
-// per-command memberEnv call rebuilt the base environment and silently
-// dropped the launch additions. Sessions without launch assembly keep the
-// plain member base environment.
-func (s *toolSession) execEnv() ([]string, error) {
-	if s.memberLaunchEnv != nil {
-		return s.memberLaunchEnv, nil
-	}
-	return s.team.memberEnv(s.me)
 }
 
 func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Result {
@@ -658,16 +632,11 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		if err := json.Unmarshal(fields["command"], &cmd); err != nil {
 			return "", err
 		}
-		env, err := s.execEnv()
+		env, err := s.team.memberEnv(s.me)
 		if err != nil {
 			return "", err
 		}
-		// The launch's declared-toolchain selections travel as explicit
-		// read grants again, so a command touching a selected managed
-		// release passes the default-deny read boundary exactly like the
-		// member process does (#1164).
-		execCtx := withToolReadGrants(s.withWorkspaceHistory(s.ctx), s.memberLaunchSels)
-		execCtx, env, closeHome, err := s.prepareExecHome(execCtx, env)
+		execCtx, env, closeHome, err := s.prepareExecHome(s.withWorkspaceHistory(s.ctx), env)
 		if err != nil {
 			return "", err
 		}

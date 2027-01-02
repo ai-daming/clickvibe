@@ -235,7 +235,7 @@ func TestPrepareHostSelectionFacts(t *testing.T) {
 		defer res.Close()
 		sel := res.Selections[0]
 		wantEntry, _ := filepath.Abs(filepath.Join(binDir, "npm"))
-		if sel.Tool != toolenv.Node || sel.Version != DefaultNodeVersion || sel.Source != SourceHost || sel.Entry != wantEntry {
+		if sel.Tool != toolenv.Node || sel.Version != "26.13.1" || sel.Source != SourceHost || sel.Entry != wantEntry {
 			t.Fatalf("selection = %+v, want host npm %q", sel, wantEntry)
 		}
 		if len(sel.Env) != 0 || len(res.Additions) != 0 {
@@ -529,7 +529,8 @@ func TestPrepareMissingCacheTypedAndBounded(t *testing.T) {
 	}
 	_, err := Prepare(context.Background(), Request{
 		Argv: []string{"go", "test"}, Worktree: wt, Tmp: tmp,
-		Cache: func() (string, string, string) { return "", "", "" },
+		Cache:   func() (string, string, string) { return "", "", "" },
+		Acquire: provision.Acquire,
 	})
 	me := requireMissing(t, err)
 	if me.Tool != toolenv.Go || me.Version != DefaultGoVersion || me.Stage != StageCache || me.Command != "go" {
@@ -545,6 +546,7 @@ func TestPrepareMissingCacheTypedAndBounded(t *testing.T) {
 		Cache: func() (string, string, string) {
 			return filepath.Join(base, "go-build"), "", longIssue
 		},
+		Acquire: provision.Acquire,
 	})
 	me = requireMissing(t, err)
 	if me.Stage != StageCache || me.Tool != toolenv.Node {

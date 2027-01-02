@@ -27,12 +27,52 @@ func GoRootForExe(entry string) (string, bool) {
 	return root, true
 }
 
+// TrustedToolRuntimeRoots finds the runtime payload of a Go or JDK bin
+// directory explicitly configured by the Runner, and the first JDK home.
+// The parent must pass the same trust and writable-overlap checks.
+func TrustedToolRuntimeRoots(dirs []string, work string, writable []string) (roots []string, javaHome string) {
+	for _, dir := range dirs {
+		if filepath.Base(dir) != "bin" {
+			continue
+		}
+		root := filepath.Dir(dir)
+		validated, err := TrustedToolDirs([]string{root}, work, writable)
+		if err != nil {
+			continue
+		}
+		switch {
+		case isJDKRoot(root):
+			if javaHome == "" {
+				javaHome = validated[0]
+			}
+		case isGoRoot(root, ""):
+		default:
+			continue
+		}
+		roots = append(roots, validated...)
+	}
+	return roots, javaHome
+}
+
+// isJDKRoot verifies the release metadata, runtime modules and launcher
+// of a dedicated JDK installation.
+func isJDKRoot(dir string) bool {
+	if !regularExecutable(filepath.Join(dir, "bin", "java")) ||
+		!regularFile(filepath.Join(dir, "lib", "modules")) ||
+		!regularFile(filepath.Join(dir, "release")) {
+		return false
+	}
+	raw, err := readSmallFile(filepath.Join(dir, "release"), 4096)
+	return err == nil && strings.Contains(string(raw), `JAVA_VERSION="`)
+}
+
 // isGoRoot verifies the Go distribution layout: VERSION naming a go1.x
 // release, bin/go, pkg/tool and src.
 func isGoRoot(dir, realExe string) bool {
 	if !regularExecutable(filepath.Join(dir, "bin", "go")) ||
 		!directory(filepath.Join(dir, "pkg", "tool")) ||
-		!directory(filepath.Join(dir, "src")) {
+		!directory(filepath.Join(dir, "src")) ||
+		!regularFile(filepath.Join(dir, "VERSION")) {
 		return false
 	}
 	if realExe != "" {

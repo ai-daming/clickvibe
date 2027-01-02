@@ -1,9 +1,11 @@
-// Lead re-verification fixtures (round of 673f0f8b): three Node scripts
-// that all exit 0 on a non-win32 host — an earlier matched else-if branch,
-// a braceless if(false) guarding the next statement, and a throw recovered
-// by a local catch. None of them proves an os=win32 hard condition: the
-// first two never execute their guard on the selected path, the third does
-// not terminate on mismatch because the catch recovers it.
+// Lead re-verification fixtures, migrated to #1222: JS source platform
+// guards are no longer a fact source at all. Three Node scripts that all
+// exit 0 on a non-win32 host — an earlier matched else-if branch, a
+// braceless if(false) guarding the next statement, and a throw recovered
+// by a local catch — and the once-hard proven terminating guard now all
+// yield no platform fact and no unknown: platform routing is judged only
+// from declared engines facts at dispatch time (#1022), never guessed from
+// script sources (#1222).
 package checkenv
 
 import (
@@ -12,15 +14,22 @@ import (
 )
 
 // runLeadEntry resolves one entry.mjs with the given argv and asserts that
-// no hard platform fact was produced.
+// no platform fact and no platform unknown was produced: a custom script's
+// platform condition proves nothing statically, so claim and @checks stay
+// free of unparsed noise and of wrong blocking.
 func runLeadEntry(t *testing.T, script string, args ...string) *Snapshot {
 	t.Helper()
 	s := Resolve(context.Background(), &mapReader{files: map[string]string{"entry.mjs": script}}, []Entry{
 		{Index: 0, Argv: append([]string{"node", "entry.mjs"}, args...), Dir: "."},
 	})
 	for _, f := range s.Facts {
-		if f.Tool == "platform" && f.Kind == FactHard {
+		if f.Tool == "platform" {
 			t.Fatalf("unexpected platform fact %+v", f)
+		}
+	}
+	for _, u := range s.Unknowns {
+		if u.Tool == "platform" {
+			t.Fatalf("unexpected platform unknown %+v", u)
 		}
 	}
 	return &s
@@ -50,29 +59,22 @@ if (command === "package") {
 	})
 
 	// A throw recovered by a local catch clause does not terminate on
-	// mismatch: the guard stays an explicit unknown, never a hard fact.
+	// mismatch: the guard yields no fact and no unknown — the script runs
+	// as configured under the trusted environment (#1222).
 	t.Run("caught-throw", func(t *testing.T) {
-		s := runLeadEntry(t, `try {
+		runLeadEntry(t, `try {
   if (process.platform !== "win32") throw new Error("platform");
 } catch (error) {
   console.log("recovered");
 }
 `)
-		found := false
-		for _, u := range s.Unknowns {
-			if u.Cause == UnknownUnparsed && u.Tool == "platform" && u.Origin.File == "entry.mjs" {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("caught guard must stay an explicit unknown, got %+v", s.Unknowns)
-		}
 	})
 
-	// Positive control: the same guard, matched by argv, on a proven path,
-	// with an uncaught terminating throw, stays hard (recognition is
-	// narrowed, not removed).
-	t.Run("positive-proven-guard-stays-hard", func(t *testing.T) {
+	// The once-hard proven terminating guard is retired with the rest of
+	// the script-source platform guessing: a terminating throw on a proven
+	// path yields no platform fact either — dispatch matching reads the
+	// declared engines facts instead (#1222).
+	t.Run("proven-terminating-guard-yields-nothing", func(t *testing.T) {
 		s := Resolve(context.Background(), &mapReader{files: map[string]string{"entry.mjs": `const command = process.argv[2];
 if (command === "package") {
   if (process.platform !== "win32") throw new Error("platform");
@@ -80,14 +82,15 @@ if (command === "package") {
 `}}, []Entry{
 			{Index: 0, Argv: []string{"node", "entry.mjs", "package"}, Dir: "."},
 		})
-		found := false
 		for _, f := range s.Facts {
-			if f.Kind == FactHard && f.Tool == "platform" && f.Constraint == "os=win32" {
-				found = true
+			if f.Kind == FactHard && f.Tool == "platform" {
+				t.Fatalf("script-source platform guessing must stay retired, got %+v", s.Facts)
 			}
 		}
-		if !found {
-			t.Fatalf("proven terminating guard must stay hard, got %+v", s.Facts)
+		for _, u := range s.Unknowns {
+			if u.Tool == "platform" {
+				t.Fatalf("script-source platform guessing must produce no unknown, got %+v", s.Unknowns)
+			}
 		}
 	})
 }

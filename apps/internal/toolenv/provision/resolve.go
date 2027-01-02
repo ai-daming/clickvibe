@@ -1,10 +1,8 @@
-// Version resolution for the managed tool families. Exact #1019
-// families (Go, Node.js) and pnpm keep the requested exact version. JDK
-// and Python accept either an exact published release token or a
-// compatibility line ("21", "3", "3.12"): a compatible published release
-// already in the cache is reused first, otherwise the pinned official
-// release metadata resolves the request to one exact stable release token
-// that is stored under its exact version directory and manifest.
+// Version resolution for the consented bootstrap supply families. Node.js
+// keeps the requested exact version; a short numeric declaration (a
+// compatibility line) is resolved from nodejs.org's official release
+// listing. No other family resolves here: runtime project checks never
+// download, and the bootstrap entry pins exact releases (#1222).
 package provision
 
 import (
@@ -24,41 +22,28 @@ import (
 // without any network.
 var resolveSpecFor = officialResolveSpec
 
-// officialResolveSpec resolves compatibility lines for the language
-// toolchains from their pinned official release metadata. pnpm is already
-// exact and passes through unchanged; Go and Node.js resolve short
-// declarations (go.mod "go 1.27", .node-version "22"/"22.14") from their
-// official release listings so no bare-name archive is ever constructed.
+// officialResolveSpec resolves a Node.js compatibility line from the
+// pinned official release listing so no bare-name archive is ever
+// constructed. Every other family is refused: the consented bootstrap
+// lifecycle pins exact releases, and runtime checks never download.
 func officialResolveSpec(ctx context.Context, spec toolenv.Spec, goos, goarch string) (string, error) {
 	switch spec.Tool {
-	case toolenv.JDK:
-		return resolveJDKVersion(ctx, spec, goos, goarch)
-	case toolenv.Python:
-		return resolvePythonVersion(ctx, spec, goos, goarch)
-	case toolenv.Go:
-		return resolveGoVersion(ctx, spec, goos, goarch)
 	case toolenv.Node:
 		return resolveNodeVersion(ctx, spec, goos, goarch)
-	case toolenv.Pnpm:
-		return spec.Version, nil
 	default:
-		return "", fmt.Errorf("resolve %s %s: unsupported tool family", spec.Tool, spec.Version)
+		return "", fmt.Errorf("resolve %s %s: %s is not a consented bootstrap supply family (node, git, gh); runtime checks resolve language toolchains host-only", spec.Tool, spec.Version, spec.Tool)
 	}
 }
 
 // compatibilityLineRequest reports whether spec asks for a compatibility
-// line rather than one exact release: JDK/Python accept lines by design;
-// Go/Node accept the short numeric declarations their project files use.
-// pnpm is always exact.
+// line rather than one exact release: only Node.js short numeric
+// declarations ("22", "22.14") do.
 func compatibilityLineRequest(spec toolenv.Spec) bool {
-	switch spec.Tool {
-	case toolenv.JDK, toolenv.Python:
-		return true
-	case toolenv.Go, toolenv.Node:
-		parts, ok := numericParts(strings.TrimPrefix(spec.Version, "v"))
-		return ok && len(parts) < 3
+	if spec.Tool != toolenv.Node {
+		return false
 	}
-	return false
+	parts, ok := numericParts(strings.TrimPrefix(spec.Version, "v"))
+	return ok && len(parts) < 3
 }
 
 // findCompatibleRelease scans published releases of spec.Tool for the
@@ -188,19 +173,6 @@ func numericParts(v string) ([]int, bool) {
 		out = append(out, n)
 	}
 	return out, true
-}
-
-// exactPnpmVersion reports whether a pnpm request names one exact version
-// (all dotted numeric components, at least major.minor.patch) rather than
-// a compatibility line. pnpm is selected by the exact version a project
-// declares.
-func exactPnpmVersion(v string) bool {
-	parts, ok := numericParts(v)
-	return ok && len(parts) >= 3
-}
-
-func exactPnpmError(spec toolenv.Spec, goos, goarch string) error {
-	return fmt.Errorf("acquire %s %q on %s/%s: pnpm must be requested at an exact version such as 10.34.10 (compatibility lines are not resolved); declare an exact packageManager version and retry", spec.Tool, spec.Version, goos, goarch)
 }
 
 // supplyFailure wraps a source/metadata failure with the tool, host
