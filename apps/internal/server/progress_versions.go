@@ -1,7 +1,6 @@
 package server
 
 import (
-	"log/slog"
 	"slices"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -16,26 +15,25 @@ import (
 // the persisted lease and is discarded with it on expiry or replacement.
 
 // recordIssuedVersion records the digest of an issue version returned to
-// this claim's live lease. It never revives an expired or replaced lease and
-// never records a foreign or failed read.
-func (s *Server) recordIssuedVersion(key string, j p.Job, issue p.Issue) {
+// this claim's live lease. It never revives an expired or released lease
+// and ignores foreign reads. The issue read propagates a lease write error.
+func (s *Server) recordIssuedVersion(key string, j p.Job, issue p.Issue) error {
 	if issue.ID == "" || issue.ID != j.Issue.ID {
-		return
+		return nil
 	}
 	version := digest(issue)
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	l := s.active[key]
-	if l == nil || l.Job.Claim != key || !l.matchesIssue(j.Project.Name, j.Issue.ID) || !s.now().Before(l.Until) {
-		return
+	unlock := s.lockLeaseWrite(key)
+	defer unlock()
+	cur, ok := s.leaseSnapshot(key)
+	if !ok || cur.Released || cur.Job.Claim != key || !cur.matchesIssue(j.Project.Name, j.Issue.ID) || !s.now().Before(cur.Until) {
+		return nil
 	}
-	if version == l.Job.Digest || slices.Contains(l.IssuedDigests, version) {
-		return
+	if version == cur.Job.Digest || slices.Contains(cur.IssuedDigests, version) {
+		return nil
 	}
-	l.IssuedDigests = append(l.IssuedDigests, version)
-	if err := s.persist(l); err != nil {
-		slog.Error("issued requirement version persist failed", "err", Safe(err))
-	}
+	n := cur
+	n.IssuedDigests = append(slices.Clone(cur.IssuedDigests), version)
+	return s.saveLease(&n)
 }
 
 // claimIssuedVersions snapshots the extra requirement versions issued to

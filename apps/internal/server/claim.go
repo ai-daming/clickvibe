@@ -400,7 +400,8 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey {
+	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey ||
+		(expiredKey != "" && !s.retainedExpired(pr.Name, i.ID, expiredKey)) {
 		unlock()
 		return p.Job{}, nil
 	}
@@ -743,12 +744,14 @@ func (s *Server) admitPrepared(ctx context.Context, j p.Job, rev, expiredKey, ba
 
 // retainedExpired reports whether the exact lease key is still the issue's
 // live entry and still expired — a renewed lease is live, a revoked or
-// replaced lease is gone.
+// replaced lease is gone. The claim's own writer synchronizes this check
+// with any already-pending renewal on that claim, so a live-but-unwritten
+// heartbeat is never misread as expired. Caller holds the issue authority.
 func (s *Server) retainedExpired(project, issue, key string) bool {
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	l := s.active[key]
-	return l != nil && l.matchesIssue(project, issue) && (l.Released || !s.now().Before(l.Until))
+	unlockLease := s.lockLeaseWrite(key)
+	defer unlockLease()
+	l, ok := s.leaseSnapshot(key)
+	return ok && l.matchesIssue(project, issue) && (l.Released || !s.now().Before(l.Until))
 }
 
 // A cancelled dispatch never reached a team. Remove just that lease, with
@@ -767,17 +770,18 @@ func (s *Server) discardClaim(j p.Job) error {
 		return err
 	}
 	defer unlock()
-	s.leases.Lock()
-	l := s.active[j.Claim]
-	if l == nil || l.Started {
-		s.leases.Unlock()
+	// The failed response contains only the execution projection. Recover
+	// with the lease's Server-side project and queue data. The ownership
+	// change runs under the claim's own writer.
+	unlockLease := s.lockLeaseWrite(j.Claim)
+	l, ok := s.leaseSnapshot(j.Claim)
+	if !ok || l.Started {
+		unlockLease()
 		return nil
 	}
-	// The failed response contains only the execution projection. Recover
-	// with the lease's Server-side project and queue data.
 	j = l.Job
-	err = s.dropLeaseLocked(j.Claim)
-	s.leases.Unlock()
+	err = s.dropLeaseCommitted(j.Claim)
+	unlockLease()
 	if j.Queue == nil {
 		return err
 	}

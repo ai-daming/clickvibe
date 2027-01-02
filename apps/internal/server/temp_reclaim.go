@@ -39,14 +39,17 @@ func (s *Server) reclaimTemp(now time.Time) int {
 
 // sweepTemp re-runs reclamation at most once an hour, so a long-running
 // server that never restarts still reclaims residue that was younger
-// than the window at startup.
+// than the window at startup. The hour reservation happens under tempMu;
+// the lock is released before the filesystem scan so a slow reclamation
+// never blocks the next round's reservation decision.
 func (s *Server) sweepTemp() {
 	s.tempMu.Lock()
-	defer s.tempMu.Unlock()
 	now := s.now()
 	if !s.lastTemp.IsZero() && now.Sub(s.lastTemp) < time.Hour {
+		s.tempMu.Unlock()
 		return
 	}
 	s.lastTemp = now
+	s.tempMu.Unlock()
 	s.reclaimTemp(now)
 }

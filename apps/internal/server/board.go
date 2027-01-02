@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -344,6 +345,13 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 	return out, nil
 }
 
+// cloneLeaseBindings copies the maps before updating a published snapshot.
+func cloneLeaseBindings(l lease) lease {
+	l.Bound = maps.Clone(l.Bound)
+	l.BoundID = maps.Clone(l.BoundID)
+	return l
+}
+
 // rememberMember records one Runner-asserted member identity in the
 // claim's binding under the lease lock. The first registered role is
 // canonical and the binding only grows.
@@ -376,20 +384,25 @@ func (s *Server) bindRegisteredMember(key string, e p.Event) {
 	if key == "" || role != "lead" && role != "worker" && role != "reviewer" {
 		return
 	}
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	l := s.active[key]
-	if l == nil || l.Released || !s.now().Before(l.Until) {
+	unlock := s.lockLeaseWrite(key)
+	defer unlock()
+	cur, ok := s.leaseSnapshot(key)
+	if !ok || cur.Released || !s.now().Before(cur.Until) {
 		return
 	}
-	changed := rememberMember(l, e.Agent, role)
-	if bindUnifiedMember(l, e) {
+	n := cloneLeaseBindings(cur)
+	changed := rememberMember(&n, e.Agent, role)
+	if bindUnifiedMember(&n, e) {
 		changed = true
 	}
-	if changed {
-		if err := s.persist(l); err != nil {
-			slog.Error("board binding persist failed", "err", Safe(err))
-		}
+	if !changed {
+		return
+	}
+	// A profile event replays on every dedup recovery, so a failed bind is
+	// recoverable on the next replay: log a bounded, redacted diagnostic
+	// and leave the published lease unchanged.
+	if err := s.saveLease(&n); err != nil {
+		slog.Error("board binding persist failed", "session", p.RunSession(key), "err", strings.ReplaceAll(Safe(err), key, "[claim]"))
 	}
 }
 
