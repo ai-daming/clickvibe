@@ -22,7 +22,7 @@ func TestSnapshotCurrentModelTracksLiveLaunch(t *testing.T) {
 	tm.members = map[string]*member{"dev": m}
 	tm.busy = map[string]bool{"dev": true}
 
-	span := tm.startLaunch(m, []string{"claude", "--provider", "anthropic", "--model", "claude-sonnet-4"}, 1, "in", "", launchSwitch{})
+	span := tm.startLaunch(m, []string{"claude", "--provider", "anthropic", "--model", "claude-sonnet-4"}, 1, "in", "", launchSwitch{}, launchSelection{})
 	if span == nil {
 		t.Fatal("startLaunch returned no span")
 	}
@@ -46,7 +46,7 @@ func TestSnapshotCurrentModelTracksLiveLaunch(t *testing.T) {
 
 	// A fallback switch replaces the observation with the new candidate's
 	// own named facts; the previous launch's model never reappears.
-	span2 := tm.startLaunch(m, []string{"codex", "--provider", "openai", "--model", "gpt-5.1-codex"}, 2, "in", "", launchSwitch{})
+	span2 := tm.startLaunch(m, []string{"codex", "--provider", "openai", "--model", "gpt-5.1-codex"}, 2, "in", "", launchSwitch{}, launchSelection{})
 	snap = tm.sampleSnapshot()
 	if got := snap.Members[0]; got.Model != "gpt-5.1-codex" || got.Provider != "openai" {
 		t.Fatalf("after switch model = %q/%q, want gpt-5.1-codex/openai", got.Provider, got.Model)
@@ -75,7 +75,7 @@ func TestSnapshotCurrentModelOmitsDefaults(t *testing.T) {
 	tm.members = map[string]*member{"dev": m}
 	tm.busy = map[string]bool{"dev": true}
 
-	span := tm.startLaunch(m, []string{"codex", "exec", "--full-auto"}, 1, "in", "", launchSwitch{})
+	span := tm.startLaunch(m, []string{"codex", "exec", "--full-auto"}, 1, "in", "", launchSwitch{}, launchSelection{})
 	if span == nil {
 		t.Fatal("startLaunch returned no span")
 	}
@@ -85,7 +85,7 @@ func TestSnapshotCurrentModelOmitsDefaults(t *testing.T) {
 	}
 	// The split --model=value form parses the same way as the split form,
 	// so a later launch naming a model is reported, never missed.
-	span2 := tm.startLaunch(m, []string{"claude", "--model=claude-haiku-4"}, 2, "in", "", launchSwitch{})
+	span2 := tm.startLaunch(m, []string{"claude", "--model=claude-haiku-4"}, 2, "in", "", launchSwitch{}, launchSelection{})
 	got = tm.sampleSnapshot().Members[0]
 	if got.Model != "claude-haiku-4" {
 		t.Fatalf("--model= form reported model %q, want claude-haiku-4", got.Model)
@@ -121,7 +121,7 @@ func TestSnapshotBindingCarriesAssociation(t *testing.T) {
 	if got := tm.sampleBinding(); got.Instance != "inst-xyz" {
 		t.Fatalf("binding Instance = %q, want the journal's own instance", got.Instance)
 	}
-	span := tm.startLaunch(m, []string{"pi", "--provider", "anthropic", "--model", "claude-opus-4"}, 1, "in", "", launchSwitch{})
+	span := tm.startLaunch(m, []string{"pi", "--provider", "anthropic", "--model", "claude-opus-4"}, 1, "in", "", launchSwitch{}, launchSelection{})
 	if got := tm.sampleBinding().Members[0]; got.Model != "claude-opus-4" || got.Provider != "anthropic" {
 		t.Fatalf("binding model = %q/%q, want claude-opus-4/anthropic", got.Provider, got.Model)
 	}
@@ -154,7 +154,7 @@ func TestSnapshotModelClearsAtCLIExit(t *testing.T) {
 	tm.members = map[string]*member{"dev": m}
 	tm.busy = map[string]bool{"dev": true}
 
-	span := tm.startLaunch(m, []string{"claude", "--provider", "anthropic", "--model", "claude-sonnet-4"}, 1, "in", "", launchSwitch{})
+	span := tm.startLaunch(m, []string{"claude", "--provider", "anthropic", "--model", "claude-sonnet-4"}, 1, "in", "", launchSwitch{}, launchSelection{})
 	if span == nil {
 		t.Fatal("startLaunch returned no span")
 	}
@@ -188,7 +188,7 @@ func TestSnapshotModelClearSurvivesLogFailureReturn(t *testing.T) {
 	tm.members = map[string]*member{"dev": m}
 	tm.busy = map[string]bool{"dev": true}
 
-	span := tm.startLaunch(m, []string{"codex", "--provider", "openai", "--model", "gpt-5.1-codex"}, 1, "in", "", launchSwitch{})
+	span := tm.startLaunch(m, []string{"codex", "--provider", "openai", "--model", "gpt-5.1-codex"}, 1, "in", "", launchSwitch{}, launchSelection{})
 	if span == nil {
 		t.Fatal("startLaunch returned no span")
 	}
@@ -216,8 +216,8 @@ func TestSnapshotModelClearLeavesReplacementAlone(t *testing.T) {
 	tm.members = map[string]*member{"dev": m}
 	tm.busy = map[string]bool{"dev": true}
 
-	old := tm.startLaunch(m, []string{"claude", "--provider", "anthropic", "--model", "claude-sonnet-4"}, 1, "in", "", launchSwitch{})
-	tm.startLaunch(m, []string{"codex", "--provider", "openai", "--model", "gpt-5.1-codex"}, 2, "in", "", launchSwitch{})
+	old := tm.startLaunch(m, []string{"claude", "--provider", "anthropic", "--model", "claude-sonnet-4"}, 1, "in", "", launchSwitch{}, launchSelection{})
+	tm.startLaunch(m, []string{"codex", "--provider", "openai", "--model", "gpt-5.1-codex"}, 2, "in", "", launchSwitch{}, launchSelection{})
 
 	// The replaced span's CLI exits long after the replacement took over:
 	// its clear must not erase the new candidate's live facts.

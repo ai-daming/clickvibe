@@ -72,17 +72,41 @@ func newDurableJournal(t *team) LaunchJournal {
 // SpoolSelection receives one actual launch's configured-selection facts
 // (#1194) before exec, so a crash mid-launch still leaves the spool's
 // selection record joinable to the launch identity when recovery salvages
-// it. Delivery carries the facts only — the recognized credential and the
-// outer locator are filled at SpoolNative time from the launch's own argv,
-// state dir and held configuration.
-func (j *durableJournal) SpoolSelection(id LaunchIdent, sel launchSelection) error {
+// it. The proven facts bind durably here: the configured position, the
+// skipped candidates and the start time land in the spool's selection.json
+// the moment they exist, with the credential unknown (recognition has not
+// run — nothing is provable about provisioning before the CLI starts) and
+// the outcome unknown with no request count. The harvest-time SpoolNative
+// then binds the recognized credential and the request evidence over the
+// same file; a recovery rescan preserves the pre-exec record's proven
+// facts as they are.
+func (j *durableJournal) SpoolSelection(id LaunchIdent, sel launchSelection, sw launchSwitch) error {
+	sel.Ident = id
+	sel.Project, sel.Issue = j.t.job.Project.Name, j.t.job.Issue.ID
+	sel.Session = j.t.session
+	// The credential is not yet observable: recognition runs against the
+	// launch's own post-provisioning state at SpoolNative time. The zero
+	// evidence derives the fixed unknown reference — never a guess.
+	sel.Ref = sel.Recognized.Ref(j.t.credKey)
 	j.selMu.Lock()
 	if j.pendingSel == nil {
 		j.pendingSel = map[LaunchIdent]launchSelection{}
 	}
 	j.pendingSel[id] = sel
 	j.selMu.Unlock()
-	return nil
+	if j.t.dir == "" {
+		return nil
+	}
+	rec := selectionRecord(sel, id.Attempt, sw, usageCounts{}, nil)
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	body, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = writeSpoolFile(j.spoolDir(id), selectionName, body)
+	return err
 }
 
 // recover re-attempts the handoff of every spool a previous crash of this
@@ -285,10 +309,9 @@ func (j *durableJournal) SpoolNative(id LaunchIdent, argv []string, stateDir str
 	delete(j.pendingSel, id)
 	j.selMu.Unlock()
 	if ok {
+		sel.Ident = id
 		sel.Recognized = credrecog.RecognizeIn(argv, stateDir)
 		sel.Ref = sel.Recognized.Ref(j.t.credKey)
-		sel.Project, sel.Issue = j.t.job.Project.Name, j.t.job.Issue.ID
-		sel.Session = j.t.session
 		plan.Sel = &sel
 	}
 	_, err := spoolNativeCapture(dir, plan, rawStdout)
@@ -360,6 +383,13 @@ func (j *durableJournal) Record(rec LaunchRecord) {
 	}
 	if rec.SpoolErr != "" {
 		gaps = append(gaps, "native session spool: "+rec.SpoolErr)
+	}
+	// The launch's own lifecycle (#1194): a known CLI/startup failure with
+	// no request evidence re-classifies the spooled selection from unknown
+	// to failed. It runs before the metadata listing so the archived Files
+	// entry digests exactly the bound bytes.
+	if err := bindSelectionLaunchOutcome(dir, rec.Outcome); err != nil {
+		gaps = append(gaps, "selection outcome: "+protocol.Diagnostic(err.Error()))
 	}
 	// A disabled-persistence launch is already noted by the launch span;
 	// its absence of native files is recorded by SpoolNative's error, so

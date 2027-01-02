@@ -137,7 +137,7 @@ func native642HasFile(js protocol.JournalSummary, rel string) bool {
 func TestNativeToolEvidencePairsAndRecordsRawBodies(t *testing.T) {
 	t.Parallel()
 	tm, m, s, sink, wt := native642Team(t, "w", "worker")
-	span := tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "", launchSwitch{})
+	span := tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "", launchSwitch{}, launchSelection{})
 	if err := os.WriteFile(filepath.Join(wt, "draft"), []byte("wip"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -637,7 +637,7 @@ func TestNativeToolEvidenceOptOutRecordsNothing(t *testing.T) {
 func TestNativeAndCVToolEvidenceShareOneSequenceSpace(t *testing.T) {
 	t.Parallel()
 	tm, m, s, sink, _ := native642Team(t, "w", "worker")
-	tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "", launchSwitch{})
+	tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "", launchSwitch{}, launchSelection{})
 	native642ReportTool(t, s, `{"stage":"started","tool":"bash","call_id":"c1","source":"pi-extension","args":{"command":"go test ./..."}}`)
 	native642ReportTool(t, s, `{"stage":"completed","tool":"bash","call_id":"c1","source":"pi-extension","args":{"command":"go test ./..."},"result":{"content":[{"type":"text","text":"ok"}]},"is_error":false}`)
 	res := boardCall(t, s, 1, "cv_inbox", `{}`)

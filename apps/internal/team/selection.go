@@ -175,7 +175,10 @@ func selectionOutcome(counts usageCounts, facts []usage.Fact) string {
 
 // selectionRecord assembles the wire record from the launch's own facts.
 // Every field is evidence; one the launch cannot prove stays empty or
-// unknown, never guessed.
+// unknown, never guessed. It also builds the pre-exec form: with no
+// captured request facts (counts zero, facts nil) the launch totals stay
+// absent and the outcome stays unknown — a launch that has not produced
+// request evidence has no count to assert, never a proven zero.
 func selectionRecord(sel launchSelection, attempt int, sw launchSwitch, counts usageCounts, facts []usage.Fact) protocol.CredentialSelection {
 	reqs := counts.Requests
 	rec := protocol.CredentialSelection{
@@ -190,7 +193,13 @@ func selectionRecord(sel launchSelection, attempt int, sw launchSwitch, counts u
 	rec.Outcome = selectionOutcome(counts, facts)
 	rec.Project, rec.Issue = sel.Project, sel.Issue
 	rec.RecordChannel, rec.RecordKey = protocol.CredentialSourceTeam, sel.Session
-	rec.Requests, rec.Reported, rec.TrueZero, rec.Missing = &reqs, counts.Reported, counts.TrueZero, counts.Missing
+	// Launch totals (#645): a present Requests is a proven count — this
+	// launch's own captured request evidence exists. No request evidence at
+	// all (a launch that never got a response, or has not run yet) carries
+	// no count: absence stays nil, never an invented zero.
+	if len(facts) > 0 {
+		rec.Requests, rec.Reported, rec.TrueZero, rec.Missing = &reqs, counts.Reported, counts.TrueZero, counts.Missing
+	}
 	rec.Skipped = append(rec.Skipped, sel.Skipped...)
 	rec.PreviousProvider, rec.PreviousModel, rec.SwitchReason = sw.PreviousProvider, sw.PreviousModel, sw.SwitchReason
 	rec.CLI, rec.Model, rec.Provider = sel.Recognized.CLI, sel.Recognized.Model, sel.Recognized.Provider
@@ -215,5 +224,45 @@ func writeSelectionFacts(spoolDir string, sel launchSelection, attempt int, sw l
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(spoolDir, selectionName), body, 0o600)
+	_, err = writeSpoolFile(spoolDir, selectionName, body)
+	return err
+}
+
+// bindSelectionLaunchOutcome re-classifies an already-spooled selection
+// record when the launch's own lifecycle is a known CLI failure — the
+// LaunchRecord classifies startup and command failure independently of any
+// request evidence, and a launch that provably failed before or during its
+// command is a failed selection, not an unknown one. A launch that produced
+// no such verdict (timeout, watchdog, cancellation, a still-running
+// recovery) keeps its unknown: absence of request evidence alone is never
+// upgraded. An existing non-unknown outcome — request evidence already
+// classified the launch — is never rewritten.
+func bindSelectionLaunchOutcome(dir, outcome string) error {
+	if outcome != LaunchError && outcome != LaunchFailover {
+		return nil
+	}
+	body, err := os.ReadFile(filepath.Join(dir, selectionName))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // no selection spooled for this launch: nothing to bind
+		}
+		return err
+	}
+	var rec protocol.CredentialSelection
+	if err := json.Unmarshal(body, &rec); err != nil {
+		return err
+	}
+	if rec.Outcome != protocol.CredentialOutcomeUnknown {
+		return nil
+	}
+	rec.Outcome = protocol.CredentialOutcomeFailed
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	bound, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = writeSpoolFile(dir, selectionName, bound)
+	return err
 }

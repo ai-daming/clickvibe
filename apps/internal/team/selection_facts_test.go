@@ -7,10 +7,13 @@ package team
 // durableJournal and the strict content-addressed sink.
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -154,14 +157,16 @@ func TestSelectionSidecarKinds(t *testing.T) {
 
 func TestSelectionSidecarNoResponseAndFailureOutcomes(t *testing.T) {
 	// No request evidence at all: a launch that never got a response is
-	// unknown — labelled, with a proven zero request count, never filled.
+	// unknown — labelled, with no request count at all (absence is not a
+	// proven zero), never filled.
 	spool := t.TempDir()
 	sel := launchSelection{Position: 0, StartedAt: time.Now()}
 	if _, err := spoolNativeCapture(spool, selPlan(piSessionState(t), 1, sel), nil); err != nil {
 		t.Fatal(err)
 	}
 	rec := requireSelection(t, spool)
-	if rec.Outcome != protocol.CredentialOutcomeUnknown || rec.Requests == nil || *rec.Requests != 0 {
+	if rec.Outcome != protocol.CredentialOutcomeUnknown || rec.Requests != nil ||
+		rec.Reported != 0 || rec.TrueZero != 0 || rec.Missing != 0 {
 		t.Fatalf("no-response record = %+v", rec)
 	}
 	if len(rec.RequestKeys) != 0 {
@@ -292,8 +297,28 @@ func TestSelectionJournalSidecarRidesHandoff(t *testing.T) {
 	id := LaunchIdent{Session: "sess", Member: "api", Deleg: 1, Launch: 1, Attempt: 1, Inst: "run-a"}
 	sel := launchSelection{Position: 1, StartedAt: time.Now().Add(-time.Minute),
 		Skipped: []protocol.CredentialSkip{{Position: 0, Reason: "rate_limit: 429: rate limited"}}}
-	if err := j.SpoolSelection(id, sel); err != nil {
+	if err := j.SpoolSelection(id, sel, launchSwitch{}); err != nil {
 		t.Fatal(err)
+	}
+	// The pre-exec durable binding: before the CLI ever starts, the spool
+	// already holds the proven configured facts with the credential and
+	// the outcome unknown — a crash mid-launch leaves this record for
+	// recovery, never a fabricated credential or count.
+	pre, err := os.ReadFile(filepath.Join(j.spoolDir(id), selectionName))
+	if err != nil {
+		t.Fatalf("pre-exec selection.json: %v", err)
+	}
+	var preRec protocol.CredentialSelection
+	if err := json.Unmarshal(pre, &preRec); err != nil {
+		t.Fatalf("pre-exec selection parse: %v", err)
+	}
+	if err := preRec.Validate(); err != nil {
+		t.Fatalf("pre-exec selection record is not valid: %v", err)
+	}
+	if preRec.Kind != protocol.CredentialSelectionCooldownSkip || preRec.CandidatePosition != 1 ||
+		len(preRec.Skipped) != 1 || preRec.Outcome != protocol.CredentialOutcomeUnknown ||
+		preRec.Requests != nil || preRec.Credential.State != protocol.CredentialStateUnknown {
+		t.Fatalf("pre-exec selection record = %+v", preRec)
 	}
 	if err := j.SpoolNative(id, []string{"codex", "exec", "-m", "gpt-5"}, state, nil); err != nil {
 		t.Fatal(err)
@@ -381,5 +406,162 @@ func TestSelectionRecoveryNeverFabricates(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(spool, usageName)); err != nil {
 		t.Fatalf("recovery lost usage facts: %v", err)
+	}
+}
+
+func TestSelectionLaunchEntryStartupFailure(t *testing.T) {
+	// The actual launch entry (startLaunch → exec → harvest → finish) with
+	// a deterministic local CLI fixture: the CLI exits non-zero before any
+	// session, response or usage exists. The proven configured facts bind
+	// durably before exec, and the launch's own lifecycle classifies the
+	// selection failed — with no request count invented — in the archived
+	// record.
+	tm, _, _, _ := productionClaimTeam(t)
+	j := &durableJournal{t: tm, inst: "run-a"}
+	tm.launch = j
+	m := tm.members["api"]
+
+	fixture := filepath.Join(t.TempDir(), "pi")
+	// Deterministic local CLI fixture: a real process that exits non-zero
+	// before any request, response or usage exists; its private state is
+	// pre-seeded with the session header a real CLI writes at startup.
+	if err := os.WriteFile(fixture, []byte("#!/bin/sh\necho 'model startup failed: no route to provider' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	state := piSessionState(t)
+
+	sel := launchSelection{Position: 1, StartedAt: time.Now(),
+		Skipped: []protocol.CredentialSkip{{Position: 0, Reason: "rate_limit: 429: rate limited"}}}
+	span := tm.startLaunch(m, []string{fixture, "-p", "--model", "backup"}, 1, "in", state, launchSwitch{}, sel)
+	if span == nil {
+		t.Fatal("startLaunch returned no span")
+	}
+	// Before exec: the spool already holds the durable pre-exec selection.
+	pre := requireSelection(t, j.spoolDir(span.ident))
+	if pre.Kind != protocol.CredentialSelectionCooldownSkip || pre.CandidatePosition != 1 ||
+		len(pre.Skipped) != 1 || pre.Outcome != protocol.CredentialOutcomeUnknown ||
+		pre.Requests != nil || pre.Credential.State != protocol.CredentialStateUnknown ||
+		pre.Launch.Launch != span.ident.Launch {
+		t.Fatalf("pre-exec selection = %+v", pre)
+	}
+
+	// A real, failing CLI process: the launch's own bytes, nothing else.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, fixture)
+	cmd.Stdout = &span.capture.out
+	cmd.Stderr = &span.capture.err
+	execErr := cmd.Run()
+	if execErr == nil {
+		t.Fatal("the fixture CLI must fail")
+	}
+	if !tm.harvestLaunch(span, state) {
+		t.Fatal("a captured source must let cleanup proceed")
+	}
+	// At harvest the request evidence is still absent: outcome unknown.
+	harvested := requireSelection(t, j.spoolDir(span.ident))
+	if harvested.Outcome != protocol.CredentialOutcomeUnknown || harvested.Requests != nil {
+		t.Fatalf("harvest-time selection = %+v", harvested)
+	}
+	preDigest := spoolDigest(t, j.spoolDir(span.ident), selectionName)
+	tm.finishLaunch(span, LaunchError, protocol.DiagnosticTail(oneLine(execErr.Error())), "", false)
+
+	// The record binds the launch lifecycle and archives under its
+	// standing identity; the spool itself is gone on a confirmed handoff.
+	found := false
+	sink := tm.sink.(*memSink)
+	sink.mu.Lock()
+	events := append([]protocol.Event(nil), sink.events...)
+	sink.mu.Unlock()
+	for _, e := range events {
+		if e.Kind != protocol.JournalKind {
+			continue
+		}
+		var js protocol.JournalSummary
+		if json.Unmarshal([]byte(e.Text), &js) != nil || js.Attempt != 1 || js.Outcome != LaunchError {
+			continue
+		}
+		for _, en := range js.Files {
+			if en.Rel != selectionName || en.Digest == preDigest {
+				continue
+			}
+			body, man := readPublishedOriginal(t, sink.artifactRoot, en.Digest)
+			_ = man
+			var rec protocol.CredentialSelection
+			if err := json.Unmarshal(body, &rec); err != nil {
+				t.Fatalf("archived selection parse: %v", err)
+			}
+			if err := rec.Validate(); err != nil {
+				t.Fatalf("archived selection is not valid: %v", err)
+			}
+			if rec.Outcome != protocol.CredentialOutcomeFailed || rec.Requests != nil ||
+				rec.CandidatePosition != 1 || len(rec.Skipped) != 1 ||
+				rec.Credential.State == protocol.CredentialStateIdentified {
+				t.Fatalf("archived selection = %+v", rec)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the archived record did not bind the launch failure")
+	}
+	if _, err := os.Stat(filepath.Join(j.spoolDir(span.ident), selectionName)); !os.IsNotExist(err) {
+		t.Fatalf("confirmed archive left the spool behind: %v", err)
+	}
+}
+
+func spoolDigest(t *testing.T, dir, rel string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+	if err != nil {
+		t.Fatalf("%s: %v", rel, err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestSelectionRecoveryPreservesPreExecRecord(t *testing.T) {
+	// A crash before exec leaves the durable pre-exec selection in the
+	// spool; the recovery rescan salvages the native source but never
+	// rewrites the proven configured facts — the credential stays unknown,
+	// no count is invented, the outcome stays honestly unobserved.
+	tm, _, _, _ := productionClaimTeam(t)
+	j := &durableJournal{t: tm, inst: "run-b"}
+	id := LaunchIdent{Session: "sess", Member: "api", Deleg: 1, Launch: 9, Attempt: 1, Inst: "run-b"}
+	sel := launchSelection{Position: 2, StartedAt: time.Now(),
+		Skipped: []protocol.CredentialSkip{{Position: 0, Reason: "rate_limit: 429"}, {Position: 1, Reason: "quota: billing cooldown"}}}
+	if err := j.SpoolSelection(id, sel, launchSwitch{}); err != nil {
+		t.Fatal(err)
+	}
+	spool := j.spoolDir(id)
+	pre, err := os.ReadFile(filepath.Join(spool, selectionName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The durable source association a pre-exec SpoolSource leaves behind.
+	state := piSessionState(t)
+	if err := j.SpoolSource(id, []string{"pi", "-p"}, state); err != nil {
+		t.Fatal(err)
+	}
+	var meta protocol.JournalSummary
+	body, err := os.ReadFile(filepath.Join(spool, protocol.JournalMetaName))
+	if err != nil || json.Unmarshal(body, &meta) != nil {
+		t.Fatalf("partial meta: %v", err)
+	}
+	if _, retry := harvestNativeSource(spool, meta); retry {
+		t.Fatal("a clean source must not stay retryable")
+	}
+	after, err := os.ReadFile(filepath.Join(spool, selectionName))
+	if err != nil {
+		t.Fatalf("recovery lost the pre-exec selection record: %v", err)
+	}
+	if !bytes.Equal(pre, after) {
+		t.Fatal("recovery rewrote the pre-exec selection record")
+	}
+	rec := requireSelection(t, spool)
+	if rec.Kind != protocol.CredentialSelectionCooldownSkip || rec.CandidatePosition != 2 ||
+		len(rec.Skipped) != 2 || rec.Outcome != protocol.CredentialOutcomeUnknown ||
+		rec.Requests != nil || rec.Credential.State != protocol.CredentialStateUnknown {
+		t.Fatalf("preserved selection = %+v", rec)
 	}
 }

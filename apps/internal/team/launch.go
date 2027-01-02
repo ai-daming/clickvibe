@@ -122,7 +122,7 @@ type LaunchSourceJournal interface {
 // capability simply records no selection; capture itself never blocks on
 // it.
 type LaunchSelectionJournal interface {
-	SpoolSelection(id LaunchIdent, sel launchSelection) error
+	SpoolSelection(id LaunchIdent, sel launchSelection, sw launchSwitch) error
 }
 
 // CLIJournalRoots returns the native-session subpaths a known CLI keeps
@@ -240,7 +240,7 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 // argv disables native persistence by a known flag, one bounded note per
 // member makes the gap observable without spamming the run log. Sanitized
 // production argv never hits this — the note is the bypass indicator.
-func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string, sw launchSwitch) *launchSpan {
+func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string, sw launchSwitch, sel launchSelection) *launchSpan {
 	t.mu.Lock()
 	// An idle board turn has an isolated member view. Allocate from the
 	// same sequence as the member's work, including a concurrent resumption.
@@ -318,6 +318,19 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 				}
 			}
 		}
+		// The configured-selection facts (#1194) bind durably before exec,
+		// the same way the open marker and the source association do: a
+		// crash mid-launch leaves a selection record joinable to this
+		// launch identity, its credential unknown (recognition runs at
+		// harvest against the post-provisioning state). A journal without
+		// selection capability records no selection; neither path blocks
+		// the other.
+		span.sel = sel
+		if sj, ok := t.launch.(LaunchSelectionJournal); ok {
+			if err := sj.SpoolSelection(span.ident, sel, sw); err != nil {
+				span.spoolErr = t.spoolFailureCause(err)
+			}
+		}
 		if m.role == "reviewer" {
 			t.addReviewLaunchLocked(span.ident)
 		}
@@ -357,15 +370,11 @@ func (t *team) harvestLaunch(span *launchSpan, stateDir string) bool {
 	if span.capture != nil {
 		rawStdout = span.capture.out.Bytes()
 	}
-	// The selection facts (#1194) travel before the native capture, the
-	// same way the open marker does: the journal binds them to the launch
-	// identity when it spools the capture. A journal without selection
-	// capability records no selection; neither path blocks the other.
-	if sj, ok := t.launch.(LaunchSelectionJournal); ok {
-		if err := sj.SpoolSelection(span.ident, span.sel); err != nil {
-			span.spoolErr = t.spoolFailureCause(err)
-		}
-	}
+	// The selection facts (#1194) were delivered before exec, when the
+	// launch identity was opened; SpoolNative binds the recognized
+	// credential and the request evidence over the durable pre-exec record.
+	// A journal without selection capability records no selection; neither
+	// path blocks the other.
 	if err := t.launch.SpoolNative(span.ident, span.argv, stateDir, rawStdout, span.sw); err != nil {
 		span.spoolErr = t.spoolFailureCause(err)
 		_ = t.logf(context.Background(), span.ident.Member, span.role, "note", "",
