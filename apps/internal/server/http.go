@@ -604,6 +604,17 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// #1194: a launch credential-selection original's exact bytes are
+	// admin-only. The gate classifies the digest by the producer's own
+	// citation, so every storage form of the same original — online file,
+	// streamed original or compressed copy — is denied alike, and a known
+	// digest never yields the content to an ordinary caller. The denial
+	// shares the missing-artifact answer, so the response reveals neither
+	// the bytes nor a confirmed selection classification.
+	if _, admin := p.AdminUser(r.Context()); !admin && s.selectionOriginalDigest(r.Context(), project, issue, digest) {
+		http.NotFound(w, r)
+		return
+	}
 	s.serveArtifact(w, r, project, issue, digest)
 }
 
