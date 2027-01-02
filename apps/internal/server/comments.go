@@ -256,12 +256,12 @@ func (s *Server) setQuestion(key, answered, question string) {
 		// the waiting interval.
 		openLeaseRun(&n, now)
 	}
-	// The comment is already delivered, so report a lease write failure
-	// in the log and keep the last committed question state.
-	if err := s.saveLease(&n); err != nil {
+	// The comment is already delivered. Publish the question and run clock
+	// even if the write fails so the next renewal can persist them.
+	if err := s.persist(&n); err != nil {
 		slog.Error("save Lead question reference", "session", p.RunSession(key), "err", strings.ReplaceAll(Safe(err), key, "[claim]"))
-		return
 	}
+	s.publishLease(&n)
 	s.progressChanged(n.Job.Project.Name, n.Job.Issue, false)
 }
 
