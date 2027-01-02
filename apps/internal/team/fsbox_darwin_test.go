@@ -316,3 +316,13 @@ func runWrappedFSBox(t *testing.T, dir string, wrapped []string, stdin string) (
 	err := cmd.Run()
 	return out.String(), errb.String(), err
 }
+
+func TestDarwinSandboxShellRefusesJavaSystemLaunchers(t *testing.T) {
+	work := t.TempDir()
+	for _, entry := range []string{"/usr/bin/java", "/usr/bin/javac"} {
+		out, err := runSandboxed(t, t.Context(), []string{"/bin/sh", "-c", `exec "$1" -version`, "sh", entry}, work, nil, nil)
+		if err == nil || !strings.Contains(out, "Operation not permitted") {
+			t.Fatalf("system launcher %s was not denied: %v, %q", entry, err, out)
+		}
+	}
+}

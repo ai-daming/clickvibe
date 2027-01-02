@@ -429,7 +429,7 @@ func linuxRejectBroad(p, what string) error {
 		return fmt.Errorf("%s: %q covers the home directory %q; split the grant to concrete paths", what, p, home)
 	}
 	if home != "" {
-		for _, mixed := range []string{".local", ".local/lib", ".local/share", ".local/opt", ".codex", ".claude", ".config", ".cache"} {
+		for _, mixed := range broadHomeSubdirs {
 			if p == filepath.Join(home, mixed) {
 				return fmt.Errorf("%s: refusing broad mixed directory %q", what, p)
 			}

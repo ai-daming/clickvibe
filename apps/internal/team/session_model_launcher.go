@@ -19,6 +19,7 @@ package team
 // argv (a shebang launcher is path-qualified, so nothing is ever pinned).
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -27,6 +28,21 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
+
+// pinNativeLauncher keeps CLI identity dispatch on the Runner's model PATH.
+// The configured tool directories remain available to its subprocesses.
+func pinNativeLauncher(argv []string, work string, modelPath []string) ([]string, error) {
+	if nativeCLIFor(argv) == "" || strings.ContainsAny(argv[0], "/\\:") {
+		return argv, nil
+	}
+	entry, err := procenv.ExecutableLookup(argv[0], procenv.ControlledPath(work, nil, modelPath))
+	if err != nil {
+		return nil, fmt.Errorf("model launcher: %w", err)
+	}
+	resolved := append([]string(nil), argv...)
+	resolved[0] = entry
+	return resolved, nil
+}
 
 // modelLauncherFamilies reports the managed families one trusted model CLI
 // launch provably needs beyond its own argv: exactly the Node family when

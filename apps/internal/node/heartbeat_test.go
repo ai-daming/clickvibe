@@ -47,6 +47,8 @@ func readBody(r *http.Request) []byte { b, _ := io.ReadAll(io.LimitReader(r.Body
 func TestServeReturnsAfterItsBackgroundGoroutines(t *testing.T) {
 	cfg := beatConfig(1, 1)
 	cfg.Runtime = t.TempDir()
+	cfg.GoBuildCache = filepath.Join(cfg.Runtime, "go-build")
+	t.Setenv("GOCACHE", "")
 	dead := filepath.Join(cfg.Runtime, strings.Repeat("ab", 24))
 	if e := os.Mkdir(dead, 0700); e != nil {
 		t.Fatal(e)

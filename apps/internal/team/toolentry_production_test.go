@@ -86,6 +86,14 @@ func TestProductionCheckPlanFamiliesSelectionsAndReadGrants(t *testing.T) {
 		}
 		return nil, errors.New("unexpected spec")
 	})
+	probe := toolchainProbeSandbox
+	t.Cleanup(func() { toolchainProbeSandbox = probe })
+	toolchainProbeSandbox = func(ctx context.Context, argv []string, parse func(string) string, probeEnv, baseEnv []string, wt, tmp string, extraWritable []string, sels []execprep.Selection) (string, string, string) {
+		if len(sels) > 0 && sels[0].Tool == toolenv.JDK {
+			return "", "sandbox launch", "fixture uses the managed JDK"
+		}
+		return probe(ctx, argv, parse, probeEnv, baseEnv, wt, tmp, extraWritable, sels)
+	}
 	tk, wt, _ := unitToolchainTeam(t, cachePath)
 	tk.sink = &memSink{}
 	writeTextFile(t, filepath.Join(wt, ".node-version"), "26.13.0\n", 0o644)

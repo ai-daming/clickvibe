@@ -13,12 +13,8 @@ package team
 // under the latest effective configuration; an update or clear of the
 // pushed entries changes only those entries and never the local ones.
 //
-// The lookup grants nothing by itself: the selected entry travels through
-// the ordinary resolution (probe, compatibility rule, sibling check) and
-// reaches the sandbox only as the same minimal read grant any other host
-// selection gets — the exact entry file, or the resolved JDK home for a
-// host JDK. No configured directory is ever opened to the sandbox as a
-// whole, and role permissions are untouched.
+// Managed families keep compatibility probes and runtime grants. The
+// command's separate directory grants come from the validated snapshot.
 
 import (
 	"os"
@@ -34,6 +30,9 @@ import (
 // missing, non-file or non-executable match never counts as a candidate.
 func toolchainDirExecutable(dir, name string) (string, bool) {
 	p := filepath.Join(dir, name+exeSuffix())
+	if procenv.DarwinJavaSystemLauncher(p) {
+		return "", false
+	}
 	fi, err := os.Stat(p)
 	if err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
 		return "", false

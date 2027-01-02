@@ -80,6 +80,15 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		s.defs = []modeltools.Definition{commentTool}
 		dir = filepath.Join(s.team.dir, "tmp", s.me.id)
 	}
+	launchTmp := memberTmpDir(s.team.dir, s.me.id)
+	if s.idleBoard {
+		launchTmp = filepath.Join(s.team.dir, "board", s.me.id)
+	}
+	modelPath := procControlledPath()
+	toolCtx, env, err := s.team.prepareToolchainEnv(s.ctx, dir, launchTmp, env, nil)
+	if err != nil {
+		return operation{}, "", err
+	}
 	ep, err := s.handler().Start(s.team.dir, argv)
 	if err != nil {
 		return operation{}, "", err
@@ -91,7 +100,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// bounded note, never a launch failure or a silent fallback.
 	var memberSels []execprep.Selection
 	if s.handoff == nil && !s.idleBoard && !s.reviewReply {
-		asm := s.team.assembleMemberToolchains(s.ctx, dir, memberTmpDir(s.team.dir, s.me.id), env)
+		asm := s.team.assembleMemberToolchains(toolCtx, dir, launchTmp, env)
 		defer asm.close()
 		for _, note := range asm.notes {
 			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
@@ -104,11 +113,11 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		// cv_exec inside this member runs under the same assembled
 		// environment and selections; stored before the model process
 		// starts and read-only afterwards, dying with the session.
-		s.memberLaunchEnv = env
+		s.memberLaunchEnv = removeConfiguredToolPath(env, trustedToolDirsFromContext(toolCtx))
 		s.memberLaunchSels = memberSels
 	}
 	defer ep.Close()
-	launchCtx := withSandboxReadOnly(s.withWorkspaceHistory(s.ctx), endpointArgGrants(s.team.dir, ep.Args)...)
+	launchCtx := withSandboxReadOnly(s.withWorkspaceHistory(toolCtx), endpointArgGrants(s.team.dir, ep.Args)...)
 	lockDir := filepath.Dir(s.team.dir)
 	// Capture has no switch (#705): a legacy configuration that still
 	// carries a persistence-disable flag gets it dropped from the launch
@@ -162,6 +171,12 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// there).
 	stateAuthBaseline := captureStateAuthDigest(ep.Args, state)
 	args := writableArgv(isolatedMemberArgs(ep.Args), env)
+	if len(trustedToolDirsFromContext(toolCtx)) > 0 {
+		args, err = pinNativeLauncher(args, dir, modelPath)
+		if err != nil {
+			return operation{}, "", err
+		}
+	}
 	explicitStream := claudeExplicitFormat(args)
 	if s.native == nil && nativeCLIFor(args) == nativeCLIPi {
 		// An ambient Pi setting can redirect even a fresh session. This
@@ -227,11 +242,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// provably missing prerequisite fails the launch before exec. Active
 	// processes are never touched: resolution happens per launch, before it,
 	// and the member's report argv stays the configured one.
-	launchTmp := filepath.Join(s.team.dir, "tmp", s.me.id)
-	if s.idleBoard {
-		launchTmp = filepath.Join(s.team.dir, "board", s.me.id)
-	}
-	toolResult, terr := s.team.prepareToolchain(s.ctx, args, dir, launchTmp, env, nil,
+	toolResult, terr := s.team.prepareToolchain(toolCtx, args, dir, launchTmp, env, nil,
 		modelLauncherFamilies(args, dir, env), nil)
 	if terr != nil {
 		cause := oneLine(redactSecrets(terr.Error()))

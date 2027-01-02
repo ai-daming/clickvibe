@@ -14,8 +14,12 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 func sandboxToolUsable() error { return checkSandboxExecutable(fsboxToolPath) }
@@ -29,6 +33,21 @@ func sandboxCommand(ctx context.Context, argv []string, dir string, writable, en
 }
 
 func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, duplex, readOnlyDir, identity bool) (*exec.Cmd, func() error, error) {
+	if dirs := trustedToolDirsFromContext(ctx); len(dirs) != 0 {
+		current, err := procenv.TrustedToolDirs(dirs, dir, writable)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !slices.Equal(dirs, current) {
+			return nil, nil, fmt.Errorf("trusted tool dirs: sandbox setup: configured directories changed during preparation")
+		}
+	}
+	for i := len(env) - 1; i >= 0; i-- {
+		if path, ok := strings.CutPrefix(env[i], "PATH="); ok {
+			env = replaceToolPATH(env, procenv.ControlledPath(dir, nil, filepath.SplitList(path)))
+			break
+		}
+	}
 	// The explicit read grants (#1016) are derived from the same argv and
 	// filtered environment the launch was built from, so the granted
 	// program is exactly the program the exec resolves. An unresolvable

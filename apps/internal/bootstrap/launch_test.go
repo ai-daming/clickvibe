@@ -68,23 +68,11 @@ func runHelperService() {
 	os.Exit(0)
 }
 
-func runHelperServer(mode string) {
-	listen := os.Getenv("CV_HELPER_LISTEN")
+func helperServerHandler(mode string) http.Handler {
 	token := os.Getenv("CV_SERVER_TOKEN")
 	project := os.Getenv("CV_HELPER_PROJECT")
 	runnerID := os.Getenv("CV_HELPER_RUNNER_ID")
-	onlineAfter := time.Duration(0)
-	if v := os.Getenv("CV_HELPER_RUNNER_ONLINE_AFTER_MS"); v != "" {
-		var ms int
-		fmt.Sscanf(v, "%d", &ms)
-		onlineAfter = time.Duration(ms) * time.Millisecond
-	}
-	start := time.Now()
-	// Count real process starts so the single-writer assertions observe the
-	// actual subprocess lifecycle, not an internal flag.
-	if countFile := os.Getenv("CV_HELPER_COUNT"); countFile != "" {
-		_ = os.WriteFile(countFile, []byte("started\n"), 0o600)
-	}
+	onlineMarker := os.Getenv("CV_HELPER_RUNNER_ONLINE_MARKER")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
@@ -106,7 +94,12 @@ func runHelperServer(mode string) {
 	})
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, _ *http.Request) {
 		runners := []map[string]any{}
-		if runnerID != "" && time.Since(start) >= onlineAfter {
+		online := runnerID != ""
+		if online && onlineMarker != "" {
+			data, err := os.ReadFile(onlineMarker)
+			online = err == nil && string(data) == "started\n"
+		}
+		if online {
 			runner := map[string]any{"id": runnerID, "online": true}
 			if caps := os.Getenv("CV_HELPER_RUNNER_CAPS"); caps != "" {
 				runner["capabilities"] = json.RawMessage(caps)
@@ -125,7 +118,17 @@ func runHelperServer(mode string) {
 			"project_tasks": []map[string]any{{"project": project, "running": 0, "available": &a}},
 		})
 	})
-	srv := &http.Server{Addr: listen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	return mux
+}
+
+func runHelperServer(mode string) {
+	listen := os.Getenv("CV_HELPER_LISTEN")
+	// Count real process starts so the single-writer assertions observe the
+	// actual subprocess lifecycle, not an internal flag.
+	if countFile := os.Getenv("CV_HELPER_COUNT"); countFile != "" {
+		_ = os.WriteFile(countFile, []byte("started\n"), 0o600)
+	}
+	srv := &http.Server{Addr: listen, Handler: helperServerHandler(mode), ReadHeaderTimeout: 5 * time.Second}
 	ln, err := net.Listen("tcp", listen)
 	if err != nil {
 		os.Exit(2)
@@ -231,6 +234,21 @@ func (h *launchTestHarness) writeRunnerConfig(runtimeDir string) {
 	}
 }
 
+// serveRunningServer keeps the test Server's listener bound for the whole
+// launch, including the Runner's status polling.
+func (h *launchTestHarness) serveRunningServer() {
+	h.t.Helper()
+	server := httptest.NewServer(helperServerHandler(h.mode))
+	h.t.Cleanup(server.Close)
+	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.port = port
+	h.writeServerConfig()
+	h.writeRunnerConfig(filepath.Join(h.root, "runtime"))
+}
+
 func (h *launchTestHarness) postReady(services ServiceSet) *PostReadyContext {
 	h.t.Helper()
 	choices := Choices{Mode: ModeNew, Services: services, Hosting: HostingLocal}
@@ -253,6 +271,7 @@ func (h *launchTestHarness) helperEnv(t *testing.T, extra map[string]string) {
 	t.Setenv("CV_HELPER_DONE", filepath.Join(h.root, "helper.done"))
 	t.Setenv("CV_HELPER_LISTEN", "127.0.0.1:"+h.port)
 	t.Setenv("CV_HELPER_PROJECT", "demo")
+	t.Setenv("CV_HELPER_RUNNER_ONLINE_MARKER", "")
 	t.Setenv("CV_SERVER_TOKEN", "tok-server")
 	t.Setenv("CV_ADMIN_PASSWORD", "pw-admin")
 	for k, v := range extra {
@@ -420,8 +439,6 @@ func TestLaunchEntryRunnerOnlineAssociationAndUnavailableNote(t *testing.T) {
 	h := newLaunchTestHarness(t, "server-ok")
 	h.install("clickvibe-server")
 	h.install("clickvibe-runner")
-	h.writeServerConfig()
-	h.writeRunnerConfig(filepath.Join(h.root, "runtime"))
 	stopHelpers(t, h)
 	runnerID := node.RunnerID(filepath.Join(h.root, "runtime"))
 	h.helperEnv(t, map[string]string{
@@ -429,6 +446,7 @@ func TestLaunchEntryRunnerOnlineAssociationAndUnavailableNote(t *testing.T) {
 		"CV_HELPER_RUNNER_CAPS": `{"model_logins":[{"id":"pi","state":"unavailable"}]}`,
 	})
 
+	h.serveRunningServer()
 	res := launchEntry(context.Background(), h.postReady(ServiceSet{Server: true, Runner: true}), h.entry(), "demo")
 	if res.Status != StatusReady {
 		t.Fatalf("status = %s (%s / %s)", res.Status, res.Detail, res.RecoveryHint)
@@ -452,17 +470,16 @@ func TestLaunchEntryStartsRunnerUntilOnline(t *testing.T) {
 	h := newLaunchTestHarness(t, "server-ok")
 	h.install("clickvibe-server")
 	h.install("clickvibe-runner")
-	h.writeServerConfig()
-	h.writeRunnerConfig(filepath.Join(h.root, "runtime"))
 	stopHelpers(t, h)
 	startedFile := filepath.Join(h.root, "runner.started")
 	runnerID := node.RunnerID(filepath.Join(h.root, "runtime"))
 	h.helperEnv(t, map[string]string{
-		"CV_HELPER_RUNNER_ID":              runnerID,
-		"CV_HELPER_RUNNER_ONLINE_AFTER_MS": "400",
-		"CV_HELPER_STARTED":                startedFile,
+		"CV_HELPER_RUNNER_ID":            runnerID,
+		"CV_HELPER_RUNNER_ONLINE_MARKER": startedFile,
+		"CV_HELPER_STARTED":              startedFile,
 	})
 
+	h.serveRunningServer()
 	res := launchEntry(context.Background(), h.postReady(ServiceSet{Server: true, Runner: true}), h.entry(), "demo")
 	if res.Status != StatusReady {
 		t.Fatalf("status = %s (%s / %s)", res.Status, res.Detail, res.RecoveryHint)
@@ -482,8 +499,6 @@ func TestLaunchEntryRunnerNeverComesOnline(t *testing.T) {
 	h := newLaunchTestHarness(t, "server-ok")
 	h.install("clickvibe-server")
 	h.install("clickvibe-runner")
-	h.writeServerConfig()
-	h.writeRunnerConfig(filepath.Join(h.root, "runtime"))
 	stopHelpers(t, h)
 	startedFile := filepath.Join(h.root, "runner.started")
 	h.helperEnv(t, map[string]string{
@@ -491,6 +506,7 @@ func TestLaunchEntryRunnerNeverComesOnline(t *testing.T) {
 		"CV_HELPER_STARTED":   startedFile,
 	})
 
+	h.serveRunningServer()
 	res := launchEntry(context.Background(), h.postReady(ServiceSet{Server: true, Runner: true}), h.entry(), "demo")
 	if res.Status != StatusFailed {
 		t.Fatalf("status = %s (%s)", res.Status, res.Detail)

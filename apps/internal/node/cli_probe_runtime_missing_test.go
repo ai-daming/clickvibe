@@ -42,6 +42,11 @@ func TestClassifyRuntimeMissingWording(t *testing.T) {
 		{"macOS BSD env wording", "", "env: node: No such file or directory\n", p.CLIReasonRuntimeMissing},
 		{"GNU env bare wording", "", "env: python3: No such file or directory\n", p.CLIReasonRuntimeMissing},
 		{"GNU env quoted wording", "", "env: 'node': No such file or directory\n", p.CLIReasonRuntimeMissing},
+		// Linux bwrap with a `#!/usr/bin/env runtime` shebang: the kernel execs
+		// the full interpreter path, and GNU env speaks through it (observed
+		// exit 127 wording).
+		{"Linux /usr/bin/env quoted wording", "", "/usr/bin/env: 'cvprobe-absent-runtime': No such file or directory\n", p.CLIReasonRuntimeMissing},
+		{"Linux /usr/bin/env bare wording", "", "/usr/bin/env: node: No such file or directory\n", p.CLIReasonRuntimeMissing},
 		{"env line on stdout", "env: node: No such file or directory\n", "", p.CLIReasonRuntimeMissing},
 		{"bash wording", "", "bash: node: command not found\n", p.CLIReasonRuntimeMissing},
 		{"sh wording", "", "sh: node: command not found\n", p.CLIReasonRuntimeMissing},
@@ -70,6 +75,9 @@ func TestClassifyRuntimeMissingWording(t *testing.T) {
 		{"path-shaped token", "", "env: /opt/tools/node: No such file or directory\n", p.CLIReasonSandboxRefused},
 		{"path-shaped shell token", "", "sh: /opt/tools/node: command not found\n", p.CLIReasonSandboxRefused},
 		{"multi-word token", "", "env: no such runtime: No such file or directory\n", p.CLIReasonSandboxRefused},
+		// An arbitrary path prefix is a foreign diagnostic, never the verified
+		// env speaking: only the bare and the exact /usr/bin/env sources count.
+		{"arbitrary path env prefix", "", "/opt/tools/bin/env: node: No such file or directory\n", p.CLIReasonSandboxRefused},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

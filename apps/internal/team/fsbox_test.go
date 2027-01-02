@@ -12,6 +12,15 @@ import (
 	"testing"
 )
 
+func fsboxTestRealPath(t *testing.T, path string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
+}
+
 func fsboxSh(script string, args ...string) []string {
 	return append([]string{"/bin/sh", "-ec", script, "fsbox"}, args...)
 }
@@ -170,10 +179,7 @@ func TestFSBoxValidationRejectsUnsafeInputs(t *testing.T) {
 }
 
 func TestFSBoxReadGrantValidation(t *testing.T) {
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := fsboxTestRealPath(t, t.TempDir())
 	dir := mustMkdir(t, filepath.Join(base, "work"))
 	cache := mustMkdir(t, filepath.Join(base, "cache"))
 	file := filepath.Join(base, "file")
@@ -246,8 +252,9 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The worktree and extra directory are readable and writable.
-	// Unrelated host files are outside both platforms' read grants.
+	// The worktree and extra directory stay readable and writable. The
+	// unrelated directory is excluded from the Linux synthetic root and
+	// remains outside the macOS read grants.
 	inside := filepath.Join(work, "existing")
 	if err := os.WriteFile(inside, []byte("original"), 0o600); err != nil {
 		t.Fatal(err)

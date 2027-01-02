@@ -111,18 +111,31 @@ func bareInterpreterName(s string) bool {
 }
 
 // matchEnvInterpreterMissing matches the env(1) interpreter-missing line
-// in its exact, complete, verified form: `env: node: No such file or
-// directory` (BSD env, older GNU coreutils) or
-// `env: 'node': No such file or directory` (newer GNU coreutils). The
-// trailing colon after the name is required — `env: node No such file or
-// directory` is not a wording any verified env produces and proves
-// nothing. The line is matched case-insensitively against the fixed
-// message; the quoted or bare token must be one bare interpreter name.
+// in its exact, complete, verified form. A `#!/usr/bin/env runtime` shebang
+// makes the kernel exec `/usr/bin/env`, so on Linux the diagnostic is
+// spoken by the full interpreter path:
+// `/usr/bin/env: 'cvprobe-absent-runtime': No such file or directory`
+// (newer GNU coreutils quotes the name), while `env` found via PATH or the
+// BSD/macOS env speaks the same message with the bare `env:` source:
+// `env: node: No such file or directory` (BSD env, older GNU coreutils) or
+// `env: 'node': No such file or directory`. Only these two exact sources
+// are accepted — an arbitrary other path prefix is a foreign diagnostic
+// and proves nothing. The trailing colon after the name is required —
+// `env: node No such file or directory` is not a wording any verified env
+// produces and proves nothing. The line is matched case-insensitively
+// against the fixed message; the quoted or bare token must be one bare
+// interpreter name.
 func matchEnvInterpreterMissing(line string) bool {
 	lower := strings.ToLower(line)
 	const msg = "no such file or directory"
-	rest, ok := strings.CutPrefix(lower, "env:")
-	if !ok || !strings.HasSuffix(rest, msg) {
+	rest := ""
+	for _, source := range []string{"env:", "/usr/bin/env:"} {
+		if r, ok := strings.CutPrefix(lower, source); ok {
+			rest = r
+			break
+		}
+	}
+	if rest == "" || !strings.HasSuffix(rest, msg) {
 		return false
 	}
 	// The token sits between the leading `env:` and the trailing message:

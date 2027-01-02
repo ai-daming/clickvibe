@@ -709,6 +709,11 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	if stageDir != "" {
 		stageWritable = []string{stageDir}
 	}
+	ctx, env, err := t.prepareToolchainEnv(ctx, wt, tmp, env, stageWritable)
+	if err != nil {
+		startFailure(err)
+		return "", err
+	}
 	toolResult, terr := t.prepareToolchain(ctx, argv, wt, tmp, env, stageWritable, meta.Families, meta.Requirement)
 	if terr != nil {
 		startFailure(terr)

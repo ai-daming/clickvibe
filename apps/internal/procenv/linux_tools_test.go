@@ -99,3 +99,26 @@ func TestLinuxToolMountsFailsClosedWhenBoundAliasResolvesElsewhere(t *testing.T)
 		t.Fatal("alias resolving outside the granted file must fail closed")
 	}
 }
+
+func TestLinuxToolMountsDoesNotGrantExternalTargetsOfConfiguredDirectory(t *testing.T) {
+	root, bin, _, alias := setupBoundRootFixture(t)
+	outside := filepath.Join(root, "unrelated", "tool")
+	mkdirTest(t, filepath.Dir(outside))
+	writeTestFile(t, outside, "#!/bin/sh\n", 0o755)
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, alias); err != nil {
+		t.Fatal(err)
+	}
+	tool, err := LinuxToolMounts("/bin/sh", "", []string{bin}, []string{bin}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasMountBox(tool.Mounts, outside) {
+		t.Fatalf("unrelated alias target was mounted: %+v", tool.Mounts)
+	}
+	if !hasMountBox(tool.Mounts, bin) {
+		t.Fatalf("explicit directory mount missing: %+v", tool.Mounts)
+	}
+}

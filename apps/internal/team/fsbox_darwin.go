@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/taskservices"
 )
 
@@ -111,6 +112,13 @@ func sandboxArgvEnvReadOnly(_ context.Context, argv []string, dir string, writab
 // executable and, only for the trusted native-model entry, the identity
 // configuration entries) together with trusted launch-context grants.
 func sandboxArgvCommandReadGrantReadOnly(ctx context.Context, argv []string, dir string, writable, readable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
+	dirs := trustedToolDirsFromContext(ctx)
+	if len(dirs) > 0 && len(argv) > 0 {
+		if err := checkConfiguredToolTarget(ctx, argv[0], env, dirs); err != nil {
+			return nil, nil, nil, err
+		}
+		readable = append(append([]string(nil), readable...), dirs...)
+	}
 	grants := append(sandboxReadOnlyFromContext(ctx), readable...)
 	// A service project launch (#1221) records its state path in the launch
 	// context; its managed member checks and model sessions run under the
@@ -120,6 +128,35 @@ func sandboxArgvCommandReadGrantReadOnly(ctx context.Context, argv []string, dir
 		return nil, nil, nil, err
 	}
 	return boxed, append([]string(nil), argv...), env, nil
+}
+
+func checkConfiguredToolTarget(ctx context.Context, program string, env, dirs []string) error {
+	path, _ := envEntry(env, "PATH")
+	entry, err := procenv.ExecutableLookup(program, filepath.SplitList(path))
+	if err != nil {
+		return nil // the ordinary sandbox selection reports the lookup failure
+	}
+	for _, root := range dirs {
+		if !containsPath(root, entry) {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(entry)
+		if err != nil {
+			return fmt.Errorf("trusted tool dirs: sandbox selection: executable target is unavailable")
+		}
+		for _, grant := range append(append([]string(nil), dirs...), toolReadGrants(ctx)...) {
+			if containsPath(grant, real) {
+				return nil
+			}
+		}
+		for _, system := range sandboxSystemReads {
+			if system.path == real || (!system.file && containsPath(system.path, real)) {
+				return nil
+			}
+		}
+		return &procenv.ToolPolicyError{Msg: "trusted tool dirs: sandbox selection resolves outside configured directories and verified runtime roots"}
+	}
+	return nil
 }
 
 // sandboxArgvCommandReadOnly builds the macOS sandbox prefix and returns the
@@ -268,6 +305,7 @@ func sandboxProfileHomeParams(home string, dir string, writable, readable, readF
 		fmt.Fprintf(&b, ` (subpath (param "W%d"))`, i)
 	}
 	b.WriteString(` (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (subpath "/dev/fd"))`)
+	b.WriteString(` (deny process-exec (literal "/usr/bin/java") (literal "/usr/bin/javac"))`)
 	for i, socket := range taskservices.DarwinDockerSockets(home) {
 		key := fmt.Sprintf("DS%d", i)
 		params = append(params, key+"="+socket)

@@ -182,6 +182,7 @@ func TestCliIdentityReadGrantsLinkedOnly(t *testing.T) {
 func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	base := realPath(t, t.TempDir())
+	work := realPath(t, t.TempDir())
 	t.Setenv("HOME", base)
 	tool := filepath.Join(base, "codex")
 	writeExecutableFile(t, tool)
@@ -203,7 +204,7 @@ func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 	env := []string{"CODEX_HOME=" + state, "PATH=" + base}
 
 	// A model launch gets its exact executable and its identity files.
-	grants, err := sandboxLaunchReadGrants([]string{"codex", "exec", "-"}, base, env, true)
+	grants, err := sandboxLaunchReadGrants([]string{"codex", "exec", "-"}, work, env, true)
 	if err != nil {
 		t.Fatalf("model launch grants: %v", err)
 	}
@@ -219,7 +220,7 @@ func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 	if err := os.Symlink(tool, filepath.Join(state, "auth.json")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := sandboxCommandReadOnly(t.Context(), []string{"codex", "exec", "-"}, base, []string{base}, env, false, false, true); err == nil {
+	if _, _, err := sandboxCommandReadOnly(t.Context(), []string{"codex", "exec", "-"}, work, []string{work}, env, false, false, true); err == nil {
 		t.Fatalf("model launch with a substituted state link did not refuse")
 	}
 
@@ -227,7 +228,7 @@ func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 	// own executable — never the model identity, whatever environment
 	// values it carries.
 	writeExecutableFile(t, filepath.Join(base, "sh-real"))
-	grants, err = sandboxLaunchReadGrants([]string{"sh-real", "-c", "true"}, base, env, false)
+	grants, err = sandboxLaunchReadGrants([]string{"sh-real", "-c", "true"}, work, env, false)
 	if err != nil {
 		t.Fatalf("plain task grants: %v", err)
 	}
@@ -252,7 +253,7 @@ func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 	if err := os.Symlink(auth, filepath.Join(state, "auth.json")); err != nil {
 		t.Fatal(err)
 	}
-	grants, err = sandboxLaunchReadGrants([]string{"codex", "exec", "-"}, base, env, false)
+	grants, err = sandboxLaunchReadGrants([]string{"codex", "exec", "-"}, work, env, false)
 	if err != nil {
 		t.Fatalf("ordinary launch with a CLI argv: %v", err)
 	}
@@ -260,13 +261,13 @@ func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 	if !slices.Equal(grants, want) {
 		t.Fatalf("ordinary launch with a CLI argv = %v, want only the executable %v", grants, want)
 	}
-	cmd, _, err := sandboxCommandReadOnly(t.Context(), []string{"codex", "exec", "-"}, base, []string{base}, env, false, false, false)
+	cmd, _, err := sandboxCommandReadOnly(t.Context(), []string{"codex", "exec", "-"}, work, []string{work}, env, false, false, false)
 	if err != nil || cmd == nil {
 		t.Fatalf("ordinary entry with a CLI argv: cmd=%v err=%v", cmd, err)
 	}
 
 	// An unresolvable program refuses the whole launch.
-	if _, _, err := sandboxCommandReadOnly(t.Context(), []string{"definitely-missing-tool"}, base, []string{base}, env, false, false, false); err == nil {
+	if _, _, err := sandboxCommandReadOnly(t.Context(), []string{"definitely-missing-tool"}, work, []string{work}, env, false, false, false); err == nil {
 		t.Fatalf("launch with an unresolvable program did not refuse")
 	}
 }
