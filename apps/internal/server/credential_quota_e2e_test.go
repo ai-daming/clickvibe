@@ -370,6 +370,7 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 		failed[0].Reason != p.CredentialQuotaReasonRateLimited {
 		t.Fatalf("want Intake's unavailable, redacted observation with no history, got %+v", failed)
 	}
+	t.Log("Intake verified: first 429 is reported with unknown history and without borrowing the Runner snapshot")
 	rateLimited.Store(false)
 	resumedAt := time.Now()
 	recovered := reportIntake()
@@ -377,6 +378,7 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 		t.Fatalf("Intake recovery reported %d observations, want one", len(recovered))
 	}
 	quotaTestFresh(t, recovered, proClaudeID, p.CredentialQuotaTierPro, resumedAt, proWindows)
+	t.Log("Intake verified: a fresh snapshot appears after restart and provider recovery")
 	rateLimited.Store(true)
 	retained := reportIntake()
 	if len(retained) != 1 || retained[0].CredentialID != proClaudeID ||
@@ -387,7 +389,7 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 	if proCalls.Load() != 4 || maxCalls.Load() != 1 {
 		t.Fatalf("Runner and three Intake cycles caused %d Pro and %d Max requests", proCalls.Load(), maxCalls.Load())
 	}
-	t.Log("Intake verified: 429 with no previous success, recovery after restart, then 429 with retained snapshot and original time")
+	t.Log("Intake verified: a later 429 retains the successful snapshot and its original observation time")
 }
 
 func quotaTestClaimAndRenew(t *testing.T, s *Server, srv *httptest.Server, client *node.Client, runnerID string) {
