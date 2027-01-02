@@ -301,25 +301,92 @@ func TestRunCheckRecordsProcessGroup(t *testing.T) {
 // for nothing beyond the load program.
 func findAWK(t *testing.T) string {
 	t.Helper()
+	// sandboxRuntimeInterpreterPath mirrors the closed sandbox root: the
+	// Linux boundary binds exactly /usr, /bin, /sbin and /lib* (never /etc,
+	// /usr/local or Homebrew prefixes, see fsbox_linux.go) and the macOS
+	// profile grants the Apple-shipped /usr/bin plus the synthetic /bin and
+	// /sbin (fsbox_darwin.go). A fully resolved regular file under these
+	// roots is present inside the sandbox; anything else is not.
+	sandboxRuntimeInterpreterPath := func(p string) bool {
+		if p == "/usr/local" || containsPath("/usr/local", p) {
+			return false
+		}
+		for _, root := range []string{"/usr", "/bin", "/sbin"} {
+			if p == root || containsPath(root, p) {
+				return true
+			}
+		}
+		return false
+	}
 	candidates := []string{"awk", "gawk", "mawk"}
 	for _, name := range candidates {
 		path, err := exec.LookPath(name)
 		if err != nil {
 			continue
 		}
-		// Probe with a bounded duration: a wedged candidate must not hang the
-		// fixture. The probe command vector (path + program argument) matches
-		// how the interpreter is actually invoked by the load below, so the
-		// verified path is probed exactly as it will be run.
+		// The sandbox closes the filesystem, so the interpreter must be
+		// resolved to its real file and that file must sit inside the bound
+		// system runtime. On Debian/Ubuntu, LookPath can return
+		// /usr/bin/awk, a alternatives symlink running through
+		// /etc/alternatives: the chain executes on the host, but /etc is not
+		// mounted inside the sandbox, so the same path dangles there and
+		// exec fails with ENOENT ("/usr/bin/awk: not found", the claude run
+		// then exits 45). Resolution happens once here, on the host, where
+		// the full chain is visible.
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil || !sandboxRuntimeInterpreterPath(real) {
+			continue
+		}
+		// Probe the resolved real path with a bounded duration: a wedged
+		// candidate must not hang the fixture. The probe command vector
+		// (path + program argument) matches how the interpreter is actually
+		// invoked by the load below, so the verified path is probed exactly
+		// as it will be run — and it is the exact literal the generated
+		// script embeds, so the probe covers the sandbox-visible spelling.
 		probe, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err = exec.CommandContext(probe, path, "BEGIN{exit 0}").Run()
+		err = exec.CommandContext(probe, real, "BEGIN{exit 0}").Run()
 		cancel()
 		if err == nil {
-			return path
+			return real
 		}
 	}
 	t.Fatalf("no working awk interpreter for the silent-CPU load fixture (tried %v); /usr/bin/awk may be a broken alternatives symlink", candidates)
 	return ""
+}
+
+// TestFindAWKReturnsSandboxVisibleRealFile pins the sandbox-visibility
+// invariant findAWK must hold: the returned interpreter is the fully
+// resolved real file (no remaining symlink chain), it sits inside the closed
+// system runtime the sandbox binds, and the exact literal probes
+// successfully — the shape the hosted-CI failure violated when the fixture
+// embedded the host-visible /usr/bin/awk alternatives symlink whose chain
+// left the bound runtime through /etc.
+func TestFindAWKReturnsSandboxVisibleRealFile(t *testing.T) {
+	got := findAWK(t)
+	real, err := filepath.EvalSymlinks(got)
+	if err != nil {
+		t.Fatalf("returned path does not resolve on the host: %v", err)
+	}
+	if real != got {
+		t.Fatalf("returned path %q still carries a symlink chain (resolves to %q); the sandbox would see the chain, not the file", got, real)
+	}
+	if got == "/usr/local" || containsPath("/usr/local", got) {
+		t.Fatalf("returned path %q is under /usr/local, which the sandbox never mounts", got)
+	}
+	inRuntime := false
+	for _, root := range []string{"/usr", "/bin", "/sbin"} {
+		if got == root || containsPath(root, got) {
+			inRuntime = true
+		}
+	}
+	if !inRuntime {
+		t.Fatalf("returned path %q is outside the bound system runtime /usr, /bin, /sbin; it would dangle inside the sandbox", got)
+	}
+	probe, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(probe, got, "BEGIN{exit 0}").Run(); err != nil {
+		t.Fatalf("resolved interpreter %q does not run as invoked: %v", got, err)
+	}
 }
 
 // fakeClaudeReviewer creates an executable named "claude" that simulates
