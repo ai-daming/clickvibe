@@ -45,6 +45,14 @@ package protocol
 
 import "fmt"
 
+// CredentialQuotaReportVersion is the bootstrap protocol version that
+// marks a Server as quota-report compatible. An older Server decodes the
+// report with strict JSON decoding, so a node that carries quota
+// observations toward it would break the report; the node therefore only
+// includes QuotaObservations when its bootstrap response advertises this
+// version. This is the configuration-free protocol compatibility gate.
+const CredentialQuotaReportVersion = 1
+
 // Configuration scopes, from the most general to the most specific. Each
 // report entry names exactly one scope; more specific scopes override less
 // specific ones by the existing configuration rules, which this report
@@ -282,15 +290,44 @@ func (u CredentialUsage) Validate() error {
 type CredentialReport struct {
 	Node   string            `json:"node"`   // the reporting node's stable identity
 	Usages []CredentialUsage `json:"usages"` // one entry per configured model source
+	// QuotaObservations is the optional per-identified-credential quota
+	// observation set (#1195). Each entry's CredentialID must be the ID of
+	// a credential this same report identifies; the field may be omitted
+	// entirely, which keeps older nodes wire-compatible.
+	QuotaObservations []CredentialQuotaObservation `json:"quota_observations,omitempty"`
 }
 
-// Validate enforces every entry; it does not require a nonempty Node —
-// the transport layer that owns node authentication validates that in its
-// own terms.
+// Validate enforces every entry and the quota-observation set: each
+// observation well-formed and unique per credential ID, and each
+// observation's CredentialID linked to a credential this report identifies
+// (a CredentialRef with State identified). It does not require a nonempty
+// Node — the transport layer that owns node authentication validates that
+// in its own terms.
 func (r CredentialReport) Validate() error {
 	for i, u := range r.Usages {
 		if err := u.Validate(); err != nil {
 			return fmt.Errorf("usages[%d]: %v", i, err)
+		}
+	}
+	identified := make(map[string]bool)
+	for _, u := range r.Usages {
+		for _, c := range u.Candidates {
+			if c.Credential.State == CredentialStateIdentified {
+				identified[c.Credential.ID] = true
+			}
+		}
+	}
+	for i, o := range r.QuotaObservations {
+		if err := o.Validate(); err != nil {
+			return fmt.Errorf("quota_observations[%d]: %v", i, err)
+		}
+		if !identified[o.CredentialID] {
+			return fmt.Errorf("quota_observations[%d]: credential_id is not identified by this report", i)
+		}
+		for j := 0; j < i; j++ {
+			if r.QuotaObservations[j].CredentialID == o.CredentialID {
+				return fmt.Errorf("quota_observations[%d]: credential_id is duplicated", i)
+			}
 		}
 	}
 	return nil
@@ -339,6 +376,12 @@ type CredentialProjectModels struct {
 type CredentialBootstrap struct {
 	Key      []byte                    `json:"key"`
 	Projects []CredentialProjectModels `json:"projects"`
+	// QuotaReportVersion, when present and at least
+	// CredentialQuotaReportVersion, tells the node this Server accepts
+	// quota observations in the credential report. An older Server omits
+	// the field; the node then leaves QuotaObservations empty, which keeps
+	// the old Server's strict JSON decoding intact.
+	QuotaReportVersion int `json:"quota_report_version,omitempty"`
 }
 
 // Validate enforces the bootstrap payload shape: each project entry a
