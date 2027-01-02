@@ -322,6 +322,26 @@ func countUnattributed(in []usageEntry) int {
 	return n
 }
 
+// materializeCredentialPlans stamps the confirmed #1196 plan citation onto
+// positively attributed admin rows (#1197, additive): the request's OWN
+// attributed selection's credential decides — a rotated request whose
+// attribution is unknown never inherits another attempt's plan, and a
+// credential outside every confirmed plan stays uncited.
+func materializeCredentialPlans(in []usageEntry, plans map[string]runtimePlanRef) {
+	for i := range in {
+		e := &in[i]
+		if e.attrState != p.CredentialAttributionKnown || e.sel == nil {
+			continue
+		}
+		if e.sel.Credential.State != p.CredentialStateIdentified {
+			continue
+		}
+		if pl, ok := plans[e.sel.Credential.ID]; ok {
+			e.PlanID, e.PlanName = pl.id, pl.name
+		}
+	}
+}
+
 // credentialSelectionMatches reports whether one selection record's own
 // outer locator and labels match the query's narrowing filters. Every
 // field is the archived record's own value; a dimension the record cannot

@@ -250,7 +250,7 @@ func (s *Server) ModelsConfig() (ModelsConfigView, error) {
 // Model. A disabled identity resolves to nil. Runtime dispatch keeps its
 // existing freeze path (issue #1082 non-goal); this entry is for reads.
 func (s *Server) EffectiveModel(project, runner, id string) (*p.IdentityModel, error) {
-	m, _, err := s.effectiveModelTiered(project, runner, id)
+	m, _, _, err := s.effectiveModelTiered(project, runner, id)
 	return m, err
 }
 
@@ -258,33 +258,39 @@ func (s *Server) EffectiveModel(project, runner, id string) (*p.IdentityModel, e
 // EffectiveModel and additionally attributes the most specific tier that
 // contributed a field to the result: the identity model → CredentialScope
 // identity, else the project default → project, else the runner/global
-// default → device, per the #1193 report scope vocabulary. A disabled
-// identity or an unsolvable projection returns a nil model with no scope:
-// nothing was configured, nothing is attributed, nothing is guessed.
-func (s *Server) effectiveModelTiered(project, runner, id string) (*p.IdentityModel, string, error) {
+// default → device, per the #1193 report scope vocabulary. The third
+// return is the same attribution as a UsageRuntimeTier label
+// (identity/project/runner/global): device splits into runner when the
+// runner tier carries its own configured default and global when the
+// fold fell through to the global fallback. A disabled identity or an
+// unsolvable projection returns nils: nothing was configured, nothing is
+// attributed, nothing is guessed.
+func (s *Server) effectiveModelTiered(project, runner, id string) (*p.IdentityModel, string, string, error) {
 	if _, ok := s.projects[project]; !ok {
-		return nil, "", fmt.Errorf("%w: project %q", ErrIdentityNotFound, project)
+		return nil, "", "", fmt.Errorf("%w: project %q", ErrIdentityNotFound, project)
 	}
 	if !p.ValidIdentityID(id) {
-		return nil, "", fmt.Errorf("%w: invalid id %q", p.ErrIdentityInvalid, id)
+		return nil, "", "", fmt.Errorf("%w: invalid id %q", p.ErrIdentityInvalid, id)
 	}
 	s.identitiesLock()
 	defer s.identitiesUnlock()
 	cat, err := s.loadIdentitiesLocked()
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	var runnerDefault *p.IdentityModel
+	runnerConfigured := false
 	if runner != "" {
 		if !runnerIDPattern.MatchString(runner) {
-			return nil, "", fmt.Errorf("%w: runner %q", ErrIdentityNotFound, runner)
+			return nil, "", "", fmt.Errorf("%w: runner %q", ErrIdentityNotFound, runner)
 		}
 		s.runnersMu.Lock()
 		_, registered := s.runners[runner]
 		s.runnersMu.Unlock()
 		if !registered {
-			return nil, "", fmt.Errorf("%w: runner %q is not registered", ErrIdentityNotFound, runner)
+			return nil, "", "", fmt.Errorf("%w: runner %q is not registered", ErrIdentityNotFound, runner)
 		}
+		runnerConfigured = cat.RunnerDefaults[runner] != nil
 		runnerDefault = effectiveRunnerDefault(cat, runner)
 	}
 	if g, ok := cat.Global[id]; ok {
@@ -293,22 +299,44 @@ func (s *Server) effectiveModelTiered(project, runner, id string) (*p.IdentityMo
 			spec = &o
 		}
 		if !g.EnabledOrTrue() || (spec != nil && !spec.EnabledOrTrue()) {
-			return nil, "", nil
+			return nil, "", "", nil
 		}
 		identityModel := specModel(spec)
 		resolved := p.ResolveTieredModel(cat.GlobalDefault, g.Model, runnerDefault, cat.Projects[project].Default, identityModel).Clone()
-		return resolved, credentialScopeGlobalIdentity(cat.GlobalDefault, g.Model, runnerDefault, cat.Projects[project].Default, identityModel), nil
+		scope := credentialScopeGlobalIdentity(cat.GlobalDefault, g.Model, runnerDefault, cat.Projects[project].Default, identityModel)
+		return resolved, scope, runtimeTierLabel(scope, runnerConfigured), nil
 	}
 	for _, l := range cat.Projects[project].Local {
 		if l.ID == id {
 			if !l.EnabledOrTrue() {
-				return nil, "", nil
+				return nil, "", "", nil
 			}
 			resolved := p.ResolveTieredModel(cat.GlobalDefault, runnerDefault, cat.Projects[project].Default, l.Model).Clone()
-			return resolved, credentialScopeLocalIdentity(cat.GlobalDefault, runnerDefault, cat.Projects[project].Default, l.Model), nil
+			scope := credentialScopeLocalIdentity(cat.GlobalDefault, runnerDefault, cat.Projects[project].Default, l.Model)
+			return resolved, scope, runtimeTierLabel(scope, runnerConfigured), nil
 		}
 	}
-	return nil, "", fmt.Errorf("%w: %q", ErrIdentityNotFound, id)
+	return nil, "", "", fmt.Errorf("%w: %q", ErrIdentityNotFound, id)
+}
+
+// runtimeTierLabel renders a credential scope attribution as the
+// UsageRuntimeTier label: identity and project pass through; device splits
+// into runner when the runner tier carries its own configured default and
+// global when the fold fell through to the global fallback (or no runner
+// scope was given at all).
+func runtimeTierLabel(scope string, runnerConfigured bool) string {
+	switch scope {
+	case p.CredentialScopeIdentity:
+		return p.UsageRuntimeTierIdentity
+	case p.CredentialScopeProject:
+		return p.UsageRuntimeTierProject
+	case p.CredentialScopeDevice:
+		if runnerConfigured {
+			return p.UsageRuntimeTierRunner
+		}
+		return p.UsageRuntimeTierGlobal
+	}
+	return ""
 }
 
 // credentialScopeGlobalIdentity attributes the most specific tier that

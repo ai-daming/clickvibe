@@ -471,6 +471,15 @@ func (s *Server) UsageQuery(ctx context.Context, q p.UsageQuery) (p.UsageReport,
 	deduped := dedupeUsage(entries)
 	if admin {
 		materializeCredentialSidecars(deduped)
+		// The per-request plan citation (#1197) is admin-only and additive:
+		// it follows each row's own proven attribution. A failed plan read
+		// degrades to a bounded gap and uncited rows — never a guessed plan.
+		plans, perr := s.runtimePlanIndex()
+		if perr == nil {
+			materializeCredentialPlans(deduped, plans)
+		} else {
+			gaps = append(gaps, p.LogGap{Scope: "model_quota_plans", Reason: Safe(perr)})
+		}
 	}
 	report := buildUsageReport(deduped, gaps, q, s.now().UTC().Format(time.RFC3339Nano))
 	if admin {

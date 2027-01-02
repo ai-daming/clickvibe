@@ -66,9 +66,6 @@ func TestUsageRuntimeContract1197(t *testing.T) {
 	seen := map[string]bool{}
 	for _, src := range report.Sources {
 		seen[src.Name] = true
-		if src.State != p.UsageRuntimeSourceUnprojected {
-			t.Fatalf("source %s state %q, want unprojected", src.Name, src.State)
-		}
 		if !p.ValidUsageRuntimeSourceState(src.State) {
 			t.Fatalf("source %s state not wire-valid", src.Name)
 		}
@@ -77,6 +74,18 @@ func TestUsageRuntimeContract1197(t *testing.T) {
 		p.UsageRuntimeSourceNameDefaults, p.UsageRuntimeSourceNameExecutions} {
 		if !seen[name] {
 			t.Fatalf("source %s missing", name)
+		}
+	}
+	// The empty environment's honest live state: the live/default sources
+	// read ok (nothing configured), the executions source states stale —
+	// its evidence exists behind history=1 and is not refreshed here.
+	for _, src := range report.Sources {
+		want := p.UsageRuntimeSourceOK
+		if src.Name == p.UsageRuntimeSourceNameExecutions {
+			want = p.UsageRuntimeSourceStale
+		}
+		if src.State != want {
+			t.Fatalf("source %s state %q, want %q", src.Name, src.State, want)
 		}
 	}
 	// Slices are present and empty — "no facts yet", never a missing field.
