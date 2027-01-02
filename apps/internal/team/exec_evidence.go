@@ -219,6 +219,11 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	// the preparation prepares them additively — the user argv stays the
 	// report and launch wrapper.
 	families := CheckEntryFamilies(ctx, wt, checkenv.Entry{Index: -1, Argv: append([]string(nil), argv...), Dir: "."})
+	ctx, env, terr := t.prepareToolchainEnv(ctx, wt, toolTmp, env, nil)
+	if terr != nil {
+		startFailure(terr)
+		return "", final(), gaps.snapshot(), terr
+	}
 	toolResult, terr := t.prepareToolchain(ctx, argv, wt, toolTmp, env, nil, families, requirement)
 	if terr != nil {
 		startFailure(terr)

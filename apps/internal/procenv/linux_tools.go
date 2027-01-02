@@ -110,6 +110,7 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 	}
 
 	// Independently authorized installation roots are explicit grants.
+	var explicitDirs []string
 	for i, raw := range authorizedRoots {
 		if strings.TrimSpace(raw) == "" {
 			continue
@@ -128,11 +129,20 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		if err := linuxVerifyRootBoundary(real, work); err != nil {
 			return LinuxTool{}, err
 		}
+		explicitDirs = append(explicitDirs, clean, real)
 		recordRoot(real)
 		addRootMount(real, real)
 		if clean != real {
 			addRootMount(real, clean)
 		}
+	}
+	insideExplicit := func(path string) bool {
+		for _, dir := range explicitDirs {
+			if linuxPathContains(dir, path) {
+				return true
+			}
+		}
+		return false
 	}
 
 	// Trusted controlled tool directories: bind each safe directory as
@@ -209,6 +219,7 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		if len(entries) > maxToolDirEntries {
 			entries = entries[:maxToolDirEntries]
 		}
+		explicitDir := insideExplicit(dir.clean) || insideExplicit(dir.real)
 		for _, entry := range entries {
 			if budget <= 0 {
 				break
@@ -227,12 +238,21 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 			if err != nil || !realFI.Mode().IsRegular() {
 				continue
 			}
+			if explicitDir && (insideExplicit(realExe) || linuxSystemRuntime(realExe) ||
+				toolDirsRefuseCredential(realExe) != "") {
+				continue // Already visible, or excluded by the credential boundary.
+			}
 			for _, root := range findRootCandidatesForExe(realExe) {
-				if linuxVerifyRootBoundary(root, work) != nil {
+				if linuxVerifyRootBoundary(root, work) != nil || (explicitDir && toolDirsRefuseCredential(root) != "") {
 					continue
 				}
 				addRootWithLinks(root, links)
 				break
+			}
+			if explicitDir {
+				// The bind provides the host's own symlink. An external target
+				// is reachable only through an independently proven runtime.
+				continue
 			}
 			// The PATH spelling itself stays resolvable for descendants:
 			// the exact executable is granted at its trusted alias name
@@ -272,9 +292,13 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		if !trustedSelection && !linuxSelectedUnderTrusted(selClean, selReal, toolPath, authorizedRoots) {
 			return LinuxTool{}, &ToolPolicyError{fmt.Sprintf("linux tool selected %q is outside the trusted tool directories, worktree and authorized roots", selClean)}
 		}
+		explicitEntry := insideExplicit(selClean)
+		if explicitEntry && toolDirsRefuseCredential(selReal) != "" {
+			return LinuxTool{}, &ToolPolicyError{"trusted tool directory selection resolves into an AI CLI credential directory"}
+		}
 		pickedRoot := ""
 		for _, root := range findRootCandidatesForExe(selReal) {
-			if linuxVerifyRootBoundary(root, work) != nil {
+			if linuxVerifyRootBoundary(root, work) != nil || (explicitEntry && toolDirsRefuseCredential(root) != "") {
 				continue
 			}
 			addRootWithLinks(root, selLinks)
@@ -282,6 +306,9 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 			break
 		}
 		if pickedRoot == "" && !mb.covers(selReal) && !linuxSystemRuntime(selReal) {
+			if explicitEntry {
+				return LinuxTool{}, &ToolPolicyError{"trusted tool directory selection resolves outside configured directories and verified runtime roots"}
+			}
 			// Explicit trusted selection may mount an exact standalone
 			// executable target; no companion directory is inferred. The
 			// alias spelling is kept as the sandbox path when it differs, so

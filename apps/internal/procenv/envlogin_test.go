@@ -295,9 +295,14 @@ func TestProvisionEnvLoginPiKeepsExistingAuth(t *testing.T) {
 func TestProvisionEnvLoginWithoutAmbientCredentialDoesNothing(t *testing.T) {
 	// Ambient gateway/profile variables are credentials in their own right:
 	// clear them so "no ambient credential" holds even in sessions that
-	// carry a documented gateway login.
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("ANTHROPIC_API_KEY", "")
+	// carry a documented gateway login. Every documented provider API-key
+	// name counts as an ambient credential for the no-provider Pi note, so
+	// the test derives the full set from CredentialEnvNames() instead of a
+	// stale hand-picked subset; the Claude gateway/profile routing
+	// variables ride alongside because they are logins in their own right.
+	for _, envKey := range CredentialEnvNames() {
+		t.Setenv(envKey, "")
+	}
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
 	t.Setenv("ANTHROPIC_BASE_URL", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")

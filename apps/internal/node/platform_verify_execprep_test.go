@@ -247,7 +247,7 @@ func TestPlatformVerifyProvisionedNodeRunsInCheckout(t *testing.T) {
 	req.Commands = []p.PlatformVerifyCommand{{Name: "node-probe", Argv: []string{"node", "probe.js"}}}
 	prefixVerifyHostNode(t, "v20.0.0", "")
 	cachePath := filepath.Join(t.TempDir(), "go-build")
-	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime"), GoBuildCache: cachePath}
+	cfg := Config{Runtime: filepath.Join(realPath(t, t.TempDir()), "runtime"), GoBuildCache: cachePath}
 	work := filepath.Join(cfg.Runtime, verifyDirName, req.RequestID+"-1", "work")
 	hostHome := os.Getenv("HOME")
 	script := "#!/bin/sh\n" +

@@ -217,7 +217,7 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 	if err != nil {
 		return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: resolve selected executable: %w", err)
 	}
-	tool, err := procenv.LinuxToolMounts(selected, paths.dir, toolPath, nil, sandboxTrustedSelectionFromContext(ctx))
+	tool, err := procenv.LinuxToolMounts(selected, paths.dir, toolPath, trustedToolDirsFromContext(ctx), sandboxTrustedSelectionFromContext(ctx))
 	if err != nil {
 		return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}

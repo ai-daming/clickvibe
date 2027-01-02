@@ -158,7 +158,7 @@ func TestVerifyCommandRunsCheckoutRelativeTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the checkout-local tool never ran: %v", err)
 	}
-	if got := strings.TrimSpace(string(b)); got != "cwd="+work {
+	if got := strings.TrimSpace(string(b)); got != "cwd="+realPath(t, work) {
 		t.Fatalf("tool ran in %q, want the candidate checkout %q", got, work)
 	}
 
@@ -260,7 +260,7 @@ func TestVerifyCommandLongPathRefusalKeepsPhaseAndCause(t *testing.T) {
 	if recovered.Outcome != p.PlatformVerifyPassed {
 		t.Fatalf("recovery after the tool appeared: %+v", recovered)
 	}
-	if b, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(b)) != "cwd="+work {
+	if b, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(b)) != "cwd="+realPath(t, work) {
 		t.Fatalf("the recovered run never executed the tool: %v", err)
 	}
 }

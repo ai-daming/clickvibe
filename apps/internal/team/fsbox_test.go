@@ -7,11 +7,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 )
+
+func fsboxTestRealPath(t *testing.T, path string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
+}
 
 func fsboxSh(script string, args ...string) []string {
 	return append([]string{"/bin/sh", "-ec", script, "fsbox"}, args...)
@@ -171,7 +179,7 @@ func TestFSBoxValidationRejectsUnsafeInputs(t *testing.T) {
 }
 
 func TestFSBoxReadGrantValidation(t *testing.T) {
-	base := t.TempDir()
+	base := fsboxTestRealPath(t, t.TempDir())
 	dir := mustMkdir(t, filepath.Join(base, "work"))
 	cache := mustMkdir(t, filepath.Join(base, "cache"))
 	file := filepath.Join(base, "file")
@@ -244,12 +252,9 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The worktree and extra directory stay readable/writable; an
-	// unrelated host directory is denied on the synthetic-root Linux
-	// boundary and remains readable on the macOS write-only boundary.
-	// (The earlier #1016 Linux read-only-host expectation is superseded by
-	// the accepted #1017 synthetic-root isolation: unrelated directories
-	// are neither listed nor readable on Linux.)
+	// The worktree and extra directory stay readable and writable. The
+	// unrelated directory is excluded from the Linux synthetic root and
+	// remains outside the macOS read grants.
 	inside := filepath.Join(work, "existing")
 	if err := os.WriteFile(inside, []byte("original"), 0o600); err != nil {
 		t.Fatal(err)
@@ -259,12 +264,8 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 		t.Fatalf("read worktree: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 	out, errOut, err = runFSBox(t, work, []string{extra}, shRead(outsideFile), "")
-	if runtime.GOOS == "linux" {
-		if err == nil || out != "" {
-			t.Fatalf("unrelated host file readable on Linux: out=%q stderr=%q err=%v", out, errOut, err)
-		}
-	} else if err != nil || out != "original" {
-		t.Fatalf("read outside: out=%q stderr=%q err=%v", out, errOut, err)
+	if err == nil || out != "" {
+		t.Fatalf("unrelated host file readable: out=%q stderr=%q err=%v", out, errOut, err)
 	}
 
 	// The working directory and the extra directory are writable.
@@ -367,7 +368,7 @@ func TestFSBoxArgumentLiteralSafety(t *testing.T) {
 // no prefix, no PATH neighbor — and a program outside the personal home is
 // never filtered by location.
 func TestSandboxExecutableContract(t *testing.T) {
-	base := t.TempDir()
+	base := fsboxTestRealPath(t, t.TempDir())
 	bin := mustMkdir(t, filepath.Join(base, "bin"))
 	other := mustMkdir(t, filepath.Join(base, "other"))
 	tool := filepath.Join(bin, "tool")

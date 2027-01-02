@@ -126,6 +126,20 @@ func hermeticHostRequirement(t *testing.T) {
 	})
 }
 
+func npmFixtureContext(t *testing.T, npm string) context.Context {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		return context.Background()
+	}
+	// A distribution's npm launcher loads its adjacent package payload.
+	// Authorize that fixture dependency through the real read-grant path.
+	entry, err := filepath.EvalSymlinks(npm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return withToolReadGrants(context.Background(), nil, filepath.Dir(filepath.Dir(entry)))
+}
+
 func wave2Team(base string) (*team, string) {
 	tk := &team{dir: filepath.Join(base, "claim"), cachePath: "", sink: &memSink{}}
 	tk.job.Project.Checks = [][]string{{"npm", "test"}}
@@ -527,7 +541,7 @@ func TestChecksPhaseFreshCopyZeroDepRunsCheck(t *testing.T) {
 	if err != nil {
 		t.Skip("no host npm for the real restore run")
 	}
-	_ = npm
+	ctx := npmFixtureContext(t, npm)
 	base := t.TempDir()
 	tk := &team{dir: filepath.Join(base, "claim"), sink: &memSink{}}
 	wt := filepath.Join(base, "work")
@@ -544,10 +558,12 @@ func TestChecksPhaseFreshCopyZeroDepRunsCheck(t *testing.T) {
 	// any automatic restore.
 	write("package.json", `{"name":"cv-restore-fixture","version":"1.0.0","lockfileVersion":3,"scripts":{"test":"echo restored-check-marker"},"dependencies":{}}`)
 	write("package-lock.json", `{"name":"cv-restore-fixture","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"cv-restore-fixture","version":"1.0.0","dependencies":{}}}}`)
-	tk.job.Project.Checks = [][]string{{"npm", "test"}}
+	// Use the sandbox's system shell directly. npm's default searches
+	// parent node_modules bins that sit outside this fixture's read grants.
+	tk.job.Project.Checks = [][]string{{"npm", "test", "--script-shell=/bin/sh"}}
 	tk.models.TimeoutSeconds = 120
 	defer tk.releaseCacheLease()
-	if err := tk.checks(context.Background(), wt, "queue-verify"); err != nil {
+	if err := tk.checks(ctx, wt, "queue-verify"); err != nil {
 		t.Fatalf("fresh-copy checks phase failed: %v", err)
 	}
 	if !strings.Contains(tk.checksDesc, "restored-check-marker") {
@@ -558,7 +574,7 @@ func TestChecksPhaseFreshCopyZeroDepRunsCheck(t *testing.T) {
 		t.Fatalf("a trivially proven copy must not gain an automatic install: %v", err)
 	}
 	// Running the phase again keeps running the check unchanged.
-	if err := tk.checks(context.Background(), wt, "queue-verify"); err != nil {
+	if err := tk.checks(ctx, wt, "queue-verify"); err != nil {
 		t.Fatalf("second checks phase failed: %v", err)
 	}
 	if !strings.Contains(tk.checksDesc, "restored-check-marker") {
@@ -607,9 +623,11 @@ func TestChecksPhaseFreshCopyLockedRestoreRealRegistry(t *testing.T) {
 	// divert the fixture into managed provisioning before npm runs.
 	clearToolchainTestEnv(t)
 	hermeticHostRequirement(t)
-	if _, err := exec.LookPath("npm"); err != nil {
+	npm, err := exec.LookPath("npm")
+	if err != nil {
 		t.Skip("no host npm: real restore path unverified here")
 	}
+	ctx := npmFixtureContext(t, npm)
 	files := map[string][]byte{}
 	mux := http.NewServeMux()
 	srv := httptest.NewServer(mux)
@@ -657,10 +675,12 @@ func TestChecksPhaseFreshCopyLockedRestoreRealRegistry(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tk.job.Project.Checks = [][]string{{"npm", "test"}}
+	// Use the sandbox's system shell directly. npm's default searches
+	// parent node_modules bins that sit outside this fixture's read grants.
+	tk.job.Project.Checks = [][]string{{"npm", "test", "--script-shell=/bin/sh"}}
 	tk.models.TimeoutSeconds = 300
 	defer tk.releaseCacheLease()
-	if err := tk.checks(context.Background(), wt, "queue-verify"); err != nil {
+	if err := tk.checks(ctx, wt, "queue-verify"); err != nil {
 		t.Fatalf("fresh-copy checks phase failed: %v", err)
 	}
 	if !strings.Contains(tk.checksDesc, "restored-real-marker") {

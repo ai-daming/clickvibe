@@ -26,7 +26,8 @@ package node
 // HOME/TMPDIR and the CLI's own directory plus the system paths — so no
 // ambient credential ever reaches a probed CLI, and no toolchain path is
 // ever mistaken for an AI CLI identity: toolchain directories are probed
-// only for the supported development tools, never for claude/codex/pi.
+// for the known development tools' versions and inventoried by sanitized
+// name only, never for claude/codex/pi.
 
 import (
 	"context"
@@ -38,20 +39,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
-	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
-
-// devToolSpec is one supported development tool a declared toolchain path
-// is probed for. The authoritative list is toolenv.DevTools (#1198): the
-// capability heartbeat and the Team command planner share the same fixed,
-// ordered source, so a name outside it is never probed here nor prepared
-// specially there. This alias keeps the node probe's local vocabulary.
-type devToolSpec = toolenv.DevTool
-
-// supportedDevTools is that shared authoritative list, in its report order.
-var supportedDevTools = toolenv.DevTools
 
 const (
 	// cliProbeInterval is how often a fresh pass runs. Slow by design:
@@ -634,115 +625,6 @@ func cliExecutablesInDir(dir string) []cliExecutable {
 	return out
 }
 
-// probeToolchainPaths walks the declared toolchain_paths in configuration
-// order. A toolchain path is a development-tool directory: only the fixed
-// supported development tools are probed, at their concrete `<dir>/<name>`
-// paths (os.Stat follows a symlink such as a JDK's `java` link; the
-// directory is never listed or truncated), never as an AI CLI identity. Each
-// found tool reports its sanitized version from its own version argv, look
-// at stdout first and stderr otherwise (`java -version` writes to stderr).
-//
-// The tool version runs are unconfined by design: these are development
-// tools outside the AI CLI sandbox self-check, and a JDK cannot run inside
-// the macOS boundary without granting its whole installation. They run with
-// the same minimal probe environment (a probe-local HOME/TMPDIR and the
-// tool's own directory), so no ambient credential reaches them.
-//
-// A tool version run that hits the probe bound makes the declaration report
-// unavailable/timeout: the path cannot be concluded within the bound.
-func probeToolchainDecls(ctx context.Context, decls []string, home string, extraPathDirs []string) []p.PathObservation {
-	var out []p.PathObservation
-	// The pass's own toolchain directories plus any caller-supplied ones
-	// ride the PATH of every dev-tool version run, so a tool that reaches
-	// for a sibling tool in another declared directory still works.
-	toolPathDirs := dedupePaths(append(resolvedToolchainDirs(decls, home), extraPathDirs...))
-	for i, decl := range decls {
-		obs := p.PathObservation{Kind: p.PathKindToolchain, Index: i}
-		resolved, err := ResolveDeclaredPath(decl, home)
-		if err != nil {
-			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonPathInvalid
-			out = append(out, obs)
-			continue
-		}
-		info, statErr := os.Stat(resolved)
-		if statErr != nil || !info.IsDir() {
-			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonPathInvalid
-			out = append(out, obs)
-			continue
-		}
-
-		var found []devToolSpec
-		for _, spec := range supportedDevTools {
-			if isExecutableFile(filepath.Join(resolved, spec.Name)) {
-				found = append(found, spec)
-			}
-		}
-		obs.State = p.ObservationAvailable
-		if len(found) == 0 {
-			out = append(out, obs)
-			continue
-		}
-
-		scratch, err := os.MkdirTemp("", "cvcliprobe-")
-		if err != nil {
-			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonPathInvalid
-			out = append(out, obs)
-			continue
-		}
-		env := probeEnvWithDirs(scratch, filepath.Join(resolved, found[0].Name), toolPathDirs)
-		sem := make(chan struct{}, cliProbeParallel)
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-		versions := map[string]string{}
-		timedOut := false
-		for _, spec := range found {
-			wg.Add(1)
-			go func(spec devToolSpec) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				exe := filepath.Join(resolved, spec.Name)
-				stdout, stderr, err := boundedCommand(ctx, append([]string{exe}, spec.Args...), scratch, env)
-				if err != nil {
-					if isDeadline(err) {
-						mu.Lock()
-						timedOut = true
-						mu.Unlock()
-					}
-					return // a tool that refuses its version argv reports a name only
-				}
-				if v := versionFromOutput(stdout, stderr); v != "" {
-					mu.Lock()
-					versions[spec.Name] = v
-					mu.Unlock()
-				}
-			}(spec)
-		}
-		wg.Wait()
-		os.RemoveAll(scratch)
-		if timedOut {
-			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonTimeout
-			out = append(out, obs)
-			continue
-		}
-		for _, spec := range found {
-			obs.Tools = append(obs.Tools, p.PathTool{Name: spec.Name, Version: versions[spec.Name]})
-		}
-		out = append(out, obs)
-	}
-	return out
-}
-
-// versionFromOutput picks the logical version line from a command's output:
-// the first non-empty line of stdout, else the first non-empty line of
-// stderr (`java -version` writes there), sanitized.
-func versionFromOutput(stdout, stderr string) string {
-	if v := sanitizeVersion(stdout); v != "" {
-		return v
-	}
-	return sanitizeVersion(stderr)
-}
-
 // probeEnv is the minimal probe environment: the probed CLI's own directory
 // plus the standard system paths, and a probe-local HOME/TMPDIR, so no
 // ambient credential or identity file reaches a probed command.
@@ -778,15 +660,23 @@ func probeEnvWithDirs(scratch, exe string, pathDirs []string) []string {
 func resolvedToolchainDirs(decls []string, home string) []string {
 	var out []string
 	for _, decl := range decls {
-		resolved, err := ResolveDeclaredPath(decl, home)
-		if err != nil {
-			continue
-		}
-		if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
+		if resolved, err := resolveProbeToolchainDir(decl, home); err == nil {
 			out = append(out, resolved)
 		}
 	}
 	return out
+}
+
+func resolveProbeToolchainDir(decl, home string) (string, error) {
+	resolved, err := ResolveDeclaredPath(decl, home)
+	if err != nil {
+		return "", err
+	}
+	dirs, err := procenv.TrustedToolDirs([]string{resolved}, "", nil)
+	if err != nil {
+		return "", err
+	}
+	return dirs[0], nil
 }
 
 // dedupePaths drops duplicate directories while keeping the order.

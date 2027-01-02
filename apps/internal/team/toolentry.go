@@ -186,11 +186,11 @@ func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, 
 // selection into evidence. No second plan is ever built from the argv.
 func (t *team) planAndResolveToolchain(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string, extra []toolenv.Tool) (*toolPlan, []string, []string, func(), error) {
 	dirs := t.toolchainDirs()
-	plan, err := buildToolchainPlanWithDirs(ctx, argv, wt, extra, dirs)
+	plan, err := buildToolchainPlanForEntry(ctx, argv, wt, extra)
 	if err != nil {
 		return nil, nil, nil, func() {}, err
 	}
-	if plan == nil || (len(plan.required) == 0 && len(plan.devTools) == 0) {
+	if plan == nil || len(plan.required) == 0 {
 		// No managed family: the command runs untouched, and the launch
 		// argv must stay the complete original argv (including explicit
 		// path-qualified entries) so the sandbox build never sees an
@@ -248,16 +248,6 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 		}
 		resolved[req.tool] = res
 	}
-	// The command-named supported development tools (#1198) verify through
-	// the one shared candidate strategy; a configured candidate that cannot
-	// run under the real boundary records its cause and the next candidate
-	// decides, so a broken first choice never blocks a usable second one.
-	if len(plan.devTools) > 0 {
-		if err := resolveDevTools(ctx, plan.devTools, wt, tmp, env, extraWritable, resolved[toolenv.JDK]); err != nil {
-			closeAll()
-			return nil, nil, func() {}, err
-		}
-	}
 	additions := toolchainAdditions(plan, resolved, tmp, env, configuredManagedFamilies(dirs))
 	additions, derr := selectedToolPath(plan, resolved, additions, tmp, env)
 	if derr != nil {
@@ -293,9 +283,6 @@ func (t *team) resolveToolchainPlanWith(ctx context.Context, plan *toolPlan, arg
 			launch[0] = res.entry
 		}
 	}
-	if len(launch) > 0 && plan.pinDev != nil && plan.pinDev.entry != "" {
-		launch[0] = plan.pinDev.entry
-	}
 	plan.resolved = resolved
 	return launch, additions, closeAll, nil
 }
@@ -314,11 +301,25 @@ func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp stri
 	// the same cache/guard/supply seams; Go/Node-only commands keep the
 	// shared execprep preparation above, including its actual tool and
 	// companion npm version evidence.
-	dirs := t.toolchainDirs()
-	if planNeedsTeamFamilies(argv, extra) {
-		return t.preparePlanToolchain(ctx, argv, wt, tmp, env, extraWritable, extra, requirement, dirs)
+	ctx, env, err := t.prepareToolchainEnv(ctx, wt, tmp, env, extraWritable)
+	if err != nil {
+		return execprep.Result{}, err
 	}
-	result, err := execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, extraWritable, extra, requirement, dirs))
+	dirs := trustedToolDirsFromContext(ctx)
+	var result execprep.Result
+	if planNeedsTeamFamilies(argv, extra) {
+		result, err = t.preparePlanToolchain(ctx, argv, wt, tmp, env, extraWritable, extra, requirement, dirs)
+	} else {
+		result, err = execprep.Prepare(ctx, t.sharedPrepareRequest(argv, wt, tmp, env, extraWritable, extra, requirement, dirs))
+	}
+	if err != nil {
+		return result, err
+	}
+	if len(dirs) != 0 {
+		if _, ok := envEntry(result.Additions, "PATH"); !ok {
+			result.Additions = append(result.Additions, "PATH="+toolEnvPath(env))
+		}
+	}
 	configured := configuredManagedFamilies(dirs)
 	for _, sel := range result.Selections {
 		dir := nodeLauncherBinDir(sel)
@@ -326,7 +327,7 @@ func (t *team) prepareToolchain(ctx context.Context, argv []string, wt, tmp stri
 			dir = filepath.Dir(sel.Entry)
 		}
 		if dir != "" && sel.Release == "" {
-			result.Additions = prependDevToolDirs("", []string{dir}, result.Additions, env)
+			result.Additions = prependToolDirs("", []string{dir}, result.Additions, env)
 		}
 	}
 	return result, err

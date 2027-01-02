@@ -10,27 +10,35 @@ package node
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 // hostJDK returns the path of a real host JDK java launcher, or "" when
 // none is available: on PATH, under JAVA_HOME, or among the worker's
 // preinstalled JDK directories.
 func hostJDK() string {
-	if p, err := exec.LookPath("java"); err == nil {
-		return p
-	}
+	search := filepath.SplitList(os.Getenv("PATH"))
 	if jh := os.Getenv("JAVA_HOME"); jh != "" {
-		p := filepath.Join(jh, "bin", "java")
-		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 {
-			return p
-		}
+		search = append(search, filepath.Join(jh, "bin"))
 	}
-	if m, _ := filepath.Glob("/home/daming/jdk/*/bin/java"); len(m) > 0 {
-		return m[0]
+	for _, pattern := range []string{"/Library/Java/JavaVirtualMachines/*/Contents/Home/bin", "/home/daming/jdk/*/bin"} {
+		matches, _ := filepath.Glob(pattern)
+		search = append(search, matches...)
+	}
+	for _, dir := range search {
+		candidate, err := procenv.ExecutableLookup("java", []string{dir})
+		if err != nil {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(candidate)
+		if err == nil {
+			return real
+		}
 	}
 	return ""
 }
@@ -100,7 +108,11 @@ func TestVerifyCommandRealJavaConsumesManagedHome(t *testing.T) {
 	toolPath := []string{filepath.Dir(java)}
 	home := filepath.Join(scratch, "home")
 
-	boxed, err := verifySandboxArgv([]string{java, "-XshowSettings:properties", "-version"}, work, []string{scratch}, toolPath, nil)
+	var readable []string
+	if runtime.GOOS == "darwin" {
+		readable = []string{filepath.Dir(filepath.Dir(java))}
+	}
+	boxed, err := verifySandboxArgv([]string{java, "-XshowSettings:properties", "-version"}, work, []string{scratch}, toolPath, readable)
 	if err != nil {
 		t.Fatalf("filesystem isolation unavailable: %v", err)
 	}

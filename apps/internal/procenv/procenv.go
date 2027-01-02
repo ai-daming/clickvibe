@@ -277,7 +277,7 @@ func Prepare(home, tmp string) ([]string, error) {
 
 // ControlledPath builds the controlled PATH from managed tool directories
 // (prepended, so they win) plus the authorized absolute directories of the
-// host PATH. Host entries that are empty, relative, or resolve to the
+// host PATH. Host entries that are empty, relative, or resolve inside the
 // working directory are rejected: a repository checkout must not be able
 // to shadow system tools by planting a same-named executable. Entries are
 // deduplicated (case-insensitively on Windows) and the host order is
@@ -288,6 +288,7 @@ func Prepare(home, tmp string) ([]string, error) {
 func ControlledPath(cwd string, managedDirs, hostPath []string) []string {
 	var out []string
 	seen := map[string]bool{}
+	realCwd, _ := filepath.EvalSymlinks(cwd)
 	add := func(d string) {
 		d = strings.TrimSpace(d)
 		if d == "" || !filepath.IsAbs(d) {
@@ -301,8 +302,16 @@ func ControlledPath(cwd string, managedDirs, hostPath []string) []string {
 		if runtime.GOOS == "windows" {
 			key = strings.ToLower(d)
 		}
-		if seen[key] || (cwd != "" && sameDir(d, cwd)) {
+		if seen[key] {
 			return
+		}
+		if cwd != "" {
+			if dirCovers(filepath.Clean(cwd), d) {
+				return
+			}
+			if real, err := filepath.EvalSymlinks(d); err == nil && realCwd != "" && dirCovers(realCwd, real) {
+				return
+			}
 		}
 		seen[key] = true
 		out = append(out, d)
@@ -314,17 +323,6 @@ func ControlledPath(cwd string, managedDirs, hostPath []string) []string {
 		add(d)
 	}
 	return out
-}
-
-// sameDir reports whether two paths name the same directory without
-// requiring either to exist (no symlink resolution; the sandbox layers
-// own symbolic-link handling).
-func sameDir(a, b string) bool {
-	a, b = filepath.Clean(a), filepath.Clean(b)
-	if runtime.GOOS == "windows" {
-		a, b = strings.ToLower(a), strings.ToLower(b)
-	}
-	return a == b
 }
 
 // BaseEnv builds the allowlisted base environment a managed process starts
@@ -547,6 +545,9 @@ func checkExecutable(p string) error {
 	}
 	if st.Mode()&0o111 == 0 {
 		return fmt.Errorf("not executable")
+	}
+	if DarwinJavaSystemLauncher(p) {
+		return errors.New("macOS Java system launcher requires a real JDK")
 	}
 	return nil
 }

@@ -9,8 +9,9 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-func newPathsTestClient() *Client {
-	return &Client{beatNow: make(chan struct{}, 1), bgLog: slog.New(slog.NewTextHandler(io.Discard, nil))}
+func newPathsTestClient(t *testing.T) *Client {
+	t.Helper()
+	return &Client{dir: t.TempDir(), beatNow: make(chan struct{}, 1), bgLog: slog.New(slog.NewTextHandler(io.Discard, nil))}
 }
 
 // TestPathsProbeLatePublicationNeverOverwrites: a probe pass paused after
@@ -21,7 +22,7 @@ func newPathsTestClient() *Client {
 // (applyExpectedConfig) and the publish (publishPathsProbe) share one
 // mutex, so check and store are one step against each other.
 func TestPathsProbeLatePublicationNeverOverwrites(t *testing.T) {
-	c := newPathsTestClient()
+	c := newPathsTestClient(t)
 	c.applyExpectedConfig(&p.ExpectedPathConfig{Revision: 1, Paths: []p.ExpectedPath{
 		{Kind: p.PathKindToolchain, Index: 0, Path: "/no/such/dir"},
 	}})
@@ -50,7 +51,7 @@ func TestPathsProbeLatePublicationNeverOverwrites(t *testing.T) {
 // publishes must always leave the published result bound to the installed
 // revision.
 func TestPathsProbeInstallPublishRace(t *testing.T) {
-	c := newPathsTestClient()
+	c := newPathsTestClient(t)
 	var wg sync.WaitGroup
 	for rev := int64(1); rev <= 50; rev++ {
 		wg.Add(2)
