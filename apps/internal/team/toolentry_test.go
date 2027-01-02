@@ -1075,7 +1075,7 @@ func TestToolchainCheckEntrySandboxBoundary(t *testing.T) {
 	}
 	clearToolchainTestEnv(t)
 	t.Setenv("PATH", "") // empty PATH: entry resolution sees no host Go/Node
-	base := t.TempDir()
+	base := sandboxBoundaryTempDir(t)
 	cachePath := filepath.Join(base, "go-build")
 	root := ensureToolsLayout(t, cachePath)
 	spec := toolenv.Spec{Tool: toolenv.Node, Version: defaultNodeVersion}
@@ -1161,6 +1161,9 @@ touch "$npm_config_cache/dep-cache-probe" 2>/dev/null && echo dep_cache_write=ok
 	}
 	if _, err := os.Lstat(root + ".moved"); !os.IsNotExist(err) {
 		t.Fatalf("shared cache root must not be renamed: lstat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "tamper")); !os.IsNotExist(err) {
+		t.Fatalf("shared cache root accepted a write: lstat err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(privateHome, "home-write")); err != nil {
 		t.Fatalf("private HOME write missing: %v", err)
