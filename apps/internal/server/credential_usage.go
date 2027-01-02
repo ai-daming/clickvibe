@@ -279,12 +279,13 @@ func (s *Server) selectionOriginalDigest(ctx context.Context, project, issue, di
 		return true
 	}
 	defer db.Close()
-	// Bounded scan: the journal summaries of exactly this project issue.
-	// A summary event's Text carries its own Files list, so the match is
-	// on the producer's own citation, never on a path or naming convention.
-	var like string
+	// Bounded scan: the journal summaries of exactly this project issue,
+	// expanded through the same authoritative-body reader the log page
+	// uses. A summary event's body carries its own Files list, so the
+	// match is on the producer's own citation, never on a path or naming
+	// convention.
 	rows, err := db.QueryContext(ctx,
-		`SELECT text FROM events WHERE project=? AND issue=? AND kind=? ORDER BY time_ns DESC LIMIT 4096`,
+		`SELECT `+logRowColumns+` FROM events WHERE project=? AND issue=? AND kind=? ORDER BY time_ns DESC LIMIT 4096`,
 		project, issue, p.JournalKind)
 	if err != nil {
 		return true
@@ -294,16 +295,19 @@ func (s *Server) selectionOriginalDigest(ctx context.Context, project, issue, di
 		if err := ctx.Err(); err != nil {
 			return true
 		}
-		var text string
-		if err := rows.Scan(&text); err != nil {
+		r, err := scanLogIndexRow(rows)
+		if err != nil {
 			return true
 		}
-		if text == "" || (like != "" && text == like) {
+		e, err := s.expandLogRow(ctx, r)
+		if err != nil {
+			return true
+		}
+		if e.Text == "" {
 			continue
 		}
-		like = text
 		var sum p.JournalSummary
-		if json.Unmarshal([]byte(text), &sum) != nil {
+		if json.Unmarshal([]byte(e.Text), &sum) != nil {
 			continue
 		}
 		for _, f := range sum.Files {

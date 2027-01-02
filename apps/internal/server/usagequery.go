@@ -48,8 +48,8 @@ type usageEntry struct {
 
 // launchRef is one launch identity and the archived originals it cites.
 type launchRef struct {
-	digest          string
-	evidence        string
+	digest   string
+	evidence string
 	// selectionDigest cites the launch's credential-selection sidecar
 	// original (#1194, protocol.CredentialSelectionName) when the summary
 	// lists one; sel is the validated record read back from that original.

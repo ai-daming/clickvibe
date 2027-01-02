@@ -9,14 +9,11 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -55,17 +52,18 @@ func archive1194Launch(t *testing.T, s *Server, job p.Job, sum p.JournalSummary,
 	t.Helper()
 	digests := map[string]string{}
 	var cited []p.JournalEntry
+	adir := s.artifactDir("demo", job.Issue.ID)
 	for rel, body := range files {
-		digest := fmt.Sprintf("%x", sha256.Sum256(body))
+		// The handoff archives every journal original as a streamed original
+		// with its own OriginalKind event, exactly like the Team spool does.
+		digest, _ := stageOriginal(t, adir, string(body))
 		digests[rel] = digest
-		adir := s.artifactDir("demo", job.Issue.ID)
-		if err := os.MkdirAll(adir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(adir, digest), body, 0o600); err != nil {
-			t.Fatal(err)
-		}
 		cited = append(cited, p.JournalEntry{Rel: rel, Digest: digest, Size: int64(len(body))})
+		ev := p.Event{ID: "orig-" + sum.Session + "-" + fmt.Sprint(sum.Launch) + "-" + fmt.Sprint(sum.Attempt) + "-" + rel,
+			Agent: sum.Member, Role: sum.Role, Kind: p.OriginalKind, To: digest, Text: p.OriginalRel(digest)}
+		if err := s.Log(t.Context(), job.Claim, ev); err != nil {
+			t.Fatal(err)
+		}
 	}
 	sum.Files = cited
 	body, err := json.Marshal(sum)
