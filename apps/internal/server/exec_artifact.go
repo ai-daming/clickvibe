@@ -187,7 +187,12 @@ func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, dige
 			// payload's manifest before the directory is renamed into place,
 			// so marker and bytes become readable in one atomic step and no
 			// public window exists. The producer asserts the visibility; the
-			// receiver never inspects content to classify.
+			// receiver never inspects content to classify. The marker rides
+			// manifest version 2, not a free-standing field: a Server that
+			// predates the marker rejects the version it has always checked
+			// and fails closed, so a rollback over this archive can never
+			// silently serve the private bytes as an ordinary original.
+			m.Version = 2
 			m.Visibility = p.OriginalVisibilityAdmin
 			if err := writeOriginalManifest(payload, m); err != nil {
 				return err
