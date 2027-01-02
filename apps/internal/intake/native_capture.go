@@ -25,14 +25,15 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
 	"github.com/ai-daming/clickvibe/apps/internal/fileopen"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 const (
-	intakeNativeCodex  = "codex"
-	intakeNativeClaude = "claude"
-	intakeNativePi     = "pi"
+	intakeNativeCodex  = credrecog.NativeCodex
+	intakeNativeClaude = credrecog.NativeClaude
+	intakeNativePi     = credrecog.NativePi
 
 	nativeMaxLine = 16 << 20
 )
@@ -57,84 +58,36 @@ type archivedNative struct {
 // CLI, linking/copying only the same configuration allowlist the Team uses.
 // Credentials and config stay outside any persistent store; the directory is
 // removed once its native session bytes are safely in the call spool.
-// privateCLIStateNames is the single authoritative config/auth allowlist of
-// each supported CLI: both the per-call ephemeral state (intakePrivateCLI)
-// and the durable conversation generations (provisionNativeStateDir) install
-// exactly these entries and nothing else, so ambient session roots and any
-// unlisted file never cross the isolation boundary.
-type privateCLIStateEntry struct {
-	name string
-	// dir marks the manifest entries the CLIs treat as directories
-	// (skills, commands, plugins, …). File entries must stay exact files:
-	// a type mismatch is never promoted into a directory grant.
-	dir bool
+// The allowlist and its source resolution live in internal/credrecog so the
+// read-only credential recognition reads exactly the same boundary.
+
+func privateCLIStateNamesFor(cli string) (credrecog.CLIStateNames, bool) {
+	return credrecog.PrivateCLIStateNamesFor(cli)
 }
 
-type privateCLIStateNames struct {
-	envKey     string
-	defaultDir string
-	files      []privateCLIStateEntry
-}
-
-func privateCLIStateNamesFor(cli string) (privateCLIStateNames, bool) {
-	switch cli {
-	case intakeNativeCodex:
-		return privateCLIStateNames{"CODEX_HOME", ".codex", []privateCLIStateEntry{
-			{"auth.json", false}, {"config.toml", false}, {"skills", true}, {"AGENTS.md", false},
-			{"hooks.json", false}, {"rules", true}, {"prompts", true},
-		}}, true
-	case intakeNativeClaude:
-		return privateCLIStateNames{"CLAUDE_CONFIG_DIR", ".claude", []privateCLIStateEntry{
-			{"settings.json", false}, {".credentials.json", false}, {"skills", true}, {"hooks", true},
-			{"commands", true}, {"CLAUDE.md", false}, {"agents", true}, {"plugins", true}, {"rules", true},
-		}}, true
-	case intakeNativePi:
-		return privateCLIStateNames{"PI_CODING_AGENT_DIR", ".pi/agent", []privateCLIStateEntry{
-			{"auth.json", false}, {"models.json", false}, {"settings.json", false}, {"skills", true},
-			{"extensions", true}, {"prompts", true}, {"AGENTS.md", false}, {"themes", true},
-		}}, true
-	}
-	return privateCLIStateNames{}, false
-}
-
-// privateCLISourceDir resolves the host-side config source directory the
-// same way for per-call and durable provisioning. A failure names the CLI
-// identity whose configuration could not be resolved, so a configuration
-// error identifies its source instead of a bare path error.
-func privateCLISourceDir(cli string, names privateCLIStateNames) (string, error) {
-	src := os.Getenv(names.envKey)
-	if src == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("CLI %s 配置来源不可解析（%s 未配置且无法确定用户主目录）: %w", cli, names.envKey, err)
-		}
-		src = filepath.Join(home, names.defaultDir)
-	}
-	if !filepath.IsAbs(src) {
-		return "", fmt.Errorf("CLI %s 配置来源不可用: %s 必须是绝对路径，当前为 %q", cli, names.envKey, src)
-	}
-	return src, nil
+func privateCLISourceDir(cli string, names credrecog.CLIStateNames) (string, error) {
+	return credrecog.PrivateCLISourceDir(cli, names)
 }
 
 // installPrivateCLIState installs the allowlisted config/auth entries of one
 // CLI from src into dest via the platform installer. Absent entries are
 // skipped; any install failure aborts so the caller can discard the whole
 // destination instead of publishing a half-provisioned state directory.
-func installPrivateCLIState(cli string, names privateCLIStateNames, src, dest string) error {
-	for _, entry := range names.files {
-		path := filepath.Join(src, entry.name)
+func installPrivateCLIState(cli string, names credrecog.CLIStateNames, src, dest string) error {
+	for _, entry := range names.Files {
+		path := filepath.Join(src, entry.Name)
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
 			return err
 		}
-		if cli == intakeNativePi && entry.name == "settings.json" {
-			if err := installPISettings(path, filepath.Join(dest, entry.name)); err != nil {
+		if cli == intakeNativePi && entry.Name == "settings.json" {
+			if err := installPISettings(path, filepath.Join(dest, entry.Name)); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := installCLIState(cli, entry.name, path, filepath.Join(dest, entry.name)); err != nil {
+		if err := installCLIState(cli, entry.Name, path, filepath.Join(dest, entry.Name)); err != nil {
 			return err
 		}
 	}
@@ -208,7 +161,7 @@ func intakePrivateCLI(parent string, argv []string) (key, state string, err erro
 		os.RemoveAll(state)
 		return "", "", err
 	}
-	return names.envKey, state, nil
+	return names.EnvKey, state, nil
 }
 
 // provisionNativeStateDir builds one durable generation of a conversation's
@@ -255,14 +208,7 @@ func noteSessionless(removed []string) {
 }
 
 func nativeCLIFor(argv []string) string {
-	if len(argv) == 0 {
-		return ""
-	}
-	switch name := protocol.CommandName(argv); name {
-	case intakeNativeCodex, intakeNativeClaude, intakeNativePi:
-		return name
-	}
-	return ""
+	return credrecog.NativeCLIFor(argv)
 }
 
 func boolFlagTrue(arg, flag string) bool {
