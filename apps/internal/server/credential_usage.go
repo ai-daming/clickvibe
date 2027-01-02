@@ -186,6 +186,23 @@ func entryNamespace(e usageEntry) string {
 		e.RecordConversation, e.RecordKey}, "\x1f")
 }
 
+// mapAttributedDevice copies the archived selection record's device onto
+// the request rows whose per-request credential attribution is proven
+// (#1194). The device dimension is part of the admin credential
+// association, so it maps on the admin surface only, before the query's
+// narrowing: a positively attributed request names its selection record's
+// own device; everything else — old archives, unlinked or rotated requests,
+// a selection that cannot prove a device — keeps the legacy blank device,
+// which is unknown, never a guess.
+func mapAttributedDevice(in []usageEntry) {
+	for i := range in {
+		e := &in[i]
+		if e.attrState == p.CredentialAttributionKnown && e.sel != nil {
+			e.Device = e.sel.Device
+		}
+	}
+}
+
 // attributeUsage computes the per-request known/unknown verdict on every
 // entry from the launch/call selection each entry carries. Attribution is
 // per request, never inferred from the whole launch: a request is known
@@ -362,10 +379,10 @@ func selectionsForReport(sels []credentialSelRef, contributed, allContributed ma
 		// selection whose request rows were never collected (an unreadable
 		// usage original, an ambiguous identity) is only absent, which is
 		// not proof of absence — it stays queryable, with no guessed count.
-		// A device-narrowed query is the one exception: the request rows
-		// carry no authenticated device today, so a row's blank device is
-		// unknown, not a mismatch, and the record's own stated device keeps
-		// it queryable under the device it names.
+		// A device-narrowed query keeps this exception for the rows the
+		// archive cannot prove a device for: a blank row device is unknown,
+		// not a mismatch, and the record's own stated device keeps it
+		// queryable under the device it names.
 		if !contributed[r.cite] && allContributed[r.cite] &&
 			r.sel.Requests != nil && *r.sel.Requests > 0 &&
 			!(q.Device != "" && r.sel.Device == q.Device) {

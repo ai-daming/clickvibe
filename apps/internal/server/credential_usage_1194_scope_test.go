@@ -17,10 +17,11 @@ package server
 //     instead of being suppressed by an absence the archive cannot prove;
 //     a selection whose collected rows provably match nothing under the
 //     filters stays suppressed.
-//   - Device filtering is honest over real HTTP: the archive currently
-//     carries no authenticated historical device on request entries, so a
-//     device filter matches nothing there, while a selection's own stated
-//     device still narrows the sidecar — no historical device is guessed.
+//   - Device filtering is honest over real HTTP: the device association
+//     is admin-private — an ordinary read carries no device on request
+//     rows, so a device filter matches nothing there — while a positively
+//     attributed admin row maps to its selection's own stated device and
+//     a device the archive cannot prove matches nothing.
 
 import (
 	"encoding/json"
@@ -327,11 +328,12 @@ func Test1194MissingRequestRowsStayQueryable(t *testing.T) {
 }
 
 // Test1194DeviceFilterOverHTTP: the device filter is honest over real
-// HTTP. The archive currently carries no authenticated historical device
-// on request entries (the producer records none today), so a device
-// filter matches no request rows on either surface, while a selection's
-// own stated device still narrows the admin sidecar. No historical device
-// is guessed.
+// HTTP. An ordinary read carries no device association at all: no request
+// row ever matches a device filter there, and no gap or sidecar discloses
+// anything. On the admin surface a positively attributed request maps to
+// its selection record's own archived device, so the device filter matches
+// exactly those rows; a device the archive cannot prove matches nothing.
+// No historical device is guessed.
 func Test1194DeviceFilterOverHTTP(t *testing.T) {
 	t.Parallel()
 	sess := "sess-device"
@@ -367,27 +369,32 @@ func Test1194DeviceFilterOverHTTP(t *testing.T) {
 		return res.StatusCode, rep
 	}
 
-	// Unfiltered ordinary read: rows present.
+	// Unfiltered ordinary read: rows present, and no row carries a device.
 	code, plain := get("/api/usage?project=demo", false)
-	if code != http.StatusOK || len(plain.Rows) != 1 {
+	if code != http.StatusOK || len(plain.Rows) != 1 || plain.Rows[0].Device != "" {
 		t.Fatalf("ordinary read %d %+v", code, plain)
 	}
-	// Device-filtered ordinary read: no entry carries a proven device, so
-	// no row matches — and no gap or sidecar discloses anything.
+	// Device-filtered ordinary read: the device association is
+	// admin-private, so no ordinary row matches — and no gap or sidecar
+	// discloses anything.
 	code, plain = get("/api/usage?project=demo&device=dev-1", false)
 	if code != http.StatusOK || len(plain.Rows) != 0 || len(plain.Details) != 0 ||
 		len(plain.Selections) != 0 || len(plain.Gaps) != 0 {
 		t.Fatalf("ordinary device read %d %+v", code, plain)
 	}
-	// The admin surface narrows the same way on rows, and the sidecar
-	// follows the selection's own stated device.
+	// The admin surface maps the positively attributed request to its
+	// selection's archived device: the device filter matches that row and
+	// detail exactly, and the sidecar follows the same device.
 	code, admin := get("/api/usage?project=demo&device=dev-1", true)
-	if code != http.StatusOK || len(admin.Rows) != 0 || len(admin.Details) != 0 ||
+	if code != http.StatusOK || len(admin.Rows) != 1 || admin.Rows[0].Device != "dev-1" ||
+		len(admin.Details) != 1 || admin.Details[0].Device != "dev-1" ||
+		admin.Details[0].CredentialAttribution != p.CredentialAttributionKnown ||
 		len(admin.Selections) != 1 || admin.Selections[0].Device != "dev-1" {
 		t.Fatalf("admin device read %d %+v", code, admin)
 	}
 	code, admin = get("/api/usage?project=demo&device=dev-2", true)
-	if code != http.StatusOK || len(admin.Selections) != 0 {
+	if code != http.StatusOK || len(admin.Rows) != 0 || len(admin.Details) != 0 ||
+		len(admin.Selections) != 0 {
 		t.Fatalf("admin foreign device read %d %+v", code, admin)
 	}
 	// The device filter never invents an unfiltered row elsewhere.

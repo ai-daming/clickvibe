@@ -65,6 +65,10 @@ type launchSelection struct {
 	Project string
 	Issue   string
 	Session string
+	// Device is the Runner's own opaque node identity (#1194), carried from
+	// the actual claimed Runner through WithDevice into the spooled record.
+	// Empty keeps the device unknown — never a host-name guess.
+	Device string
 }
 
 // WithCredentialKey delivers the Runner's operations-channel credential-ID
@@ -77,6 +81,35 @@ func WithCredentialKey(key []byte) RunOption {
 	return func(t *team) {
 		if len(key) >= 32 {
 			t.credKey = append([]byte(nil), key...)
+		}
+	}
+}
+
+// validRunnerDevice reports whether s is the bounded opaque runner identity
+// shape the Server itself validates (16 lowercase hex chars): an opaque ID,
+// never a host name or free-form label.
+func validRunnerDevice(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// WithDevice delivers the Runner's own opaque node identity (#1194) to the
+// run: the authenticated claim identity the Runner presents to the Server,
+// recorded on its selection records' device dimension. Anything that is not
+// the bounded opaque-ID shape is not stored — the device stays unknown,
+// never a host-name guess.
+func WithDevice(device string) RunOption {
+	return func(t *team) {
+		if validRunnerDevice(device) {
+			t.device = device
 		}
 	}
 }
@@ -196,6 +229,7 @@ func selectionRecord(sel launchSelection, attempt int, sw launchSwitch, counts u
 	rec.Outcome = selectionOutcome(counts, facts)
 	rec.Project, rec.Issue = sel.Project, sel.Issue
 	rec.RecordChannel, rec.RecordKey = protocol.CredentialSourceTeam, sel.Session
+	rec.Device = sel.Device
 	// Launch totals (#645): a present Requests is a proven count — this
 	// launch's own captured request evidence exists. No request evidence at
 	// all (a launch that never got a response, or has not run yet) carries
@@ -255,6 +289,7 @@ func spooledSelection(spoolDir string) (launchSelection, bool) {
 		Project:    rec.Project,
 		Issue:      rec.Issue,
 		Session:    rec.RecordKey,
+		Device:     rec.Device,
 	}
 	if rec.OccurredAt != "" {
 		if ts, err := time.Parse(time.RFC3339, rec.OccurredAt); err == nil {

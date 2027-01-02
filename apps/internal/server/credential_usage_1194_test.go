@@ -237,7 +237,9 @@ func Test1194UsageAttributionKnownUnknownSameLaunch(t *testing.T) {
 		t.Fatalf("foreign credential filter returned %+v / %+v", other.Details, other.Selections)
 	}
 
-	// The ordinary read stays exactly as shipped: no sidecar anywhere.
+	// The ordinary read stays exactly as shipped: no sidecar anywhere, and
+	// the legacy blank-device aggregation — the device association is
+	// admin-private, so an ordinary row never carries it.
 	plain, err := s.UsageQuery(context.Background(), p.UsageQuery{Project: "demo"})
 	if err != nil {
 		t.Fatal(err)
@@ -250,9 +252,36 @@ func Test1194UsageAttributionKnownUnknownSameLaunch(t *testing.T) {
 	if len(plain.Selections) != 0 || plain.Unattributed != 0 {
 		t.Fatalf("non-admin report carries an admin sidecar: %+v / %d", plain.Selections, plain.Unattributed)
 	}
-	if len(plain.Rows) != len(rep.Rows) || len(plain.Details) != len(rep.Details) {
-		t.Fatalf("non-admin aggregation lost rows/details: %d/%d vs %d/%d",
-			len(plain.Rows), len(plain.Details), len(rep.Details), len(rep.Details))
+	// Both requests still fold into one ordinary row: the blank device is
+	// unknown, and ordinary rows never learn the selection's device.
+	if len(plain.Rows) != 1 || plain.Rows[0].Device != "" {
+		t.Fatalf("non-admin aggregation rows: %d %+v", len(plain.Rows), plain.Rows)
+	}
+	if len(plain.Details) != len(rep.Details) {
+		t.Fatalf("non-admin aggregation lost details: %d vs %d",
+			len(plain.Details), len(rep.Details))
+	}
+	// On the admin surface the device dimension maps for positively
+	// attributed requests only: req-1 names the selection's archived
+	// device, req-2 keeps the unknown blank device — two rows, honestly
+	// separated, never one guessed across both.
+	if len(rep.Rows) != 2 {
+		t.Fatalf("admin device rows: %+v", rep.Rows)
+	}
+	var devRow, blankRow *p.UsageRow
+	for i := range rep.Rows {
+		switch rep.Rows[i].Device {
+		case "dev-1":
+			devRow = &rep.Rows[i]
+		case "":
+			blankRow = &rep.Rows[i]
+		}
+	}
+	if devRow == nil || blankRow == nil || devRow.Requests != 1 || blankRow.Requests != 1 {
+		t.Fatalf("admin device split: %+v", rep.Rows)
+	}
+	if d1.Device != "dev-1" || d2.Device != "" {
+		t.Fatalf("admin detail devices: %+v / %+v", d1.Device, d2.Device)
 	}
 	if _, err := s.UsageQuery(context.Background(), p.UsageQuery{Project: "demo", Credential: cred}); err == nil {
 		t.Fatal("ordinary credential filter must be rejected")

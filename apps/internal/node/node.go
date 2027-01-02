@@ -614,6 +614,13 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 	if bootErr == nil && len(boot.Key) >= 32 {
 		runOpts = append(runOpts, team.WithCredentialKey(boot.Key))
 	}
+	// #1194: the selection record names the device it ran on with the
+	// Runner's own opaque node identity — the same authenticated claim
+	// identity the Runner presents to the Server. Nothing is guessed from a
+	// host name.
+	if id := client.CurrentRunnerID(); id != "" {
+		runOpts = append(runOpts, team.WithDevice(id))
+	}
 	if gap != nil {
 		result = envGapResult(j, gap)
 	} else if err == nil {

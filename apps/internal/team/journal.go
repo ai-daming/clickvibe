@@ -78,6 +78,7 @@ func (j *durableJournal) SpoolSelection(id LaunchIdent, sel launchSelection, sw 
 	sel.Ident = id
 	sel.Project, sel.Issue = j.t.job.Project.Name, j.t.job.Issue.ID
 	sel.Session = j.t.session
+	sel.Device = j.t.device
 	// The credential is not yet observable here: recognition binds at
 	// BindLaunchCredential time, immediately before exec. The zero
 	// evidence derives the fixed unknown reference — never a guess.

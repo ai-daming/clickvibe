@@ -367,6 +367,13 @@ type team struct {
 	// — nothing is ever invented from a name.
 	credKey []byte
 
+	// device is the Runner's own opaque node identity (node.RunnerID), the
+	// authenticated claim identity this Runner presents to the Server —
+	// delivered by WithDevice from the actual claimed Runner. It names the
+	// selection record's device dimension (#1194); empty keeps the device
+	// unknown, never a host-name guess.
+	device string
+
 	sessMu   sync.Mutex     // serializes the claim directory's session record file
 	sceneMu  sync.Mutex     // serializes exception-scene evidence capture (sequence allocation and spool open)
 	sceneSeq map[string]int // last scene sequence per (delegation, member); the disk scan seeds it when nil

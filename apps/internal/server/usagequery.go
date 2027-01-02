@@ -432,6 +432,14 @@ func (s *Server) UsageQuery(ctx context.Context, q p.UsageQuery) (p.UsageReport,
 	// Per-request attribution is proven on the full collected set before
 	// any narrowing, so the credential filter never decides attribution.
 	attributeUsage(entries)
+	// The device dimension (#1194) is part of the admin credential
+	// association: on the admin surface a positively attributed request
+	// names its selection's archived device before narrowing, so the device
+	// filter and the rows carry it. Ordinary callers keep the legacy blank
+	// device and never see the association.
+	if admin {
+		mapAttributedDevice(entries)
+	}
 	// Selections are marked before the dedupe collapse, so a request
 	// observed under two rotated selections keeps both records visible
 	// while its own attribution stays unknown. The pre-filter mark keeps
