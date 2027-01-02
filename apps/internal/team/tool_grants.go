@@ -19,8 +19,10 @@ package team
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 type toolReadGrantsKey struct{}
@@ -48,36 +50,58 @@ func withToolReadGrants(ctx context.Context, sels []execprep.Selection, files ..
 	for _, f := range files {
 		add(f)
 	}
+	var runtimes []string
 	for _, sel := range sels {
 		p := sel.Release
+		if sel.Release != "" {
+			runtimes = append(runtimes, sel.Release)
+		}
+		if p == "" && sel.Tool == toolenv.JDK {
+			// The minimal scoped read root of a host JDK selection (#1198):
+			// the JVM loads lib/modules and libjvm from its own home, so the
+			// resolved JDK home — never a parent prefix such as /usr, a PATH
+			// directory or a broad installation root — is granted read-only
+			// as a directory.
+			if home := jdkHomeFromBinary(sel.Entry); home != "" {
+				p = home
+				if filepath.Dir(sel.Entry) == filepath.Join(home, "bin") {
+					runtimes = append(runtimes, home)
+				}
+			}
+		}
 		if p == "" {
 			p = sel.Entry
 		}
 		add(p)
+		if sel.Release == "" {
+			for _, entry := range sel.Companions {
+				add(entry)
+			}
+		}
+		if dir := nodeLauncherBinDir(sel); dir != "" {
+			add(filepath.Join(dir, "node"+exeSuffix()))
+		}
 	}
 	if len(grants) == 0 {
 		return ctx
 	}
-	return context.WithValue(ctx, toolReadGrantsKey{}, grants)
+	return withSandboxReadOnly(context.WithValue(ctx, toolReadGrantsKey{}, grants), runtimes...)
+}
+
+// npm, npx and corepack launch the Node executable beside them.
+func nodeLauncherBinDir(sel execprep.Selection) string {
+	if sel.Tool != toolenv.Node || sel.Release != "" {
+		return ""
+	}
+	switch commandBase(sel.Entry) {
+	case "npm", "npx", "corepack":
+		return filepath.Dir(sel.Entry)
+	}
+	return ""
 }
 
 // toolReadGrants returns the read grants carried on the context, if any.
 func toolReadGrants(ctx context.Context) []string {
 	grants, _ := ctx.Value(toolReadGrantsKey{}).([]string)
 	return grants
-}
-
-// withMemberToolReadGrants makes each selected managed release visible in
-// both member launch paths. Linux needs the complete release as an exact
-// read-only mount in its synthetic root. The ordinary read-grant list also
-// carries exact host entries and remains the source of grants on macOS.
-func withMemberToolReadGrants(ctx context.Context, sels []execprep.Selection) context.Context {
-	ctx = withToolReadGrants(ctx, sels)
-	var releases []string
-	for _, sel := range sels {
-		if sel.Release != "" {
-			releases = append(releases, sel.Release)
-		}
-	}
-	return withSandboxReadOnly(ctx, releases...)
 }

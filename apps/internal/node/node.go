@@ -174,6 +174,12 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	logger := slog.Default()
 	client := NewClient(c.Server, token, "", c.Runtime)
 	client.setRunner(c)
+	// #1198 wave 2: publish the effective development-tool directories once
+	// at startup, before the heartbeat loop installs anything: a restarted
+	// Runner rewrites the Teams' live source from its own local declarations
+	// even when no downlink ever arrives. Teams gate by revision, so this
+	// cannot roll back a newer revision they already applied.
+	client.publishToolchainDirs()
 	faults := &runnerFaults{client: client, last: make(map[string]string)}
 	c.diagnostics = client
 	client.reportFault = faults.note
@@ -318,6 +324,12 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 			}
 			logger.Warn("claim failed", "err", err)
 		} else if job.Claim != "" {
+			// #1198 wave 1: freeze the effective development-tool directories at
+			// dispatch time, so the Team reads the latest pushed revision when it
+			// starts, never a snapshot captured before this claim. One decoration
+			// point serves both the resident child handoff (the job is marshaled
+			// below) and the -once in-process run.
+			job.ToolchainDirs = client.toolchainDirs(c)
 			if once {
 				defer lock.Close()
 				e := execute(ctx, c, token, job, run, enterTeamScopeFn(c, ctx))

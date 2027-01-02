@@ -271,25 +271,33 @@ type team struct {
 	approvalRec *protocol.Review // the approving round's full record
 	passed      *roundBinding    // the round the configured checks last passed on
 
-	mu                    sync.Mutex
-	recMu                 sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
-	members               map[string]*member
-	archiveErrs           map[string]string // member\x00slash-name -> real artifact publication failure; guarded by mu
-	revOrder              []string          // reviewer member ids in invitation order
-	inbox                 map[string][]msg
-	groupLog              []msg           // bounded team-wide talk history, newest last; newcomers read it in their first prompt
-	groupSeq              uint64          // last assigned group post order; guarded by mu
-	busy                  map[string]bool // member currently inside a model session
-	spec                  string          // applicable plan, bound to the current issue version
-	priorSpec             string          // plan recorded for an older issue version: context only
-	wts                   []string
-	res                   map[string]*workResult
-	cachePath             string         // managed build cache from the run context; empty keeps the team-local fallback
-	cacheMu               sync.Mutex     // guards the cache resolution and leases against concurrent memberEnv calls
-	cacheLease            *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
-	cacheIssue            string         // redacted reason the managed cache was refused, "" while it serves
-	toolCacheLease        *gocache.Lease // shared lease on the managed shared tool cache, held for the team's lifetime
-	toolCacheIssue        string         // redacted reason the managed tool cache was refused, "" while it serves
+	mu             sync.Mutex
+	recMu          sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
+	members        map[string]*member
+	archiveErrs    map[string]string // member\x00slash-name -> real artifact publication failure; guarded by mu
+	revOrder       []string          // reviewer member ids in invitation order
+	inbox          map[string][]msg
+	groupLog       []msg           // bounded team-wide talk history, newest last; newcomers read it in their first prompt
+	groupSeq       uint64          // last assigned group post order; guarded by mu
+	busy           map[string]bool // member currently inside a model session
+	spec           string          // applicable plan, bound to the current issue version
+	priorSpec      string          // plan recorded for an older issue version: context only
+	wts            []string
+	res            map[string]*workResult
+	cachePath      string         // managed build cache from the run context; empty keeps the team-local fallback
+	cacheMu        sync.Mutex     // guards the cache resolution and leases against concurrent memberEnv calls
+	cacheLease     *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
+	cacheIssue     string         // redacted reason the managed cache was refused, "" while it serves
+	toolCacheLease *gocache.Lease // shared lease on the managed shared tool cache, held for the team's lifetime
+	toolCacheIssue string         // redacted reason the managed tool cache was refused, "" while it serves
+	// Issue #1198 wave 2: the applied Runner→Team development-tool directory
+	// state. The job snapshot seeds it once; each execution then reads the
+	// Runner's live publication through toolchainDirs() and advances the
+	// revision-gated state under the mutex.
+	toolchainMu           sync.Mutex
+	toolchainSeeded       bool
+	toolchainRev          int64
+	toolchainDirsLive     []string
 	order                 []string
 	promptFeedback        string
 	capabilityContextDone bool              // the work-start capability note fired once (#1064)

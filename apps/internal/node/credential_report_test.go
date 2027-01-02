@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -154,11 +155,24 @@ func clearRunnerCredentialEnv(t *testing.T) {
 // runRunnerCredentialReportOnce runs the real loop entry until one report
 // is accepted (or the deadline passes), then stops it.
 func runRunnerCredentialReportOnce(t *testing.T, cfg Config, client *Client, s *runnerCredentialServer) protocol.CredentialReport {
+	return runRunnerCredentialReportOnceQuota(t, cfg, client, s, nil)
+}
+
+// runRunnerCredentialReportOnceQuota runs the same real reporting loop
+// with the quota collector injected: nil builds the production collector,
+// a transport builds one whose provider calls ride the given transport.
+func runRunnerCredentialReportOnceQuota(t *testing.T, cfg Config, client *Client, s *runnerCredentialServer, rt http.RoundTripper) protocol.CredentialReport {
 	t.Helper()
+	var qc *credrecog.QuotaCollector
+	if rt != nil {
+		qc = credrecog.NewQuotaCollectorWithTransport(rt)
+	} else {
+		qc = credrecog.NewQuotaCollector()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		RunCredentialReport(ctx, cfg, client)
+		runCredentialReportLoop(ctx, cfg, client, qc)
 		close(done)
 	}()
 	deadline := time.Now().Add(10 * time.Second)
@@ -169,7 +183,7 @@ func runRunnerCredentialReportOnce(t *testing.T, cfg Config, client *Client, s *
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("RunCredentialReport did not stop after context cancel")
+		t.Fatal("runCredentialReportLoop did not stop after context cancel")
 	}
 	return s.report()
 }
@@ -324,11 +338,11 @@ func TestRunnerCredentialReportProjectedFallbackAndDuplicates(t *testing.T) {
 		Projects: []protocol.CredentialProjectModels{{
 			Project: "demo",
 			Models: []protocol.CredentialIdentityModel{
-	// Identity-level override: primary prov/glm, and the role's fallbacks
-	// follow it in configured order. The short fallback repeating the
-	// override's model is a different real command (a different argv, a
-	// distinct launch), while the twice-listed backup entry collapses to
-	// one slot.
+				// Identity-level override: primary prov/glm, and the role's fallbacks
+				// follow it in configured order. The short fallback repeating the
+				// override's model is a different real command (a different argv, a
+				// distinct launch), while the twice-listed backup entry collapses to
+				// one slot.
 				{Identity: "worker-1", Role: protocol.CredentialRoleWorker,
 					Scope: protocol.CredentialScopeIdentity,
 					Model: &protocol.IdentityModel{CLI: "pi", Model: "prov/glm"}},

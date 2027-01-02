@@ -196,7 +196,12 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project, resolved map[st
 		return p.Job{}, errors.Join(failures, gateErr)
 	}
 	if refused != nil {
-		return p.Job{}, failures
+		// The refusal skips selection (#1085), but the queued plain platform
+		// handoffs' displayed cause still follows the current target facts
+		// (#1199): a gate-refused request must not freeze the page on a
+		// stale fleet verdict. The refresh dispatches nothing and grants no
+		// eligibility — it only rewrites what the page can already prove.
+		return p.Job{}, errors.Join(failures, s.refreshQueuedHandoffDisplays(ctx, pr, records, resolved, parked, expiredOnly))
 	}
 	job, listErr := s.selectClaim(ctx, pr, records, resolved, &failures, parked, expiredOnly)
 	failures = errors.Join(failures, listErr)
@@ -399,10 +404,12 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	// A native handoff (#1062) prefers the platform that reported the wait:
-	// while its platform is online and the wait is still fresh, no machine
-	// claims here. It is an independent gate on the plain wait state and
-	// never extends to environment-gap waits, which keep their own binding.
+	// A capability handoff (#1064) prefers the platform that reported the
+	// wait: only a Runner whose live capability fact satisfies the wait may
+	// claim here. A plain platform handoff is judged instead by its due-pass
+	// adjudication below, after the dispatch baseline is read once; this
+	// gate never extends to environment-gap waits, which keep their own
+	// binding.
 	if s.preferNative(ctx, d.Wait) {
 		unlock()
 		return p.Job{}, nil
@@ -434,31 +441,27 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	// A platform handoff whose due pass still finds its target platform
-	// offline (#1128), or whose preference window has elapsed without the
-	// online target taking the issue, pauses once for a human instead of
-	// re-dispatching the original platform into the same cv_wait loop. The
-	// pause names the target and the real cause — confirmed offline, or the
-	// window elapsed with the target kept online — never the external-fault
-	// "waited N times, verify the remote" template. A resume re-enters
-	// through Claim, where an in-window online target keeps its preference
-	// window and a still-offline target is rejected by the Team gate. A
-	// matching target platform that arrives after the window still completes
-	// the handoff positively. Capability waits keep their own strict
-	// matching (#1064) and external or CI retries keep their own chains.
+	// A plain platform handoff (#1062) is adjudicated once per due pass
+	// (#1199): the same heartbeat snapshot, the candidate's proved platform
+	// conditions and the project's model requirements classify every target
+	// Runner. While the target condition is still missing the issue stays
+	// queued on its persisted wait — the original platform never reclaims
+	// into the idle loop (#1128 core), and no missing-target cause pauses
+	// for a human: offline, provably ineligible, fact-thin and eligible-but-
+	// busy Runners are automatic waits; only an explicit human pause or
+	// cancel ends the handoff early. An online target Runner the snapshot did
+	// not prove ineligible may proceed to the ordinary claim with its
+	// target-platform request — the heartbeat's full/free split is display
+	// evidence only, and the actual claim's slot gate, admission gates and
+	// issue lease stay the only authority over the real handout. Capability
+	// waits keep their own strict matching (#1064) and external or CI retries
+	// their chains.
 	if w := d.Wait; w != nil && !gapLive && w.Stage == p.WaitStagePlatform &&
 		w.Capability == nil && w.Platform != "" {
-		current, _ := claimPlatformOf(ctx)
-		online := slices.Contains(s.onlinePlatforms(), w.Platform)
-		if !online || (s.nativeHandoffWindowOver(w) && current.String() != w.Platform) {
-			s.applyLeaseRunToDecision(&d, expiredKey, s.now())
-			if err := s.pauseWait(ctx, pr, i, &d, d.Wait, platformPauseOutcome{offline: !online}); err != nil {
-				unlock()
-				return p.Job{}, err
-			}
-			*failures = errors.Join(*failures, s.dropLease(expiredKey))
+		proceed, err := s.adjudicatePlatformHandoff(ctx, pr, i, &d, base, w, open)
+		if err != nil || !proceed {
 			unlock()
-			return p.Job{}, nil
+			return p.Job{}, err
 		}
 	}
 	if explicitWaitSpent(&d, s.now()) {
@@ -498,6 +501,23 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 				unlock()
 				return p.Job{}, nil
 			}
+			if d.Wait != nil && d.Wait.Capability == nil && d.Wait.Stage == p.WaitStagePlatform && d.Wait.Platform != "" {
+				// A transient claim read failure never relabels a persisted
+				// platform handoff into a generic claim wait (#1199): the
+				// handoff's target and saved summary stay the wait's identity —
+				// the summary is the NativeCheck the taking-over Team receives —
+				// and the ordinary retry schedule re-drives the same handoff.
+				// The lost read is recorded as the bounded cause of this arm.
+				s.auditDelivery(pr, i, &d, d.Wait.Kind, attemptWaiting,
+					"领取读取暂时失败，按原交接目标重新退避："+p.Diagnostic(Safe(err)))
+				failure := p.WaitFailure{Stage: p.WaitStagePlatform, Platform: d.Wait.Platform, Reason: d.Wait.Reason}
+				if e := s.armWaitUntil(ctx, pr, i, &d, d.Wait.Kind, failure, proofUnknown, time.Time{}, false, false); e != nil {
+					unlock()
+					return p.Job{}, e
+				}
+				unlock()
+				return p.Job{}, nil
+			}
 			if e := s.armWait(ctx, pr, i, &d, "claim", Safe(err), proofUnknown); e != nil {
 				unlock()
 				return p.Job{}, e
@@ -511,6 +531,36 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 			refs = blocked.refs
 		}
 		s.setBlockedWait(pr, i.ID, Safe(err), refs)
+		if d.Wait != nil && d.Wait.Capability == nil &&
+			d.Wait.Stage == p.WaitStagePlatform && d.Wait.Platform != "" {
+			// A proved refusal of the target-platform request never dissolves
+			// the handoff binding (#1199) and never consumes the ordinary
+			// failure budget: the wait keeps its target identity, count and
+			// schedule — stage, platform and the saved summary the taking-over
+			// Team receives — and the bounded refusal becomes the wait's
+			// displayed blocker, so the original platform's later polls can
+			// never reclaim the issue into the idle loop (#1128 core) while
+			// the target blocks. The next due pass re-drives the same
+			// handoff; only an explicit human pause or cancel ends it early,
+			// and the real transient, CI and external-service retry chains
+			// keep their own budgets.
+			w := d.Wait
+			refusal := "目标领取请求被拒绝：" + p.Diagnostic(Safe(err))
+			// An identical refusal is already the persisted blocker (#1199):
+			// only the display note refreshes — the decision is not rewritten,
+			// audited or saved again for the same content.
+			if w.Load != refusal {
+				w.Load = refusal
+				d.Detail = s.waitDetailFor(w)
+				s.auditDelivery(pr, i, &d, w.Kind, attemptWaiting, d.Detail)
+				if e := d.save(ctx, pr, i.ID); e != nil {
+					unlock()
+					return p.Job{}, e
+				}
+			}
+			unlock()
+			return p.Job{}, nil
+		}
 		if d.Wait != nil && d.Wait.Capability == nil {
 			d.Wait = nil
 			if e := d.save(ctx, pr, i.ID); e != nil {

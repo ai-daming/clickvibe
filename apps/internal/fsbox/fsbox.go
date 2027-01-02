@@ -642,10 +642,17 @@ func validate(spec Spec) (layout, error) {
 	}
 	// Grants are the non-system binds: they are bound after the internal
 	// runtime masks and can replace a mask's content, so mounts under them
-	// keep their dedicated masks (see coveredInternally).
+	// keep their dedicated masks (see dedupeMountMasks).
 	grants := append([]bind{}, l.readOnly[l.nSystemRO:]...)
 	grants = append(grants, l.writable...)
-	masks, rebinds := mountMasks(mounts, allBinds, tmpfsSet, hiddenSet, internalSet, grants)
+	masks, rebinds := mountMasks(mounts, allBinds, tmpfsSet, hiddenSet)
+	// Nested mount points must not re-mask inside an already-masked
+	// destination: deduplicate against the projected sandbox destinations,
+	// keeping every mask a re-applied child grant or a covering grant
+	// still needs. The re-applied grants recorded so far are the
+	// internal-mask rebinds computed above; the mount rebinds deduplicate
+	// alongside them.
+	masks, rebinds = dedupeMountMasks(masks, rebinds, hiddenSet, internalSet, grants, l.rebindRO, l.rebindRW)
 	if len(masks) > maxMountMasks {
 		return layout{}, fmt.Errorf("fsbox mount table: %d mounted trees under bound paths exceed the %d-mask bound; narrow the grants", len(masks), maxMountMasks)
 	}

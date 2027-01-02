@@ -793,6 +793,115 @@ func TestRecognizeClaudeCredentialMappedRelayEndpoint(t *testing.T) {
 	}
 }
 
+// TestRecognizeClaudeCredentialSettingsAuthTokenZhipu covers the one
+// documented bearer-token exception: Zhipu's official Claude Code setup
+// (https://docs.bigmodel.cn/cn/coding-plan/tool/claude) puts the Zhipu API
+// key in the settings env block's ANTHROPIC_AUTH_TOKEN together with
+// ANTHROPIC_BASE_URL exactly the confirmed domestic Coding Plan Claude
+// endpoint. That sole-login shape is recognized as an API-key subject and
+// rides the existing sink query; every other shape — a third-party gateway,
+// a lookalike host, the Coding Plan OpenAI URL, no endpoint evidence, a
+// coexisting settings key or host mapping whose precedence cannot be
+// proven — stays unknown, and the credential material never reaches the
+// report.
+func TestRecognizeClaudeCredentialSettingsAuthTokenZhipu(t *testing.T) {
+	clearCredentialEnv(t)
+
+	// The official documented setup: the settings env block is the sole
+	// login and routes to the confirmed official Zhipu Claude endpoint.
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"env": {"ANTHROPIC_AUTH_TOKEN": "` + fixtureKeyA + `", "ANTHROPIC_BASE_URL": "` + BigModelAnthropicURL + `"}}`,
+	})
+	ev := Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != fixtureKeyA ||
+		ev.Subject != protocol.CredentialSubjectAPIKey ||
+		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: BigModelAnthropicURL}) {
+		t.Fatalf("official zhipu settings token: ev=%+v", ev)
+	}
+
+	// The recognized credential rides the existing sink query: one sendable
+	// API-key entry whose derived ID matches the report's own reference.
+	sink := NewQuotaSink()
+	sink.Add(ev, quotaTestDeriveKey)
+	if len(sink.entries) != 1 || !sink.entries[0].sendable || sink.entries[0].material != fixtureKeyA {
+		t.Fatalf("sink entries = %+v", sink.entries)
+	}
+	if sink.entries[0].id != ev.Ref(quotaTestDeriveKey).ID {
+		t.Fatal("sink ID does not match the report's derived ID")
+	}
+	if !BigModelQuotaSource(ev.Service) {
+		t.Fatal("the official Claude endpoint must be a trusted quota source")
+	}
+
+	// A trailing slash is the same confirmed endpoint, reported as the
+	// evidence the block itself carries.
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"env": {"ANTHROPIC_AUTH_TOKEN": "` + fixtureKeyA + `", "ANTHROPIC_BASE_URL": "` + BigModelAnthropicURL + `/"}}`,
+	})
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != fixtureKeyA ||
+		ev.Service.BaseURL != BigModelAnthropicURL+"/" {
+		t.Fatalf("trailing slash: ev=%+v", ev)
+	}
+
+	// Every endpoint other than the confirmed official Claude interface
+	// keeps the bearer token unknown: a third-party gateway, a lookalike
+	// host, the Coding Plan OpenAI URL, an http downgrade, and no endpoint
+	// evidence at all (the builtin Anthropic default).
+	for _, tc := range []struct{ name, base string }{
+		{"third-party gateway", "https://gateway.example.com"},
+		{"lookalike host", "https://open.bigmodel.cn.evil.example/api/anthropic"},
+		{"coding plan openai url", BigModelCodingBaseURL},
+		{"http downgrade", "http://open.bigmodel.cn/api/anthropic"},
+		{"no endpoint evidence", ""},
+	} {
+		env := `{"env": {"ANTHROPIC_AUTH_TOKEN": "` + fixtureKeyA + `"`
+		if tc.base != "" {
+			env += `, "ANTHROPIC_BASE_URL": "` + tc.base + `"`
+		}
+		env += `}}`
+		fixtureCLIState(t, NativeClaude, map[string]string{"settings.json": env})
+		ev := Recognize([]string{"claude"})
+		if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized ||
+			ev.material != "" || ev.Subject != "" || ev.Service.BaseURL != "" {
+			t.Fatalf("%s: ev=%+v", tc.name, ev)
+		}
+	}
+
+	// A settings key next to the token with a different value is a second
+	// live login whose precedence the CLI does not document: unknown. Equal
+	// values are one credential.
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"env": {"ANTHROPIC_API_KEY": "` + fixtureKeyB + `", "ANTHROPIC_AUTH_TOKEN": "` + fixtureKeyA + `", "ANTHROPIC_BASE_URL": "` + BigModelAnthropicURL + `"}}`,
+	})
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized || ev.material != "" {
+		t.Fatalf("key and token coexisting: ev=%+v", ev)
+	}
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"env": {"ANTHROPIC_API_KEY": "` + fixtureKeyA + `", "ANTHROPIC_AUTH_TOKEN": "` + fixtureKeyA + `", "ANTHROPIC_BASE_URL": "` + BigModelAnthropicURL + `"}}`,
+	})
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateIdentified || ev.material != fixtureKeyA ||
+		ev.Service != (protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: BigModelAnthropicURL}) {
+		t.Fatalf("equal key and token: ev=%+v", ev)
+	}
+
+	// A host mapping coexisting with a settings token is an undocumented
+	// precedence: unknown, even though the block's routing is official.
+	t.Setenv("ANTHROPIC_API_KEY", "sk-host-mapped")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.example.com")
+	fixtureCLIState(t, NativeClaude, map[string]string{
+		"settings.json": `{"env": {"ANTHROPIC_AUTH_TOKEN": "` + fixtureKeyA + `", "ANTHROPIC_BASE_URL": "` + BigModelAnthropicURL + `"}}`,
+	})
+	ev = Recognize([]string{"claude"})
+	if ev.State != protocol.CredentialStateUnknown || ev.Reason != protocol.CredentialReasonUnrecognized || ev.material != "" {
+		t.Fatalf("host mapping coexisting: ev=%+v", ev)
+	}
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+}
+
 // TestCredentialReportCarriesNoMaterial is the redaction proof: the whole
 // marshaled report never contains the credential value, the endpoint
 // evidence, the derived key or any configuration path.
