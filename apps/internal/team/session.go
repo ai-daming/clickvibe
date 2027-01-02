@@ -262,7 +262,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// writable is added, and a native argv[0] entry stays granted exactly
 	// as before by the launch's own executable grant.
 	launchCtx = withToolReadGrants(launchCtx, toolResult.Selections, ep.ReadFile)
-	launchCtx = withMemberToolReadGrants(launchCtx, memberSels)
+	launchCtx = withToolReadGrants(launchCtx, memberSels)
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
 		// watchdog observe process-tree activity during silent built-in

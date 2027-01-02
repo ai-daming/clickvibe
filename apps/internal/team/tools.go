@@ -666,7 +666,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		// read grants again, so a command touching a selected managed
 		// release passes the default-deny read boundary exactly like the
 		// member process does (#1164).
-		execCtx := withMemberToolReadGrants(s.withWorkspaceHistory(s.ctx), s.memberLaunchSels)
+		execCtx := withToolReadGrants(s.withWorkspaceHistory(s.ctx), s.memberLaunchSels)
 		// cv_exec's identity was preallocated by the handler before invoke,
 		// so the streaming spool opens under the sequence that pairs the
 		// closed record.

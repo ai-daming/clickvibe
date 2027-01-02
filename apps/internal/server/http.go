@@ -431,6 +431,27 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.serveModelCredentials(w, r, intakeToken != "")
 			return
 		}
+		if r.URL.Path == modelQuotaPlansPath {
+			// Issue #1196: the admin-restricted model-quota-plan contract.
+			// Reads ride the console gate like /api/model-credentials; writes
+			// need the verified admin stamp and, for a session caller, the
+			// same-origin JSON mutation contract. The endpoint is independent
+			// of the #1193 read: neither view routes through the other.
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if !consoleBasicOK(r, user, password) {
+					if !sameOriginLogin(r) {
+						http.Error(w, "拒绝跨站请求", http.StatusForbidden)
+						return
+					}
+					if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+						http.Error(w, "请求体必须为 application/json", http.StatusUnsupportedMediaType)
+						return
+					}
+				}
+			}
+			s.serveModelQuotaPlans(w, r)
+			return
+		}
 		if r.URL.Path == "/api/runners/paths" || strings.HasPrefix(r.URL.Path, "/api/runners/paths/") {
 			// Issue #1082: the per-Runner custom-path management API, next to
 			// the other runner-facing console entries. Reads and writes both
