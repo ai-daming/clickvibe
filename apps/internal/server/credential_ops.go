@@ -322,20 +322,14 @@ func (s *Server) storeCredentialReport(node string, rep p.CredentialReport) erro
 	if err := ensureManagedDirUnder(s.root, dir); err != nil {
 		return err
 	}
-	// #1195: a repeated failure (including one right after a node restart)
-	// may not carry the credential's quota history. The last successful
-	// snapshot the Server already persists for the SAME node and the SAME
-	// credential ID then backfills the new failure observation, so the
-	// admin view keeps "old value, marked old by its times" instead of
-	// losing the last success. The merge is strictly per node and per
-	// credential ID — never across keys or nodes — and the new report's
-	// own fields always win: stored history only ever fills the absent
-	// last_success of an unavailable observation, never overwrites a state,
-	// reason, attempt time or snapshot the node just sent.
-	if len(rep.QuotaObservations) > 0 {
-		if prev, ok := s.readCredentialReportLocked(node); ok {
-			rep = backfillQuotaObservations(prev.Report, rep)
-		}
+	// #1195: quota observations are timestamped facts, so the stored state
+	// is merged per observation by its last-attempt time, never by arrival
+	// order. HTTP retries and reconnects can deliver reports out of order;
+	// a late OLD report must never overwrite a NEWER stored fact or drop
+	// the retained last success. The merge is strictly per node and per
+	// credential ID — never across keys or nodes.
+	if prev, ok := s.readCredentialReportLocked(node); ok {
+		rep = mergeQuotaObservations(prev.Report, rep)
 	}
 	rec := credentialReportRecord{ReportedAt: s.now().UTC(), Report: rep}
 	return s.atomicWrite(credentialReportPath(s.root, node), rec)
@@ -355,36 +349,96 @@ func (s *Server) readCredentialReportLocked(node string) (credentialReportRecord
 	return rec, true
 }
 
-// backfillQuotaObservations merges the previous report's last successful
-// quota snapshots into the new report's failure observations. Only an
-// observation with state unavailable and no snapshot of its own receives
-// history, only from the same credential ID in the same node's previous
-// report, and only when the retained snapshot is not later than the new
-// attempt time (honest time order, as the DTO contract requires).
-func backfillQuotaObservations(prev, rep p.CredentialReport) p.CredentialReport {
+// mergeQuotaObservations folds the new report's quota observations into
+// the same node's stored ones, per credential ID, by last-attempt time:
+//
+//   - A report that omits quota_observations entirely (an old-protocol
+//     node, or a field the node sends nothing for) carries no quota facts;
+//     the stored observations stand as they are. Absence is not a removal.
+//   - The newer last_attempt wins, whatever the arrival order. Equal
+//     attempt times (including both absent) keep the stored observation:
+//     a late duplicate of the same attempt adds no new fact.
+//   - A winning failure (unavailable) retains the most recent, time-legal
+//     last success among what it carried and what is stored — the
+//     "previous success survives the failure" rule. A carried snapshot
+//     older than the stored one is never allowed to demote it; a snapshot
+//     observed after the winning attempt time is never resurrected.
+//   - fresh/stale winners keep their own snapshot; an explicit
+//     not-provided or unknown winner means exactly that (the node knows
+//     the credential and reports no quota fact now), so no stored success
+//     is reattached to them — the DTO forbids it too.
+//   - Stored observations for credentials the new report still identifies
+//     but no longer lists stand until the node reports them again; ones
+//     the node no longer identifies are dropped with the credential.
+//
+// Nothing crosses nodes: the caller scopes this to one node's records.
+func mergeQuotaObservations(prev, rep p.CredentialReport) p.CredentialReport {
 	if len(prev.QuotaObservations) == 0 {
 		return rep
 	}
-	old := make(map[string]p.CredentialQuotaSnapshot, len(prev.QuotaObservations))
+	stored := make(map[string]p.CredentialQuotaObservation, len(prev.QuotaObservations))
 	for _, o := range prev.QuotaObservations {
-		if o.LastSuccess != nil {
-			old[o.CredentialID] = *o.LastSuccess
-		}
+		stored[o.CredentialID] = o
 	}
-	if len(old) == 0 {
+	if rep.QuotaObservations == nil {
+		rep.QuotaObservations = prev.QuotaObservations
 		return rep
 	}
 	for i, o := range rep.QuotaObservations {
-		if o.State != p.CredentialQuotaStateUnavailable || o.LastSuccess != nil {
+		prevObs, ok := stored[o.CredentialID]
+		if !ok {
 			continue
 		}
-		snap, ok := old[o.CredentialID]
-		if !ok || snap.ObservedAt.After(o.LastAttempt) {
-			continue
+		winner := o
+		if !o.LastAttempt.After(prevObs.LastAttempt) {
+			winner = prevObs
 		}
-		rep.QuotaObservations[i].LastSuccess = &snap
+		if winner.State == p.CredentialQuotaStateUnavailable {
+			winner.LastSuccess = newestLegalSuccess(prevObs.LastSuccess, winner.LastSuccess, winner.LastAttempt)
+		}
+		rep.QuotaObservations[i] = winner
+		delete(stored, o.CredentialID)
+	}
+	identified := identifiedCredentialIDs(rep)
+	for _, o := range prev.QuotaObservations {
+		if _, reported := stored[o.CredentialID]; reported && identified[o.CredentialID] {
+			rep.QuotaObservations = append(rep.QuotaObservations, o)
+		}
 	}
 	return rep
+}
+
+// newestLegalSuccess picks the most recent last-success snapshot among the
+// candidates that is time-legal for the winning failure attempt: a real
+// observation time, not later than the attempt itself (the DTO contract).
+func newestLegalSuccess(a, b *p.CredentialQuotaSnapshot, attempt time.Time) *p.CredentialQuotaSnapshot {
+	legal := func(s *p.CredentialQuotaSnapshot) bool {
+		return s != nil && !s.ObservedAt.IsZero() && !s.ObservedAt.After(attempt)
+	}
+	var best *p.CredentialQuotaSnapshot
+	for _, s := range []*p.CredentialQuotaSnapshot{a, b} {
+		if !legal(s) {
+			continue
+		}
+		if best == nil || s.ObservedAt.After(best.ObservedAt) {
+			best = s
+		}
+	}
+	return best
+}
+
+// identifiedCredentialIDs collects the credential IDs the report's usages
+// identify.
+func identifiedCredentialIDs(rep p.CredentialReport) map[string]bool {
+	ids := map[string]bool{}
+	for _, u := range rep.Usages {
+		for _, c := range u.Candidates {
+			if c.Credential.State == p.CredentialStateIdentified {
+				ids[c.Credential.ID] = true
+			}
+		}
+	}
+	return ids
 }
 
 // loadCredentialReports reads every stored node report. A damaged or

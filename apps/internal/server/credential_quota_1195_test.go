@@ -379,3 +379,144 @@ func TestCredentialQuotaRejects1195(t *testing.T) {
 		t.Fatalf("stored data damaged by a rejected report: %+v (%v)", g, ok)
 	}
 }
+
+// TestCredentialQuotaOutOfOrder1195: reports that arrive out of order over
+// the real POST route never overwrite a newer stored fact. A late OLD
+// success cannot demote a newer stored success; a late OLD failure cannot
+// erase a newer failure or its retained success; a failure that carries an
+// older last_success than the stored one keeps the newer snapshot; and an
+// old-protocol report without the quota field does not erase what the node
+// already reported.
+func TestCredentialQuotaOutOfOrder1195(t *testing.T) {
+	t.Parallel()
+	_, h := credentialEnv(t, credentialIntakeTkn)
+	id := credentialID("55bb5555bb555555555555555555555555555555555555555555555555555555")
+	node := "aabbccdd00000007"
+	cands := []p.CredentialCandidate{credentialCandidate(0, id, "")}
+
+	older := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+	newer := older.Add(time.Hour)
+	post := func(body string, want int) {
+		t.Helper()
+		w := credentialPost(t, h, credentialRunnerToken, node, body)
+		if w.Code != want {
+			t.Fatalf("post: got %d want %d: %s", w.Code, want, w.Body.String())
+		}
+	}
+
+	// The newer success arrives first (attempt T2, snapshot observed T2).
+	post(quotaReportBody(t, node, cands,
+		[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateFresh, "", newer,
+			quotaSnapshot(newer, "max", p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: ratio(0.3)}))}),
+		http.StatusOK)
+
+	// The older success arrives late (attempt T1, snapshot observed T1,
+	// tier pro): arrival order must not win over attempt time.
+	post(quotaReportBody(t, node, cands,
+		[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateFresh, "", older,
+			quotaSnapshot(older, "pro", p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: ratio(0.7)}))}),
+		http.StatusOK)
+	q, _ := groupQuota1195(adminView1195(t, h), id)
+	if !okQuota(t, q) || q.Quota[0].LastAttempt != newer || q.Quota[0].LastSuccess.ObservedAt != newer || q.Quota[0].LastSuccess.Tier != "max" {
+		t.Fatalf("late older success overwrote the newer fact: %+v", q.Quota[0])
+	}
+
+	// A failure at T3 retains the T2 success…
+	fail := newer.Add(time.Hour)
+	post(quotaReportBody(t, node, cands,
+		[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateUnavailable, p.CredentialQuotaReasonTimeout, fail, nil)}),
+		http.StatusOK)
+	q, _ = groupQuota1195(adminView1195(t, h), id)
+	if !okQuota(t, q) || q.Quota[0].State != p.CredentialQuotaStateUnavailable || q.Quota[0].LastSuccess == nil || q.Quota[0].LastSuccess.ObservedAt != newer {
+		t.Fatalf("failure lost the stored success: %+v", q.Quota[0])
+	}
+
+	// …and a late OLD failure (attempt between T1 and T2) cannot push the
+	// stored state back in time.
+	staleFail := older.Add(time.Minute)
+	post(quotaReportBody(t, node, cands,
+		[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateUnavailable, p.CredentialQuotaReasonDenied, staleFail, nil)}),
+		http.StatusOK)
+	q, _ = groupQuota1195(adminView1195(t, h), id)
+	if !okQuota(t, q) || q.Quota[0].LastAttempt != fail || q.Quota[0].Reason != p.CredentialQuotaReasonTimeout {
+		t.Fatalf("late older failure overwrote the newer failure: %+v", q.Quota[0])
+	}
+
+	// A newer failure that itself carries an OLDER last_success keeps the
+	// most recent, time-legal snapshot (the stored T2 one), never the
+	// demoted T1 one it brought along.
+	fail2 := fail.Add(time.Hour)
+	post(quotaReportBody(t, node, cands,
+		[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateUnavailable, p.CredentialQuotaReasonRateLimited, fail2,
+			quotaSnapshot(older, "pro", p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: ratio(0.9)}))}),
+		http.StatusOK)
+	q, _ = groupQuota1195(adminView1195(t, h), id)
+	if !okQuota(t, q) || q.Quota[0].LastSuccess == nil || q.Quota[0].LastSuccess.ObservedAt != newer || q.Quota[0].LastSuccess.Tier != "max" {
+		t.Fatalf("carried older snapshot demoted the stored one: %+v", q.Quota[0])
+	}
+
+	// An old-protocol report (no quota_observations field at all) still
+	// identifies the credential and must not erase the stored observation.
+	post(credentialReportBody(t, node, credentialCandidate(0, id, "")), http.StatusOK)
+	q, _ = groupQuota1195(adminView1195(t, h), id)
+	if !okQuota(t, q) || q.Quota[0].State != p.CredentialQuotaStateUnavailable || q.Quota[0].LastAttempt != fail2 {
+		t.Fatalf("old-protocol report erased the stored observation: %+v", q.Quota[0])
+	}
+}
+
+func okQuota(t *testing.T, g CredentialAdminGroup) bool {
+	t.Helper()
+	return len(g.Quota) == 1
+}
+
+// TestCredentialQuotaStale1195: the admin read derives stale from the
+// snapshot's own sampling time against the Server clock. A fresh
+// observation whose success is older than the fixed 15-minute margin is
+// presented as stale with its reported times and snapshot intact; a
+// current one stays fresh; a failed observation keeps its failure state
+// and old times no matter how old they are.
+func TestCredentialQuotaStale1195(t *testing.T) {
+	if credentialQuotaStaleAfter != 15*time.Minute {
+		t.Fatalf("staleness margin changed: %v", credentialQuotaStaleAfter)
+	}
+	t.Parallel()
+	_, h := credentialEnv(t, credentialIntakeTkn)
+	idOld := credentialID("66cc5566cc556666666666666666666666666666666666666666666666666666")
+	idNew := credentialID("77dd5577dd557777777777777777777777777777777777777777777777777777")
+	idFail := credentialID("88ee5588ee558888888888888888888888888888888888888888888888888888")
+	node := "aabbccdd00000008"
+
+	longAgo := time.Now().UTC().Add(-20 * time.Minute).Truncate(time.Second)
+	recent := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	body := quotaReportBody(t, node,
+		[]p.CredentialCandidate{credentialCandidate(0, idOld, ""), credentialCandidate(1, idNew, ""), credentialCandidate(2, idFail, "")},
+		[]p.CredentialQuotaObservation{
+			quotaObs(idOld, p.CredentialQuotaStateFresh, "", longAgo,
+				quotaSnapshot(longAgo, "pro", p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: ratio(0.4)})),
+			quotaObs(idNew, p.CredentialQuotaStateFresh, "", recent,
+				quotaSnapshot(recent, "max", p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowWeekly, UsedRatio: ratio(0.1)})),
+			quotaObs(idFail, p.CredentialQuotaStateUnavailable, p.CredentialQuotaReasonUnexpectedResponse, longAgo,
+				quotaSnapshot(longAgo.Add(-time.Hour), "lite")),
+		},
+	)
+	w := credentialPost(t, h, credentialRunnerToken, node, body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("report: %d %s", w.Code, w.Body.String())
+	}
+	view := adminView1195(t, h)
+	old, _ := groupQuota1195(view, idOld)
+	if !okQuota(t, old) || old.Quota[0].State != p.CredentialQuotaStateStale {
+		t.Fatalf("old success must read as stale: %+v", old.Quota[0])
+	}
+	if old.Quota[0].LastAttempt != longAgo || old.Quota[0].LastSuccess == nil || old.Quota[0].LastSuccess.ObservedAt != longAgo {
+		t.Fatalf("stale demotion must keep the reported times and snapshot: %+v", old.Quota[0])
+	}
+	fresh, _ := groupQuota1195(view, idNew)
+	if !okQuota(t, fresh) || fresh.Quota[0].State != p.CredentialQuotaStateFresh {
+		t.Fatalf("current success must stay fresh: %+v", fresh.Quota[0])
+	}
+	failed, _ := groupQuota1195(view, idFail)
+	if !okQuota(t, failed) || failed.Quota[0].State != p.CredentialQuotaStateUnavailable || failed.Quota[0].Reason != p.CredentialQuotaReasonUnexpectedResponse || failed.Quota[0].LastAttempt != longAgo {
+		t.Fatalf("failure state must never be rewritten by the staleness rule: %+v", failed.Quota[0])
+	}
+}

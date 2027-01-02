@@ -39,6 +39,19 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+// credentialQuotaStaleAfter is the admin-view staleness margin for a
+// stored fresh observation: a last successful snapshot older than this is
+// presented as stale. The node's quota reporting cycle is minutes; fifteen
+// minutes leaves several full cycles of margin, so ordinary jitter or one
+// missed cycle never demotes a live observation, while a node that stopped
+// reporting cannot advertise fresh indefinitely. The default is fixed and
+// deliberately does not depend on the node's own clock: the Server clock
+// and the snapshot's sampling time (observed_at) decide, and the entry
+// keeps the node's reported times so the administrator can see how old it
+// really is. Failed (unavailable) observations are never rewritten by
+// this rule — their state and old times stand as reported.
+const credentialQuotaStaleAfter = 15 * time.Minute
+
 // CredentialAdminUse is one binding inside a credential group: where (node),
 // in which configuration scope and role, and the candidate's position in
 // its configured primary/backup order.
@@ -65,6 +78,13 @@ type CredentialAdminUse struct {
 // reads as unknown, distinct from every explicit state. How old an entry
 // is, is judged from its own last_attempt / observed_at times against the
 // node's reported_at — no separate freshness machinery.
+//
+// One Server-side judgment is layered on top at read time: a node that
+// stops reporting leaves its stored "fresh" observation frozen forever,
+// so the read derives stale from the snapshot's own sampling time against
+// the Server clock (credentialQuotaStaleAfter). The state label is the
+// only thing that changes; the failure states, the times and the snapshot
+// stay exactly as reported.
 type CredentialAdminQuota struct {
 	Node string `json:"node"`
 	p.CredentialQuotaObservation
@@ -168,7 +188,7 @@ func (s *Server) ModelCredentials(intakeConfigured bool) (CredentialAdminView, e
 				continue
 			}
 			quota[o.CredentialID] = append(quota[o.CredentialID],
-				CredentialAdminQuota{Node: node, CredentialQuotaObservation: o})
+				CredentialAdminQuota{Node: node, CredentialQuotaObservation: adminQuotaObservation(o, s.now())})
 		}
 	}
 	sort.Strings(order)
@@ -176,6 +196,19 @@ func (s *Server) ModelCredentials(intakeConfigured bool) (CredentialAdminView, e
 		view.Credentials = append(view.Credentials, CredentialAdminGroup{ID: id, Uses: groups[id], Quota: quota[id]})
 	}
 	return view, nil
+}
+
+// adminQuotaObservation applies the read-time staleness judgment: a fresh
+// observation whose last successful snapshot was sampled more than
+// credentialQuotaStaleAfter ago (Server clock, not the node's) is shown as
+// stale. Everything else — states, reasons, attempt and observation
+// times, the snapshot itself — passes through verbatim.
+func adminQuotaObservation(o p.CredentialQuotaObservation, now time.Time) p.CredentialQuotaObservation {
+	if o.State == p.CredentialQuotaStateFresh && o.LastSuccess != nil &&
+		!o.LastSuccess.ObservedAt.IsZero() && now.Sub(o.LastSuccess.ObservedAt) > credentialQuotaStaleAfter {
+		o.State = p.CredentialQuotaStateStale
+	}
+	return o
 }
 
 func credentialAdminNode(node string, rec credentialReportRecord) CredentialAdminNode {
