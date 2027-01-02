@@ -60,13 +60,13 @@ func boardTopicPins(t *testing.T, root string) map[string]boardPinRecord {
 
 func renewBoardLease(t *testing.T, e boardEnv, key string) {
 	t.Helper()
-	e.s.leases.Lock()
-	defer e.s.leases.Unlock()
-	l := e.s.active[key]
-	if l == nil {
+	unlockLease := e.s.lockLeaseWrite(key)
+	defer unlockLease()
+	l, ok := e.s.leaseSnapshot(key)
+	if !ok {
 		t.Fatalf("claim %q is not active", key)
 	}
-	if err := e.s.renewLeaseLocked(l, runnerIdentity{}); err != nil {
+	if err := e.s.renewLease(&l, runnerIdentity{}); err != nil {
 		t.Fatalf("renew claim at boundary: %v", err)
 	}
 }

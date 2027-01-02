@@ -3,8 +3,8 @@ package team
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,7 +14,7 @@ func TestRunnerManagedCLI(t *testing.T) {
 		t.Run(cli, func(t *testing.T) {
 			root := t.TempDir()
 			dir := t.TempDir()
-			src := t.TempDir()
+			src := sandboxBoundaryTempDir(t)
 			if cli == "pi" {
 				t.Setenv("HOME", src)
 				src = mustMkdir(t, filepath.Join(src, ".pi", "agent"))
@@ -79,6 +79,9 @@ echo "$d"
 			}
 			if _, err := os.Stat(filepath.Join(src, "initialized")); !os.IsNotExist(err) {
 				t.Fatal("host state modified")
+			}
+			if _, err := os.Stat(filepath.Join(src, "unused-probe")); !os.IsNotExist(err) {
+				t.Fatal("host CLI source accepted a write")
 			}
 		})
 	}

@@ -74,7 +74,8 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 	}
 	d := head.d
 	expiredKey := s.expiredLeases(pr.Name)[head.id]
-	if (expiredKey != "") != expiredOnly {
+	if (expiredKey != "") != expiredOnly ||
+		(expiredKey != "" && !s.retainedExpired(pr.Name, head.id, expiredKey)) {
 		return p.Job{}, nil
 	}
 	if waiting(&d, s.now()) {
@@ -316,10 +317,13 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 	// synthesis and fact reads below stay inside the same authoritative
 	// window without widening the race.
 	if slot.Stage == laneVerify {
-		s.leases.Lock()
-		l := s.active[expiredKey]
-		live := l != nil && !l.Released && s.now().Before(l.Until)
-		s.leases.Unlock()
+		// The claim writer synchronizes this liveness verdict with any
+		// already-pending renewal on the expired claim: a lease renewing
+		// right now is live and the turn yields.
+		unlockLease := s.lockLeaseWrite(expiredKey)
+		l, ok := s.leaseSnapshot(expiredKey)
+		live := ok && !l.Released && s.now().Before(l.Until)
+		unlockLease()
 		if live {
 			return p.Job{}, nil
 		}
@@ -472,25 +476,23 @@ func laneCarriesFormalBasis(rounds []p.Review) bool {
 // candidate can safely wait for a fresh dispatch because the Runner
 // left the reviewed branch untouched.
 // Called from queueTurn with the head issue's keyed lock held.
+// The claim writer synchronizes the liveness verdict with any
+// already-pending renewal on the dispatched claim: a lease renewing right
+// now means the dispatched job is still running.
 func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (p.Job, error) {
-	s.leases.Lock()
-	l := s.active[head.d.Lane.Claim]
-	live := l != nil && !l.Released && s.now().Before(l.Until)
-	var expired *lease
-	if l != nil && !live {
-		cp := *l
-		expired = &cp
-	}
-	s.leases.Unlock()
+	unlockLease := s.lockLeaseWrite(head.d.Lane.Claim)
+	l, ok := s.leaseSnapshot(head.d.Lane.Claim)
+	live := ok && !l.Released && s.now().Before(l.Until)
+	unlockLease()
 	if live {
 		return p.Job{}, nil // the dispatched job is still running
 	}
 	d := head.d
-	if expired != nil {
+	if ok {
 		// The lease expired without a result: the interrupted verification
 		// is charged only up to its own expiry line, into the same state
 		// transition this reclaim saves below.
-		applyLeaseRun(&d, expired, s.now())
+		applyLeaseRun(&d, &l, s.now())
 	}
 	i, err := s.hosts[pr.Name].Get(ctx, head.id)
 	if err != nil {

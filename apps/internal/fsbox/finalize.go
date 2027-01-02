@@ -24,29 +24,21 @@ package fsbox
 // mask read-only at the very end of the argv, before `--`. `--remount-ro`
 // is non-recursive, so only the mount itself flips:
 //
-//   - writable binds and granted tmpfs mounts (Spec.Tmpfs, /dev/shm, a
-//     caller-granted /tmp) keep their own mount flags — the write scope is
-//     exactly the explicit grant list;
+//   - writable binds and granted tmpfs mounts (Spec.Tmpfs, /dev/shm) keep
+//     their own mount flags — the write scope is exactly the explicit grant
+//     list plus the task-private /tmp;
 //   - the implicit ancestor directories bubblewrap created on the root
 //     tmpfs become read-only with the root;
 //   - the directories bubblewrap created inside a mask for a re-applied
 //     child grant become read-only with the mask, while the child bind
-//     itself is a separate mount and keeps its granted mode;
-//   - the internal default /tmp (mounted 0555 only when the caller did
-//     not grant /tmp as tmpfs) is remounted read-only too: its 0555 root
-//     directory does not stop writes into the subdirectories bubblewrap
-//     creates inside it for bind destinations under /tmp — the mountpoint
-//     ancestors of every grant whose host path lives in /tmp (t.TempDir,
-//     the managed TMPDIR) were writable before this remount (found live,
-//     Linux platform verify pv-145df119c11ce469, Issue #1017). Granted
-//     tmpfs mounts are never remounted.
+//     itself is a separate mount and keeps its granted mode.
+//
+// /tmp is never remounted: it is the writable task-private tmpfs (Issue
+// #1217) — write authority like every granted tmpfs mount, provided fresh
+// per launch and isolated from the host /tmp and from other concurrent
+// tasks. It stays its own mount, so the root remount above never covers it.
 func finalizeReadOnly(out []string, l layout) []string {
 	out = append(out, "--remount-ro", "/")
-	// The internal default /tmp is a separate default-mode mount, not part
-	// of the root tmpfs: the root remount above never covers it.
-	if !tmpfsGranted(l.tmpfs, "/tmp") {
-		out = append(out, "--remount-ro", "/tmp")
-	}
 	seen := map[string]bool{"/": true}
 	for _, d := range append(append([]string{}, l.hideInternal...), l.hide...) {
 		if seen[d] {

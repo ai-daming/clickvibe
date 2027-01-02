@@ -109,12 +109,13 @@ func sandboxArgvEnvReadOnly(_ context.Context, argv []string, dir string, writab
 // sandboxArgvCommandReadGrantReadOnly matches sandboxArgvCommandReadOnly and
 // applies the launch's explicit read grants (#1016: the exact selected
 // executable and, only for the trusted native-model entry, the identity
-// configuration entries).
+// configuration entries) together with trusted launch-context grants.
 func sandboxArgvCommandReadGrantReadOnly(ctx context.Context, argv []string, dir string, writable, readable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
+	grants := append(sandboxReadOnlyFromContext(ctx), readable...)
 	// A service project launch (#1221) records its state path in the launch
 	// context; its managed member checks and model sessions run under the
 	// Unix-socket outbound deny. Ordinary launches keep today's profile.
-	boxed, err := sandboxArgvReadDenyUnixOutbound(argv, dir, writable, readable, readOnlyDir, serviceStatePath(ctx) != "")
+	boxed, err := sandboxArgvReadDenyUnixOutbound(argv, dir, writable, grants, readOnlyDir, serviceStatePath(ctx) != "")
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -124,12 +125,8 @@ func sandboxArgvCommandReadGrantReadOnly(ctx context.Context, argv []string, dir
 // sandboxArgvCommandReadOnly builds the macOS sandbox prefix and returns the
 // exact inner argv it wraps plus the unchanged environment; macOS keeps the
 // original argv spelling and host paths.
-func sandboxArgvCommandReadOnly(_ context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
-	boxed, err := sandboxArgvEnvReadOnly(context.Background(), argv, dir, writable, env, readOnlyDir)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return boxed, append([]string(nil), argv...), env, nil
+func sandboxArgvCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
+	return sandboxArgvCommandReadGrantReadOnly(ctx, argv, dir, writable, nil, env, readOnlyDir)
 }
 
 func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {

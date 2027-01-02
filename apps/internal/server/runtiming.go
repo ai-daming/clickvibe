@@ -326,19 +326,18 @@ func leaseRoundEnded(d decision, l lease) bool {
 // as an expired, non-renewable residue carrying its timing. A later
 // reclaim or restart settles it through the idempotent decision marker and
 // then deletes it. The lease is already unusable by its former Team.
-func (s *Server) revokeLeaseTombstone(key string, l *lease, end time.Time) {
-	if l == nil {
+// Caller holds the claim's writer; the published state is replaced with
+// the tombstone regardless of the persist outcome, mirroring the previous
+// fail-closed memory behavior.
+func (s *Server) revokeLeaseTombstone(key string, end time.Time) {
+	l, ok := s.leaseSnapshot(key)
+	if !ok {
 		return
 	}
-	s.leases.Lock()
-	if cur := s.active[key]; cur == l {
-		l.Released = true
-		l.Until = end
-	}
-	cp := *l
+	cp := l
 	cp.Released = true
 	cp.Until = end
-	s.leases.Unlock()
+	s.publishLease(&cp)
 	if err := s.persist(&cp); err != nil {
 		slog.Warn("run timing lease revocation failed", "project", cp.Job.Project.Name, "issue", cp.Job.Issue.ID, "err", Safe(err))
 	}

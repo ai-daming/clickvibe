@@ -242,9 +242,15 @@ func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, dige
 		return err
 	}
 	if !drain {
-		s.leases.Lock()
-		defer s.leases.Unlock()
-		if l := s.active[claim]; l == nil || l.Released {
+		// The final permission check and the disk commit serialize on the
+		// claim writer so the commit can't race a revocation or delay
+		// another claim's tick.
+		unlockLease, lerr := s.lockLeaseWriteContext(ctx, claim)
+		if lerr != nil {
+			return lerr
+		}
+		defer unlockLease()
+		if l, lok := s.leaseSnapshot(claim); !lok || l.Released {
 			return ErrStale
 		} else if !s.now().Before(l.Until) {
 			return errLeaseExpired

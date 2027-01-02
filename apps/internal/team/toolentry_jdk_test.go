@@ -59,7 +59,7 @@ func writeEnvAssertingJDK(t *testing.T, home, version string) string {
 
 func TestResolveHostJDKSelectsCompleteHostUnderEffectiveEnv(t *testing.T) {
 	useDirectHostProbe(t)
-	base := t.TempDir()
+	base := canonicalFixtureDir(t)
 	home := filepath.Join(base, "jdk-21")
 	bin := writeEnvAssertingJDK(t, home, "21.0.5")
 	// A poisoned ambient JAVA_HOME must never reach the probe: the

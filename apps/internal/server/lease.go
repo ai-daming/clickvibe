@@ -2,16 +2,12 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 // This refusal means the operation never ran. The Runner may tick the
@@ -61,83 +57,28 @@ func (s *Server) issueLeaseKey(project, issue string) string {
 	return ""
 }
 
-// dropLeaseLocked removes permission from disk before publishing the
-// removal in memory. The caller holds the project and lease locks.
-func (s *Server) dropLeaseLocked(key string) error {
-	if err := os.Remove(filepath.Join(s.root, "leases", key+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	delete(s.active, key)
-	return nil
-}
-
-// Stage the successor before retiring the old lease. The old file must
-// be gone before the new one becomes visible, so a restart can never
-// resurrect a preempted claim after its successor finishes.
-func (s *Server) replaceLeaseLocked(old, next *lease) error {
-	path := filepath.Join(s.root, "leases", next.Job.Claim+".json")
-	staged, err := tempwrite.Stage(path, filepath.Join(s.root, "tmp"), 0600, func(w io.Writer) error {
-		return json.NewEncoder(w).Encode(next)
-	})
+func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) error {
+	// An active heartbeat only needs its own claim writer.
+	unlockLease, err := s.lockLeaseWriteContext(ctx, key)
 	if err != nil {
 		return err
 	}
-	defer func() { tempwrite.Note(staged.Cancel()) }()
-	key := old.Job.Claim
-	if err := s.dropLeaseLocked(key); err != nil {
-		return err
-	}
-	if err := staged.Commit(); err != nil {
-		if restoreErr := s.persist(old); restoreErr != nil {
-			return errors.Join(err, restoreErr)
-		}
-		s.active[key] = old
-		return err
-	}
-	return nil
-}
-
-func (s *Server) renewLeaseLocked(l *lease, runner runnerIdentity) error {
-	now := s.now()
-	n := *l
-	// The claim remains the credential. A heartbeat identity can fill
-	// in legacy ownership or refresh its name, but cannot move a lease
-	// to a different Runner.
-	if runner.id != "" && (n.RunnerID == "" || n.RunnerID == runner.id) {
-		n.RunnerID, n.RunnerName = runner.id, runner.name
-	}
-	if !now.Before(n.Until) {
-		// A late renewal resumes an expired lease: close the old open
-		// segment at the lease's own expiry line so the expired gap is
-		// never charged, then resume execution at this renewal instant.
-		closeLeaseRun(&n, n.Until)
-		if leaseExecuting(&n) {
-			n.RunAt = now.UTC()
-		}
-	}
-	n.Until = now.Add(ttl).UTC()
-	if err := s.persist(&n); err != nil {
-		return err
-	}
-	*l = n
-	return nil
-}
-
-func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) error {
-	s.leases.Lock()
-	l := s.active[key]
-	if l == nil || l.Released {
-		s.leases.Unlock()
+	l, ok := s.leaseSnapshot(key)
+	if !ok || l.Released {
+		unlockLease()
 		return ErrStale
 	}
 	if s.now().Before(l.Until) {
 		// Keep an active Team's heartbeat independent of slow project I/O.
-		err := s.renewLeaseLocked(l, runner)
-		s.leases.Unlock()
+		err := s.renewLease(&l, runner)
+		unlockLease()
 		return err
 	}
 	job := l.Job
-	s.leases.Unlock()
+	// The expired branch releases the claim writer before waiting for the
+	// issue's authority, then reacquires it for the committed recovery
+	// write below.
+	unlockLease()
 
 	unlock, err := s.lockIssue(ctx, job.Project.Name, job.Issue.ID)
 	if err != nil {
@@ -145,29 +86,34 @@ func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) er
 	}
 	defer unlock()
 
-	s.leases.Lock()
-	l = s.active[key]
-	if l == nil || l.Released {
-		s.leases.Unlock()
+	unlockLease, err = s.lockLeaseWriteContext(ctx, key)
+	if err != nil {
+		return err
+	}
+	l, ok = s.leaseSnapshot(key)
+	if !ok || l.Released {
+		unlockLease()
 		return ErrStale
 	}
 	if s.now().Before(l.Until) {
-		err := s.renewLeaseLocked(l, runner)
-		s.leases.Unlock()
+		err := s.renewLease(&l, runner)
+		unlockLease()
 		return err
 	}
+	unlockLease()
+	expired := l
 	now := s.now()
+	s.leases.Lock()
 	for other, lease := range s.active {
 		if other != key && lease.matchesIssue(job.Project.Name, job.Issue.ID) && now.Before(lease.Until) {
 			s.leases.Unlock()
 			return ErrStale
 		}
 	}
-	expired := *l
 	s.leases.Unlock()
 
 	pr := s.projects[job.Project.Name]
-	info, err := os.Lstat(filepath.Join(s.root, "leases", key+".json"))
+	info, err := os.Lstat(leasePath(s.root, key))
 	if errors.Is(err, os.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
 		return ErrStale
 	}
@@ -211,36 +157,38 @@ func (s *Server) tick(ctx context.Context, key string, runner runnerIdentity) er
 		return err
 	}
 
-	s.leases.Lock()
-	defer s.leases.Unlock()
 	// The issue lock prevents a claim, revocation or decision from
-	// changing ownership between the check and this write.
+	// changing ownership between the check and this write; the claim
+	// writer serializes the committed mutation itself.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if l.Released {
+	unlockW, err := s.lockLeaseWriteContext(ctx, key)
+	if err != nil {
+		return err
+	}
+	defer unlockW()
+	l, ok = s.leaseSnapshot(key)
+	if !ok || l.Released {
 		return ErrStale
 	}
+	cp := l
 	if d.RunSettled == l.runToken() {
 		// The previous round token was already settled before an
 		// interrupted removal (a failed replacement or a crash between
 		// the decision save and lease deletion). Rotate to a fresh token
 		// and resume from this renewal instant so continuation time is
 		// counted again without ever repeating the settled segment.
-		cp := *l
 		cp.RunSeconds = 0
 		cp.RunAt = time.Time{}
 		cp.RunTracked = true
 		cp.RunID = token()
-		if err := s.renewLeaseLocked(&cp, runner); err != nil {
-			return err
-		}
-		*l = cp
-	} else if err := s.renewLeaseLocked(l, runner); err != nil {
+	}
+	cp.snapshot = nil
+	if err := s.renewLease(&cp, runner); err != nil {
 		return err
 	}
-	l.snapshot = nil
-	s.progressChanged(pr.Name, fresh, l.Started)
+	s.progressChanged(pr.Name, fresh, cp.Started)
 	return nil
 }
 
@@ -261,28 +209,29 @@ func (s *Server) expiredLeases(project string) map[string]string {
 	return expired
 }
 
+// dropLease settles and removes one claim's lease. Ownership changes run
+// under the claim's own writer (plus the issue authority every caller
+// already holds), so a live heartbeat can never renew a lease that is
+// being settled concurrently, and other claims stay untouched.
 func (s *Server) dropLease(key string) error {
 	if key == "" {
 		return nil
 	}
-	s.leases.Lock()
-	lptr := s.active[key]
-	if lptr == nil {
-		err := s.dropLeaseLocked(key)
-		s.leases.Unlock()
-		return err
+	unlockLease := s.lockLeaseWrite(key)
+	defer unlockLease()
+	l, ok := s.leaseSnapshot(key)
+	if !ok {
+		return s.dropLeaseCommitted(key)
 	}
-	l := *lptr
 	if !leaseHasTiming(&l) {
-		err := s.dropLeaseLocked(key)
-		s.leases.Unlock()
-		return err
+		// Starting phase only: no execution was counted; drop directly.
+		return s.dropLeaseCommitted(key)
 	}
 	// Mark the lease unusable while settling so a live heartbeat cannot
 	// renew it concurrently. Every dropLease caller holds the issue's keyed
 	// lock.
-	lptr.Released = true
-	s.leases.Unlock()
+	l.Released = true
+	s.publishLease(&l)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -295,16 +244,14 @@ func (s *Server) dropLease(key string) error {
 	// so a later reclaim or restart retries idempotently instead of losing
 	// the round; an already-settled token only needs the removal.
 	if _, err := s.settleRunDecision(ctx, l.Job.Project, l.Job.Issue.ID, &l, end); err != nil {
-		s.revokeLeaseTombstone(key, lptr, end)
+		s.revokeLeaseTombstone(key, end)
 		return err
 	}
-	s.leases.Lock()
-	err := s.dropLeaseLocked(key)
-	s.leases.Unlock()
-	if err != nil {
-		s.revokeLeaseTombstone(key, lptr, end)
+	if err := s.dropLeaseCommitted(key); err != nil {
+		s.revokeLeaseTombstone(key, end)
+		return err
 	}
-	return err
+	return nil
 }
 
 // A host's open-issue listing can omit closed issues and issues that

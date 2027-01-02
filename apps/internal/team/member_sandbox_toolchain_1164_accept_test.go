@@ -135,7 +135,7 @@ echo 'completed'`)
 func Test1164SandboxedMemberLaunchKeepsManagedReleaseReadOnly(t *testing.T) {
 	wt := t.TempDir()
 	writeGitOnlyChecksWorktree(t, wt)
-	cachePath := filepath.Join(t.TempDir(), "tools")
+	cachePath := filepath.Join(canonicalFixtureDir(t), "tools")
 	root := ensureToolsLayout(t, cachePath)
 	releaseDir := publishFixtureJDK(t, root, "21.0.5")
 	calls := countAcquire(t)

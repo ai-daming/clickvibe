@@ -3,15 +3,30 @@
 package fsbox
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
+
+// liveNameCounter keeps simultaneously minted marker names unique.
+var liveNameCounter atomic.Int64
+
+// uniqueTmpName mints a sandbox-internal /tmp path whose host spelling is
+// guaranteed absent: the name is unique per call, so an isolation failure
+// cannot collide with a real host entry and every assertion that the file
+// did not reach the host is exact.
+func uniqueTmpName(prefix string) string {
+	return prefix + "-" + strconv.FormatInt(time.Now().UnixNano(), 36) + "-" + strconv.FormatInt(liveNameCounter.Add(1), 36)
+}
 
 // requireLive skips the real-sandbox tests only when the host cannot run
 // the primitive at all; the skip message states the unverified scope rather
@@ -150,11 +165,15 @@ func TestLiveWriteScope(t *testing.T) {
 	requireLive(t)
 	_, work, private, _, _ := liveFixture(t)
 
-	// Worktree writable; the private sibling and a host root tmp path are not.
+	// Worktree writable; the private sibling is not. The default /tmp is
+	// the writable task-private tmpfs (Issue #1217): a write that ignores
+	// TMPDIR and targets /tmp directly succeeds inside the sandbox and
+	// never reaches the host /tmp.
+	tmpMarker := uniqueTmpName("/tmp/fsbox-live-default-tmp")
 	out, err := runIn(t, Spec{Dir: work}, []string{"sh", "-c", `
 echo ok > written.txt && cat written.txt
 if touch ` + private + `/x >/dev/null 2>&1; then echo FAIL-write-private; else echo ok-write-private-denied; fi
-if touch /tmp/x >/dev/null 2>&1; then echo FAIL-write-tmp; else echo ok-write-tmp-denied; fi
+echo default-tmp > ` + tmpMarker + ` && cat ` + tmpMarker + ` || echo FAIL-default-tmp
 `})
 	if err != nil {
 		t.Fatalf("sandbox run failed: %v", err)
@@ -162,13 +181,16 @@ if touch /tmp/x >/dev/null 2>&1; then echo FAIL-write-tmp; else echo ok-write-tm
 	if strings.Contains(out, "FAIL-") {
 		t.Fatalf("write scope violated:\n%s", out)
 	}
-	for _, want := range []string{"ok-write-private-denied", "ok-write-tmp-denied", "ok\n"} {
+	for _, want := range []string{"ok-write-private-denied", "default-tmp\n", "ok\n"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in output:\n%s", want, out)
 		}
 	}
 	if body, err := os.ReadFile(filepath.Join(work, "written.txt")); err != nil || string(body) != "ok\n" {
 		t.Fatalf("worktree write did not reach the host: %v %q", err, body)
+	}
+	if _, err := os.Stat(tmpMarker); !os.IsNotExist(err) {
+		t.Fatalf("default /tmp write reached the host /tmp: %v", err)
 	}
 
 	// An explicitly granted tmpfs is writable and synthetic (empty).
@@ -672,5 +694,132 @@ if touch ` + neighbor + `/write 2>/dev/null; then echo FAIL-neighbor-writable; e
 	// And the neighbor stayed untouched on the host.
 	if _, err := os.Stat(filepath.Join(neighbor, "write")); !os.IsNotExist(err) {
 		t.Fatalf("neighbor was written: %v", err)
+	}
+}
+
+// TestLiveNestedSandboxTmpIsolation: a nested sandbox launched inside the
+// task-private /tmp box gets its own fresh /tmp — the outer /tmp content is
+// invisible there and the nested write dies with the nested namespace
+// (Issue #1217: the nested isolation entry stays usable over the writable
+// default /tmp, and the tmpfs is per namespace).
+func TestLiveNestedSandboxTmpIsolation(t *testing.T) {
+	requireLive(t)
+	_, work, _, _, _ := liveFixture(t)
+	outerMarker := uniqueTmpName("/tmp/fsbox-live-nested-outer")
+	innerMarker := uniqueTmpName("/tmp/fsbox-live-nested-inner")
+	inner, err := Argv([]string{"sh", "-c", `
+if [ -e "$1" ] || [ -n "$(ls /tmp | grep '^fsbox-live-nested-outer')" ]; then echo FAIL-nested-sees-outer; else echo ok-nested-outer-hidden; fi
+echo nested > "$2" && echo ok-nested-write || echo FAIL-nested-write
+`, "fsbox-inner", outerMarker, innerMarker}, Spec{Dir: work, SystemRuntime: true})
+	if err != nil {
+		t.Fatalf("inner Argv: %v", err)
+	}
+	out, err := runIn(t, Spec{Dir: work}, []string{"sh", "-c", `
+echo outer > "$1" || exit 1
+` + escapeSh(inner) + `
+if [ -e "$2" ]; then echo FAIL-nested-marker-visible; else echo ok-nested-marker-gone; fi
+if [ -e "$1" ]; then echo ok-outer-present; else echo FAIL-outer-missing; fi
+`, "fsbox-outer", outerMarker, innerMarker})
+	if err != nil {
+		t.Fatalf("nested sandbox run failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{"ok-nested-outer-hidden", "ok-nested-write", "ok-nested-marker-gone", "ok-outer-present"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in output:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "FAIL-") {
+		t.Fatalf("nested /tmp isolation violated:\n%s", out)
+	}
+	if _, err := os.Stat(outerMarker); !os.IsNotExist(err) {
+		t.Fatalf("outer /tmp write reached the host /tmp: %v", err)
+	}
+}
+
+func TestLiveConcurrentSandboxTmpIsolation(t *testing.T) {
+	requireLive(t)
+	hostFile, err := os.CreateTemp("/tmp", "fsbox-host-marker-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostMarker := hostFile.Name()
+	t.Cleanup(func() { os.Remove(hostMarker) })
+	if err := hostFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both payloads write before either checks visibility. The shared
+	// coordination directory is the only grant they have in common.
+	syncDir := t.TempDir()
+	markers := [2]string{hostMarker + "-first", hostMarker + "-second"}
+	for _, marker := range markers {
+		t.Cleanup(func() { os.Remove(marker) })
+	}
+	const script = `
+printf own > "$1"
+: > "$4"
+while [ ! -f "$5" ]; do sleep 0.02; done
+[ "$(cat "$1")" = own ]
+[ ! -e "$2" ] && [ ! -e "$3" ]
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	type result struct {
+		out []byte
+		err error
+	}
+	results := make(chan result, len(markers))
+	for i, marker := range markers {
+		work := t.TempDir()
+		ownReady := filepath.Join(syncDir, filepath.Base(marker))
+		otherReady := filepath.Join(syncDir, filepath.Base(markers[1-i]))
+		argv, err := Argv([]string{"/bin/sh", "-ec", script, "fsbox", marker, markers[1-i], hostMarker, ownReady, otherReady}, Spec{
+			Dir: work, Writable: []string{syncDir}, SystemRuntime: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+			cmd.Env = []string{"PATH=/usr/bin:/bin"}
+			cmd.WaitDelay = time.Second
+			out, err := cmd.CombinedOutput()
+			results <- result{out, err}
+		}()
+	}
+	for range markers {
+		got := <-results
+		if got.err != nil {
+			t.Errorf("sandbox tmp was not writable or private: %v\n%s", got.err, got.out)
+		}
+	}
+	for _, marker := range markers {
+		if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("sandbox tmp write reached the host at %s: %v", marker, err)
+		}
+	}
+}
+
+func TestLiveSetupFailureNeverExecutesPayload(t *testing.T) {
+	requireLive(t)
+	work, grant := t.TempDir(), t.TempDir()
+	marker := filepath.Join(work, "child-ran")
+	argv, err := Argv([]string{"/bin/sh", "-ec", `: > "$1"`, "fsbox", marker}, Spec{
+		Dir: work, Writable: []string{grant}, SystemRuntime: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(grant); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, argv[0], argv[1:]...).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "bwrap:") || !strings.Contains(string(out), "No such file or directory") {
+		t.Fatalf("expected bubblewrap mount setup failure, got %v\n%s", err, out)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("payload executed after isolation failed: %v", err)
 	}
 }

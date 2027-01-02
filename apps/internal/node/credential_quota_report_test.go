@@ -266,9 +266,10 @@ func TestRunnerCredentialReportQuotaGateOldServer(t *testing.T) {
 // distinguishable from an old value, never rendered as zero.
 func TestRunnerCredentialReportQuotaFailureIsolation(t *testing.T) {
 	const keyA = "sk-runner-fail-alpha"
+	const vendorMessage = "private-provider-quota-detail"
 	clearRunnerCredentialEnv(t)
 	quotaRunnerFixture(t, keyA, "")
-	l := newBigModelLoopback(t, http.StatusTooManyRequests, `{"code":429}`)
+	l := newBigModelLoopback(t, http.StatusTooManyRequests, `{"code":429,"message":"`+vendorMessage+`"}`)
 
 	s, srv := newRunnerCredentialServer(t, runnerCredentialToken)
 	s.setBootstrap(protocol.CredentialBootstrap{
@@ -298,9 +299,24 @@ func TestRunnerCredentialReportQuotaFailureIsolation(t *testing.T) {
 	if err := o.Validate(); err != nil {
 		t.Fatalf("observation invalid: %v", err)
 	}
-	raw, _ := json.Marshal(report)
-	if strings.Contains(string(raw), keyA) || strings.Contains(string(raw), "429") {
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	if strings.Contains(string(raw), keyA) || strings.Contains(string(raw), vendorMessage) {
 		t.Fatalf("report leaks material or vendor detail: %s", raw)
+	}
+	// Fractional seconds in the validated attempt time can contain "429".
+	attemptTime, err := o.LastAttempt.MarshalJSON()
+	if err != nil {
+		t.Fatalf("marshal last_attempt: %v", err)
+	}
+	before, after, found := strings.Cut(string(raw), `"last_attempt":`+string(attemptTime))
+	if !found {
+		t.Fatalf("report does not carry the validated last_attempt %s: %s", attemptTime, raw)
+	}
+	if strings.Contains(before, "429") || strings.Contains(after, "429") {
+		t.Fatalf("report leaks vendor status detail: %s", raw)
 	}
 }
 

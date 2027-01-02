@@ -296,8 +296,9 @@ func TestProvisionEnvLoginWithoutAmbientCredentialDoesNothing(t *testing.T) {
 	// Ambient gateway/profile variables are credentials in their own right:
 	// clear them so "no ambient credential" holds even in sessions that
 	// carry a documented gateway login.
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("ANTHROPIC_API_KEY", "")
+	for _, key := range piEnvKeyLogins {
+		t.Setenv(key, "")
+	}
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
 	t.Setenv("ANTHROPIC_BASE_URL", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")

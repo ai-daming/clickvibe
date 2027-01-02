@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"testing"
 )
@@ -56,4 +57,23 @@ func TestMain(m *testing.M) {
 		os.RemoveAll(pinned)
 	}
 	os.Exit(code)
+}
+
+// sandboxBoundaryTempDir places denial probes outside Linux's writable
+// private /tmp, where bubblewrap can create writable mountpoint ancestors.
+func sandboxBoundaryTempDir(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "linux" {
+		dir, err := os.MkdirTemp("/var/tmp", "cv-boundary-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Error(err)
+			}
+		})
+		return dir
+	}
+	return t.TempDir()
 }
