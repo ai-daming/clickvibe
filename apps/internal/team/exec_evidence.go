@@ -23,6 +23,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -40,6 +41,13 @@ import (
 // complete redacted stdout replacing the streamed fragments — and the
 // named capture gaps into it.
 func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, env []string, journal EvidenceJournal, ident EvidenceIdent, command string, notify func(int), onOutput func()) (string, map[string]string, []string, error) {
+	return t.runExecEvidenceFeedback(ctx, argv, wt, env, journal, ident, command, notify, onOutput, nil)
+}
+
+// runExecEvidenceFeedback is runExecEvidence with the #1219 raw-output
+// feedback capture; a nil fb behaves exactly like runExecEvidence, so
+// direct callers keep their contract.
+func (t *team) runExecEvidenceFeedback(ctx context.Context, argv []string, wt string, env []string, journal EvidenceJournal, ident EvidenceIdent, command string, notify func(int), onOutput func(), fb *execFeedback) (string, map[string]string, []string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -61,6 +69,10 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		// Open the attributable spool before anything is captured or started.
 		_ = journal.EvidenceBegin(ident)
 	}
+	// The raw dual-output feedback capture (#1219) streams into the
+	// member's own TMPDIR ahead of the evidence taps; a nil pointer keeps
+	// the plain runExecEvidence contract for direct callers, including the
+	// original launcher and no feedback writer at all.
 	stdoutTap := &checkStreamWriter{journal: captureJournal, ident: ident, rel: "bodies/stdout.raw", gaps: gaps, diag: t.checkDiagnostic}
 	stderrTap := &checkStreamWriter{journal: captureJournal, ident: ident, rel: "bodies/stderr.raw", gaps: gaps, diag: t.checkDiagnostic}
 	if useJournal {
@@ -170,6 +182,9 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		}
 		gaps.add("no exit status: the process did not start")
 		finish(outcome, ctxCause, false, nil, "", nil)
+		// The feedback capture never started either: close it and leave no
+		// exit claim, so a later reply keeps the plain failure shape.
+		fb.finish(nil, "", true, 0)
 	}
 
 	// Identical isolation and environment to runIsolatedNotify: the
@@ -185,19 +200,7 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	// run's private config, and the default releases apply — a member shell
 	// command has no per-entry declared requirement. A typed missing
 	// prerequisite fails before exec and nothing is started.
-	toolTmp := ""
-	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, "TMPDIR="); ok && v != "" {
-			toolTmp = v
-			break
-		}
-	}
-	if toolTmp == "" {
-		// The member's own private environment tree memberEnv composes; a
-		// provisioned run's private HOME/config/temp must live under it even
-		// when the caller passed no explicit TMPDIR.
-		toolTmp = filepath.Join(t.dir, "tmp", ident.Member)
-	}
+	toolTmp := envTmpDir(env, filepath.Join(t.dir, "tmp", ident.Member))
 	// Fresh per-invocation requirement (#1021): each Shell request derives
 	// its own toolchain requirement from the current copy at the moment it
 	// runs — a declaration changed since the previous invocation is seen by
@@ -229,6 +232,17 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		report.Tools = append(report.Tools, checkToolFact{Tool: string(sel.Tool), Version: sel.Version, Source: sel.Source, Entry: sel.Entry, Actual: sel.ActualVersion, NPM: sel.NPMVersion})
 	}
 	launchArgv, toolEnv := toolResult.Launch, toolResult.Additions
+	// Fixed launcher replacement (#1219): the member shell command still
+	// derives its toolchain and its archived report from the original
+	// sh -c argv, but the process that actually starts is bash in POSIX
+	// mode with pipefail, so a failed pipeline stage is the command's real
+	// exit. No language, tool or command is matched; Windows keeps its own
+	// launcher unchanged.
+	if fb != nil && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
+		if len(argv) == 3 && argv[0] == "sh" && argv[1] == "-c" {
+			launchArgv = []string{"/bin/bash", "--posix", "-o", "pipefail", "-c", argv[2]}
+		}
+	}
 	// The selected tools' validated release directories / exact host entry
 	// files travel as explicit read grants to the boundary (#1021); a
 	// wrapper-dispatched go/node/npm inside the shell must be able to exec
@@ -249,8 +263,17 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	// Both streams observe the raw bytes (count, watchdog tap) and stream
 	// through the credential redactor into the live spool; the shared bounded
 	// drain names an interrupted post-exit drain for both exit statuses.
-	outStream := io.MultiWriter(out, stdoutTap)
-	errStream := io.MultiWriter(errW, stderrTap)
+	// fb is written first so the private log sees the raw bytes before any
+	// capture tap; it joins the writers only when the feedback capture is
+	// actually enabled.
+	var outStream, errStream io.Writer
+	if fb != nil {
+		outStream = io.MultiWriter(out, fb, stdoutTap)
+		errStream = io.MultiWriter(errW, fb, stderrTap)
+	} else {
+		outStream = io.MultiWriter(out, stdoutTap)
+		errStream = io.MultiWriter(errW, stderrTap)
+	}
 	startedProc := false
 
 	var waitErr error
@@ -291,6 +314,9 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	}
 
 	exitCode, signalName, signalNumber := checkProcessExit(cmd.ProcessState)
+	// The exact exit observed by checkProcessExit feeds the feedback reply;
+	// it is never parsed back out of error text.
+	fb.finish(exitCode, signalName, drainInterrupted || ctx.Err() != nil, stderrTap.bytes.Load())
 	var drainCauseText string
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
