@@ -40,10 +40,11 @@ package credrecog
 //
 // Scheduling rules:
 //
-//   - A collection cycle runs under its own fixed budget, detached from the
-//     caller's operations deadline: a slow or failing provider can never
-//     consume the report's upload budget, and the report always reaches the
-//     Server with whatever the cycle observed.
+//   - A collection cycle runs under its own fixed budget and inherits the
+//     caller's lifetime: a slow or failing provider can never consume the
+//     report's upload budget, the report always reaches the Server with
+//     whatever the cycle observed, and an in-flight cycle stops when the
+//     caller's context ends.
 //   - Attempts over distinct keys run with a small bounded concurrency —
 //     never more than the fixed limit in flight, and never more than one
 //     attempt per key per cycle, so the provider sees no amplified load.
@@ -218,6 +219,14 @@ func NewQuotaCollectorWithTransport(rt http.RoundTripper) *QuotaCollector {
 	return c
 }
 
+// WithCycleBudget overrides the collection cycle's fixed budget (the
+// internal injection seam tests shorten the budget with, beside the
+// transport injection; production keeps the fixed quotaCycleBudget).
+func (c *QuotaCollector) WithCycleBudget(budget time.Duration) *QuotaCollector {
+	c.cycleBudget = budget
+	return c
+}
+
 // Collect performs one bounded collection pass over the sink's identified
 // credentials and returns the redacted observations for the report:
 //
@@ -244,15 +253,14 @@ func (c *QuotaCollector) Collect(ctx context.Context, sink *QuotaSink) []protoco
 		return nil
 	}
 	now := c.now()
-	// The cycle's own budget, detached from the caller's operations
-	// deadline: the upload budget stays untouched by slow providers, and an
-	// in-flight cycle finishes within its own bound even if the surrounding
-	// loop shuts down.
+	// The cycle's own budget on top of the caller's lifetime: the upload
+	// budget stays untouched by slow providers, and an in-flight cycle
+	// stops within this bound when the surrounding loop shuts down.
 	budget := quotaCycleBudget
 	if c.cycleBudget > 0 {
 		budget = c.cycleBudget
 	}
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	cctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 
 	// One attempt per distinct sendable material; every ID sharing the

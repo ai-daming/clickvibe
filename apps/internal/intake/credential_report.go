@@ -22,6 +22,11 @@ import (
 // credentialReportInterval is the fixed reporting/retry interval.
 const credentialReportInterval = 5 * time.Minute
 
+// credentialReportOpsBudget bounds each independent operation of one
+// report attempt — bootstrap, submit — separately. A var only so tests
+// shorten it; production keeps the fixed bound.
+var credentialReportOpsBudget = 30 * time.Second
+
 // The report's logical source is the fixed intake role name. There is no
 // intake-local instance identity: the Server attributes the report to the
 // intake installation it authenticated (Bearer CV_INTAKE_TOKEN) — the
@@ -32,14 +37,18 @@ const credentialReportInterval = 5 * time.Minute
 // Issue #1195: the same cycle collects the provider quota observations for
 // the credential this Intake identified, gated on the bootstrap's
 // QuotaReportVersion — an older Server strict-decodes the report, so
-// nothing quota-shaped rides the wire to it. Collection runs under the
-// collector's own fixed cycle budget — detached from this loop's
-// operations budget, so a slow provider never consumes the report's
-// upload budget — and the collector's transport is injected at
-// construction (no global seam).
+// nothing quota-shaped rides the wire to it. The bootstrap call runs under
+// its own bounded operations context derived from the loop's lifetime ctx;
+// quota collection inherits the loop's lifetime ctx directly — the
+// collector caps the cycle with its own fixed budget, so a slow provider
+// never consumes the submit budget that is opened fresh after collection —
+// and the collector's transport is injected at construction (no global
+// seam).
 func buildCredentialReport(ctx context.Context, cfg Config, token string, qc *credrecog.QuotaCollector) (protocol.CredentialReport, bool) {
 	client := intakeapi.NewClient(cfg.Server, token, "")
-	bootstrap, err := client.CredentialBootstrap(ctx)
+	opsCtx, cancel := context.WithTimeout(ctx, credentialReportOpsBudget)
+	bootstrap, err := client.CredentialBootstrap(opsCtx)
+	cancel()
 	if err != nil {
 		slog.Warn("intake credential report bootstrap failed")
 		return protocol.CredentialReport{}, false
@@ -80,12 +89,17 @@ func RunCredentialReport(ctx context.Context, cfg Config, token string) {
 // loopback transport).
 func runCredentialReportLoop(ctx context.Context, cfg Config, token string, client *intakeapi.Client, qc *credrecog.QuotaCollector) {
 	attempt := func() {
-		actx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		report, ok := buildCredentialReport(actx, cfg, token, qc)
+		// Bootstrap and recognition under their own bounded operations
+		// context; quota collection inherits the loop's lifetime ctx, capped
+		// by the collector's own cycle budget.
+		report, ok := buildCredentialReport(ctx, cfg, token, qc)
 		if !ok {
 			return
 		}
+		// The submit budget opens fresh from the loop ctx after collection:
+		// time the bootstrap or a slow provider spent never eats into it.
+		actx, cancel := context.WithTimeout(ctx, credentialReportOpsBudget)
+		defer cancel()
 		if err := client.SubmitCredentialReport(actx, report); err != nil {
 			slog.Warn("intake credential report failed")
 			return

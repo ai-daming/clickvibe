@@ -55,13 +55,24 @@ import (
 // credentialReportInterval is the fixed reporting/retry interval.
 const credentialReportInterval = 5 * time.Minute
 
+// credentialReportOpsBudget bounds each independent operation of one
+// report attempt — bootstrap, submit — separately. A var only so tests
+// shorten it; production keeps the fixed bound.
+var credentialReportOpsBudget = 30 * time.Second
+
 // buildCredentialReport performs one bounded bootstrap-recognize-derive
-// cycle. The recognition is read-only: it reads the actual running
-// account's CLI configuration through the same controlled source the
-// launches use, and never runs a CLI, a probe launch or an inference
-// request.
+// cycle. The bootstrap call runs under its own bounded operations context
+// derived from the loop's lifetime ctx; the recognition is read-only and
+// local: it reads the actual running account's CLI configuration through
+// the same controlled source the launches use, and never runs a CLI, a
+// probe launch or an inference request. Quota collection inherits the
+// loop's lifetime ctx directly — the collector caps the cycle with its own
+// fixed budget, so a slow provider never consumes the submit budget that
+// is opened fresh after collection.
 func buildCredentialReport(ctx context.Context, c Config, client *Client, qc *credrecog.QuotaCollector) (p.CredentialReport, bool) {
-	bootstrap, err := client.CredentialBootstrap(ctx)
+	opsCtx, cancel := context.WithTimeout(ctx, credentialReportOpsBudget)
+	bootstrap, err := client.CredentialBootstrap(opsCtx)
+	cancel()
 	if err != nil {
 		slog.Warn("runner credential report bootstrap failed")
 		return p.CredentialReport{}, false
@@ -252,12 +263,17 @@ func runCredentialReportLoop(ctx context.Context, c Config, client *Client, qc *
 	// history across cycles, queries each distinct key at most once per
 	// cycle under its own cycle budget, beside the business path.
 	attempt := func() {
-		actx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		report, ok := buildCredentialReport(actx, c, client, qc)
+		// Bootstrap and recognition under their own bounded operations
+		// context; quota collection inherits the loop's lifetime ctx, capped
+		// by the collector's own cycle budget.
+		report, ok := buildCredentialReport(ctx, c, client, qc)
 		if !ok {
 			return
 		}
+		// The submit budget opens fresh from the loop ctx after collection:
+		// time the bootstrap or a slow provider spent never eats into it.
+		actx, cancel := context.WithTimeout(ctx, credentialReportOpsBudget)
+		defer cancel()
 		if err := client.SubmitCredentialReport(actx, report); err != nil {
 			slog.Warn("runner credential report failed")
 			return

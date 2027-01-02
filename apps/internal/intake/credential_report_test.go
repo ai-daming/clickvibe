@@ -29,6 +29,9 @@ type credentialOpsServer struct {
 	key          []byte
 	reportCode   int
 	quotaVersion int
+	// bootstrapDelay holds each bootstrap answer for the given duration
+	// before responding (test use: a slow operations path).
+	bootstrapDelay time.Duration
 }
 
 func newCredentialOpsServer(t *testing.T, token string) (*credentialOpsServer, *httptest.Server) {
@@ -43,7 +46,11 @@ func newCredentialOpsServer(t *testing.T, token string) (*credentialOpsServer, *
 		w.Header().Set("Cache-Control", "no-store")
 		s.mu.Lock()
 		key := s.key
+		delay := s.bootstrapDelay
 		s.mu.Unlock()
+		if delay > 0 {
+			time.Sleep(delay)
+		}
 		s.mu.Lock()
 		qv := s.quotaVersion
 		s.mu.Unlock()
