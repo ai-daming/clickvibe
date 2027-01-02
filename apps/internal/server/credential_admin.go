@@ -154,8 +154,36 @@ func (s *Server) ModelCredentials(intakeConfigured bool) (CredentialAdminView, e
 		view.Nodes = append(view.Nodes, credentialAdminNode(credentialIntakeNode, records[credentialIntakeNode]))
 	}
 	// Cross-device groups: fold by derived ID in deterministic order.
-	groups := map[string][]CredentialAdminUse{}
+	groups, order := credentialUseGroups(records)
+	// #1195: attach each node's quota observations to the group of the
+	// credential they observe, reusing the node DTO verbatim. Observations
+	// reference only credentials their own report identifies, so every
+	// observation lands in a group that exists.
 	quota := map[string][]CredentialAdminQuota{}
+	for _, node := range sortedCredentialNodes(records) {
+		rec := records[node]
+		for _, o := range rec.Report.QuotaObservations {
+			if _, seen := groups[o.CredentialID]; !seen {
+				continue
+			}
+			quota[o.CredentialID] = append(quota[o.CredentialID],
+				CredentialAdminQuota{Node: node, CredentialQuotaObservation: adminQuotaObservation(o, s.now())})
+		}
+	}
+	sort.Strings(order)
+	for _, id := range order {
+		view.Credentials = append(view.Credentials, CredentialAdminGroup{ID: id, Uses: groups[id], Quota: quota[id]})
+	}
+	return view, nil
+}
+
+// credentialUseGroups folds every stored report's identified candidates
+// by derived credential ID — the same grouping the #1193 view shows and
+// the #1196 plan view reuses verbatim. The returned order is sorted and
+// deterministic. Credentials whose identification or ID shape the report
+// contract does not accept are skipped, never guessed.
+func credentialUseGroups(records map[string]credentialReportRecord) (map[string][]CredentialAdminUse, []string) {
+	groups := map[string][]CredentialAdminUse{}
 	var order []string
 	for _, node := range sortedCredentialNodes(records) {
 		rec := records[node]
@@ -177,25 +205,8 @@ func (s *Server) ModelCredentials(intakeConfigured bool) (CredentialAdminView, e
 			}
 		}
 	}
-	// #1195: attach each node's quota observations to the group of the
-	// credential they observe, reusing the node DTO verbatim. Observations
-	// reference only credentials their own report identifies, so every
-	// observation lands in a group that exists.
-	for _, node := range sortedCredentialNodes(records) {
-		rec := records[node]
-		for _, o := range rec.Report.QuotaObservations {
-			if _, seen := groups[o.CredentialID]; !seen {
-				continue
-			}
-			quota[o.CredentialID] = append(quota[o.CredentialID],
-				CredentialAdminQuota{Node: node, CredentialQuotaObservation: adminQuotaObservation(o, s.now())})
-		}
-	}
 	sort.Strings(order)
-	for _, id := range order {
-		view.Credentials = append(view.Credentials, CredentialAdminGroup{ID: id, Uses: groups[id], Quota: quota[id]})
-	}
-	return view, nil
+	return groups, order
 }
 
 // adminQuotaObservation applies the read-time staleness judgment: a fresh
