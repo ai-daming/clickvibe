@@ -365,3 +365,35 @@ func TestLeadAndReviewerFallbacksOn429(t *testing.T) {
 		}
 	})
 }
+
+// TestOrderedModelCandidates pins the shared ordered candidate fold: the
+// primary first, then the role's fallbacks in configured order, exact
+// argv duplicates collapsing to their first slot and empty commands
+// skipped — the same sequence modelCandidates builds for a launch and the
+// Runner's credential reporting reuses (#1193).
+func TestOrderedModelCandidates(t *testing.T) {
+	models := protocol.Models{
+		Worker:          []string{"a", "1"},
+		WorkerFallbacks: [][]string{{"a", "1"}, {"b", "2"}, {"b", "2"}, {"c", "3"}},
+	}
+	got := OrderedModelCandidates(models, "worker", models.Worker)
+	want := [][]string{{"a", "1"}, {"b", "2"}, {"c", "3"}}
+	if len(got) != len(want) {
+		t.Fatalf("candidates = %v, want %v", got, want)
+	}
+	for i := range want {
+		for j := range want[i] {
+			if got[i][j] != want[i][j] {
+				t.Fatalf("candidates = %v, want %v", got, want)
+			}
+		}
+	}
+	if empty := OrderedModelCandidates(models, "reviewer", nil); len(empty) != 0 {
+		t.Fatalf("an unknown role with no primary = %v, want no candidates", empty)
+	}
+	// An empty primary is skipped; the fallbacks still follow, as a launch
+	// would try them.
+	if got := OrderedModelCandidates(models, "worker", nil); len(got) != 3 {
+		t.Fatalf("an empty primary = %v, want the fallbacks only", got)
+	}
+}

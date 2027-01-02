@@ -636,7 +636,16 @@ func validate(spec Spec) (layout, error) {
 		hiddenSet[h] = true
 	}
 	allBinds = append(append([]bind{}, l.readOnly...), l.writable...)
-	masks, rebinds := mountMasks(mounts, allBinds, tmpfsSet, hiddenSet)
+	internalSet := map[string]bool{}
+	for _, h := range l.hideInternal {
+		internalSet[h] = true
+	}
+	// Grants are the non-system binds: they are bound after the internal
+	// runtime masks and can replace a mask's content, so mounts under them
+	// keep their dedicated masks (see coveredInternally).
+	grants := append([]bind{}, l.readOnly[l.nSystemRO:]...)
+	grants = append(grants, l.writable...)
+	masks, rebinds := mountMasks(mounts, allBinds, tmpfsSet, hiddenSet, internalSet, grants)
 	if len(masks) > maxMountMasks {
 		return layout{}, fmt.Errorf("fsbox mount table: %d mounted trees under bound paths exceed the %d-mask bound; narrow the grants", len(masks), maxMountMasks)
 	}
