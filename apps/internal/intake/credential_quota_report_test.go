@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -77,11 +78,11 @@ func (t *quotaRewriteTransport) RoundTrip(req *http.Request) (*http.Response, er
 	return base.RoundTrip(directed)
 }
 
-func useQuotaLoopback(t *testing.T, l *quotaLoopback) {
-	t.Helper()
-	prev := credrecog.DefaultQuotaTransport
-	credrecog.DefaultQuotaTransport = &quotaRewriteTransport{dest: l.srv.URL}
-	t.Cleanup(func() { credrecog.DefaultQuotaTransport = prev })
+// quotaTestCollector builds the quota collector whose provider calls ride
+// the destination-only rewriting transport (internal dependency injection
+// through the loop's collector entry — no global seam).
+func quotaTestCollector(l *quotaLoopback) *credrecog.QuotaCollector {
+	return credrecog.NewQuotaCollectorWithTransport(&quotaRewriteTransport{dest: l.srv.URL})
 }
 
 // intakeQuotaFixture writes the Pi builtin domestic Coding Plan provider:
@@ -115,12 +116,13 @@ func fmtIntMilli(t time.Time) string {
 
 // runIntakeCredentialReportOnce runs the real loop entry until one report
 // is accepted (or the deadline passes), then stops it.
-func runIntakeCredentialReportOnce(t *testing.T, cfg Config, token string, s *credentialOpsServer) protocol.CredentialReport {
+func runIntakeCredentialReportOnce(t *testing.T, cfg Config, token string, s *credentialOpsServer, qc *credrecog.QuotaCollector) protocol.CredentialReport {
 	t.Helper()
+	client := intakeapi.NewClient(cfg.Server, token, "")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		RunCredentialReport(ctx, cfg, token)
+		runCredentialReportLoop(ctx, cfg, token, client, qc)
 		close(done)
 	}()
 	deadline := time.Now().Add(10 * time.Second)
@@ -131,7 +133,7 @@ func runIntakeCredentialReportOnce(t *testing.T, cfg Config, token string, s *cr
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("RunCredentialReport did not stop after context cancel")
+		t.Fatal("runCredentialReportLoop did not stop after context cancel")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -148,7 +150,6 @@ func TestIntakeCredentialReportQuotaEndToEnd(t *testing.T) {
 	clearCredentialEnv(t)
 	intakeQuotaFixture(t, key)
 	l := newQuotaLoopback(t, http.StatusOK, quotaLoopbackBody())
-	useQuotaLoopback(t, l)
 
 	s, srv := newCredentialOpsServer(t, token)
 	s.mu.Lock()
@@ -156,7 +157,7 @@ func TestIntakeCredentialReportQuotaEndToEnd(t *testing.T) {
 	s.quotaVersion = protocol.CredentialQuotaReportVersion
 	s.mu.Unlock()
 	cfg := intakeQuotaConfig(srv.URL, t.TempDir())
-	report := runIntakeCredentialReportOnce(t, cfg, token, s)
+	report := runIntakeCredentialReportOnce(t, cfg, token, s, quotaTestCollector(l))
 
 	if err := report.Validate(); err != nil {
 		t.Fatalf("report invalid: %v", err)
@@ -215,11 +216,10 @@ func TestIntakeCredentialReportQuotaGateOldServer(t *testing.T) {
 	clearCredentialEnv(t)
 	intakeQuotaFixture(t, key)
 	l := newQuotaLoopback(t, http.StatusOK, quotaLoopbackBody())
-	useQuotaLoopback(t, l)
 
 	s, srv := newCredentialOpsServer(t, token)
 	cfg := intakeQuotaConfig(srv.URL, t.TempDir())
-	report := runIntakeCredentialReportOnce(t, cfg, token, s)
+	report := runIntakeCredentialReportOnce(t, cfg, token, s, quotaTestCollector(l))
 
 	if len(report.QuotaObservations) != 0 || l.calls.Load() != 0 {
 		t.Fatalf("observations = %+v, calls = %d, want none", report.QuotaObservations, l.calls.Load())
@@ -239,7 +239,6 @@ func TestIntakeCredentialReportQuotaFailureIsolation(t *testing.T) {
 	clearCredentialEnv(t)
 	intakeQuotaFixture(t, key)
 	l := newQuotaLoopback(t, http.StatusUnauthorized, `{"code":401,"msg":"invalid"}`)
-	useQuotaLoopback(t, l)
 
 	s, srv := newCredentialOpsServer(t, token)
 	s.mu.Lock()
@@ -247,7 +246,7 @@ func TestIntakeCredentialReportQuotaFailureIsolation(t *testing.T) {
 	s.quotaVersion = protocol.CredentialQuotaReportVersion
 	s.mu.Unlock()
 	cfg := intakeQuotaConfig(srv.URL, t.TempDir())
-	report := runIntakeCredentialReportOnce(t, cfg, token, s)
+	report := runIntakeCredentialReportOnce(t, cfg, token, s, quotaTestCollector(l))
 
 	if s.gotReports.Load() == 0 {
 		t.Fatal("the report was not accepted despite the provider failure")
@@ -255,9 +254,15 @@ func TestIntakeCredentialReportQuotaFailureIsolation(t *testing.T) {
 	if len(report.QuotaObservations) != 1 {
 		t.Fatalf("observations = %+v", report.QuotaObservations)
 	}
+	// With no previous success the failed first attempt is unavailable
+	// with its fixed reason and no snapshot — the protocol's honest
+	// "latest attempt failed, history unknown" shape.
 	o := report.QuotaObservations[0]
-	if o.State != protocol.CredentialQuotaStateUnknown || o.LastSuccess != nil {
-		t.Fatalf("observation = %+v, want unknown without history", o)
+	if o.State != protocol.CredentialQuotaStateUnavailable || o.Reason != protocol.CredentialQuotaReasonDenied || o.LastSuccess != nil {
+		t.Fatalf("observation = %+v, want unavailable/denied without history", o)
+	}
+	if err := o.Validate(); err != nil {
+		t.Fatalf("observation invalid: %v", err)
 	}
 	raw, _ := json.Marshal(report)
 	if strings.Contains(string(raw), key) || strings.Contains(string(raw), "invalid") {

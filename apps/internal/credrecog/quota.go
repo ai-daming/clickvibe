@@ -8,14 +8,18 @@ package credrecog
 // the raw vendor response in this process's memory, and derives only the
 // redacted protocol observation — never the key, never response free text.
 //
-// Trusted-source rules, all fixed:
+// This file owns the collection scheduling: what may be collected, how the
+// cycle budget and concurrency are bounded, how attempts rotate fairly
+// across cycles, and how the history becomes redacted observations. The
+// vendor HTTP call and response parsing live in quota_provider.go.
 //
-//   - The quota endpoint is exactly https://open.bigmodel.cn/api/monitor/
-//     usage/quota/limit, GET, with the raw API key as the Authorization
-//     value (no Bearer prefix) — the publicly verified shape of the
-//     provider's own monitoring client. No redirect is ever followed; a
-//     redirect is a failed attempt, which closes the door on open-redirect
-//     and credential-forwarding attacks.
+// Sendability rules, all fixed:
+//
+//   - Only an API-key credential's material may ever ride a request as the
+//     Authorization value. An identified credential of any other subject —
+//     an OAuth login (tokens, account identifiers), or anything this
+//     version does not name — is never sent: under a trusted source it is
+//     reported not-provided, and no request is formed for it at all.
 //   - A credential is sent only when its own service identity matches a
 //     confirmed domestic BigModel identity: the Pi builtin domestic Coding
 //     Plan provider (zai-coding-cn), or a custom service whose endpoint
@@ -24,56 +28,32 @@ package credrecog
 //     Claude URL (https://open.bigmodel.cn/api/anthropic). An endpoint that
 //     merely looks similar — a different host, path or scheme — is never
 //     trusted, and a provider label alone never earns trust.
-//   - Credentials are deduplicated by their actual local material across
-//     every safely matching candidate: one key on this host is queried at
-//     most once per attempt, and the single observation is attached to
-//     every identified credential ID that shares the material — Pi and
-//     Claude Code may derive different credential IDs for the same key
-//     (their service identities differ) and both carry the same snapshot.
-//     Different keys are always isolated: each is queried and reported
-//     separately.
+//   - The raw material never leaves credrecog: the sink and the collector
+//     keep it in unexported fields and the collector's output carries only
+//     the derived redacted ID. Credentials are deduplicated by their actual
+//     material across every safely matching candidate: one key on this host
+//     is queried at most once per attempt, and the single observation is
+//     attached to every identified credential ID that shares the material —
+//     Pi and Claude Code may derive different credential IDs for the same
+//     key (their service identities differ) and both carry the same
+//     snapshot. Different keys are always isolated.
 //
-// Response rules:
+// Scheduling rules:
 //
-//   - Both known response shapes are understood: the enveloped object
-//     ({"success":true,"code":200,"data":{"level":...,"limits":[...]}}) and
-//     the bare limits array some accounts return (no envelope, therefore no
-//     plan tier — the tier stays omitted, never defaulted).
-//   - Windows are mapped by the explicit unit/number pairs the vendor
-//     sends: unit 3 / number 5 is the confirmed five-hour window, unit 6 /
-//     number 1 the weekly window (both for the legacy TOKENS_LIMIT and the
-//     new CREDIT_LIMIT types), and a legacy TIME_LIMIT with unit 5 /
-//     number 1 is the confirmed MCP monthly window. Every other unit or
-//     number stays out — the window vocabulary is closed. Missing
-//     percentage or reset times stay absent (never zero); percentages are
-//     vendor-provided 0..100 shares converted to fractions.
-//   - The plan tier is only the provider's allowlisted level value
-//     (lite/pro/max); anything else keeps the tier empty. A tier is an
-//     observed fact, never a reliable plan identity.
-//   - Failure classification is fixed and redacted: timeout, denied
-//     (rejected credential or permission), rate-limited, or
-//     unexpected-response. An HTTP 200 business failure (success=false)
-//     carrying 401 or 429 classifies the same way as the transport-level
-//     status; anything this version does not understand — including a
-//     redirect, an oversized body or an unrecognized structure — is an
-//     unexpected response.
-//   - A failed attempt never invents a snapshot: the previous success is
-//     kept with its own observation time, or the state is unknown when no
-//     success history exists. A successful observation becomes fresh; it
-//     ages into stale after the freshness bound.
-//
-// The collector runs strictly beside the business loops: every attempt is
-// bounded by its own timeout and the reporting loops already run in their
-// own goroutine, so a slow or failing provider can never delay claiming,
-// heartbeats or the discussion path.
+//   - A collection cycle runs under its own fixed budget, detached from the
+//     caller's operations deadline: a slow or failing provider can never
+//     consume the report's upload budget, and the report always reaches the
+//     Server with whatever the cycle observed.
+//   - Attempts over distinct keys run with a small bounded concurrency —
+//     never more than the fixed limit in flight, and never more than one
+//     attempt per key per cycle, so the provider sees no amplified load.
+//   - When the cycle budget runs out before every key was attempted, the
+//     remaining keys go first in the next cycle (rotation by the keys
+//     actually attempted): no key starves because another is slow. A key
+//     not attempted this cycle simply keeps its history.
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -82,12 +62,11 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// The one trusted domestic BigModel service identity set and the fixed
-// quota endpoint. These are the values confirmed against the provider's
-// own tooling; nothing else is trusted.
+// The one trusted domestic BigModel service identity set. These are the
+// values confirmed against the provider's own tooling; nothing else is
+// trusted. The fixed quota endpoint lives with the vendor call in
+// quota_provider.go.
 const (
-	// BigModelQuotaURL is the only quota endpoint this collector contacts.
-	BigModelQuotaURL = "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
 	// BigModelCodingBaseURL is the confirmed domestic Coding Plan
 	// OpenAI-compatible endpoint (Pi).
 	BigModelCodingBaseURL = "https://open.bigmodel.cn/api/coding/paas/v4"
@@ -100,25 +79,15 @@ const (
 	BigModelPiBuiltinProvider = "zai-coding-cn"
 )
 
-// Quota attempt bounds. A single attempt never runs longer than its own
-// timeout even if the caller's context is generous, and a response bigger
-// than the limit is not parseable evidence.
+// One collection cycle's bounds. The cycle budget is independent of the
+// caller's operations deadline: the reporting loop's upload budget is never
+// consumed by collection, and the in-flight cycle may finish within its own
+// bound even if the surrounding loop is shutting down.
 const (
-	quotaAttemptTimeout   = 15 * time.Second
-	maxQuotaResponseBytes = 1 << 20 // 1 MiB
-	quotaFreshnessBound   = 15 * time.Minute
+	quotaCycleBudget           = 20 * time.Second
+	quotaMaxConcurrentAttempts = 2
+	quotaFreshnessBound        = 15 * time.Minute
 )
-
-// DefaultQuotaTransport, when set, replaces the HTTP transport every
-// collector uses when its own Transport is nil. Production leaves it nil
-// (the real network transport); the reporting-loop entries that build
-// their collector internally get their tests through it.
-var DefaultQuotaTransport http.RoundTripper
-
-// errQuotaRedirect is the internal sentinel a refused redirect produces;
-// it is classified as an unexpected response and never carries the
-// redirect target.
-var errQuotaRedirect = errors.New("quota redirect refused")
 
 // BigModelQuotaSource reports whether the credential's own service
 // identity is a confirmed domestic BigModel Coding Plan source this
@@ -135,36 +104,49 @@ func BigModelQuotaSource(svc protocol.ServiceIdentity) bool {
 	return false
 }
 
-// QuotaCredential is one identified credential's local collection input:
-// the derived redacted ID the report links observations to, and the
-// credential material that stays in this process's memory only. It is
-// never logged, serialized or sent anywhere but to the trusted provider.
-type QuotaCredential struct {
-	ID       string
-	Material string
-	Service  protocol.ServiceIdentity
+// quotaEntry is one identified credential's collection input. The raw
+// material stays in this unexported field, in this process's memory only:
+// it is never logged, serialized or sent anywhere but to the trusted
+// provider, and the collector's output never carries it.
+type quotaEntry struct {
+	id string
+	// material is the credential material. It is set only when sendable.
+	material string
+	service  protocol.ServiceIdentity
+	// sendable: the credential is an API key whose material may ride the
+	// request Authorization. An OAuth login (or any other subject) is never
+	// sendable — its material is not even recorded.
+	sendable bool
 }
 
-// QuotaCredentialOf extracts the quota collection input of one recognized
+// quotaCredentialOf extracts the collection input of one recognized
 // evidence, ok=false when the evidence is not an identified credential or
-// the derived ID could not be formed. The material stays local memory.
-func QuotaCredentialOf(ev Evidence, key []byte) (QuotaCredential, bool) {
+// the derived ID could not be formed. Only an API-key credential is
+// sendable: an OAuth account identifier must never become a request
+// Authorization, even under a trusted source.
+func quotaCredentialOf(ev Evidence, key []byte) (quotaEntry, bool) {
 	if ev.State != protocol.CredentialStateIdentified {
-		return QuotaCredential{}, false
+		return quotaEntry{}, false
 	}
 	id, err := protocol.DeriveCredentialID(key, ev.Service, ev.Subject, ev.material)
 	if err != nil {
-		return QuotaCredential{}, false
+		return quotaEntry{}, false
 	}
-	return QuotaCredential{ID: id, Material: ev.material, Service: ev.Service}, true
+	entry := quotaEntry{id: id, service: ev.Service, sendable: ev.Subject == protocol.CredentialSubjectAPIKey}
+	if entry.sendable {
+		entry.material = ev.material
+	}
+	return entry, true
 }
 
 // QuotaSink accumulates the identified credentials one report cycle
-// recognized, deduplicated by credential ID. It holds local material only
-// and lives for a single recognition pass in the reporting goroutine.
+// recognized, deduplicated by credential ID. The entries' raw material
+// stays inside this package's unexported fields; the sink exposes no
+// credential set, only itself — the collector consumes it directly.
+// It lives for a single recognition pass in the reporting goroutine.
 type QuotaSink struct {
-	creds []QuotaCredential
-	seen  map[string]bool
+	entries []quotaEntry
+	seen    map[string]bool
 }
 
 // NewQuotaSink returns an empty sink.
@@ -176,349 +158,211 @@ func (s *QuotaSink) Add(ev Evidence, key []byte) {
 	if s == nil {
 		return
 	}
-	qc, ok := QuotaCredentialOf(ev, key)
-	if !ok || s.seen[qc.ID] {
+	entry, ok := quotaCredentialOf(ev, key)
+	if !ok || s.seen[entry.id] {
 		return
 	}
 	if s.seen == nil {
 		s.seen = map[string]bool{}
 	}
-	s.seen[qc.ID] = true
-	s.creds = append(s.creds, qc)
-}
-
-// Credentials returns the accumulated collection inputs in recognition
-// order.
-func (s *QuotaSink) Credentials() []QuotaCredential {
-	if s == nil {
-		return nil
-	}
-	return s.creds
-}
-
-// The vendor response's bounded shapes. Extra vendor fields are ignored;
-// the fields this version maps are read exactly.
-type quotaLimitEntry struct {
-	Type          string   `json:"type"`
-	Unit          int      `json:"unit"`
-	Number        int      `json:"number"`
-	Percentage    *float64 `json:"percentage"`
-	NextResetTime *int64   `json:"nextResetTime"`
-}
-
-type quotaData struct {
-	Level  string            `json:"level"`
-	Limits []quotaLimitEntry `json:"limits"`
-}
-
-type quotaEnvelope struct {
-	Success *bool      `json:"success"`
-	Code    int        `json:"code"`
-	Data    *quotaData `json:"data"`
-}
-
-// parseQuotaResponse decodes one successful HTTP response body. now is the
-// attempt time the snapshot is stamped with. The bare array variant carries
-// no tier. The second return is a fixed failure reason for an HTTP-200
-// business failure, "" when the body is a success payload.
-func parseQuotaResponse(body []byte, now time.Time) (protocol.CredentialQuotaSnapshot, string, error) {
-	var arr []quotaLimitEntry
-	if err := json.Unmarshal(body, &arr); err == nil {
-		snap, serr := snapshotFromLimits(arr, "", now)
-		if serr != nil {
-			return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonUnexpectedResponse, serr
-		}
-		return snap, "", nil
-	}
-	var env quotaEnvelope
-	if err := json.Unmarshal(body, &env); err != nil {
-		return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonUnexpectedResponse, errors.New("response is not a known shape")
-	}
-	if env.Success == nil || !*env.Success {
-		// HTTP 200 business failure: classify by the vendor's business code,
-		// never by its message text.
-		switch env.Code {
-		case 401, 403:
-			return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonDenied, errors.New("business failure denied")
-		case 429:
-			return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonRateLimited, errors.New("business failure rate limited")
-		}
-		return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonUnexpectedResponse, errors.New("business failure unrecognized")
-	}
-	if env.Data == nil {
-		return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonUnexpectedResponse, errors.New("response carries no data")
-	}
-	snap, serr := snapshotFromLimits(env.Data.Limits, strings.ToLower(strings.TrimSpace(env.Data.Level)), now)
-	if serr != nil {
-		return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonUnexpectedResponse, serr
-	}
-	return snap, "", nil
-}
-
-// snapshotFromLimits maps the vendor's limits into the protocol snapshot.
-// tier must already be an allowlisted value or empty.
-func snapshotFromLimits(limits []quotaLimitEntry, tier string, now time.Time) (protocol.CredentialQuotaSnapshot, error) {
-	snap := protocol.CredentialQuotaSnapshot{ObservedAt: now, Tier: tier}
-	seen := map[string]bool{}
-	mapped := false
-	for _, e := range limits {
-		kind, ok := quotaWindowKind(e)
-		if !ok {
-			continue // a window this vocabulary does not name stays out
-		}
-		if seen[kind] {
-			return protocol.CredentialQuotaSnapshot{}, errors.New("response names a window twice")
-		}
-		seen[kind] = true
-		w := protocol.CredentialQuotaWindow{Kind: kind}
-		if e.Percentage != nil {
-			if *e.Percentage < 0 || *e.Percentage > 100 {
-				return protocol.CredentialQuotaSnapshot{}, errors.New("response carries an impossible percentage")
-			}
-			ratio := *e.Percentage / 100
-			w.UsedRatio = &ratio
-		}
-		if e.NextResetTime != nil && *e.NextResetTime > 0 {
-			reset := time.UnixMilli(*e.NextResetTime)
-			w.ResetAt = &reset
-		}
-		if w.UsedRatio == nil && w.ResetAt == nil {
-			// An entry with no readable fact is not reported as a window.
-			seen[kind] = false
-			continue
-		}
-		snap.Windows = append(snap.Windows, w)
-		mapped = true
-	}
-	if !mapped {
-		return protocol.CredentialQuotaSnapshot{}, errors.New("response carries no readable window")
-	}
-	if err := snap.Validate(); err != nil {
-		return protocol.CredentialQuotaSnapshot{}, err
-	}
-	return snap, nil
-}
-
-// quotaWindowKind maps one vendor limit entry onto the closed window
-// vocabulary by its explicit unit/number pair. Only the confirmed pairs
-// map; every other combination stays out.
-func quotaWindowKind(e quotaLimitEntry) (string, bool) {
-	switch e.Type {
-	case "TOKENS_LIMIT", "CREDIT_LIMIT":
-		switch {
-		case e.Unit == 3 && e.Number == 5:
-			return protocol.CredentialQuotaWindowFiveHour, true
-		case e.Unit == 6 && e.Number == 1:
-			return protocol.CredentialQuotaWindowWeekly, true
-		}
-	case "TIME_LIMIT":
-		if e.Unit == 5 && e.Number == 1 {
-			return protocol.CredentialQuotaWindowMCPMonthly, true
-		}
-	}
-	return "", false
-}
-
-// fetchQuota performs one bounded quota attempt against the fixed trusted
-// endpoint with the raw key. The returned reason is one of the fixed
-// redacted reasons; the raw response never leaves this function.
-func fetchQuota(ctx context.Context, transport http.RoundTripper, key string, now time.Time) (protocol.CredentialQuotaSnapshot, string, error) {
-	actx, cancel := context.WithTimeout(ctx, quotaAttemptTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(actx, http.MethodGet, BigModelQuotaURL, nil)
-	if err != nil {
-		return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonUnexpectedResponse, err
-	}
-	// The publicly verified authentication shape: the raw key, no Bearer.
-	req.Header.Set("Authorization", key)
-	req.Header.Set("Accept", "application/json")
-	client := &http.Client{
-		Transport: transport,
-		// No redirect is ever followed: any redirect is a failed attempt,
-		// which also refuses open-redirect credential forwarding.
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errQuotaRedirect
-		},
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		if errors.Is(err, errQuotaRedirect) {
-			// Never wrap the redirect target into the failure: the refused
-			// redirect is the whole fact.
-			return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonUnexpectedResponse, errQuotaRedirect
-		}
-		return protocol.CredentialQuotaSnapshot{}, quotaTransportReason(err), err
-	}
-	defer resp.Body.Close()
-	switch {
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonDenied, fmt.Errorf("provider refused the attempt (%d)", resp.StatusCode)
-	case resp.StatusCode == http.StatusTooManyRequests:
-		return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonRateLimited, fmt.Errorf("provider rate-limited the attempt (%d)", resp.StatusCode)
-	case resp.StatusCode != http.StatusOK:
-		return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonUnexpectedResponse, fmt.Errorf("provider answered unexpectedly (%d)", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxQuotaResponseBytes+1))
-	if err != nil {
-		return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonUnexpectedResponse, err
-	}
-	if len(body) > maxQuotaResponseBytes {
-		return protocol.CredentialQuotaSnapshot{}, protocol.CredentialQuotaReasonUnexpectedResponse, errors.New("response exceeds the body limit")
-	}
-	snap, reason, perr := parseQuotaResponse(body, now)
-	if perr != nil {
-		return protocol.CredentialQuotaSnapshot{}, reason, perr
-	}
-	return snap, "", nil
-}
-
-// quotaTransportReason classifies one transport failure into the fixed
-// redacted reasons.
-func quotaTransportReason(err error) string {
-	if errors.Is(err, errQuotaRedirect) {
-		return protocol.CredentialQuotaReasonUnexpectedResponse
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return protocol.CredentialQuotaReasonTimeout
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		return protocol.CredentialQuotaReasonTimeout
-	}
-	return protocol.CredentialQuotaReasonUnexpectedResponse
+	s.seen[entry.id] = true
+	s.entries = append(s.entries, entry)
 }
 
 // quotaMemory is one distinct key material's observation history. It holds
-// the credential material and the raw snapshot only in process memory.
+// the credential material (as the map key) and the raw snapshot only in
+// process memory.
 type quotaMemory struct {
-	material    string
 	lastAttempt time.Time
 	lastReason  string // fixed reason of the latest failed attempt; "" after a success
 	snapshot    *protocol.CredentialQuotaSnapshot
 }
 
 // QuotaCollector keeps the node-side quota observation history across the
-// reporting cycles of one installation. It is safe for concurrent use; the
-// reporting loops call Collect once per cycle. Each installation keeps its
+// reporting cycles of one installation. Collect is called once per cycle,
+// from the reporting loop's single goroutine. Each installation keeps its
 // own collector: co-hosted Runner and Intake installations do not share
 // memory (independent installs, separate processes), so each deduplicates
 // within itself and queries its own key at most once per cycle.
 type QuotaCollector struct {
-	// Transport, when set, replaces the HTTP transport for the trusted
-	// provider call (test seam; production leaves it nil).
-	Transport http.RoundTripper
+	// transport, when set, replaces the HTTP transport for the trusted
+	// provider call. Production uses NewQuotaCollector (nil transport, the
+	// real network); tests inject a loopback transport through
+	// NewQuotaCollectorWithTransport — internal dependency injection, no
+	// global mutable seam.
+	transport http.RoundTripper
+	now       func() time.Time
+	// rotate is the index the next cycle starts its attempts at, so keys a
+	// budget-starved cycle skipped go first later. Touched only by Collect.
+	rotate int
+	// cycleBudget overrides quotaCycleBudget when positive (test use).
+	cycleBudget time.Duration
 
-	mu      sync.Mutex
-	now     func() time.Time
-	memory  map[string]*quotaMemory // by credential material
-	lastRun []protocol.CredentialQuotaObservation
+	// mu guards memory against the bounded concurrent attempts of one
+	// cycle; Collect itself runs on the reporting goroutine.
+	mu     sync.Mutex
+	memory map[string]*quotaMemory // by credential material
 }
 
-// NewQuotaCollector returns a collector with empty history.
+// NewQuotaCollector returns a production collector with empty history.
 func NewQuotaCollector() *QuotaCollector {
 	return &QuotaCollector{now: time.Now, memory: map[string]*quotaMemory{}}
 }
 
-// Collect performs one bounded collection pass over the recognized
+// NewQuotaCollectorWithTransport returns a collector whose provider calls
+// ride the given transport (the internal injection seam; production uses
+// NewQuotaCollector).
+func NewQuotaCollectorWithTransport(rt http.RoundTripper) *QuotaCollector {
+	c := NewQuotaCollector()
+	c.transport = rt
+	return c
+}
+
+// Collect performs one bounded collection pass over the sink's identified
 // credentials and returns the redacted observations for the report:
 //
-//   - credentials whose own source is not a confirmed BigModel identity
-//     become an explicit not-provided observation — identified, but this
-//     node has no supported quota source for them;
-//   - the safely matching credentials are deduplicated by their actual
-//     material, one attempt per distinct key per pass, and every ID
-//     sharing the material carries the same observation;
+//   - an identified credential that is not a sendable API key on a
+//     confirmed BigModel source becomes an explicit not-provided
+//     observation — identified, but this node has no supported quota
+//     source for it, and no request is ever formed for it;
+//   - the sendable credentials are deduplicated by their actual material,
+//     one bounded attempt per distinct key per pass under the cycle's own
+//     budget and the fixed concurrency limit, and every ID sharing the
+//     material carries the same observation;
+//   - when the budget runs out before every key was attempted, the
+//     remaining keys go first in the next cycle;
 //   - a failed attempt keeps the previous success (unavailable with one
-//     fixed reason) or reports unknown when no success history exists.
+//     fixed reason) or reports unavailable with no snapshot when no
+//     success history exists — the protocol's unavailable + fixed reason +
+//     nil LastSuccess is exactly "latest attempt failed, history unknown".
 //
 // The returned observations are validated per element; the caller's report
-// validation stays the authoritative whole-report gate.
-func (c *QuotaCollector) Collect(ctx context.Context, creds []QuotaCredential) []protocol.CredentialQuotaObservation {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// validation stays the authoritative whole-report gate. The observations
+// order follows the sink's recognition order.
+func (c *QuotaCollector) Collect(ctx context.Context, sink *QuotaSink) []protocol.CredentialQuotaObservation {
+	if sink == nil || len(sink.entries) == 0 {
+		return nil
+	}
 	now := c.now()
-
-	// Deduplicate by actual material across the safely matching candidates;
-	// different keys are always isolated.
-	var order []string
-	seenMaterial := map[string]bool{}
-	byMaterial := map[string][]QuotaCredential{}
-	for _, qc := range creds {
-		byMaterial[qc.Material] = append(byMaterial[qc.Material], qc)
-		if !seenMaterial[qc.Material] && BigModelQuotaSource(qc.Service) {
-			seenMaterial[qc.Material] = true
-			order = append(order, qc.Material)
-		}
+	// The cycle's own budget, detached from the caller's operations
+	// deadline: the upload budget stays untouched by slow providers, and an
+	// in-flight cycle finishes within its own bound even if the surrounding
+	// loop shuts down.
+	budget := quotaCycleBudget
+	if c.cycleBudget > 0 {
+		budget = c.cycleBudget
 	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	defer cancel()
 
-	// One bounded attempt per distinct key.
-	for _, material := range order {
-		mem := c.memory[material]
-		if mem == nil {
-			mem = &quotaMemory{material: material}
-			c.memory[material] = mem
-		}
-		mem.lastAttempt = now
-		snap, reason, err := fetchQuota(ctx, c.transport(), material, now)
-		if err == nil {
-			mem.snapshot = &snap
-			mem.lastReason = ""
-		} else {
-			if reason == "" {
-				// Defensive: a fetch error always classifies.
-				reason = protocol.CredentialQuotaReasonUnexpectedResponse
-			}
-			mem.lastReason = reason
-		}
-	}
-
-	// Build one observation per credential ID, dropping history for
-	// credentials that no longer exist on this node.
-	observations := make([]protocol.CredentialQuotaObservation, 0, len(creds))
-	seenID := map[string]bool{}
-	for _, qc := range creds {
-		if seenID[qc.ID] {
+	// One attempt per distinct sendable material; every ID sharing the
+	// material carries the same observation. Different keys stay isolated.
+	var materials []string
+	idsByMaterial := map[string][]string{}
+	for _, e := range sink.entries {
+		if !e.sendable || e.material == "" || !BigModelQuotaSource(e.service) {
 			continue
 		}
-		seenID[qc.ID] = true
-		obs := c.buildObservation(qc, now)
-		observations = append(observations, obs)
+		if _, seen := idsByMaterial[e.material]; !seen {
+			materials = append(materials, e.material)
+		}
+		idsByMaterial[e.material] = append(idsByMaterial[e.material], e.id)
 	}
 
-	// Prune history for material this node no longer recognizes.
-	present := map[string]bool{}
-	for m := range byMaterial {
-		present[m] = true
+	// Attempt the distinct keys in rotated order, bounded concurrency, until
+	// the cycle budget runs out. The rotation start advances by the keys
+	// actually attempted, so a key a starved cycle skipped goes first next
+	// cycle — no key starves behind a slower one.
+	if len(materials) > 0 {
+		start := c.rotate % len(materials)
+		sem := make(chan struct{}, quotaMaxConcurrentAttempts)
+		var wg sync.WaitGroup
+		launched := 0
+	attemptLoop:
+		for i := range materials {
+			material := materials[(start+i)%len(materials)]
+			select {
+			case <-cctx.Done():
+				break attemptLoop
+			case sem <- struct{}{}:
+				if cctx.Err() != nil {
+					<-sem
+					break attemptLoop
+				}
+				launched++
+				wg.Add(1)
+				go func(material string) {
+					defer func() { <-sem; wg.Done() }()
+					c.attempt(cctx, material, now)
+				}(material)
+			}
+		}
+		wg.Wait()
+		c.rotate = (c.rotate + launched) % len(materials)
+	}
+
+	// Build one observation per credential ID and prune history for
+	// material this node no longer recognizes.
+	observations := make([]protocol.CredentialQuotaObservation, 0, len(sink.entries))
+	c.mu.Lock()
+	for _, e := range sink.entries {
+		observations = append(observations, c.buildObservation(e, now))
 	}
 	for m := range c.memory {
-		if !present[m] {
+		if _, ok := idsByMaterial[m]; !ok {
 			delete(c.memory, m)
 		}
 	}
-	c.lastRun = observations
+	c.mu.Unlock()
 	return observations
+}
+
+// attempt performs one bounded provider attempt for one distinct key and
+// records the outcome in the key's history. reason is one of the fixed
+// redacted reasons.
+func (c *QuotaCollector) attempt(ctx context.Context, material string, now time.Time) {
+	snap, reason, err := fetchQuota(ctx, c.transport, material, now)
+	if err != nil && reason == "" {
+		// Defensive: a fetch error always classifies.
+		reason = protocol.CredentialQuotaReasonUnexpectedResponse
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	mem := c.memory[material]
+	if mem == nil {
+		mem = &quotaMemory{}
+		c.memory[material] = mem
+	}
+	mem.lastAttempt = now
+	if err == nil {
+		mem.snapshot = &snap
+		mem.lastReason = ""
+	} else {
+		mem.lastReason = reason
+	}
 }
 
 // buildObservation turns one credential's collection history into its
 // redacted observation at time now: fresh after a success whose snapshot is
-// recent, stale when a retained success ages past the freshness bound
-// (the loops re-attempt every cycle, so this state marks a snapshot kept
-// across a period without a newer success), unavailable with one fixed
-// reason and the retained old value after a failure, unknown without any
-// history, and not-provided for an identified credential this node has no
-// supported quota source for.
-func (c *QuotaCollector) buildObservation(qc QuotaCredential, now time.Time) protocol.CredentialQuotaObservation {
-	obs := protocol.CredentialQuotaObservation{CredentialID: qc.ID}
-	if !BigModelQuotaSource(qc.Service) {
-		// Identified but no supported quota source: an explicit
+// recent, stale when a retained success ages past the freshness bound,
+// unavailable with one fixed reason and the retained old value (or no
+// snapshot when no success history exists) after a failure, unknown while
+// the key was never attempted, and not-provided for an identified
+// credential this node has no supported quota source for. c.mu must be
+// held.
+func (c *QuotaCollector) buildObservation(e quotaEntry, now time.Time) protocol.CredentialQuotaObservation {
+	obs := protocol.CredentialQuotaObservation{CredentialID: e.id}
+	if !e.sendable || !BigModelQuotaSource(e.service) {
+		// Identified but no supported quota source (an OAuth login, or a
+		// source this collector must not contact): an explicit
 		// "not provided", never zero and never a guess.
 		obs.State = protocol.CredentialQuotaStateNotProvided
 		return obs
 	}
-	mem := c.memory[qc.Material]
+	mem := c.memory[e.material]
 	if mem == nil {
-		// The key was not queried this pass (impossible for a matching
-		// source, kept for safety): no history is knowable.
+		// The key was never attempted (an earlier cycle's budget went to
+		// other keys first): no history is knowable.
 		obs.State = protocol.CredentialQuotaStateUnknown
 		return obs
 	}
@@ -531,23 +375,11 @@ func (c *QuotaCollector) buildObservation(qc QuotaCredential, now time.Time) pro
 		obs.LastSuccess = mem.snapshot
 		return obs
 	}
+	// The latest attempt failed. unavailable + the fixed reason + the
+	// retained snapshot (or nil when no success ever happened) is the
+	// protocol's honest failure shape; it is never downgraded to unknown.
 	obs.State = protocol.CredentialQuotaStateUnavailable
 	obs.Reason = mem.lastReason
-	obs.LastSuccess = mem.snapshot // retained old value, or nil = unknown history
-	if obs.LastSuccess == nil {
-		obs.State = protocol.CredentialQuotaStateUnknown
-		obs.Reason = ""
-	}
+	obs.LastSuccess = mem.snapshot
 	return obs
-}
-
-// transport resolves the HTTP transport for one attempt.
-func (c *QuotaCollector) transport() http.RoundTripper {
-	if c.Transport != nil {
-		return c.Transport
-	}
-	if DefaultQuotaTransport != nil {
-		return DefaultQuotaTransport
-	}
-	return http.DefaultTransport
 }

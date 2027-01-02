@@ -137,6 +137,12 @@ func (l *loopbackQuotaServer) setBody(status int, body string) {
 	l.mu.Unlock()
 }
 
+func (l *loopbackQuotaServer) setDelay(d time.Duration) {
+	l.mu.Lock()
+	l.delay = d
+	l.mu.Unlock()
+}
+
 func (l *loopbackQuotaServer) latestRequest(t *testing.T) *http.Request {
 	t.Helper()
 	l.mu.Lock()
@@ -147,17 +153,40 @@ func (l *loopbackQuotaServer) latestRequest(t *testing.T) *http.Request {
 	return l.request
 }
 
-// quotaTestCredential builds a collection input whose credential ID passes
-// the protocol's ID shape: it is derived from the fixed test key exactly
-// like the report's own IDs.
+// The test derivation key, exactly like the reporting loops deliver it, and
+// the evidence builders whose IDs equal the report's own derived IDs.
 var quotaTestDeriveKey = []byte(strings.Repeat("K", 32))
 
-func quotaTestCredential(label, material string, svc protocol.ServiceIdentity) QuotaCredential {
-	id, err := protocol.DeriveCredentialID(quotaTestDeriveKey, svc, protocol.CredentialSubjectAPIKey, label+"/"+material)
-	if err != nil {
-		panic(err)
+func quotaTestEvidence(material string, svc protocol.ServiceIdentity) Evidence {
+	return Evidence{
+		State:    protocol.CredentialStateIdentified,
+		Service:  svc,
+		Subject:  protocol.CredentialSubjectAPIKey,
+		material: material,
 	}
-	return QuotaCredential{ID: id, Material: material, Service: svc}
+}
+
+func oauthTestEvidence(material string, svc protocol.ServiceIdentity) Evidence {
+	return Evidence{
+		State:    protocol.CredentialStateIdentified,
+		Service:  svc,
+		Subject:  protocol.CredentialSubjectOAuthAccount,
+		material: material,
+	}
+}
+
+// quotaTestSink records the evidences into one sink and returns it with the
+// derived IDs the report would carry.
+func quotaTestSink(evs ...Evidence) *QuotaSink {
+	s := NewQuotaSink()
+	for _, ev := range evs {
+		s.Add(ev, quotaTestDeriveKey)
+	}
+	return s
+}
+
+func quotaTestID(ev Evidence) string {
+	return ev.Ref(quotaTestDeriveKey).ID
 }
 
 func piBuiltinBigModel() protocol.ServiceIdentity {
@@ -200,28 +229,46 @@ func TestBigModelQuotaSourceMatching(t *testing.T) {
 	}
 }
 
-func TestQuotaSinkDeduplicatesByID(t *testing.T) {
-	key := []byte(strings.Repeat("K", 32))
-	sink := NewQuotaSink()
-	ev := Evidence{State: protocol.CredentialStateIdentified, Service: piBuiltinBigModel(), Subject: protocol.CredentialSubjectAPIKey, material: fixtureKeyA}
-	sink.Add(ev, key)
-	sink.Add(ev, key)
-	other := ev
-	other.material = fixtureKeyB
-	sink.Add(other, key)
+// TestQuotaCredentialOfOnlyAPIKeyIsSendable: only an API-key subject's
+// material may ever be recorded as sendable; an OAuth account identifier —
+// even under a trusted source — is recorded as an observation subject but
+// never as request material, and the material stays inside the package.
+func TestQuotaCredentialOfOnlyAPIKeyIsSendable(t *testing.T) {
+	apiKey := quotaTestEvidence(fixtureKeyA, piBuiltinBigModel())
+	entry, ok := quotaCredentialOf(apiKey, quotaTestDeriveKey)
+	if !ok || !entry.sendable || entry.material != fixtureKeyA {
+		t.Fatalf("api-key entry = %+v ok=%v, want sendable with the material", entry, ok)
+	}
+	oauth := oauthTestEvidence("acct_1", claudeBigModel())
+	entry, ok = quotaCredentialOf(oauth, quotaTestDeriveKey)
+	if !ok {
+		t.Fatal("an identified OAuth credential still yields an observation entry")
+	}
+	if entry.sendable || entry.material != "" {
+		t.Fatalf("oauth entry = %+v, want not sendable with no material recorded", entry)
+	}
+	if entry.id != oauth.Ref(quotaTestDeriveKey).ID {
+		t.Fatal("oauth entry must keep the report's own derived ID")
+	}
 	unknown := Evidence{State: protocol.CredentialStateUnknown, Reason: protocol.CredentialReasonUnrecognized, material: "ghost"}
-	sink.Add(unknown, key)
-	creds := sink.Credentials()
-	if len(creds) != 2 {
-		t.Fatalf("sink = %d credentials, want 2 (deduplicated by ID)", len(creds))
+	if _, ok := quotaCredentialOf(unknown, quotaTestDeriveKey); ok {
+		t.Fatal("an unknown evidence yields no collection input")
 	}
-	if creds[0].Material != fixtureKeyA || creds[1].Material != fixtureKeyB {
-		t.Fatalf("materials = %q, %q", creds[0].Material, creds[1].Material)
+}
+
+// TestQuotaSinkDeduplicatesByID: the sink keeps one entry per derived ID
+// and exposes no credential set.
+func TestQuotaSinkDeduplicatesByID(t *testing.T) {
+	ev := quotaTestEvidence(fixtureKeyA, piBuiltinBigModel())
+	sink := quotaTestSink(ev, ev, quotaTestEvidence(fixtureKeyB, piBuiltinBigModel()))
+	if len(sink.entries) != 2 {
+		t.Fatalf("sink = %d entries, want 2 (deduplicated by ID)", len(sink.entries))
 	}
-	// The sink's IDs equal the report's derived IDs.
-	ref := ev.Ref(key)
-	if creds[0].ID != ref.ID {
-		t.Fatalf("sink ID %q does not match the report's derived ID %q", creds[0].ID, ref.ID)
+	if sink.entries[0].material != fixtureKeyA || sink.entries[1].material != fixtureKeyB {
+		t.Fatalf("materials = %q, %q", sink.entries[0].material, sink.entries[1].material)
+	}
+	if sink.entries[0].id != ev.Ref(quotaTestDeriveKey).ID {
+		t.Fatalf("sink ID does not match the report's derived ID")
 	}
 }
 
@@ -338,6 +385,73 @@ func TestFetchQuotaParsesDocumentedShapes(t *testing.T) {
 	}
 }
 
+// TestSnapshotFromLimitsTierAndWindows pins the level/window compatibility
+// rules: an unknown level is omitted while its readable windows are kept; a
+// legal level with no readable window returns the tier-only snapshot; a
+// response with no verifiable fact at all fails; and a reset time this
+// version cannot represent stays absent instead of poisoning the report's
+// JSON.
+func TestSnapshotFromLimitsTierAndWindows(t *testing.T) {
+	now := time.Now()
+	t.Run("unknown level omitted, valid windows kept", func(t *testing.T) {
+		snap, err := snapshotFromLimits([]quotaLimitEntry{{Type: "CREDIT_LIMIT", Unit: 3, Number: 5, Percentage: ptrF(42)}}, "ultra", now)
+		if err != nil {
+			t.Fatalf("snapshot rejected: %v", err)
+		}
+		if snap.Tier != "" {
+			t.Fatalf("tier = %q, want omitted", snap.Tier)
+		}
+		if len(snap.Windows) != 1 || snap.Windows[0].Kind != protocol.CredentialQuotaWindowFiveHour {
+			t.Fatalf("windows = %+v, want the readable window kept", snap.Windows)
+		}
+		if err := snap.Validate(); err != nil {
+			t.Fatalf("snapshot invalid: %v", err)
+		}
+	})
+	t.Run("legal level with no readable window is tier-only", func(t *testing.T) {
+		snap, err := snapshotFromLimits(nil, "pro", now)
+		if err != nil {
+			t.Fatalf("tier-only snapshot rejected: %v", err)
+		}
+		if snap.Tier != protocol.CredentialQuotaTierPro || len(snap.Windows) != 0 {
+			t.Fatalf("snapshot = %+v, want tier pro and no windows", snap)
+		}
+	})
+	t.Run("no verifiable fact at all fails", func(t *testing.T) {
+		if _, err := snapshotFromLimits(nil, "", now); err == nil {
+			t.Fatal("want a failure when nothing is verifiable")
+		}
+		if _, err := snapshotFromLimits([]quotaLimitEntry{{Type: "CREDIT_LIMIT", Unit: 9, Number: 9}}, "", now); err == nil {
+			t.Fatal("want a failure when no window is readable and no tier is named")
+		}
+	})
+	t.Run("huge reset time stays absent, the report still marshals", func(t *testing.T) {
+		snap, err := snapshotFromLimits([]quotaLimitEntry{{Type: "CREDIT_LIMIT", Unit: 3, Number: 5, Percentage: ptrF(10), NextResetTime: ptrI(1 << 62)}}, "", now)
+		if err != nil {
+			t.Fatalf("snapshot rejected: %v", err)
+		}
+		if len(snap.Windows) != 1 || snap.Windows[0].ResetAt != nil {
+			t.Fatalf("window = %+v, want the ratio kept and the unrepresentable reset absent", snap.Windows)
+		}
+		if _, merr := json.Marshal(snap); merr != nil {
+			t.Fatalf("snapshot JSON must marshal: %v", merr)
+		}
+		if err := snap.Validate(); err != nil {
+			t.Fatalf("snapshot invalid: %v", err)
+		}
+	})
+	t.Run("representable reset time is kept", func(t *testing.T) {
+		reset := now.Add(time.Hour).UnixMilli()
+		snap, err := snapshotFromLimits([]quotaLimitEntry{{Type: "CREDIT_LIMIT", Unit: 3, Number: 5, NextResetTime: ptrI(reset)}}, "", now)
+		if err != nil {
+			t.Fatalf("snapshot rejected: %v", err)
+		}
+		if len(snap.Windows) != 1 || snap.Windows[0].ResetAt == nil {
+			t.Fatalf("window = %+v, want the reset kept", snap.Windows)
+		}
+	})
+}
+
 func TestFetchQuotaKeepsMissingFieldsAbsent(t *testing.T) {
 	now := time.Now()
 	l, transport := newLoopbackQuotaServer(t)
@@ -397,8 +511,7 @@ func TestFetchQuotaFailureClassification(t *testing.T) {
 		{"missing success flag", http.StatusOK, `{"code":200,"data":{"level":"pro","limits":[]}}`, protocol.CredentialQuotaReasonUnexpectedResponse},
 		{"no data", http.StatusOK, `{"success":true,"code":200,"data":null}`, protocol.CredentialQuotaReasonUnexpectedResponse},
 		{"not json", http.StatusOK, `<html>under maintenance</html>`, protocol.CredentialQuotaReasonUnexpectedResponse},
-		{"no readable window", http.StatusOK, `{"success":true,"code":200,"data":{"level":"pro","limits":[{"type":"CREDIT_LIMIT","unit":9,"number":9}]}}`, protocol.CredentialQuotaReasonUnexpectedResponse},
-		{"empty limits", http.StatusOK, `{"success":true,"code":200,"data":{"level":"pro","limits":[]}}`, protocol.CredentialQuotaReasonUnexpectedResponse},
+		{"empty bare array", http.StatusOK, `[]`, protocol.CredentialQuotaReasonUnexpectedResponse},
 		{"duplicate window", http.StatusOK, `[{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":1},{"type":"TOKENS_LIMIT","unit":3,"number":5,"percentage":2}]`, protocol.CredentialQuotaReasonUnexpectedResponse},
 		{"impossible percentage", http.StatusOK, `[{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":120}]`, protocol.CredentialQuotaReasonUnexpectedResponse},
 	}
@@ -423,6 +536,30 @@ func TestFetchQuotaFailureClassification(t *testing.T) {
 	}
 }
 
+// TestFetchQuotaTierOnlyAndUnknownLevelOverHTTP: a legal level with no
+// windows and an unknown level with windows both succeed over the real
+// loop, per the compatibility rules.
+func TestFetchQuotaTierOnlyAndUnknownLevelOverHTTP(t *testing.T) {
+	now := time.Now()
+	l, transport := newLoopbackQuotaServer(t)
+	l.setBody(http.StatusOK, `{"success":true,"code":200,"data":{"level":"pro","limits":[]}}`)
+	snap, reason, err := fetchQuota(context.Background(), transport, fixtureKeyA, now)
+	if err != nil || reason != "" {
+		t.Fatalf("tier-only snapshot must succeed: %v %q", err, reason)
+	}
+	if snap.Tier != protocol.CredentialQuotaTierPro || len(snap.Windows) != 0 {
+		t.Fatalf("snapshot = %+v, want tier pro without windows", snap)
+	}
+	l.setBody(http.StatusOK, `{"success":true,"code":200,"data":{"level":"ultra","limits":[{"type":"CREDIT_LIMIT","unit":6,"number":1,"percentage":5}]}}`)
+	snap, reason, err = fetchQuota(context.Background(), transport, fixtureKeyA, now)
+	if err != nil || reason != "" {
+		t.Fatalf("unknown level with a readable window must succeed: %v %q", err, reason)
+	}
+	if snap.Tier != "" || len(snap.Windows) != 1 || snap.Windows[0].Kind != protocol.CredentialQuotaWindowWeekly {
+		t.Fatalf("snapshot = %+v, want the tier omitted and the window kept", snap)
+	}
+}
+
 func TestFetchQuotaRejectsRedirects(t *testing.T) {
 	l, transport := newLoopbackQuotaServer(t)
 	l.mu.Lock()
@@ -443,15 +580,45 @@ func TestFetchQuotaRejectsRedirects(t *testing.T) {
 
 func TestFetchQuotaTimeout(t *testing.T) {
 	l, transport := newLoopbackQuotaServer(t)
-	l.mu.Lock()
-	l.delay = 2 * time.Second
-	l.mu.Unlock()
+	l.setDelay(2 * time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	_, reason, err := fetchQuota(ctx, transport, fixtureKeyA, time.Now())
 	if err == nil {
 		t.Fatal("want a timeout failure")
+	}
+	if reason != protocol.CredentialQuotaReasonTimeout {
+		t.Fatalf("reason = %q, want timeout", reason)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("attempt ran %v, want it bounded by the caller's context", elapsed)
+	}
+}
+
+// TestFetchQuotaBodyReadTimeout: a stalled response body — headers already
+// delivered, body never arriving within the bound — classifies as timeout,
+// like every other incomplete attempt.
+func TestFetchQuotaBodyReadTimeout(t *testing.T) {
+	l, transport := newLoopbackQuotaServer(t)
+	l.mu.Lock()
+	l.handler = func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(2 * time.Second)
+		_, _ = w.Write([]byte(`{"success":true}`))
+		return true
+	}
+	l.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, reason, err := fetchQuota(ctx, transport, fixtureKeyA, time.Now())
+	if err == nil {
+		t.Fatal("want a body-read timeout failure")
 	}
 	if reason != protocol.CredentialQuotaReasonTimeout {
 		t.Fatalf("reason = %q, want timeout", reason)
@@ -511,15 +678,14 @@ func TestQuotaCollectorDeduplicationAndIsolation(t *testing.T) {
 	l, transport := newLoopbackQuotaServer(t)
 	l.setBody(http.StatusOK, `{"success":true,"code":200,"data":{"level":"pro","limits":[{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":13}]}}`)
 
-	c := NewQuotaCollector()
-	c.Transport = transport
+	c := NewQuotaCollectorWithTransport(transport)
 	base := time.Now()
 	c.now = func() time.Time { return base }
 
-	sameKeyOtherID := quotaTestCredential("claude-same-key", fixtureKeyA, claudeBigModel())
-	otherKey := quotaTestCredential("pi-other-key", fixtureKeyB, piBuiltinBigModel())
-	firstID := quotaTestCredential("pi-a", fixtureKeyA, piBuiltinBigModel())
-	obs := c.Collect(context.Background(), []QuotaCredential{firstID, sameKeyOtherID, otherKey})
+	piA := quotaTestEvidence(fixtureKeyA, piBuiltinBigModel())
+	claudeA := quotaTestEvidence(fixtureKeyA, claudeBigModel())
+	piB := quotaTestEvidence(fixtureKeyB, piBuiltinBigModel())
+	obs := c.Collect(context.Background(), quotaTestSink(piA, claudeA, piB))
 	if len(obs) != 3 {
 		t.Fatalf("observations = %+v", obs)
 	}
@@ -533,7 +699,7 @@ func TestQuotaCollectorDeduplicationAndIsolation(t *testing.T) {
 			t.Fatalf("observation invalid: %v", err)
 		}
 	}
-	a, b, other := byID[firstID.ID], byID[sameKeyOtherID.ID], byID[otherKey.ID]
+	a, b, other := byID[quotaTestID(piA)], byID[quotaTestID(claudeA)], byID[quotaTestID(piB)]
 	if a.State != protocol.CredentialQuotaStateFresh || b.State != protocol.CredentialQuotaStateFresh {
 		t.Fatalf("states = %q, %q, want fresh", a.State, b.State)
 	}
@@ -546,40 +712,79 @@ func TestQuotaCollectorDeduplicationAndIsolation(t *testing.T) {
 	if other.LastSuccess == nil || other.State != protocol.CredentialQuotaStateFresh {
 		t.Fatalf("other key isolated: %+v", other)
 	}
-	if other.LastSuccess.ObservedAt == a.LastSuccess.ObservedAt && len(l.requestAuths()) != 2 {
-		t.Fatalf("distinct keys must be queried separately")
-	}
-	if len(l.requestAuths()) != 2 || l.requestAuths()[0] == l.requestAuths()[1] {
-		t.Fatalf("authorization values = %v, want one per distinct key", l.requestAuths())
+	auths := l.requestAuths()
+	if len(auths) != 2 || auths[0] == auths[1] {
+		t.Fatalf("authorization values = %v, want one per distinct key", auths)
 	}
 }
 
-// TestQuotaCollectorNotProvidedAndUnknown: an identified credential with no
-// confirmed BigModel source is an explicit not-provided and never queried;
-// a matching credential with no history is unknown after a failed attempt.
-func TestQuotaCollectorNotProvidedAndUnknown(t *testing.T) {
+// TestQuotaCollectorNotProvidedNeverQueried: an identified credential with
+// no sendable material on a confirmed BigModel source — an OAuth login, or
+// an API key on an untrusted source — is an explicit not-provided and no
+// request is ever formed for it. The OAuth material never reaches the
+// transport even when the service identity itself is trusted.
+func TestQuotaCollectorNotProvidedNeverQueried(t *testing.T) {
 	l, transport := newLoopbackQuotaServer(t)
-	l.setBody(http.StatusInternalServerError, `oops`)
-	c := NewQuotaCollector()
-	c.Transport = transport
-	obs := c.Collect(context.Background(), []QuotaCredential{
-		quotaTestCredential("id-untrusted", fixtureKeyA, protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "zhipu", BaseURL: "https://api.z.ai/api/coding/paas/v4"}),
-		quotaTestCredential("id-bigmodel", fixtureKeyB, piBuiltinBigModel()),
-	})
+	l.setBody(http.StatusOK, `{"success":true,"code":200,"data":{"level":"pro","limits":[{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":13}]}}`)
+	c := NewQuotaCollectorWithTransport(transport)
+	oauth := oauthTestEvidence("acct_1", claudeBigModel())
+	untrusted := quotaTestEvidence(fixtureKeyA, protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "zhipu", BaseURL: "https://api.z.ai/api/coding/paas/v4"})
+	obs := c.Collect(context.Background(), quotaTestSink(oauth, untrusted))
 	if len(obs) != 2 {
 		t.Fatalf("observations = %+v", obs)
 	}
-	if calls := l.latestRequestCount(); calls != 1 {
-		t.Fatalf("provider calls = %d, want only the trusted source queried", calls)
+	if calls := l.latestRequestCount(); calls != 0 {
+		t.Fatalf("provider calls = %d, want zero for credentials with no sendable material", calls)
 	}
-	if obs[0].State != protocol.CredentialQuotaStateNotProvided || obs[0].Reason != "" || obs[0].LastSuccess != nil {
-		t.Fatalf("untrusted credential observation = %+v, want not-provided with nothing attached", obs[0])
+	if auths := l.requestAuths(); len(auths) != 0 {
+		t.Fatalf("authorization values = %v, want none", auths)
 	}
-	if obs[1].State != protocol.CredentialQuotaStateUnknown || obs[1].LastSuccess != nil {
-		t.Fatalf("no-history observation = %+v, want unknown", obs[1])
+	byID := map[string]protocol.CredentialQuotaObservation{}
+	for _, o := range obs {
+		byID[o.CredentialID] = o
+		if err := o.Validate(); err != nil {
+			t.Fatalf("observation invalid: %v", err)
+		}
 	}
-	if err := obs[1].Validate(); err != nil {
-		t.Fatalf("unknown observation invalid: %v", err)
+	for name, ev := range map[string]Evidence{"oauth": oauth, "untrusted": untrusted} {
+		o := byID[quotaTestID(ev)]
+		if o.State != protocol.CredentialQuotaStateNotProvided || o.Reason != "" || o.LastSuccess != nil || !o.LastAttempt.IsZero() {
+			t.Fatalf("%s observation = %+v, want not-provided with nothing attached", name, o)
+		}
+	}
+	raw, _ := json.Marshal(obs)
+	if strings.Contains(string(raw), "acct_1") || strings.Contains(string(raw), fixtureKeyA) {
+		t.Fatalf("observations leak material: %s", raw)
+	}
+}
+
+// TestQuotaCollectorFirstFailureUnavailable: the first failed attempt is
+// unavailable with its fixed reason and no snapshot — the protocol's
+// "latest attempt failed, history unknown" shape — never downgraded to
+// unknown and never emptied of its reason.
+func TestQuotaCollectorFirstFailureUnavailable(t *testing.T) {
+	l, transport := newLoopbackQuotaServer(t)
+	l.setBody(http.StatusTooManyRequests, `{}`)
+	c := NewQuotaCollectorWithTransport(transport)
+	base := time.Now()
+	c.now = func() time.Time { return base }
+	ev := quotaTestEvidence(fixtureKeyA, piBuiltinBigModel())
+	obs := c.Collect(context.Background(), quotaTestSink(ev))
+	if len(obs) != 1 {
+		t.Fatalf("observations = %+v", obs)
+	}
+	o := obs[0]
+	if o.State != protocol.CredentialQuotaStateUnavailable || o.Reason != protocol.CredentialQuotaReasonRateLimited {
+		t.Fatalf("observation = %+v, want unavailable/rate-limited", o)
+	}
+	if o.LastSuccess != nil {
+		t.Fatalf("no-history failure must not carry a snapshot: %+v", o.LastSuccess)
+	}
+	if o.LastAttempt.IsZero() {
+		t.Fatal("a failed attempt must carry its attempt time")
+	}
+	if err := o.Validate(); err != nil {
+		t.Fatalf("observation invalid: %v", err)
 	}
 }
 
@@ -592,11 +797,11 @@ func TestQuotaCollectorFailureKeepsHistoryAndRecovers(t *testing.T) {
 	body := `{"success":true,"code":200,"data":{"level":"max","limits":[{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":64}]}}`
 	l.setBody(http.StatusOK, body)
 
-	c := NewQuotaCollector()
-	c.Transport = transport
+	c := NewQuotaCollectorWithTransport(transport)
 	c.now = func() time.Time { return base }
-	cred := quotaTestCredential("id-recover", fixtureKeyA, piBuiltinBigModel())
-	first := c.Collect(context.Background(), []QuotaCredential{cred})
+	ev := quotaTestEvidence(fixtureKeyA, piBuiltinBigModel())
+	sink := quotaTestSink(ev)
+	first := c.Collect(context.Background(), sink)
 	if first[0].State != protocol.CredentialQuotaStateFresh {
 		t.Fatalf("first state = %q", first[0].State)
 	}
@@ -604,7 +809,7 @@ func TestQuotaCollectorFailureKeepsHistoryAndRecovers(t *testing.T) {
 
 	l.setBody(http.StatusTooManyRequests, `{}`)
 	c.now = func() time.Time { return base.Add(5 * time.Minute) }
-	second := c.Collect(context.Background(), []QuotaCredential{cred})
+	second := c.Collect(context.Background(), sink)
 	s := second[0]
 	if s.State != protocol.CredentialQuotaStateUnavailable || s.Reason != protocol.CredentialQuotaReasonRateLimited {
 		t.Fatalf("failed observation = %+v, want unavailable/rate-limited", s)
@@ -618,7 +823,7 @@ func TestQuotaCollectorFailureKeepsHistoryAndRecovers(t *testing.T) {
 
 	l.setBody(http.StatusOK, body)
 	c.now = func() time.Time { return base.Add(10 * time.Minute) }
-	third := c.Collect(context.Background(), []QuotaCredential{cred})
+	third := c.Collect(context.Background(), sink)
 	if third[0].State != protocol.CredentialQuotaStateFresh || third[0].Reason != "" {
 		t.Fatalf("recovered observation = %+v, want fresh without a reason", third[0])
 	}
@@ -634,18 +839,82 @@ func TestQuotaCollectorStaleRetainedSnapshot(t *testing.T) {
 	c := NewQuotaCollector()
 	base := time.Now()
 	c.now = func() time.Time { return base }
-	cred := quotaTestCredential("id-stale", fixtureKeyA, piBuiltinBigModel())
+	ev := quotaTestEvidence(fixtureKeyA, piBuiltinBigModel())
 	c.memory[fixtureKeyA] = &quotaMemory{
-		material:    fixtureKeyA,
 		lastAttempt: base.Add(-30 * time.Minute),
 		snapshot:    &protocol.CredentialQuotaSnapshot{ObservedAt: base.Add(-45 * time.Minute), Tier: "pro"},
 	}
-	obs := c.buildObservation(cred, base)
+	entry, ok := quotaCredentialOf(ev, quotaTestDeriveKey)
+	if !ok {
+		t.Fatal("test evidence must yield a collection input")
+	}
+	obs := c.buildObservation(entry, base)
 	if obs.State != protocol.CredentialQuotaStateStale || obs.LastSuccess == nil {
 		t.Fatalf("observation = %+v, want stale with the retained snapshot", obs)
 	}
 	if err := obs.Validate(); err != nil {
 		t.Fatalf("stale observation invalid: %v", err)
+	}
+}
+
+// TestQuotaCollectorCycleBudgetRotatesFairly: two slow keys fail within the
+// cycle's own budget, the observation for the key the budget never reached
+// stays honest unknown, and the next cycle starts with the skipped key — no
+// key starves behind a slower one, and each distinct key is attempted at
+// most once per cycle.
+func TestQuotaCollectorCycleBudgetRotatesFairly(t *testing.T) {
+	l, transport := newLoopbackQuotaServer(t)
+	l.setBody(http.StatusOK, `{"success":true,"code":200,"data":{"level":"pro","limits":[{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":1}]}}`)
+	l.setDelay(3 * time.Second)
+
+	c := NewQuotaCollectorWithTransport(transport)
+	c.cycleBudget = 1500 * time.Millisecond
+	base := time.Now()
+	c.now = func() time.Time { return base }
+	keyA := quotaTestEvidence(fixtureKeyA, piBuiltinBigModel())
+	keyB := quotaTestEvidence(fixtureKeyB, piCustomBigModel())
+	keyC := quotaTestEvidence("fixture-key-gamma-0003", claudeBigModel())
+	sink := quotaTestSink(keyA, keyB, keyC)
+
+	start := time.Now()
+	obs := c.Collect(context.Background(), sink)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("collect ran %v, want it bounded by the cycle's own budget", elapsed)
+	}
+	if calls := l.latestRequestCount(); calls != 2 {
+		t.Fatalf("provider calls = %d, want only the two keys the budget allowed, each once", calls)
+	}
+	byID := map[string]protocol.CredentialQuotaObservation{}
+	for _, o := range obs {
+		byID[o.CredentialID] = o
+		if err := o.Validate(); err != nil {
+			t.Fatalf("observation invalid: %v", err)
+		}
+	}
+	a, b, cKey := byID[quotaTestID(keyA)], byID[quotaTestID(keyB)], byID[quotaTestID(keyC)]
+	if a.State != protocol.CredentialQuotaStateUnavailable || a.Reason != protocol.CredentialQuotaReasonTimeout || a.LastSuccess != nil {
+		t.Fatalf("slow key A = %+v, want unavailable/timeout with no snapshot", a)
+	}
+	if b.State != protocol.CredentialQuotaStateUnavailable || b.Reason != protocol.CredentialQuotaReasonTimeout {
+		t.Fatalf("slow key B = %+v, want unavailable/timeout", b)
+	}
+	if cKey.State != protocol.CredentialQuotaStateUnknown || cKey.LastSuccess != nil {
+		t.Fatalf("unattempted key C = %+v, want unknown with nothing attached", cKey)
+	}
+
+	// The next cycle starts with the skipped key: the budget now suffices
+	// for every key, and each gets exactly one attempt.
+	l.setDelay(0)
+	c.now = func() time.Time { return base.Add(5 * time.Minute) }
+	before := l.latestRequestCount()
+	obs = c.Collect(context.Background(), sink)
+	if calls := l.latestRequestCount() - before; calls != 3 {
+		t.Fatalf("second-cycle provider calls = %d, want one per distinct key with the skipped key first", calls)
+	}
+	for _, o := range obs {
+		if o.State != protocol.CredentialQuotaStateFresh {
+			t.Fatalf("observation = %+v, want every key collected in its turn", o)
+		}
 	}
 }
 
@@ -655,11 +924,8 @@ func TestQuotaCollectorStaleRetainedSnapshot(t *testing.T) {
 func TestQuotaObservationNeverCarriesMaterial(t *testing.T) {
 	l, transport := newLoopbackQuotaServer(t)
 	l.setBody(http.StatusOK, `{"success":true,"code":200,"data":{"level":"pro","limits":[{"type":"CREDIT_LIMIT","unit":3,"number":5,"percentage":50}]}}`)
-	c := NewQuotaCollector()
-	c.Transport = transport
-	obs := c.Collect(context.Background(), []QuotaCredential{
-		quotaTestCredential("id-leak", fixtureKeyA, piBuiltinBigModel()),
-	})
+	c := NewQuotaCollectorWithTransport(transport)
+	obs := c.Collect(context.Background(), quotaTestSink(quotaTestEvidence(fixtureKeyA, piBuiltinBigModel())))
 	raw, _ := json.Marshal(obs)
 	if strings.Contains(string(raw), fixtureKeyA) {
 		t.Fatalf("observations leak material: %s", raw)
@@ -691,3 +957,4 @@ func TestQuotaLoopbackNeverContactsTheRealVendor(t *testing.T) {
 }
 
 func ptrF(v float64) *float64 { return &v }
+func ptrI(v int64) *int64     { return &v }

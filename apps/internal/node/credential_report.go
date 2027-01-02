@@ -34,9 +34,12 @@ package node
 // actually identified. The collection is gated on the bootstrap's
 // QuotaReportVersion: an older Server strict-decodes the report, so quota
 // observations ride the wire only when that Server advertised the version.
-// The collection runs in this same non-business goroutine, bounded by its
-// own timeout, and keeps its history in the shared QuotaCollector across
-// cycles.
+// The collection runs in this same non-business goroutine under the
+// collector's own fixed cycle budget — detached from this loop's
+// operations budget, so a slow provider never consumes the report's
+// upload budget — and keeps its history in the shared QuotaCollector
+// across cycles. The collector's transport is injected at construction;
+// there is no global seam.
 
 import (
 	"context"
@@ -79,7 +82,7 @@ func buildCredentialReport(ctx context.Context, c Config, client *Client, qc *cr
 		Usages: append(deviceCredentialUsages(c.Models, bootstrap.Key, sink), projectedCredentialUsages(c.Models, bootstrap, bootstrap.Key, sink)...),
 	}
 	if sink != nil && qc != nil {
-		report.QuotaObservations = qc.Collect(ctx, sink.Credentials())
+		report.QuotaObservations = qc.Collect(ctx, sink)
 	}
 	if err := report.Validate(); err != nil {
 		// A locally produced report that fails validation is a defect, not
@@ -238,10 +241,16 @@ func RunCredentialReport(ctx context.Context, c Config, client *Client) {
 	if client.runnerID == "" {
 		client.setRunner(c)
 	}
+	runCredentialReportLoop(ctx, c, client, credrecog.NewQuotaCollector())
+}
+
+// runCredentialReportLoop is the reporting loop proper, with the quota
+// collector injected (internal dependency injection: production passes
+// NewQuotaCollector, tests inject a collector with a loopback transport).
+func runCredentialReportLoop(ctx context.Context, c Config, client *Client, qc *credrecog.QuotaCollector) {
 	// One quota collector for the whole loop: it keeps the observation
-	// history across cycles and queries each distinct key at most once per
-	// cycle, beside the business path.
-	qc := credrecog.NewQuotaCollector()
+	// history across cycles, queries each distinct key at most once per
+	// cycle under its own cycle budget, beside the business path.
 	attempt := func() {
 		actx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()

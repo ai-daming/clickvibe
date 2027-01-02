@@ -4,11 +4,15 @@ package node
 // reporting-loop entry. The provider call runs against a real local HTTP
 // service; the test transport changes only the connection destination, so
 // the collector's fixed vendor URL is what the application logic formed
-// and the loopback receives the original Host header. Covered here: the
-// bootstrap-version gate, per-credential observations linked to the
-// report's own derived IDs, the not-provided state for an identified
-// credential with no confirmed BigModel source, failure classification on
-// the real loop, and the absence of any credential material on the wire.
+// and the loopback receives the original Host header. The collector's
+// transport is injected through the loop's dependency-injection entry —
+// no global seam. Covered here: the bootstrap-version gate,
+// per-credential observations linked to the report's own derived IDs, the
+// not-provided state for an identified credential with no supported quota
+// source, first-failure classification on the real loop (unavailable with
+// one fixed reason and no snapshot), the cycle budget keeping the report's
+// upload path alive under slow providers, and the absence of any
+// credential material on the wire.
 
 import (
 	"encoding/json"
@@ -20,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -82,13 +85,6 @@ func (t *loopbackRewriteTransport) RoundTrip(req *http.Request) (*http.Response,
 	return base.RoundTrip(directed)
 }
 
-func useBigModelLoopback(t *testing.T, l *bigModelLoopback) {
-	t.Helper()
-	prev := credrecog.DefaultQuotaTransport
-	credrecog.DefaultQuotaTransport = l.transport()
-	t.Cleanup(func() { credrecog.DefaultQuotaTransport = prev })
-}
-
 // quotaRunnerFixture writes two Pi providers: a custom provider whose
 // endpoint is exactly the confirmed domestic BigModel Coding Plan URL, and
 // an untrusted custom provider. Same-host recognition never reads any
@@ -99,6 +95,19 @@ func quotaRunnerFixture(t *testing.T, keyA, keyB string) {
 		"models.json": `{"providers":{` +
 			`"prov":{"baseUrl":"https://open.bigmodel.cn/api/coding/paas/v4","apiKey":"` + keyA + `"},` +
 			`"other":{"baseUrl":"https://api.example.com/v1","apiKey":"` + keyB + `"}}}`,
+	})
+}
+
+// quotaRunnerTwoKeysFixture writes two trusted BigModel providers with two
+// distinct keys — the confirmed Coding Plan URL and the confirmed Claude
+// URL — plus one untrusted provider.
+func quotaRunnerTwoKeysFixture(t *testing.T, keyA, keyB string) {
+	t.Helper()
+	runnerCredentialFixture(t, map[string]string{
+		"models.json": `{"providers":{` +
+			`"prov":{"baseUrl":"https://open.bigmodel.cn/api/coding/paas/v4","apiKey":"` + keyA + `"},` +
+			`"prov2":{"baseUrl":"https://open.bigmodel.cn/api/anthropic","apiKey":"` + keyB + `"},` +
+			`"other":{"baseUrl":"https://api.example.com/v1","apiKey":"sk-runner-untrusted"}}}`,
 	})
 }
 
@@ -119,6 +128,16 @@ func quotaRunnerModels() protocol.Models {
 	}
 }
 
+// quotaRunnerTwoKeysModels puts each of the two trusted keys on one role
+// and the untrusted provider on the reviewer.
+func quotaRunnerTwoKeysModels() protocol.Models {
+	return protocol.Models{
+		Lead:     []string{"pi", "--provider", "prov", "-m", "prov/glm"},
+		Worker:   []string{"pi", "--provider", "prov2", "-m", "prov2/glm"},
+		Reviewer: []string{"pi", "--provider", "other", "-m", "other/glm"},
+	}
+}
+
 func fmtSprintMilli(t time.Time) string {
 	b, _ := json.Marshal(t.UnixMilli())
 	return string(b)
@@ -134,7 +153,6 @@ func TestRunnerCredentialReportQuotaEndToEnd(t *testing.T) {
 	clearRunnerCredentialEnv(t)
 	quotaRunnerFixture(t, keyA, keyB)
 	l := newBigModelLoopback(t, http.StatusOK, quotaLoopbackBody())
-	useBigModelLoopback(t, l)
 
 	s, srv := newRunnerCredentialServer(t, runnerCredentialToken)
 	s.setBootstrap(protocol.CredentialBootstrap{
@@ -143,7 +161,7 @@ func TestRunnerCredentialReportQuotaEndToEnd(t *testing.T) {
 	})
 	cfg := runnerCredentialConfig(srv.URL)
 	cfg.Models = quotaRunnerModels()
-	report := runRunnerCredentialReportOnce(t, cfg, NewClient(srv.URL, runnerCredentialToken, "", cfg.Runtime), s)
+	report := runRunnerCredentialReportOnceQuota(t, cfg, NewClient(srv.URL, runnerCredentialToken, "", cfg.Runtime), s, l.transport())
 
 	if err := report.Validate(); err != nil {
 		t.Fatalf("report invalid: %v", err)
@@ -219,12 +237,11 @@ func TestRunnerCredentialReportQuotaGateOldServer(t *testing.T) {
 	clearRunnerCredentialEnv(t)
 	quotaRunnerFixture(t, keyA, "")
 	l := newBigModelLoopback(t, http.StatusOK, quotaLoopbackBody())
-	useBigModelLoopback(t, l)
 
 	s, srv := newRunnerCredentialServer(t, runnerCredentialToken)
 	s.setBootstrap(protocol.CredentialBootstrap{Key: []byte(strings.Repeat("K", 32))})
 	cfg := runnerCredentialConfig(srv.URL)
-	report := runRunnerCredentialReportOnce(t, cfg, NewClient(srv.URL, runnerCredentialToken, "", cfg.Runtime), s)
+	report := runRunnerCredentialReportOnceQuota(t, cfg, NewClient(srv.URL, runnerCredentialToken, "", cfg.Runtime), s, l.transport())
 
 	if len(report.QuotaObservations) != 0 {
 		t.Fatalf("quota observations = %+v, want none without the version gate", report.QuotaObservations)
@@ -243,13 +260,15 @@ func TestRunnerCredentialReportQuotaGateOldServer(t *testing.T) {
 
 // TestRunnerCredentialReportQuotaFailureIsolation: a provider failure on
 // the real loop classifies redacted, keeps the report acceptable and the
-// business loop unblocked.
+// business loop unblocked. With no previous success the failed first
+// attempt is unavailable with its fixed reason and no snapshot — the
+// protocol's honest "latest attempt failed, history unknown" shape,
+// distinguishable from an old value, never rendered as zero.
 func TestRunnerCredentialReportQuotaFailureIsolation(t *testing.T) {
 	const keyA = "sk-runner-fail-alpha"
 	clearRunnerCredentialEnv(t)
 	quotaRunnerFixture(t, keyA, "")
 	l := newBigModelLoopback(t, http.StatusTooManyRequests, `{"code":429}`)
-	useBigModelLoopback(t, l)
 
 	s, srv := newRunnerCredentialServer(t, runnerCredentialToken)
 	s.setBootstrap(protocol.CredentialBootstrap{
@@ -258,7 +277,7 @@ func TestRunnerCredentialReportQuotaFailureIsolation(t *testing.T) {
 	})
 	cfg := runnerCredentialConfig(srv.URL)
 	cfg.Models = quotaRunnerModels()
-	report := runRunnerCredentialReportOnce(t, cfg, NewClient(srv.URL, runnerCredentialToken, "", cfg.Runtime), s)
+	report := runRunnerCredentialReportOnceQuota(t, cfg, NewClient(srv.URL, runnerCredentialToken, "", cfg.Runtime), s, l.transport())
 
 	if s.gotReports.Load() == 0 {
 		t.Fatal("the report was not accepted despite the provider failure: the business loop must not be blocked")
@@ -267,13 +286,14 @@ func TestRunnerCredentialReportQuotaFailureIsolation(t *testing.T) {
 		t.Fatalf("observations = %+v", report.QuotaObservations)
 	}
 	o := report.QuotaObservations[0]
-	// No previous success exists, so the failed first attempt is honest
-	// unknown — distinguishable from an old value, never rendered as zero.
-	if o.State != protocol.CredentialQuotaStateUnknown || o.Reason != "" {
-		t.Fatalf("observation = %+v, want unknown with no history", o)
+	if o.State != protocol.CredentialQuotaStateUnavailable || o.Reason != protocol.CredentialQuotaReasonRateLimited {
+		t.Fatalf("observation = %+v, want unavailable/rate-limited", o)
 	}
 	if o.LastSuccess != nil {
 		t.Fatalf("observation carries a snapshot despite never succeeding: %+v", o.LastSuccess)
+	}
+	if o.LastAttempt.IsZero() {
+		t.Fatal("the failed attempt must carry its attempt time")
 	}
 	if err := o.Validate(); err != nil {
 		t.Fatalf("observation invalid: %v", err)
@@ -281,5 +301,79 @@ func TestRunnerCredentialReportQuotaFailureIsolation(t *testing.T) {
 	raw, _ := json.Marshal(report)
 	if strings.Contains(string(raw), keyA) || strings.Contains(string(raw), "429") {
 		t.Fatalf("report leaks material or vendor detail: %s", raw)
+	}
+}
+
+// TestRunnerCredentialReportQuotaSlowKeysStillReport: two slow, failing
+// keys are attempted concurrently under the collector's own cycle budget —
+// the provider is called once per key, both observations arrive on the
+// wire, and the report is accepted with the loop's upload budget intact.
+func TestRunnerCredentialReportQuotaSlowKeysStillReport(t *testing.T) {
+	const keyA = "sk-runner-slow-alpha"
+	const keyB = "sk-runner-slow-beta"
+	clearRunnerCredentialEnv(t)
+	quotaRunnerTwoKeysFixture(t, keyA, keyB)
+
+	// Each provider call stalls before answering; the serial 15s-per-key
+	// behaviour would exhaust the report's own budget, the bounded
+	// concurrent collection must not.
+	slowMux := http.NewServeMux()
+	var calls atomic.Int32
+	slowMux.HandleFunc("/api/monitor/usage/quota/limit", func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		time.Sleep(1200 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"code":429}`))
+	})
+	slowSrv := httptest.NewServer(slowMux)
+	defer slowSrv.Close()
+
+	s, srv := newRunnerCredentialServer(t, runnerCredentialToken)
+	s.setBootstrap(protocol.CredentialBootstrap{
+		Key:                []byte(strings.Repeat("K", 32)),
+		QuotaReportVersion: protocol.CredentialQuotaReportVersion,
+	})
+	cfg := runnerCredentialConfig(srv.URL)
+	cfg.Models = quotaRunnerTwoKeysModels()
+	start := time.Now()
+	report := runRunnerCredentialReportOnceQuota(t, cfg, NewClient(srv.URL, runnerCredentialToken, "", cfg.Runtime), s, &loopbackRewriteTransport{dest: slowSrv.URL})
+	elapsed := time.Since(start)
+
+	if s.gotReports.Load() == 0 {
+		t.Fatal("the report was not accepted despite the slow failing providers")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("provider calls = %d, want one per distinct key", calls.Load())
+	}
+	if elapsed > 25*time.Second {
+		t.Fatalf("the reporting cycle took %v: the collection consumed the upload budget", elapsed)
+	}
+	if len(report.QuotaObservations) != 3 {
+		t.Fatalf("observations = %+v, want one per identified credential", report.QuotaObservations)
+	}
+	var unavailable, notProvided int
+	for _, o := range report.QuotaObservations {
+		switch o.State {
+		case protocol.CredentialQuotaStateUnavailable:
+			unavailable++
+			if o.Reason != protocol.CredentialQuotaReasonRateLimited || o.LastSuccess != nil {
+				t.Fatalf("observation = %+v, want unavailable/rate-limited with no snapshot", o)
+			}
+			if err := o.Validate(); err != nil {
+				t.Fatalf("observation invalid: %v", err)
+			}
+		case protocol.CredentialQuotaStateNotProvided:
+			notProvided++
+		default:
+			t.Fatalf("unexpected observation state %q", o.State)
+		}
+	}
+	if unavailable != 2 || notProvided != 1 {
+		t.Fatalf("states = %d unavailable, %d not-provided, want 2 and 1", unavailable, notProvided)
+	}
+	raw, _ := json.Marshal(report)
+	if strings.Contains(string(raw), keyA) || strings.Contains(string(raw), keyB) {
+		t.Fatalf("report leaks material: %s", raw)
 	}
 }
