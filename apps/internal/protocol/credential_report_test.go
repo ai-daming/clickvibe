@@ -13,6 +13,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -360,5 +361,42 @@ func TestCredentialBootstrapValidate(t *testing.T) {
 	bad.Projects[0].Models[0].Model.Model = "bad model id!"
 	if err := bad.Validate(); err == nil {
 		t.Fatal("bad model preference accepted")
+	}
+}
+
+func TestCredentialBootstrapQuotaReportVersion(t *testing.T) {
+	// The field is omitempty: an older Server's bootstrap payload carries
+	// no version field, and a node's strict JSON decoding of it still
+	// succeeds with the field left at its zero value.
+	old := []byte(`{"key":"a2V5","projects":[]}`)
+	var b CredentialBootstrap
+	if err := json.Unmarshal(old, &b); err != nil {
+		t.Fatalf("old-server bootstrap without quota_report_version rejected: %v", err)
+	}
+	if b.QuotaReportVersion != 0 {
+		t.Fatalf("unexpected version %d on old-server payload", b.QuotaReportVersion)
+	}
+	if b.QuotaReportVersion >= CredentialQuotaReportVersion {
+		t.Fatal("zero version must not advertise quota compatibility")
+	}
+	// A quota-capable Server sends the version, and it survives the
+	// round-trip without any additional configuration.
+	wire, err := json.Marshal(CredentialBootstrap{
+		Key:                []byte("0123456789abcdef0123456789abcdef"),
+		Projects:           []CredentialProjectModels{},
+		QuotaReportVersion: CredentialQuotaReportVersion,
+	})
+	if err != nil {
+		t.Fatalf("marshal bootstrap: %v", err)
+	}
+	b = CredentialBootstrap{}
+	if err := json.Unmarshal(wire, &b); err != nil {
+		t.Fatalf("unmarshal bootstrap: %v", err)
+	}
+	if b.QuotaReportVersion != CredentialQuotaReportVersion {
+		t.Fatalf("got quota_report_version %d, want %d", b.QuotaReportVersion, CredentialQuotaReportVersion)
+	}
+	if !strings.Contains(string(wire), "quota_report_version") {
+		t.Fatal("quota_report_version missing from the wire payload")
 	}
 }
