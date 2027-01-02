@@ -22,6 +22,12 @@ type onlineCapabilityEntry struct {
 	ID           string
 	Capabilities *p.RunnerCapabilities
 	Platform     string // effective platform: reported capability platform, else observed claim platform
+	// Active and Capacity are the runner's self-reported heartbeat load
+	// (#1199): the same snapshot the heartbeat stored, read only for the
+	// platform-handoff capacity queue. They are never a scheduling
+	// admission fact — a runner that cannot take work does not claim.
+	Active   int
+	Capacity int
 }
 
 func cloneRunnerCapabilities(c *p.RunnerCapabilities) *p.RunnerCapabilities {
@@ -191,6 +197,8 @@ func (s *Server) onlineCapabilityEntriesAt(now time.Time) []onlineCapabilityEntr
 			ID:           id,
 			Capabilities: caps,
 			Platform:     effectiveRunnerPlatform(rec, caps),
+			Active:       rec.snap.Active,
+			Capacity:     rec.snap.Capacity,
 		})
 	}
 	s.runnersMu.Unlock()

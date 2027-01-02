@@ -178,6 +178,22 @@ const (
 	CredentialSubjectOAuthAccount = "oauth-account"
 )
 
+// ValidCredentialID reports whether s has the derived credential-ID wire
+// shape (the versioned CredentialIDPrefix followed by 64 lowercase hex
+// characters). It validates shape only — it cannot and must not decide
+// whether an ID was really produced by this system's derivation.
+func ValidCredentialID(s string) bool {
+	prefix := CredentialIDPrefix + "-"
+	if !strings.HasPrefix(s, prefix) || len(s) != len(prefix)+sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(s[len(prefix):])
+	if err != nil {
+		return false
+	}
+	return strings.ToLower(s[len(prefix):]) == s[len(prefix):]
+}
+
 // ValidCredentialSubject reports whether k is a wire-valid subject kind.
 func ValidCredentialSubject(k string) bool {
 	return k == CredentialSubjectAPIKey || k == CredentialSubjectOAuthAccount
