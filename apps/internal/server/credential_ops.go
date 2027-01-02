@@ -354,7 +354,10 @@ func (s *Server) readCredentialReportLocked(node string) (credentialReportRecord
 //
 //   - A report that omits quota_observations entirely (an old-protocol
 //     node, or a field the node sends nothing for) carries no quota facts;
-//     the stored observations stand as they are. Absence is not a removal.
+//     the stored observations stand for the credentials that report still
+//     identifies. Absence is not a removal within the same report, but a
+//     credential the node no longer lists in usages is dropped entirely —
+//     never reattached from the stored history.
 //   - The newer last_attempt wins, whatever the arrival order. Equal
 //     attempt times (including both absent) keep the stored observation:
 //     a late duplicate of the same attempt adds no new fact.
@@ -373,17 +376,13 @@ func (s *Server) readCredentialReportLocked(node string) (credentialReportRecord
 //
 // Nothing crosses nodes: the caller scopes this to one node's records.
 func mergeQuotaObservations(prev, rep p.CredentialReport) p.CredentialReport {
-	if len(prev.QuotaObservations) == 0 {
-		return rep
-	}
 	stored := make(map[string]p.CredentialQuotaObservation, len(prev.QuotaObservations))
 	for _, o := range prev.QuotaObservations {
 		stored[o.CredentialID] = o
 	}
-	if rep.QuotaObservations == nil {
-		rep.QuotaObservations = prev.QuotaObservations
-		return rep
-	}
+	// #1195: no fast return for a report that omits quota_observations —
+	// the same-report ID filter below must still run, so stored history is
+	// only reattached for credentials the new report still identifies.
 	for i, o := range rep.QuotaObservations {
 		prevObs, ok := stored[o.CredentialID]
 		if !ok {
@@ -394,7 +393,10 @@ func mergeQuotaObservations(prev, rep p.CredentialReport) p.CredentialReport {
 			winner = prevObs
 		}
 		if winner.State == p.CredentialQuotaStateUnavailable {
-			winner.LastSuccess = newestLegalSuccess(prevObs.LastSuccess, winner.LastSuccess, winner.LastAttempt)
+			// Compare both sides' success snapshots: a late legal success
+			// carried by the losing observation must not be dropped just
+			// because the winning failure stored no history of its own.
+			winner.LastSuccess = newestLegalSuccess(prevObs.LastSuccess, o.LastSuccess, winner.LastAttempt)
 		}
 		rep.QuotaObservations[i] = winner
 		delete(stored, o.CredentialID)

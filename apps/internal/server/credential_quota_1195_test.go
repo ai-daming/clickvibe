@@ -183,7 +183,11 @@ func TestCredentialQuotaAuth1195(t *testing.T) {
 	// reads are refused.
 	for _, rr := range []*http.Request{
 		func() *http.Request { r := httptest.NewRequest("GET", "/api/model-credentials", nil); return r }(),
-		func() *http.Request { r := httptest.NewRequest("GET", "/api/model-credentials", nil); r.SetBasicAuth("admin", "wrong"); return r }(),
+		func() *http.Request {
+			r := httptest.NewRequest("GET", "/api/model-credentials", nil)
+			r.SetBasicAuth("admin", "wrong")
+			return r
+		}(),
 	} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, rr)
@@ -518,5 +522,111 @@ func TestCredentialQuotaStale1195(t *testing.T) {
 	failed, _ := groupQuota1195(view, idFail)
 	if !okQuota(t, failed) || failed.Quota[0].State != p.CredentialQuotaStateUnavailable || failed.Quota[0].Reason != p.CredentialQuotaReasonUnexpectedResponse || failed.Quota[0].LastAttempt != longAgo {
 		t.Fatalf("failure state must never be rewritten by the staleness rule: %+v", failed.Quota[0])
+	}
+}
+
+// TestCredentialQuotaRemovedKey1195: a credential the node no longer lists
+// in usages is gone from the admin view, even when the new report omits
+// quota_observations entirely — the stored history is never reattached to
+// a report that does not identify the key any more. An old-protocol
+// omission that still identifies the key keeps its stored observation.
+func TestCredentialQuotaRemovedKey1195(t *testing.T) {
+	t.Parallel()
+	_, h := credentialEnv(t, credentialIntakeTkn)
+	idA := credentialID("99ff5599ff559999999999999999999999999999999999999999999999999999")
+	idB := credentialID("aa0055aa0055aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	node := "aabbccdd0000000a"
+	attempt := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	snap := quotaSnapshot(attempt, "pro", p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: ratio(0.2)})
+	body := quotaReportBody(t, node,
+		[]p.CredentialCandidate{credentialCandidate(0, idA, ""), credentialCandidate(1, idB, "")},
+		[]p.CredentialQuotaObservation{
+			quotaObs(idA, p.CredentialQuotaStateFresh, "", attempt, snap),
+			quotaObs(idB, p.CredentialQuotaStateFresh, "", attempt, snap),
+		},
+	)
+	if w := credentialPost(t, h, credentialRunnerToken, node, body); w.Code != http.StatusOK {
+		t.Fatalf("first report: %d %s", w.Code, w.Body.String())
+	}
+
+	// Old-protocol follow-up with no quota field that still identifies
+	// both keys: the stored observations stand.
+	if w := credentialPost(t, h, credentialRunnerToken, node,
+		credentialReportBody(t, node, credentialCandidate(0, idA, ""), credentialCandidate(1, idB, ""))); w.Code != http.StatusOK {
+		t.Fatalf("old-protocol report: %d %s", w.Code, w.Body.String())
+	}
+	view := adminView1195(t, h)
+	gB, still := groupQuota1195(view, idB)
+	if !still || len(gB.Quota) != 1 || gB.Quota[0].LastSuccess == nil {
+		t.Fatalf("identified key's stored observation must stand: %+v (%v)", gB, still)
+	}
+
+	// The node drops key B from usages (and sends no quota field): B's
+	// stored history must not be reattached — same-report association only.
+	if w := credentialPost(t, h, credentialRunnerToken, node,
+		credentialReportBody(t, node, credentialCandidate(0, idA, ""))); w.Code != http.StatusOK {
+		t.Fatalf("removal report: %d %s", w.Code, w.Body.String())
+	}
+	view = adminView1195(t, h)
+	if _, gone := groupQuota1195(view, idB); gone {
+		t.Fatalf("removed key must not resurface from stored history: %+v", view.Credentials)
+	}
+	// The node's raw report must not carry B's reattached history either.
+	for _, n := range view.Nodes {
+		if n.Node != node || n.Report == nil {
+			continue
+		}
+		for _, o := range n.Report.QuotaObservations {
+			if o.CredentialID == idB {
+				t.Fatalf("node report leaks removed credential history: %+v", n.Report.QuotaObservations)
+			}
+		}
+	}
+	gA, ok := groupQuota1195(view, idA)
+	if !ok || len(gA.Quota) != 1 || gA.Quota[0].LastSuccess == nil || gA.Quota[0].LastSuccess.ObservedAt != attempt {
+		t.Fatalf("remaining key keeps its observation: %+v (%v)", gA, ok)
+	}
+}
+
+// TestCredentialQuotaLateSuccessAfterFailure1195: when the newer failure
+// arrives first and the older success follows late, the losing success's
+// legal snapshot must still be retained as the failure's last success —
+// the stored failure keeps its own state, reason and attempt time.
+func TestCredentialQuotaLateSuccessAfterFailure1195(t *testing.T) {
+	t.Parallel()
+	_, h := credentialEnv(t, credentialIntakeTkn)
+	id := credentialID("bb1155bb1155bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	node := "aabbccdd0000000b"
+	cands := []p.CredentialCandidate{credentialCandidate(0, id, "")}
+
+	success := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+	fail := success.Add(time.Hour)
+
+	// The newer failure arrives first, with no history of its own.
+	body := quotaReportBody(t, node, cands,
+		[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateUnavailable, p.CredentialQuotaReasonDenied, fail, nil)})
+	if w := credentialPost(t, h, credentialRunnerToken, node, body); w.Code != http.StatusOK {
+		t.Fatalf("failure report: %d %s", w.Code, w.Body.String())
+	}
+
+	// The older success arrives late; its snapshot is time-legal for the
+	// failure attempt (observed before it).
+	body = quotaReportBody(t, node, cands,
+		[]p.CredentialQuotaObservation{quotaObs(id, p.CredentialQuotaStateFresh, "", success,
+			quotaSnapshot(success, "pro", p.CredentialQuotaWindow{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: ratio(0.5)}))})
+	if w := credentialPost(t, h, credentialRunnerToken, node, body); w.Code != http.StatusOK {
+		t.Fatalf("late success report: %d %s", w.Code, w.Body.String())
+	}
+
+	q, ok := groupQuota1195(adminView1195(t, h), id)
+	if !ok || len(q.Quota) != 1 {
+		t.Fatalf("group after late success: %+v (%v)", q, ok)
+	}
+	got := q.Quota[0]
+	if got.State != p.CredentialQuotaStateUnavailable || got.Reason != p.CredentialQuotaReasonDenied || !got.LastAttempt.Equal(fail) {
+		t.Fatalf("late success must not overwrite the failure state or times: %+v", got)
+	}
+	if got.LastSuccess == nil || got.LastSuccess.Tier != "pro" || got.LastSuccess.ObservedAt != success {
+		t.Fatalf("late legal success snapshot lost: %+v", got.LastSuccess)
 	}
 }
