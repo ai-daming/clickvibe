@@ -29,7 +29,13 @@ const credentialReportInterval = 5 * time.Minute
 
 // buildCredentialReport performs one bounded bootstrap-recognize-derive
 // cycle and returns the redacted report with its fixed logical source.
-func buildCredentialReport(ctx context.Context, cfg Config, token string) (protocol.CredentialReport, bool) {
+// Issue #1195: the same cycle collects the provider quota observations for
+// the credential this Intake identified, gated on the bootstrap's
+// QuotaReportVersion — an older Server strict-decodes the report, so
+// nothing quota-shaped rides the wire to it. The collection runs in this
+// same non-business goroutine, bounded by its own timeout, and the
+// collector keeps the observation history across cycles.
+func buildCredentialReport(ctx context.Context, cfg Config, token string, qc *credrecog.QuotaCollector) (protocol.CredentialReport, bool) {
 	client := intakeapi.NewClient(cfg.Server, token, "")
 	bootstrap, err := client.CredentialBootstrap(ctx)
 	if err != nil {
@@ -43,6 +49,11 @@ func buildCredentialReport(ctx context.Context, cfg Config, token string) (proto
 	ev := credrecog.Recognize(cfg.Model)
 	usage := ev.Usage(protocol.CredentialScopeDevice, protocol.CredentialRoleIntake, bootstrap.Key)
 	report := protocol.CredentialReport{Node: protocol.CredentialRoleIntake, Usages: []protocol.CredentialUsage{usage}}
+	if bootstrap.QuotaReportVersion >= protocol.CredentialQuotaReportVersion && qc != nil {
+		var sink credrecog.QuotaSink
+		sink.Add(ev, bootstrap.Key)
+		report.QuotaObservations = qc.Collect(ctx, sink.Credentials())
+	}
 	if err := report.Validate(); err != nil {
 		// A locally produced report that fails validation is a defect, not
 		// a user-facing error: log the fixed phrase, never the details.
@@ -58,10 +69,11 @@ func buildCredentialReport(ctx context.Context, cfg Config, token string) (proto
 // the discussion path and never launches a model; every attempt is bounded.
 func RunCredentialReport(ctx context.Context, cfg Config, token string) {
 	client := intakeapi.NewClient(cfg.Server, token, "")
+	qc := credrecog.NewQuotaCollector()
 	attempt := func() {
 		actx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		report, ok := buildCredentialReport(actx, cfg, token)
+		report, ok := buildCredentialReport(actx, cfg, token, qc)
 		if !ok {
 			return
 		}

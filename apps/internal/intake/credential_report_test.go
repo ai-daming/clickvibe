@@ -22,12 +22,13 @@ import (
 // channel contract: GET bootstrap and POST report behind Bearer
 // CV_INTAKE_TOKEN, exactly the routes the Server worker wires.
 type credentialOpsServer struct {
-	gotReports atomic.Int32
-	mu         sync.Mutex
-	lastReport protocol.CredentialReport
-	lastAuth   string
-	key        []byte
-	reportCode int
+	gotReports   atomic.Int32
+	mu           sync.Mutex
+	lastReport   protocol.CredentialReport
+	lastAuth     string
+	key          []byte
+	reportCode   int
+	quotaVersion int
 }
 
 func newCredentialOpsServer(t *testing.T, token string) (*credentialOpsServer, *httptest.Server) {
@@ -43,7 +44,10 @@ func newCredentialOpsServer(t *testing.T, token string) (*credentialOpsServer, *
 		s.mu.Lock()
 		key := s.key
 		s.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(protocol.CredentialBootstrap{Key: key})
+		s.mu.Lock()
+		qv := s.quotaVersion
+		s.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(protocol.CredentialBootstrap{Key: key, QuotaReportVersion: qv})
 	})
 	mux.HandleFunc("POST "+protocol.CredentialReportPath, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+token {
@@ -275,13 +279,13 @@ func TestBuildCredentialReportKeyRotation(t *testing.T) {
 	cfg := intakeReportConfig(srv.URL, t.TempDir())
 	ctx := context.Background()
 
-	r1, ok := buildCredentialReport(ctx, cfg, token)
+	r1, ok := buildCredentialReport(ctx, cfg, token, nil)
 	if !ok {
 		t.Fatal("first report failed")
 	}
 	id1 := r1.Usages[0].Candidates[0].Credential.ID
 	s.setKey([]byte(strings.Repeat("N", 32)))
-	r2, ok := buildCredentialReport(ctx, cfg, token)
+	r2, ok := buildCredentialReport(ctx, cfg, token, nil)
 	if !ok {
 		t.Fatal("second report failed")
 	}
@@ -293,7 +297,7 @@ func TestBuildCredentialReportKeyRotation(t *testing.T) {
 	// An empty key is not an invention opportunity: fixed key-missing
 	// reason, known facts kept.
 	s.setKey(nil)
-	r3, ok := buildCredentialReport(ctx, cfg, token)
+	r3, ok := buildCredentialReport(ctx, cfg, token, nil)
 	if !ok {
 		t.Fatal("report with empty key must still be produced")
 	}

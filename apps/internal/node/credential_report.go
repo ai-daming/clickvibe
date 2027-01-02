@@ -29,6 +29,15 @@ package node
 //   - A projection with no known role cannot form a valid report entry and
 //     is skipped: the report must stay valid as a whole.
 
+// Issue #1195: alongside the redacted credential report, the same cycle
+// collects the provider quota observations for the credentials this node
+// actually identified. The collection is gated on the bootstrap's
+// QuotaReportVersion: an older Server strict-decodes the report, so quota
+// observations ride the wire only when that Server advertised the version.
+// The collection runs in this same non-business goroutine, bounded by its
+// own timeout, and keeps its history in the shared QuotaCollector across
+// cycles.
+
 import (
 	"context"
 	"log/slog"
@@ -48,7 +57,7 @@ const credentialReportInterval = 5 * time.Minute
 // account's CLI configuration through the same controlled source the
 // launches use, and never runs a CLI, a probe launch or an inference
 // request.
-func buildCredentialReport(ctx context.Context, c Config, client *Client) (p.CredentialReport, bool) {
+func buildCredentialReport(ctx context.Context, c Config, client *Client, qc *credrecog.QuotaCollector) (p.CredentialReport, bool) {
 	bootstrap, err := client.CredentialBootstrap(ctx)
 	if err != nil {
 		slog.Warn("runner credential report bootstrap failed")
@@ -58,9 +67,19 @@ func buildCredentialReport(ctx context.Context, c Config, client *Client) (p.Cre
 		slog.Warn("runner credential report bootstrap rejected")
 		return p.CredentialReport{}, false
 	}
+	// Quota collection only when the Server advertised the quota-report
+	// version: an older Server strict-decodes the report body, so nothing
+	// quota-shaped rides the wire to it.
+	var sink *credrecog.QuotaSink
+	if bootstrap.QuotaReportVersion >= p.CredentialQuotaReportVersion {
+		sink = credrecog.NewQuotaSink()
+	}
 	report := p.CredentialReport{
 		Node:   client.runnerID,
-		Usages: append(deviceCredentialUsages(c.Models, bootstrap.Key), projectedCredentialUsages(c.Models, bootstrap, bootstrap.Key)...),
+		Usages: append(deviceCredentialUsages(c.Models, bootstrap.Key, sink), projectedCredentialUsages(c.Models, bootstrap, bootstrap.Key, sink)...),
+	}
+	if sink != nil && qc != nil {
+		report.QuotaObservations = qc.Collect(ctx, sink.Credentials())
 	}
 	if err := report.Validate(); err != nil {
 		// A locally produced report that fails validation is a defect, not
@@ -75,7 +94,7 @@ func buildCredentialReport(ctx context.Context, c Config, client *Client) (p.Cre
 // bindings: one usage per role, the command plus the fallbacks folded by
 // the same ordered candidate function the Team launches with, so a
 // repeated command keeps only its first slot.
-func deviceCredentialUsages(models p.Models, key []byte) []p.CredentialUsage {
+func deviceCredentialUsages(models p.Models, key []byte, sink *credrecog.QuotaSink) []p.CredentialUsage {
 	roles := []struct {
 		name string
 	}{
@@ -98,7 +117,7 @@ func deviceCredentialUsages(models p.Models, key []byte) []p.CredentialUsage {
 		out = append(out, p.CredentialUsage{
 			Scope:      p.CredentialScopeDevice,
 			Role:       role.name,
-			Candidates: candidatesFrom(argvs, p.IdentityModel{}, 0, key),
+			Candidates: candidatesFrom(argvs, p.IdentityModel{}, 0, key, sink),
 		})
 	}
 	return out
@@ -108,7 +127,7 @@ func deviceCredentialUsages(models p.Models, key []byte) []p.CredentialUsage {
 // project identity projections through the same launch argv the Team
 // builds, followed by the role's fallbacks in the same ordered,
 // deduplicated sequence the Team launches with.
-func projectedCredentialUsages(models p.Models, bootstrap p.CredentialBootstrap, key []byte) []p.CredentialUsage {
+func projectedCredentialUsages(models p.Models, bootstrap p.CredentialBootstrap, key []byte, sink *credrecog.QuotaSink) []p.CredentialUsage {
 	out := []p.CredentialUsage{}
 	for _, proj := range bootstrap.Projects {
 		for _, m := range proj.Models {
@@ -149,7 +168,7 @@ func projectedCredentialUsages(models p.Models, bootstrap p.CredentialBootstrap,
 					Position:   0,
 					CLI:        m.Model.CLI,
 					Credential: p.CredentialRef{State: p.CredentialStateUnknown, Reason: p.CredentialReasonUnrecognized},
-				}}, candidatesFrom(team.OrderedModelCandidates(models, m.Role, nil), p.IdentityModel{}, 1, key)...)
+				}}, candidatesFrom(team.OrderedModelCandidates(models, m.Role, nil), p.IdentityModel{}, 1, key, sink)...)
 				out = append(out, usage)
 				continue
 			}
@@ -157,8 +176,8 @@ func projectedCredentialUsages(models p.Models, bootstrap p.CredentialBootstrap,
 			// the projection's own configured values; the fallbacks carry no
 			// projection to lean on and report only what recognition proves.
 			usage.Candidates = append(
-				[]p.CredentialCandidate{candidateFrom(argvs[0], *m.Model, 0, key)},
-				candidatesFrom(argvs[1:], p.IdentityModel{}, 1, key)...)
+				[]p.CredentialCandidate{candidateFrom(argvs[0], *m.Model, 0, key, sink)},
+				candidatesFrom(argvs[1:], p.IdentityModel{}, 1, key, sink)...)
 			out = append(out, usage)
 		}
 	}
@@ -166,11 +185,13 @@ func projectedCredentialUsages(models p.Models, bootstrap p.CredentialBootstrap,
 }
 
 // candidatesFrom recognizes an ordered candidate list into its redacted
-// candidates with contiguous 0-based positions starting at start.
-func candidatesFrom(argvs [][]string, configured p.IdentityModel, start int, key []byte) []p.CredentialCandidate {
+// candidates with contiguous 0-based positions starting at start. sink, when
+// set, records each identified credential's local collection input for the
+// quota collector (the material stays in local memory only).
+func candidatesFrom(argvs [][]string, configured p.IdentityModel, start int, key []byte, sink *credrecog.QuotaSink) []p.CredentialCandidate {
 	cands := make([]p.CredentialCandidate, 0, len(argvs))
 	for i, argv := range argvs {
-		cands = append(cands, candidateFrom(argv, configured, start+i, key))
+		cands = append(cands, candidateFrom(argv, configured, start+i, key, sink))
 	}
 	return cands
 }
@@ -179,8 +200,11 @@ func candidatesFrom(argvs [][]string, configured p.IdentityModel, start int, key
 // The recognized labels are the evidence; a label recognition could not
 // prove falls back to the configured projection's value — a known fact, not
 // a guess — and stays empty when neither has one.
-func candidateFrom(argv []string, configured p.IdentityModel, position int, key []byte) p.CredentialCandidate {
+func candidateFrom(argv []string, configured p.IdentityModel, position int, key []byte, sink *credrecog.QuotaSink) p.CredentialCandidate {
 	ev := credrecog.Recognize(argv)
+	if sink != nil {
+		sink.Add(ev, key)
+	}
 	cand := p.CredentialCandidate{
 		Position:   position,
 		Model:      ev.Model,
@@ -214,10 +238,14 @@ func RunCredentialReport(ctx context.Context, c Config, client *Client) {
 	if client.runnerID == "" {
 		client.setRunner(c)
 	}
+	// One quota collector for the whole loop: it keeps the observation
+	// history across cycles and queries each distinct key at most once per
+	// cycle, beside the business path.
+	qc := credrecog.NewQuotaCollector()
 	attempt := func() {
 		actx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		report, ok := buildCredentialReport(actx, c, client)
+		report, ok := buildCredentialReport(actx, c, client, qc)
 		if !ok {
 			return
 		}
