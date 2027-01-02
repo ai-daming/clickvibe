@@ -276,6 +276,8 @@ func TestChecksDeriveOncePerCheckBeforeExecution(t *testing.T) {
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	tm.launch = journal
 	cur := strings.TrimPrefix(strings.Fields(runtime.Version())[0], "go")
+	goRoot := runtime.GOROOT()
+	t.Setenv("PATH", toolchainPath(filepath.Join(goRoot, "bin"), os.Getenv("PATH")))
 	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module copy\n\ngo 1.21.0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +285,8 @@ func TestChecksDeriveOncePerCheckBeforeExecution(t *testing.T) {
 		{"/bin/sh", "-c", "printf 'module copy\\ngo " + cur + "\\n' > go.mod"}, // step 0 changes the declaration
 		{"go", "version"},
 	}
-	if err := tm.checks(context.Background(), repo, "review"); err != nil {
+	ctx := withToolReadGrants(context.Background(), nil, goRoot)
+	if err := tm.checks(ctx, repo, "review"); err != nil {
 		t.Fatal(err)
 	}
 

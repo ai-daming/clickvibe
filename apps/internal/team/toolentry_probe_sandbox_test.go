@@ -146,8 +146,8 @@ func TestHostJDKSandboxedProbeSelectsAndRecordsCauses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the usable JDK candidate must win after the sandboxed refusal: %v", err)
 	}
-	if want := filepath.Join(good, "java"); launch[0] != want {
-		t.Fatalf("launch entry = %q, want %q", launch[0], want)
+	if want, err := filepath.EvalSymlinks(filepath.Join(good, "java")); err != nil || launch[0] != want {
+		t.Fatalf("launch entry = %q, want %q: %v", launch[0], want, err)
 	}
 	javaHome := ""
 	for _, a := range additions {

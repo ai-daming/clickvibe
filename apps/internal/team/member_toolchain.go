@@ -192,7 +192,10 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 	// One read of the frozen development-tool directories per member launch:
 	// every family of this launch selects under the same effective snapshot
 	// through the team.toolchainDirs() consumption entry.
-	dirs := t.toolchainDirs()
+	dirs, prepared := ctx.Value(trustedToolDirsKey{}).([]string)
+	if !prepared {
+		dirs = t.toolchainDirs()
+	}
 	asm = memberAssembly{close: func() {}}
 
 	// Every return path, including a worktree with no declarations, states
@@ -391,21 +394,7 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 			})
 		}
 	}
-	// Non-managed tools use the same candidate and sandbox probe as checks.
-	// Gradle's launcher receives the JDK already selected for this launch.
-	var devResolved []*devToolRequirement
-	for _, spec := range toolenv.DevTools {
-		req := planDevTool(spec.Name, dirs)
-		if req == nil {
-			continue
-		}
-		if err := resolveDevTools(ctx, []*devToolRequirement{req}, wt, tmp, env, nil, resolved[toolenv.JDK]); err != nil {
-			asm.note(err.Error())
-			continue
-		}
-		devResolved = append(devResolved, req)
-	}
-	additions, err := selectedToolPath(&toolPlan{required: kept, devTools: devResolved}, resolved, asm.additions, tmp, env)
+	additions, err := selectedToolPath(&toolPlan{required: kept}, resolved, asm.additions, tmp, env)
 	if err != nil {
 		asm.note(err.Error())
 		asm.additions = nil
@@ -413,7 +402,6 @@ func (t *team) assembleMemberToolchains(ctx context.Context, wt, tmp string, env
 		return asm
 	}
 	asm.additions = additions
-	asm.selections = append(asm.selections, devToolSelections(devResolved)...)
 	return asm
 }
 

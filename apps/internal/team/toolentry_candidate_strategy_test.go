@@ -61,7 +61,11 @@ func TestFormalCheckAndRoleShareCandidateOrder(t *testing.T) {
 		t.Fatalf("formal-check path preparation failed: %v", err)
 	}
 	defer res.Close()
-	if len(res.Selections) != 1 || res.Selections[0].Entry != firstNode {
+	canonical, err := filepath.EvalSymlinks(firstNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Selections) != 1 || res.Selections[0].Entry != canonical {
 		t.Fatalf("formal-check path selection = %+v, want the first configured candidate %q", res.Selections, firstNode)
 	}
 
@@ -109,61 +113,6 @@ func TestFormalCheckConfigFirstIncompatibleFallsToNext(t *testing.T) {
 	t.Logf("formal check raw output (second configured candidate):\n%s", res)
 }
 
-// TestDevToolConfiguredCandidatesBothOrders pins the configured
-// development tool through the shared strategy in both orders: a
-// boundary-refused first candidate falls through to the usable second, and
-// a usable first is selected without needing the second; every refused
-// candidate's phase and cause is recorded.
-func TestDevToolConfiguredCandidatesBothOrders(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("this fixture drives the Unix bubblewrap/sandbox-exec boundary")
-	}
-	clearToolchainTestEnv(t)
-	useRealSandboxProbe(t)
-	refusingSandboxStandin(t, "unusable")
-	t.Setenv("PATH", emptyHostPath(t))
-	base := t.TempDir()
-	unusable := filepath.Join(base, "unusable-tools")
-	good, goodMake := candidateMakeDir(t, base, "good-tools")
-	writeRealScript(t, filepath.Join(unusable, "make"), "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'GNU Make 4.3'; fi\n")
-
-	// Bad first, good second: the second candidate wins.
-	tk, wt, tmp := unitToolchainTeamWithDirs(t, "", []string{unusable, good})
-	res, err := tk.prepareToolchain(context.Background(), []string{"make", "all"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil, nil, nil)
-	if err != nil {
-		t.Fatalf("the usable configured make must win after the boundary refusal: %v", err)
-	}
-	defer res.Close()
-	if res.Launch[0] != goodMake {
-		t.Fatalf("launch = %v, want the second configured candidate %q", res.Launch, goodMake)
-	}
-
-	// Good first, unusable second: the first wins without the second.
-	good2, good2Make := candidateMakeDir(t, base, "good-tools-2")
-	unusable2 := filepath.Join(base, "unusable-tools-2")
-	writeRealScript(t, filepath.Join(unusable2, "make"), "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'GNU Make 4.3'; fi\n")
-	tk2, wt2, tmp2 := unitToolchainTeamWithDirs(t, "", []string{good2, unusable2})
-	res2, err := tk2.prepareToolchain(context.Background(), []string{"make", "all"}, wt2, tmp2, []string{"TMPDIR=" + tmp2}, nil, nil, nil)
-	if err != nil {
-		t.Fatalf("the usable first candidate must win without the second: %v", err)
-	}
-	defer res2.Close()
-	if res2.Launch[0] != good2Make {
-		t.Fatalf("launch = %v, want the first configured candidate %q", res2.Launch, good2Make)
-	}
-
-	// Every candidate refused: pre-start failure naming both phases and
-	// causes.
-	tk3, wt3, tmp3 := unitToolchainTeamWithDirs(t, "", []string{unusable, unusable2})
-	_, err = tk3.prepareToolchain(context.Background(), []string{"make", "all"}, wt3, tmp3, []string{"TMPDIR=" + tmp3}, nil, nil, nil)
-	if err == nil {
-		t.Fatal("every candidate refused must fail the command pre-start")
-	}
-	if n := strings.Count(err.Error(), "sandbox refused the marked program"); n != 2 {
-		t.Fatalf("refusal must record both candidates' causes, got %d: %v", n, err)
-	}
-}
-
 // TestConfiguredDirsUpdateAndRemovalFollowSnapshot pins the frozen
 // snapshot as the one effective state: a configured directory is selected
 // once published, a broken later entry falls through to the usable one,
@@ -173,6 +122,11 @@ func TestConfiguredDirsUpdateAndRemovalFollowSnapshot(t *testing.T) {
 	t.Setenv("PATH", emptyHostPath(t))
 	base := t.TempDir()
 	configured, configuredNode := candidateNodeDir(t, base, "configured-tools", "v"+execprep.DefaultNodeVersion)
+	canonicalConfiguredNode, err := filepath.EvalSymlinks(configuredNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	broken, _ := candidateNodeDir(t, base, "broken-tools", "v20.18.0")
 
 	cachePath := filepath.Join(t.TempDir(), "tools")
@@ -216,7 +170,7 @@ func TestConfiguredDirsUpdateAndRemovalFollowSnapshot(t *testing.T) {
 	// supply.
 	publish(1, configured)
 	sel = selectEntry("published")
-	if sel.Source != execprep.SourceHost || sel.Entry != configuredNode {
+	if sel.Source != execprep.SourceHost || sel.Entry != canonicalConfiguredNode {
 		t.Fatalf("published selection = %+v, want the configured host node %q", sel, configuredNode)
 	}
 
@@ -224,7 +178,7 @@ func TestConfiguredDirsUpdateAndRemovalFollowSnapshot(t *testing.T) {
 	// wins.
 	publish(2, broken, configured)
 	sel = selectEntry("updated")
-	if sel.Source != execprep.SourceHost || sel.Entry != configuredNode {
+	if sel.Source != execprep.SourceHost || sel.Entry != canonicalConfiguredNode {
 		t.Fatalf("updated selection = %+v, want the usable configured node %q", sel, configuredNode)
 	}
 
@@ -236,12 +190,7 @@ func TestConfiguredDirsUpdateAndRemovalFollowSnapshot(t *testing.T) {
 	}
 }
 
-// TestMemberLaunchConfiguredDevToolLeadsPath launches a member through the
-// real product entry with a locally controlled model CLI stand-in (the
-// only replaced part): the configured development tool the frozen
-// directories carry is verified through the shared strategy, its exact
-// entry travels as the read grant, and the member resolves it ahead of the
-// ambient PATH.
+// TestMemberLaunchConfiguredDevToolLeadsPath uses the real member launch with a local model fixture.
 func TestMemberLaunchConfiguredDevToolLeadsPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("this fixture drives the Unix bubblewrap/sandbox-exec boundary")
@@ -250,21 +199,27 @@ func TestMemberLaunchConfiguredDevToolLeadsPath(t *testing.T) {
 	useRealSandboxProbe(t)
 	t.Setenv("PATH", emptyHostPath(t))
 	base := t.TempDir()
-	makeDir, makeBin := candidateMakeDir(t, base, "buildtools")
+	toolDir := filepath.Join(base, "buildtools")
+	entry := filepath.Join(toolDir, "univtool")
+	writeRealScript(t, entry, "#!/bin/sh\necho \"univtool-ok args=$*\"\n")
+	entry, err := filepath.EvalSymlinks(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	tm, sink := cv1164Team(t, filepath.Join(t.TempDir(), "tools"))
-	tm.job.ToolchainDirs = &p.ToolchainDirs{Revision: 1, Dirs: []string{makeDir}}
-	bin := cv1164ModelCLI(t, "echo \"make=$(command -v make)\"\nmake --version\n")
+	tm.job.ToolchainDirs = &p.ToolchainDirs{Revision: 1, Dirs: []string{toolDir}}
+	bin := cv1164ModelCLI(t, "echo \"tool=$(command -v univtool)\"\nunivtool member-build\n")
 	wt := t.TempDir()
 	if err := cv1164Run(t, tm, "w1", bin, wt); err != nil {
 		t.Fatalf("real member launch: %v; notes: %v", err, cv1164Notes(sink))
 	}
 	report := cv1164Report(t, tm, "w1")
-	if !strings.Contains(report, "make="+makeBin) {
-		t.Fatalf("member did not resolve the configured make: report:\n%s", report)
+	if !strings.Contains(report, "tool="+entry) {
+		t.Fatalf("member did not resolve the configured tool: report:\n%s", report)
 	}
-	if !strings.Contains(report, "GNU Make 4.3 ("+makeBin+")") {
-		t.Fatalf("member did not run the configured make: report:\n%s", report)
+	if !strings.Contains(report, "univtool-ok args=member-build") {
+		t.Fatalf("member did not run the configured tool: report:\n%s", report)
 	}
 	t.Logf("member launch report (configured dev tool):\n%s", report)
 }
@@ -328,54 +283,29 @@ func TestStageDevToolBinOnlyOnMutualShadowing(t *testing.T) {
 	}
 }
 
-// TestMemberShellResolvesSelectedEntriesAcrossShadowedDirs drives the real
-// member entry (#1198): A's make is refused by the real boundary and B's
-// make is selected, while A's cmake is selected. A shell string inside the
-// member must resolve make to B's selected entry — never A's refused one
-// just because A also holds the selected cmake — and cmake to A's entry.
-func TestMemberShellResolvesSelectedEntriesAcrossShadowedDirs(t *testing.T) {
+// TestMemberShellUsesConfiguredDirectoryOrder proves that a shell sees
+// the configured precedence for each executable it finds.
+func TestMemberShellUsesConfiguredDirectoryOrder(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("this fixture drives the Unix bubblewrap/sandbox-exec boundary")
 	}
-	useRealSandboxProbe(t)
-	refusingSandboxStandin(t, "broken-make")
+	clearToolchainTestEnv(t)
 	t.Setenv("PATH", emptyHostPath(t))
 	base := t.TempDir()
 	dirA := filepath.Join(base, "dir-a")
-	brokenMake := filepath.Join(dirA, "make")
-	writeRealScript(t, brokenMake, "#!/bin/sh\nexit 3\n")
-	cmakeBin := filepath.Join(dirA, "cmake")
-	writeRealScript(t, cmakeBin, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo \"cmake version 3.29 ($0)\"; fi\n")
-	_, makeBin := candidateMakeDir(t, base, "dir-b")
-
+	dirB := filepath.Join(base, "dir-b")
+	writeRealScript(t, filepath.Join(dirA, "make"), "#!/bin/sh\necho from-first-make\n")
+	writeRealScript(t, filepath.Join(dirB, "make"), "#!/bin/sh\necho from-second-make\n")
+	writeRealScript(t, filepath.Join(dirB, "cmake"), "#!/bin/sh\necho from-second-cmake\n")
 	tm, sink := cv1164Team(t, filepath.Join(t.TempDir(), "tools"))
-	tm.job.ToolchainDirs = &p.ToolchainDirs{Revision: 1, Dirs: []string{dirA, filepath.Dir(makeBin)}}
-	bin := cv1164ModelCLI(t, "echo \"make=$(command -v make)\"\nmake --version\necho \"cmake=$(command -v cmake)\"\ncmake --version\n")
-	wt := t.TempDir()
-	if err := cv1164Run(t, tm, "w1", bin, wt); err != nil {
+	tm.job.ToolchainDirs = &p.ToolchainDirs{Revision: 1, Dirs: []string{dirA, dirB}}
+	bin := cv1164ModelCLI(t, "make all\ncmake build")
+	if err := cv1164Run(t, tm, "w1", bin, t.TempDir()); err != nil {
 		t.Fatalf("real member launch: %v; notes: %v", err, cv1164Notes(sink))
 	}
 	report := cv1164Report(t, tm, "w1")
-	t.Logf("member launch report (shadowed dirs):\n%s", report)
-	if strings.Contains(report, brokenMake) {
-		t.Fatalf("the shell resolved the refused A make; report:\n%s", report)
-	}
-	if !strings.Contains(report, "GNU Make 4.3") {
-		t.Fatalf("the shell must actually run the selected make; report:\n%s", report)
-	}
-	// The staged entries are the isolation: each command name resolves
-	// through one symlink to exactly the entry the shared candidate strategy
-	// verified — B's make, never A's refused one beside A's selected cmake.
-	for name, want := range map[string]string{"make": makeBin, "cmake": cmakeBin} {
-		got, err := os.Readlink(fieldValue(report, name))
-		if err != nil {
-			t.Fatalf("staged %s: %v", name, err)
-		}
-		if got != want {
-			t.Fatalf("staged %s links to %q, want the selected entry %q", name, got, want)
-		}
-	}
-	if !strings.Contains(report, "cmake version 3.29") {
-		t.Fatalf("the shell must actually run the selected cmake; report:\n%s", report)
+	if !strings.Contains(report, "from-first-make") || strings.Contains(report, "from-second-make") ||
+		!strings.Contains(report, "from-second-cmake") {
+		t.Fatalf("shell did not follow configured PATH order:\n%s", report)
 	}
 }

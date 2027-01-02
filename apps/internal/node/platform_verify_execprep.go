@@ -15,11 +15,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
@@ -203,15 +205,33 @@ func prepareVerifyCommand(ctx context.Context, work, scratch string, env, argv [
 	})
 }
 
-// verifyReadGrants bounds read access to the selected toolchain runtime.
-func verifyReadGrants(prepared execprep.Result) []string {
+// verifyReadGrants grants read access to selected managed releases and
+// the verified runtime files of selected macOS host tools.
+func verifyReadGrants(prepared execprep.Result, work, scratch string) ([]string, error) {
 	var out []string
+	seen := map[string]bool{}
 	for _, sel := range prepared.Selections {
-		if sel.Release != "" {
-			out = append(out, sel.Release)
-		} else {
-			out = append(out, team.SandboxHostToolReads(sel)...)
+		var reads []string
+		switch {
+		case sel.Release != "":
+			reads = []string{sel.Release}
+		case runtime.GOOS == "darwin" && sel.Tool == toolenv.Go && sel.Source == execprep.SourceHost:
+			if goRoot, ok := procenv.GoRootForExe(sel.Entry); ok {
+				validated, err := procenv.TrustedToolDirs([]string{goRoot}, work, []string{scratch})
+				if err != nil {
+					return nil, fmt.Errorf("verify sandbox host Go root: %w", err)
+				}
+				reads = []string{sel.Entry, validated[0]}
+			}
+		default:
+			reads = team.SandboxHostToolReads(sel)
+		}
+		for _, root := range reads {
+			if root != "" && !seen[root] {
+				seen[root] = true
+				out = append(out, root)
+			}
 		}
 	}
-	return out
+	return out, nil
 }

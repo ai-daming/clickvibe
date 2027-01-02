@@ -521,8 +521,9 @@ func TestCLIPathObservationsOwnVersions(t *testing.T) {
 
 // The toolchain probe checks known tool names at their concrete paths,
 // follows a symlinked tool (a JDK's java/javac links), uses each tool's own
-// version argv, reads stderr version output (`java -version`), and never
-// reports a non-tool entry such as a codex binary as a toolchain tool.
+// version argv, reads stderr version output (`java -version`), inventories
+// unknown executables by wire-safe name only (#1220, no version), and never
+// reports an AI CLI identity such as a codex binary as a toolchain tool.
 func TestToolchainPathsConcreteToolsAndVersions(t *testing.T) {
 	dir := t.TempDir()
 	// go: version argv is `version`, stdout.
@@ -540,7 +541,7 @@ echo "javac 21.0.1"`)
 	}
 	// codex in a toolchain dir is never reported as a tool.
 	scriptFixture(t, filepath.Join(dir, "codex"), `echo "codex 9.9"`)
-	// An unsupported entry is never reported.
+	// An unsupported entry is inventoried by name only, without a version.
 	scriptFixture(t, filepath.Join(dir, "my-tool"), `echo "my-tool 1.0"`)
 
 	res := probeToolchainDecls(context.Background(), probeConfig(t, []string{dir}, nil).declaredProbePaths(p.PathKindToolchain), t.TempDir(), nil)
@@ -555,8 +556,18 @@ echo "javac 21.0.1"`)
 	for _, tool := range obs.Tools {
 		got[tool.Name] = tool.Version
 	}
-	if len(got) != 3 || got["go"] != "go version go1.99 fixture" || got["java"] != `openjdk version "21.0.1" fixture` || got["javac"] != "javac 21.0.1" {
-		t.Fatalf("toolchain tools = %+v, want go/java(stderr)/javac(symlink) with their own versions and nothing else", obs.Tools)
+	if len(got) != 4 || got["go"] != "go version go1.99 fixture" || got["java"] != `openjdk version "21.0.1" fixture` || got["javac"] != "javac 21.0.1" {
+		t.Fatalf("toolchain tools = %+v, want go/java(stderr)/javac(symlink) with their own versions", obs.Tools)
+	}
+	if got["my-tool"] != "" {
+		t.Fatalf("unknown entry my-tool = %q, want inventoried by name only with no version", got["my-tool"])
+	}
+	var names []string
+	for _, tool := range obs.Tools {
+		names = append(names, tool.Name)
+	}
+	if strings.Join(names, ",") != "go,java,javac,my-tool" {
+		t.Fatalf("tools order = %v, want known tools in known order then the sorted inventory", names)
 	}
 	// The tool layout itself must satisfy the wire contract.
 	caps := p.RunnerCapabilities{CustomPaths: res}

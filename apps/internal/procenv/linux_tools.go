@@ -18,7 +18,6 @@ package procenv
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -110,6 +109,7 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 	}
 
 	// Independently authorized installation roots are explicit grants.
+	var explicitDirs []string
 	for i, raw := range authorizedRoots {
 		if strings.TrimSpace(raw) == "" {
 			continue
@@ -128,11 +128,20 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		if err := linuxVerifyRootBoundary(real, work); err != nil {
 			return LinuxTool{}, err
 		}
+		explicitDirs = append(explicitDirs, clean, real)
 		recordRoot(real)
 		addRootMount(real, real)
 		if clean != real {
 			addRootMount(real, clean)
 		}
+	}
+	insideExplicit := func(path string) bool {
+		for _, dir := range explicitDirs {
+			if linuxPathContains(dir, path) {
+				return true
+			}
+		}
+		return false
 	}
 
 	// Trusted controlled tool directories: bind each safe directory as
@@ -209,6 +218,7 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		if len(entries) > maxToolDirEntries {
 			entries = entries[:maxToolDirEntries]
 		}
+		explicitDir := insideExplicit(dir.clean) || insideExplicit(dir.real)
 		for _, entry := range entries {
 			if budget <= 0 {
 				break
@@ -227,12 +237,21 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 			if err != nil || !realFI.Mode().IsRegular() {
 				continue
 			}
+			if explicitDir && (insideExplicit(realExe) || linuxSystemRuntime(realExe) ||
+				toolDirsRefuseCredential(realExe) != "") {
+				continue // Already visible, or excluded by the credential boundary.
+			}
 			for _, root := range findRootCandidatesForExe(realExe) {
-				if linuxVerifyRootBoundary(root, work) != nil {
+				if linuxVerifyRootBoundary(root, work) != nil || (explicitDir && toolDirsRefuseCredential(root) != "") {
 					continue
 				}
 				addRootWithLinks(root, links)
 				break
+			}
+			if explicitDir {
+				// The bind provides the host's own symlink. An external target
+				// is reachable only through an independently proven runtime.
+				continue
 			}
 			// The PATH spelling itself stays resolvable for descendants:
 			// the exact executable is granted at its trusted alias name
@@ -272,9 +291,13 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		if !trustedSelection && !linuxSelectedUnderTrusted(selClean, selReal, toolPath, authorizedRoots) {
 			return LinuxTool{}, &ToolPolicyError{fmt.Sprintf("linux tool selected %q is outside the trusted tool directories, worktree and authorized roots", selClean)}
 		}
+		explicitEntry := insideExplicit(selClean)
+		if explicitEntry && toolDirsRefuseCredential(selReal) != "" {
+			return LinuxTool{}, &ToolPolicyError{"trusted tool directory selection resolves into an AI CLI credential directory"}
+		}
 		pickedRoot := ""
 		for _, root := range findRootCandidatesForExe(selReal) {
-			if linuxVerifyRootBoundary(root, work) != nil {
+			if linuxVerifyRootBoundary(root, work) != nil || (explicitEntry && toolDirsRefuseCredential(root) != "") {
 				continue
 			}
 			addRootWithLinks(root, selLinks)
@@ -282,6 +305,9 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 			break
 		}
 		if pickedRoot == "" && !mb.covers(selReal) && !linuxSystemRuntime(selReal) {
+			if explicitEntry {
+				return LinuxTool{}, &ToolPolicyError{"trusted tool directory selection resolves outside configured directories and verified runtime roots"}
+			}
 			// Explicit trusted selection may mount an exact standalone
 			// executable target; no companion directory is inferred. The
 			// alias spelling is kept as the sandbox path when it differs, so
@@ -497,53 +523,6 @@ func findRootCandidatesForExe(realExe string) []string {
 		d = parent
 	}
 	return out
-}
-
-func regularFile(p string) bool {
-	fi, err := os.Stat(p)
-	return err == nil && fi.Mode().IsRegular()
-}
-
-func regularExecutable(p string) bool {
-	fi, err := os.Stat(p)
-	return err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
-}
-
-func directory(p string) bool {
-	fi, err := os.Stat(p)
-	return err == nil && fi.IsDir()
-}
-
-func readSmallFile(p string, max int64) ([]byte, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, max+1))
-}
-
-// isGoRoot verifies the Go distribution layout: VERSION naming a go1.x
-// release, bin/go, pkg/tool and src.
-func isGoRoot(dir, realExe string) bool {
-	if !regularExecutable(filepath.Join(dir, "bin", "go")) ||
-		!directory(filepath.Join(dir, "pkg", "tool")) ||
-		!directory(filepath.Join(dir, "src")) {
-		return false
-	}
-	if realExe != "" {
-		rel, err := filepath.Rel(dir, realExe)
-		if err != nil || !filepath.IsLocal(rel) || !strings.HasPrefix(filepath.ToSlash(rel), "bin/") {
-			return false
-		}
-	}
-	raw, err := readSmallFile(filepath.Join(dir, "VERSION"), 64)
-	if err != nil {
-		return false
-	}
-	line, _, _ := strings.Cut(string(raw), "\n")
-	line = strings.TrimSpace(line)
-	return len(line) > 2 && strings.HasPrefix(line, "go") && line[2] >= '0' && line[2] <= '9'
 }
 
 // isNodeRoot verifies a dedicated Node installation: bin/node,
