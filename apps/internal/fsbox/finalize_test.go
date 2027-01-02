@@ -179,6 +179,10 @@ func TestLiveSyntheticRootAndAncestorsReadOnly(t *testing.T) {
 	if err := os.WriteFile(roFile, []byte("authorized"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	inner, err := Argv([]string{"sh", "-c", "echo ok-nested"}, Spec{Dir: work, SystemRuntime: true})
+	if err != nil {
+		t.Fatalf("inner Argv: %v", err)
+	}
 	out, err := runIn(t, Spec{
 		Dir:      work,
 		ReadOnly: []string{roFile},
@@ -193,8 +197,7 @@ if touch /usr/local/deep/probe 2>/dev/null; then echo FAIL-mask-deep; else echo 
 touch /scratch/marker && echo ok-tmpfs-write || echo FAIL-tmpfs
 touch /dev/shm/marker && echo ok-shm-write || echo FAIL-shm
 echo "work-$(date +%s)" > out.txt && echo ok-work-write || echo FAIL-work
-bwrap --die-with-parent --unshare-pid --tmpfs / --proc /proc --dev /dev --perms 0555 --tmpfs /tmp --ro-bind /usr /usr --ro-bind /bin /bin --symlink usr/lib64 /lib64 -- /usr/bin/sh -c 'echo ok-nested'
-`})
+` + "PATH=/usr/bin:/bin " + escapeSh(inner)})
 	if err != nil {
 		t.Fatalf("sandbox run failed: %v", err)
 	}

@@ -98,6 +98,9 @@ func transferHomeEntry(src, dst *os.Root, entry fs.DirEntry, path string, promot
 	}
 	mode := fs.FileMode(0o600) | opened.Mode().Perm()&0o100
 	if promote {
+		if metadata, err := isHomeOverlayMetadata(file); metadata || err != nil {
+			return err
+		}
 		previous, err := dst.Lstat(name)
 		switch {
 		case err == nil:

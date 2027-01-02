@@ -69,10 +69,11 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 	// reads the baseline and never promotes artifacts back into it.
 	if project := req.Binding.Project; project != "" {
 		if cachePath := gocache.FromContext(ctx); cachePath != "" {
-			home := filepath.Join(scratch, "home")
-			ph, perr := gocache.PrepareProjectHome(cachePath, project, home, work, scratch)
-			if ph != nil {
-				defer ph.Close()
+			var closeHome func()
+			var perr error
+			ctx, closeHome, perr = prepareVerifyProjectHome(ctx, cachePath, project, work, scratch)
+			if closeHome != nil {
+				defer closeHome()
 			}
 			if perr != nil {
 				logger := c.bgLog
@@ -329,7 +330,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	// the ambient TMPDIR — which on a managed worker hosts every sibling
 	// attempt's workspace — stays out of reach.
 	readable := verifyReadGrants(accepted)
-	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, toolPath, readable)
+	boxed, err := verifySandboxWithHome(pctx, argv, work, []string{scratch}, toolPath, readable)
 	if err != nil {
 		// A deterministic policy refusal of the requested command itself
 		// (procenv.ToolPolicyError: an unauthorized selected executable,
@@ -380,7 +381,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 			}
 			restoreLaunch[0] = exe0
 		}
-		restoreBoxed, rerr := verifySandboxArgv(restoreLaunch, work, []string{scratch}, toolPath, readable)
+		restoreBoxed, rerr := verifySandboxWithHome(pctx, restoreLaunch, work, []string{scratch}, toolPath, readable)
 		if rerr != nil {
 			return preStartVerifyCommand(cmd, verifyPrepPrefix,
 				"dependency restore filesystem isolation unavailable: "+rerr.Error()+"; original command did not run")

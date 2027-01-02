@@ -1,15 +1,11 @@
-//go:build darwin || linux
+//go:build darwin
 
 package team
 
 import (
 	"context"
-	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
-	"syscall"
 	"testing"
 	"time"
 
@@ -48,27 +44,10 @@ func TestProjectHomeFormalChecksPromotion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Filesystems without reflink must take the explicit cold path while
-	// keeping the sandbox and batch semantics above.
 	probeHome := filepath.Join(t.TempDir(), "home")
 	probe, err := gocache.PrepareProjectHome(buildCache, project, probeHome)
 	if err != nil {
-		if runtime.GOOS != "linux" || !errors.Is(err, syscall.ENOTSUP) && !errors.Is(err, syscall.EXDEV) && !errors.Is(err, syscall.ENOTTY) && !errors.Is(err, syscall.EINVAL) {
-			t.Fatal(err)
-		}
-		t.Logf("native filesystem clone unavailable: %v", err)
-		fallback, err := newTeam().memberEnv(&member{id: "worker"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		fallbackHome := envValue(fallback, "HOME")
-		if err := os.WriteFile(filepath.Join(fallbackHome, "private"), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(filepath.Join(fallbackHome, ".cache", "asset-builder", "font")); !errors.Is(err, fs.ErrNotExist) {
-			t.Fatalf("fallback contains a partial snapshot: %v", err)
-		}
-		return
+		t.Fatal(err)
 	}
 	probe.Close()
 

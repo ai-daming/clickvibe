@@ -22,6 +22,10 @@ import (
 )
 
 var verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+	return buildVerifySandboxArgv(argv, work, writable, toolPath, readable, nil)
+}
+
+func buildVerifySandboxArgv(argv []string, work string, writable, toolPath, readable []string, overlay *fsbox.Overlay) ([]string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, fmt.Errorf("verify sandbox: empty argv")
 	}
@@ -52,6 +56,7 @@ var verifySandboxArgv = func(argv []string, work string, writable, toolPath, rea
 		Dir:           work,
 		Writable:      writable,
 		SystemRuntime: true,
+		Overlay:       overlay,
 	}
 	for _, m := range tool.Mounts {
 		if m.Host == m.Box {

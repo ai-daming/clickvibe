@@ -38,6 +38,26 @@ func PrepareProjectHome(cachePath, project, home string, protected ...string) (*
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		return nil, homeCacheError("clone", syscall.ENOTSUP)
 	}
+	h, err := openProjectHome(cachePath, project, home, protected)
+	if err != nil {
+		return nil, err
+	}
+	reader, err := leaseOn(h.project, leaseShared)
+	if err != nil {
+		h.Close()
+		return nil, homeCacheError("snapshot lease", err)
+	}
+	h.home, err = cloneProjectHome(h.baseline, home)
+	_ = reader.Close()
+	if err != nil {
+		h.Close()
+		return nil, homeCacheError("clone", err)
+	}
+	h.touch()
+	return h, nil
+}
+
+func openProjectHome(cachePath, project, home string, protected []string) (*ProjectHome, error) {
 	layout := ToolsLayout(cachePath)
 	if err := validateHomeLocations(cachePath, layout.Path, home, protected); err != nil {
 		return nil, homeCacheError("initialize", err)
@@ -57,20 +77,12 @@ func PrepareProjectHome(cachePath, project, home string, protected ...string) (*
 		h.Close()
 		return nil, homeCacheError("initialize", err)
 	}
-	reader, err := leaseOn(h.project, leaseShared)
-	if err != nil {
-		h.Close()
-		return nil, homeCacheError("snapshot lease", err)
-	}
-	h.home, err = cloneProjectHome(h.baseline, home)
-	_ = reader.Close()
-	if err != nil {
-		h.Close()
-		return nil, homeCacheError("clone", err)
-	}
+	return h, nil
+}
+
+func (h *ProjectHome) touch() {
 	now := time.Now()
 	_ = h.project.Chtimes(".", now, now)
-	return h, nil
 }
 
 func validateHomeLocations(cachePath, cache, home string, protected []string) error {

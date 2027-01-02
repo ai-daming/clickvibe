@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
@@ -32,49 +33,50 @@ func (t *team) seedMemberHome(home string) error {
 	if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	snapshot, err := t.projectHome(home)
-	if snapshot != nil {
-		snapshot.Close()
-		return nil
-	}
-	if err != nil {
-		t.homeCacheNote(context.Background(), err)
+	if runtime.GOOS != "linux" {
+		snapshot, err := t.projectHome(home)
+		if snapshot != nil {
+			snapshot.Close()
+			return nil
+		}
+		if err != nil {
+			t.homeCacheNote(context.Background(), err)
+		}
 	}
 	return os.MkdirAll(home, 0o700)
 }
 
-func (t *team) startCheckHome(ctx context.Context) (env []string, promote, closeHome func(), err error) {
+type checkHome struct {
+	context context.Context
+	env     []string
+	promote func()
+	close   func()
+}
+
+func (t *team) startCheckHome(ctx context.Context) (checkHome, error) {
 	if err := os.MkdirAll(t.dir, 0o700); err != nil {
-		return nil, nil, nil, fmt.Errorf("prepare private check HOME: %s", t.checkDiagnostic(err.Error()))
+		return checkHome{}, fmt.Errorf("prepare private check HOME: %s", t.checkDiagnostic(err.Error()))
 	}
 	scratch, err := os.MkdirTemp(t.dir, "check-home-")
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("prepare private check HOME: %s", t.checkDiagnostic(err.Error()))
+		return checkHome{}, fmt.Errorf("prepare private check HOME: %s", t.checkDiagnostic(err.Error()))
 	}
 	home := filepath.Join(scratch, "home")
-	snapshot, err := t.projectHome(home)
+	ctx, promote, release, err := t.prepareCheckHome(ctx, home)
 	if err != nil {
-		t.homeCacheNote(ctx, err)
+		_ = os.RemoveAll(scratch)
+		return checkHome{}, err
 	}
-	closeHome = func() {
-		if snapshot != nil {
-			snapshot.Close()
-		}
+	closeHome := func() {
+		release()
 		_ = os.RemoveAll(scratch)
 	}
-	env, err = t.prepareHomeEnv("@checks", home, filepath.Join(scratch, "tmp"), filepath.Join(t.dir, "artifacts", "@checks"))
+	env, err := t.prepareHomeEnv("@checks", home, filepath.Join(scratch, "tmp"), filepath.Join(t.dir, "artifacts", "@checks"))
 	if err != nil {
 		closeHome()
-		return nil, nil, nil, err
+		return checkHome{}, err
 	}
-	if snapshot != nil {
-		promote = func() {
-			if err := snapshot.Promote(); err != nil {
-				t.homeCacheNote(ctx, err)
-			}
-		}
-	}
-	return env, promote, closeHome, nil
+	return checkHome{context: ctx, env: env, promote: promote, close: closeHome}, nil
 }
 
 func (t *team) homeCacheNote(ctx context.Context, err error) {

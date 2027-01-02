@@ -58,6 +58,9 @@ import (
 // Every field is an explicit grant; paths left out are invisible to the
 // sandboxed process and its descendants.
 type Spec struct {
+	// Overlay mounts a private writable view of a managed HOME.
+	Overlay *Overlay
+
 	// Dir is the working directory of the command. It is writable unless
 	// ReadOnlyDir is set, in which case it is bound read-only and nothing
 	// inside it may be granted as Writable. Dir must not be the home
@@ -197,6 +200,11 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if spec.Overlay != nil {
+		if err := validateOverlay(*spec.Overlay, l); err != nil {
+			return nil, err
+		}
+	}
 	if err := checkTool(); err != nil {
 		return nil, err
 	}
@@ -265,6 +273,9 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 	}
 	for _, b := range l.rebindRW {
 		out = append(out, "--bind", b.host, b.box)
+	}
+	if spec.Overlay != nil {
+		out = appendOverlay(out, *spec.Overlay)
 	}
 	// Symlinks are created last, after every bind, mask and re-application,
 	// so a link inside a masked tree lands on the mask and every target

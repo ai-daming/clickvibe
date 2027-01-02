@@ -1093,16 +1093,14 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 	if err := project.ValidateCheckEvidence(); err != nil {
 		return err
 	}
-	var env []string
-	var publishHome func()
+	home := checkHome{context: ctx}
 	if len(project.Checks) > 0 {
-		var closeHome func()
 		var err error
-		env, publishHome, closeHome, err = t.startCheckHome(ctx)
+		home, err = t.startCheckHome(ctx)
 		if err != nil {
 			return err
 		}
-		defer closeHome()
+		defer home.close()
 	}
 	var passed, scopes []string
 	for i, argv := range project.Checks {
@@ -1111,7 +1109,7 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		if t.models.TimeoutSeconds > 0 {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 		}
-		cctx, cancel := context.WithTimeout(ctx, timeout)
+		cctx, cancel := context.WithTimeout(home.context, timeout)
 		// Environment-fact derivation (issue #1020): re-derived before each
 		// actual check from that step's argv, zero-based index and the current
 		// copy, so a check that changes a declaration (e.g. rewrites
@@ -1146,7 +1144,7 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
 		var observedCommit string
 		meta := checkEvidenceRun{Index: i, Phase: phase, Baseline: baseline, ObservedCommit: &observedCommit,
-			Requirement: requirement, RequirementErr: requirementErr, Families: families, Env: env}
+			Requirement: requirement, RequirementErr: requirementErr, Families: families, Env: home.env}
 		if cfg, ok := project.CheckEvidence[i]; ok {
 			desc = t.checkDiagnostic(desc)
 			meta.Config = cfg
@@ -1202,8 +1200,8 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			scopes = append(scopes, t.checkDiagnostic(fmt.Sprintf("check %d evidence scope: %s", i, checkTestScope(meta.Tests))))
 		}
 	}
-	if publishHome != nil && ctx.Err() == nil {
-		publishHome()
+	if home.promote != nil && ctx.Err() == nil {
+		home.promote()
 	}
 	t.mu.Lock()
 	t.checksDesc = strings.Join(passed, "\n")
