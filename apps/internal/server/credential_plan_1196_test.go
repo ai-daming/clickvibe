@@ -87,11 +87,12 @@ func TestModelQuotaPlansReadContract1196(t *testing.T) {
 	}
 }
 
-// TestModelQuotaPlansWriteSkeleton1196 pins the write skeleton: the
-// same-site mutation contract at the gate, full command validation, and
-// the 501 that never pretends a confirmation succeeded — the read-back
-// after every attempt still shows revision 0.
-func TestModelQuotaPlansWriteSkeleton1196(t *testing.T) {
+// TestModelQuotaPlansWriteContract1196 pins the write contract at the HTTP
+// boundary: the same-site mutation contract at the gate, full command
+// validation, and — since the store wave — 200-with-read-back on success,
+// 409-with-current-revision on a revision mismatch, and nothing written on
+// any rejection.
+func TestModelQuotaPlansWriteContract1196(t *testing.T) {
 	t.Parallel()
 	s, h := credentialEnvToken(t, credentialRunnerToken, "")
 	s.EnableConsoleLogin()
@@ -116,8 +117,14 @@ func TestModelQuotaPlansWriteSkeleton1196(t *testing.T) {
 	r.AddCookie(&http.Cookie{Name: consoleSessionCookie, Value: session})
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
-	if w.Code != http.StatusNotImplemented {
+	// The command carries revision 1; the empty store's revision is 0, so
+	// the honest answer is the 409 conflict with the current revision —
+	// never a silent overwrite and never a pretend success.
+	if w.Code != http.StatusConflict {
 		t.Fatalf("session write: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"revision":0`) {
+		t.Fatalf("409 body does not carry the current revision: %s", w.Body.String())
 	}
 	r = httptest.NewRequest("PUT", modelQuotaPlansPath, strings.NewReader(planCommand(t, valid)))
 	r.Header.Set("Content-Type", "application/json")
@@ -138,22 +145,30 @@ func TestModelQuotaPlansWriteSkeleton1196(t *testing.T) {
 		t.Fatalf("non-JSON session write: %d %s", w.Code, w.Body.String())
 	}
 
-	// A valid command is fully validated — and then 501, never 200.
+	// A valid but stale-revision command is fully validated — and then
+	// answered 409 with the current revision, never 200.
 	w = planReq(t, h, "PUT", planCommand(t, valid), true,
 		map[string]string{"Content-Type": "application/json"})
-	if w.Code != http.StatusNotImplemented {
+	if w.Code != http.StatusConflict {
 		t.Fatalf("valid command: %d %s", w.Code, w.Body.String())
 	}
 	if cc := w.Header().Get("Cache-Control"); cc != "no-store" {
-		t.Fatalf("write 501 cache-control: %q", cc)
+		t.Fatalf("write 409 cache-control: %q", cc)
 	}
-	if !strings.Contains(w.Body.String(), "尚未实现") {
-		t.Fatalf("501 body does not state the skeleton scope: %s", w.Body.String())
+	if !strings.Contains(w.Body.String(), `"revision":0`) {
+		t.Fatalf("409 body does not carry the current revision: %s", w.Body.String())
+	}
+
+	// An omitted revision is a malformed command even though revision 0
+	// is a real value: absence is rejected during decoding, separately.
+	w = planReq(t, h, "PUT", `{"action":"confirm","credential_ids":["`+credentialID(strings.Repeat("ab", 32))+`"]}`, true,
+		map[string]string{"Content-Type": "application/json"})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("omitted revision: %d %s", w.Code, w.Body.String())
 	}
 
 	// Every rejected command answers 400 and never reaches a write.
 	invalid := []ModelQuotaPlanCommand{
-		{Action: ModelQuotaPlanActionConfirm, CredentialIDs: []string{credentialID(strings.Repeat("ab", 32))}},                                                                 // revision 0
 		{Revision: 1, Action: "drop", CredentialIDs: []string{credentialID(strings.Repeat("ab", 32))}},                                                                         // unknown action
 		{Revision: 1, Action: ModelQuotaPlanActionConfirm},                                                                                                                     // no credentials
 		{Revision: 1, Action: ModelQuotaPlanActionConfirm, CredentialIDs: []string{"not-an-id"}},                                                                               // bad ID shape
