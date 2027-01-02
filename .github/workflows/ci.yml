@@ -17,6 +17,8 @@ on:
       - '.node-version'
       - 'scripts/sync-embedded-protocols.sh'
       - 'scripts/go-test-shard.sh'
+      - 'scripts/ci-reuse.sh'
+      - 'scripts/ci-probe.sh'
   pull_request:
     paths: *app_paths
 
@@ -40,6 +42,13 @@ jobs:
   web-and-build:
     name: Web, Vet, and Build
     runs-on: ubuntu-latest
+    # Minimal read scope for the reuse decision (pulls/actions/commits APIs).
+    # Explicit even under a permissive default so a restricted default
+    # repository still activates reuse instead of silently falling back.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     defaults:
       run:
         working-directory: apps
@@ -144,8 +153,13 @@ jobs:
         run: ../scripts/ci-probe.sh "$RUNNER_TEMP/ci-reuse-probe.txt"
       - id: reuse
         name: Decide CI reuse
+        # Only a dev/main push consumes GitHub APIs for the reuse decision.
+        # A pull_request checkout never reads the API: the script's push-only
+        # guard falls back before any request, and the token env is empty by
+        # conditional expression — the step itself still runs so its source
+        # stays positively checked.
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: ../scripts/ci-reuse.sh 'Go Core & Host' "$RUNNER_TEMP/ci-reuse-probe.txt"
       - name: Test core packages with race detector
         if: ${{ steps.reuse.outputs.skip != 'true' }}
@@ -161,6 +175,10 @@ jobs:
   go-server:
     name: Go Server (${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -182,7 +200,7 @@ jobs:
       - id: reuse
         name: Decide CI reuse
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: ../scripts/ci-reuse.sh 'Go Server (${{ matrix.shard }}/2)' "$RUNNER_TEMP/ci-reuse-probe.txt"
       - name: Test Server with race detector
         if: ${{ steps.reuse.outputs.skip != 'true' }}
@@ -192,6 +210,10 @@ jobs:
   go-team:
     name: Go Team (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -220,7 +242,7 @@ jobs:
       - id: reuse
         name: Decide CI reuse
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: ../scripts/ci-reuse.sh 'Go Team (${{ matrix.shard }}/3)' "$RUNNER_TEMP/ci-reuse-probe.txt"
       - name: Test Team with race detector
         if: ${{ steps.reuse.outputs.skip != 'true' }}
@@ -230,6 +252,10 @@ jobs:
   go-integration:
     name: Go Integration (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -258,7 +284,7 @@ jobs:
       - id: reuse
         name: Decide CI reuse
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: ../scripts/ci-reuse.sh 'Go Integration (${{ matrix.shard }}/3)' "$RUNNER_TEMP/ci-reuse-probe.txt"
       - name: Test integration
         if: ${{ steps.reuse.outputs.skip != 'true' }}
