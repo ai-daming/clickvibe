@@ -269,7 +269,8 @@ func TestCapabilityStateSharedMatcher(t *testing.T) {
 		{entry, req(CapabilityKindModelLogin, "zhipu"), CapabilityUnknown},
 		{entry, req(CapabilityKindModelLogin, "openai"), CapabilityReady}, // exact id match only
 		{entry, req(CapabilityKindEntry, "intake"), CapabilityUnknown},
-		{entry, req(CapabilityKindEntry, "platform-verify"), CapabilityReady},
+		// Retired entry/platform-verify: old reported ready never matches (#1187).
+		{entry, req(CapabilityKindEntry, "platform-verify"), CapabilityUnknown},
 		{entry, req(CapabilityKindEntry, "nonexistent"), CapabilityUnknown},
 		{nil, req(CapabilityKindModelLogin, "openai"), CapabilityUnknown}, // old Runner
 		{entry, nil, CapabilityUnknown},                                   // no requirement
@@ -286,5 +287,48 @@ func TestCapabilityStateSharedMatcher(t *testing.T) {
 	// A nil Intake on an otherwise present block stays unknown.
 	if got := CapabilityState(&RunnerCapabilities{}, req(CapabilityKindEntry, "intake")); got != CapabilityUnknown {
 		t.Fatalf("nil intake: %q", got)
+	}
+}
+
+func TestIsLegacyPlatformVerifyAndRetiredMatching(t *testing.T) {
+	var nilReq *CapabilityRequirement
+	if nilReq.IsLegacyPlatformVerify() {
+		t.Fatal("nil requirement must not read as legacy platform-verify")
+	}
+	legacy := &CapabilityRequirement{Kind: CapabilityKindEntry, ID: PlatformVerifyEntry}
+	if !legacy.IsLegacyPlatformVerify() {
+		t.Fatal("entry/platform-verify requirement must read as legacy platform-verify")
+	}
+	others := []*CapabilityRequirement{
+		{Kind: CapabilityKindEntry, ID: "intake"},
+		{Kind: CapabilityKindModelLogin, ID: PlatformVerifyEntry}, // kind must match
+		{Kind: CapabilityKindEntry, ID: "cvexec"},
+	}
+	for i, r := range others {
+		if r.IsLegacyPlatformVerify() {
+			t.Errorf("case %d: %v misread as legacy platform-verify", i, r)
+		}
+	}
+	// Old reported ready/unavailable for the retired entry never matches,
+	// while a model-login requirement on the same Runner still matches.
+	old := &RunnerCapabilities{
+		Entries: []EntryCapability{{ID: PlatformVerifyEntry, State: CapabilityReady}},
+	}
+	for _, state := range []string{CapabilityReady, CapabilityUnavailable} {
+		old.Entries[0].State = state
+		if got := CapabilityState(old, legacy); got != CapabilityUnknown {
+			t.Fatalf("retired platform-verify with old reported %q matched as %q", state, got)
+		}
+	}
+	if got := CapabilityState(old, &CapabilityRequirement{Kind: CapabilityKindModelLogin, ID: "zhipu"}); got != CapabilityUnknown {
+		t.Fatalf("other capability requirement misroute: %q", got)
+	}
+	intake := &RunnerCapabilities{Intake: &IntakeCapability{State: CapabilityReady}}
+	if got := CapabilityState(intake, &CapabilityRequirement{Kind: CapabilityKindEntry, ID: "intake"}); got != CapabilityReady {
+		t.Fatalf("intake matching broken: %q", got)
+	}
+	// Old heartbeat entries carrying the retired id still validate.
+	if err := old.Validate(); err != nil {
+		t.Fatalf("old heartbeat with retired entry must stay valid: %v", err)
 	}
 }

@@ -20,6 +20,10 @@ var verifySandboxArgv = func(argv []string, work string, writable, toolPath, rea
 	if err != nil {
 		return nil, err
 	}
-	grants := append([]string{exe}, readable...)
+	// The runner-owned launch acknowledgement between the applied boundary
+	// and the original argv (#1131) runs /bin/sh; it is granted as an exact
+	// read file like any selected executable, so the acknowledged launch
+	// execs inside the same boundary with no extra authorization.
+	grants := append([]string{exe, verifyAckShell}, readable...)
 	return team.SandboxArgvRead(argv, work, writable, grants)
 }

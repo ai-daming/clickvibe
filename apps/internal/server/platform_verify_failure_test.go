@@ -702,3 +702,149 @@ func TestPlatformVerifyNormalizeSaveFailureRetries(t *testing.T) {
 		t.Fatalf("the untested conclusion must reach the disk: %+v", onDisk)
 	}
 }
+
+// A receipt where the host filesystem isolation refused before the requested
+// command started (#1131: sandbox setup fails, or the sandbox wrapper itself
+// refuses to apply the isolation) is an explicit all-untested record with no
+// execution window — never a failed test. Replaying the exact same request
+// on the same candidate/platform/commands opens a fresh bounded attempt so
+// a host that can isolate again, or another suitable machine, completes it.
+func TestPlatformVerifyIsolationRefusalReceiptAllowsFreshAttempt(t *testing.T) {
+	t.Parallel()
+	const sandboxSetupCause = "filesystem isolation unavailable: sandbox executable: lstat /usr: operation not permitted"
+	const wrapperRefusalCause = "sandboxed launch: the sandbox wrapper refused to apply the filesystem isolation; the command never started: sandbox-exec: sandbox_apply: Operation not permitted"
+	for _, tc := range []struct {
+		name  string
+		cause string
+		gap   string
+	}{
+		{"sandbox setup refusal", sandboxSetupCause, "filesystem isolation unavailable before start: smoke: " + sandboxSetupCause},
+		{"wrapper apply refusal", wrapperRefusalCause, "sandboxed launch refused before start: smoke: " + wrapperRefusalCause},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _, _, binding := verifyFixture(t)
+			key := s.owner(binding.Project, binding.Issue)
+			req := verifyRequest(binding, p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH})
+			if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			_, c1 := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "0123456789abcdef")
+			if c1.Lease == "" || c1.Attempt != 1 {
+				t.Fatalf("first claim: %+v", c1)
+			}
+			receipt := p.PlatformVerifyReceipt{
+				RequestID: req.RequestID,
+				Binding:   req.Binding,
+				Attempt:   c1.Attempt,
+				Actual:    p.PlatformTarget{HostOS: req.Target.HostOS, HostArch: req.Target.HostArch},
+				Entry:     p.PlatformVerifyEntry,
+				Scope:     req.Scope,
+				Outcome:   p.PlatformVerifyUntested,
+				Commands: []p.PlatformVerifyCommandResult{{
+					Name:    req.Commands[0].Name,
+					Argv:    req.Commands[0].Argv,
+					Outcome: p.PlatformVerifyUntested,
+					Cause:   tc.cause,
+				}},
+				Cause: "smoke: " + tc.cause,
+				Gaps:  []string{tc.gap},
+			}
+			w, dec := verifyPost(t, s, p.PlatformVerifyReceiptPath, receipt, p.PlatformVerifyLeaseHeader, c1.Lease)
+			var ack p.PlatformVerifyReceiptAck
+			if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
+				t.Fatalf("%s receipt: %d %+v %v %s", tc.name, w.Code, ack, err, w.Body.String())
+			}
+			w, dec = verifyPost(t, s, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
+			var st p.PlatformVerifyStatus
+			if err := dec(&st); err != nil || st.State != p.PlatformVerifyUntested || st.Receipt == nil {
+				t.Fatalf("%s status: %+v %v", tc.name, st, err)
+			}
+			if len(st.Untested) != 1 || st.Untested[0] != req.Commands[0].Name {
+				t.Fatalf("%s must list the untested command: %+v", tc.name, st)
+			}
+			// The identical request replay opens a fresh bounded attempt:
+			// the same-condition spin is bounded by the replay contract, and
+			// a host that isolates again can complete the verification.
+			w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
+			var fresh p.PlatformVerifyStatus
+			if err := dec(&fresh); err != nil || fresh.State != p.PlatformVerifyPending || fresh.Receipt != nil ||
+				fresh.Attempt != 0 || !fresh.Deadline.After(time.Now()) {
+				t.Fatalf("%s replay must reopen a fresh attempt: %d %+v %v %s", tc.name, w.Code, fresh, err, w.Body.String())
+			}
+			_, c2 := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "fedcba9876543210")
+			if c2.Lease == "" || c2.Attempt != 1 {
+				t.Fatalf("%s fresh attempt claim: %+v", tc.name, c2)
+			}
+			w, dec = verifyPost(t, s, p.PlatformVerifyReceiptPath, verifyReceiptResult(req, c2.Attempt, p.PlatformVerifyPassed), p.PlatformVerifyLeaseHeader, c2.Lease)
+			if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
+				t.Fatalf("%s fresh attempt receipt: %d %+v %v %s", tc.name, w.Code, ack, err, w.Body.String())
+			}
+		})
+	}
+}
+
+// A receipt that mixes one isolation-refused command with a genuinely
+// executed failure is a failed conclusion: the executed failure stays final
+// under replay, and the refused sibling stays visible as untested.
+func TestPlatformVerifyMixedIsolationRefusalReceiptIsNotReplayed(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, binding := verifyFixture(t)
+	key := s.owner(binding.Project, binding.Issue)
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH})
+	req.Commands = []p.PlatformVerifyCommand{
+		req.Commands[0],
+		{Name: "realfail", Argv: []string{"sh", "-c", "exit 3"}},
+	}
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	_, c1 := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "0123456789abcdef")
+	if c1.Lease == "" {
+		t.Fatal("no claim")
+	}
+	receipt := p.PlatformVerifyReceipt{
+		RequestID: req.RequestID,
+		Binding:   req.Binding,
+		Attempt:   c1.Attempt,
+		Actual:    p.PlatformTarget{HostOS: req.Target.HostOS, HostArch: req.Target.HostArch},
+		Entry:     p.PlatformVerifyEntry,
+		Scope:     req.Scope,
+		Outcome:   p.PlatformVerifyFailed,
+		StartedAt: time.Now().Add(-time.Second),
+		EndedAt:   time.Now(),
+		Commands: []p.PlatformVerifyCommandResult{
+			{
+				Name:    req.Commands[0].Name,
+				Argv:    req.Commands[0].Argv,
+				Outcome: p.PlatformVerifyUntested,
+				Cause:   "filesystem isolation unavailable: sandbox executable: lstat /usr: operation not permitted",
+			},
+			{
+				Name:      req.Commands[1].Name,
+				Argv:      req.Commands[1].Argv,
+				Outcome:   p.PlatformVerifyFailed,
+				StartedAt: time.Now().Add(-time.Second),
+				EndedAt:   time.Now(),
+				ExitCode:  &three,
+				Cause:     "exited abnormally: exit status 3",
+			},
+		},
+		Cause: req.Commands[1].Name + ": exited abnormally: exit status 3",
+		Gaps:  []string{"filesystem isolation unavailable before start: " + req.Commands[0].Name + ": sandbox executable"},
+	}
+	w, dec := verifyPost(t, s, p.PlatformVerifyReceiptPath, receipt, p.PlatformVerifyLeaseHeader, c1.Lease)
+	var ack p.PlatformVerifyReceiptAck
+	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("mixed receipt: %d %+v %v %s", w.Code, ack, err, w.Body.String())
+	}
+	// The executed failure is final evidence: replaying the identical
+	// request must not reopen or erase it.
+	w, dec = verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key)
+	var st p.PlatformVerifyStatus
+	if err := dec(&st); err != nil || st.State != p.PlatformVerifyFailed || st.Receipt == nil ||
+		len(st.Receipt.Commands) != 2 || st.Receipt.Commands[0].Outcome != p.PlatformVerifyUntested {
+		t.Fatalf("mixed receipt must stay final under replay: %d %+v %v %s", w.Code, st, err, w.Body.String())
+	}
+}
+
+var three = 3

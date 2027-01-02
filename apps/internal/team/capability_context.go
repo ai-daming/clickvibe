@@ -201,7 +201,10 @@ func mapKeys(set map[string]bool) []string {
 
 // entryCapabilities returns the ids of the ready general entry
 // observations of one Runner's capability block, matched by exact id from
-// the final protocol's Entries list ("platform-verify" today). The
+// the final protocol's Entries list. The retired entry/platform-verify
+// empty probe (#1187) is hidden on both sides — this Runner and the fleet
+// view — because an old Runner's reported readiness for it no longer
+// means anything: the actual cv_platform_verify result decides. The
 // dedicated Intake field is handled separately by the caller through the
 // shared protocol matcher: it uses the Runner's own report when one
 // exists and keeps intake unknown when it does not.
@@ -211,7 +214,7 @@ func entryCapabilities(cap *p.RunnerCapabilities) []string {
 	}
 	var ids []string
 	for _, e := range cap.Entries {
-		if e.State == p.CapabilityReady && e.ID != "intake" {
+		if e.State == p.CapabilityReady && e.ID != "intake" && e.ID != p.PlatformVerifyEntry {
 			ids = append(ids, e.ID)
 		}
 	}

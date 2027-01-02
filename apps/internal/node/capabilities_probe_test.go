@@ -322,8 +322,9 @@ func TestProbeModelLoginsSelectionRules(t *testing.T) {
 }
 
 // The whole heartbeat-path probe stays wire-valid and bounded: intake
-// unknown/probe-unsupported, platform present, entries carried, and a
-// cancelled context degrades every observation without blocking.
+// unknown/probe-unsupported, platform present, no platform-verify entry
+// observation (#1187), and a cancelled context degrades every observation
+// without blocking.
 func TestProbeCapabilitiesWireShapeAndDegradation(t *testing.T) {
 	argv0 := stubCLI(t, t.TempDir(), "codex", "Logged in using ChatGPT", 0, false)
 	c := probeClient(t, []string{argv0})
@@ -337,8 +338,8 @@ func TestProbeCapabilitiesWireShapeAndDegradation(t *testing.T) {
 	if caps.Intake == nil || caps.Intake.State != p.CapabilityUnknown || caps.Intake.Reason != p.CapabilityReasonProbeUnsupported {
 		t.Fatalf("intake must stay unknown/probe-unsupported, got %+v", caps.Intake)
 	}
-	if len(caps.Entries) != 1 || caps.Entries[0].ID != "platform-verify" {
-		t.Fatalf("entries: %+v", caps.Entries)
+	if len(caps.Entries) != 0 {
+		t.Fatalf("no entry observation is reported anymore (#1187), got %+v", caps.Entries)
 	}
 	if loginStates(caps)["openai"].State != p.CapabilityReady {
 		t.Fatalf("openai: %+v", loginStates(caps)["openai"])

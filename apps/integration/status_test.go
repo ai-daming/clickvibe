@@ -194,7 +194,10 @@ func TestFullRunnerInConsole(t *testing.T) {
 			t.Fatalf("unexpected model login observation: %+v", m)
 		}
 	}
-	if len(caps.Entries) != 1 || caps.Entries[0].ID != "platform-verify" {
+	// The entry/platform-verify empty probe is retired (#1187): the default
+	// Runner neither probes nor reports it, so the console projection carries
+	// no entry observations at all — never a retired empty probe.
+	if len(caps.Entries) != 0 {
 		t.Fatalf("unexpected entries: %+v", caps.Entries)
 	}
 	for _, entry := range caps.Entries {

@@ -720,9 +720,10 @@ func TestCapabilityMissingUnknownAndEntryFlow1064(t *testing.T) {
 		}
 	})
 
-	// Entry observation flow: a same-platform Runner whose Entries list
-	// reports platform-verify ready receives the handoff through the shared
-	// matcher; a same-platform Runner without that entry remains blocked.
+	// Entry/platform-verify is retired (#1187): the old combined wait is
+	// accepted but neutralized — the empty probe never gates a claim again,
+	// and after the wait comes due any eligible Runner takes the handoff,
+	// whether or not it still reports the retired entry.
 	t.Run("entry-platform-verify", func(t *testing.T) {
 		s, _, pr, clock, h := capTestServer(t)
 		a, b := nodeID("entry-none"), nodeID("entry-ready")
@@ -743,19 +744,20 @@ func TestCapabilityMissingUnknownAndEntryFlow1064(t *testing.T) {
 			t.Fatalf("wait: %d %s", w.Code, w.Body.String())
 		}
 		d, _ := readDecision(t.Context(), pr, j.Issue.ID)
+		if d.Wait == nil || d.Wait.Capability != nil || d.Wait.Platform != "" {
+			t.Fatalf("retired combined wait not neutralized: %+v", d.Wait)
+		}
+		it, _ := s.Item(t.Context(), pr.Name, j.Issue.ID)
+		if strings.Contains(it.Detail, "所需能力：入口") || strings.Contains(it.Detail, "限定平台") {
+			t.Fatalf("retired entry still rendered: %q", it.Detail)
+		}
 		clock.cur = d.Wait.Next.Add(time.Second)
 		capHeartbeat(t, h, a, capsA)
 		capHeartbeat(t, h, b, capsB)
-		it, _ := s.Item(t.Context(), pr.Name, j.Issue.ID)
-		if !strings.Contains(it.Detail, "已就绪") || strings.Contains(it.Detail, b) {
-			t.Fatalf("entry-ready Runner not shown: %q", it.Detail)
-		}
-		if code, got := capClaimHTTP(t, h, "entry-a", a, "linux/amd64"); code != http.StatusNoContent || got.Claim != "" {
-			t.Fatalf("entry-missing Runner claimed: %d %+v", code, got)
-		}
-		code, got := capClaimHTTP(t, h, "entry-b", b, "linux/amd64")
+		// The Runner without the retired entry is no longer excluded.
+		code, got := capClaimHTTP(t, h, "entry-a", a, "linux/amd64")
 		if code != http.StatusOK || got.Claim == "" || got.Issue.ID != j.Issue.ID {
-			t.Fatalf("entry-ready Runner did not receive handoff: %d %+v", code, got)
+			t.Fatalf("retired entry still gated the claim: %d %+v", code, got)
 		}
 	})
 }
