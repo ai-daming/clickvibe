@@ -290,26 +290,7 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	marker := filepath.Join(base, "execs")
-	pidFile := filepath.Join(base, "sleeper.pid")
-	// The launcher loop re-executes itself without spawning anything after
-	// the first iteration: the one sleeper child confirms its own start with
-	// an atomic handshake — the child records its pid in a unique temporary
-	// file (only after proving sleep is launchable) and renames it into
-	// place — so the pid file is never observed truncated or empty, and the
-	// bounded probe kills one real sleeper, not an unbounded child stream.
-	java := "#!/bin/sh\n" +
-		"printf 'x\\n' >> " + marker + "\n" +
-		"if [ ! -e " + pidFile + " ]; then\n" +
-		"  ( if command -v sleep >/dev/null 2>&1; then echo $$ > " + pidFile + ".handshake; mv " + pidFile + ".handshake " + pidFile + "; exec sleep 300; fi ) &\n" +
-		"fi\n" +
-		`exec "$0"` + "\n"
-	if err := os.WriteFile(filepath.Join(bin, "java"), []byte(java), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bin, "javac"), []byte("#!/bin/sh\necho 'javac 21.0.5'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	pidFile, launcherPidFile, spawnsFile, sleepCommFile := writeLauncherLoopFixture(t, bin, base)
 	// The fixture PATH carries the system directories beside the candidate
 	// bin so the spawned sleeper really runs (sleep, mv) instead of failing
 	// to exec inside the restricted probe PATH.
@@ -331,13 +312,71 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 		t.Fatalf("timeout refusal must name the phase and cause, got: %v", err)
 	}
 
-	// No leftover process survives the bounded cleanup, asserted in three
-	// separate steps: the handshake pid is readable (the sleeper was really
-	// observed, never an empty or truncated record), the recorded process
-	// has exited, and the launcher's exec loop has stopped counting.
-	// The group kill is synchronous before the probe returns; the wait
-	// only covers teardown scheduling on a loaded host, so the bound is
-	// generous and each failure names its distinct cause.
+	// No leftover process survives the bounded cleanup, and the sleeper is
+	// a real one-shot child, not the launcher itself.
+	assertSleeperDown(t, pidFile, launcherPidFile, spawnsFile, sleepCommFile)
+	// The exec loop has stopped counting.
+	count1 := countLines(filepath.Join(base, "execs"))
+	time.Sleep(500 * time.Millisecond)
+	if count2 := countLines(filepath.Join(base, "execs")); count2 != count1 {
+		t.Fatalf("the launcher loop kept re-executing after the deadline: %d -> %d execs", count1, count2)
+	}
+}
+
+// writeLauncherLoopFixture writes the shared #1198-shaped launcher-loop
+// fixture used by both entry tests: a java whose exec loop spawns exactly
+// one real sleeper child and then re-executes itself without spawning.
+//
+// The sleeper is a true one-shot: the launcher starts a fresh `/bin/sh -c`
+// whose $$ is the pid of the very process that execs sleep 300. This is
+// the load-bearing detail — inside `( ... ) &`, POSIX $$ still reports the
+// parent shell's pid (verified experimentally: `sh -c 'echo outer=$$;
+// ( echo inner=$$ ) & sleep 0.2'` prints the same pid twice), so the old
+// fixture recorded the launcher instead of a sleeper. The new shell
+// publishes its pid by atomic rename handshake, and the launcher waits for
+// that handshake on its first iteration before the exec loop continues, so
+// later rounds never re-enter the spawn branch. The launcher also records
+// its own pid (same value across the same-PID exec loop) so the test can
+// prove the recorded sleeper pid differs from the launcher pid, and it
+// snapshots the recorded pid's comm while the sleeper is alive as startup
+// evidence (empty on platforms without /proc).
+func writeLauncherLoopFixture(t *testing.T, bin, base string) (pidFile, launcherPidFile, spawnsFile, sleepCommFile string) {
+	t.Helper()
+	marker := filepath.Join(base, "execs")
+	pidFile = filepath.Join(base, "sleeper.pid")
+	launcherPidFile = filepath.Join(base, "launcher.pid")
+	spawnsFile = filepath.Join(base, "spawns")
+	sleepCommFile = filepath.Join(base, "sleep.comm")
+	java := "#!/bin/sh\n" +
+		"printf 'x\\n' >> " + marker + "\n" +
+		"if [ ! -e " + launcherPidFile + " ]; then echo $$ > " + launcherPidFile + ".tmp && mv " + launcherPidFile + ".tmp " + launcherPidFile + "; fi\n" +
+		"if [ ! -e " + pidFile + " ]; then\n" +
+		"  printf 'x\\n' >> " + spawnsFile + "\n" +
+		"  /bin/sh -c 'echo $$ > \"$1.hs\" && mv \"$1.hs\" \"$1\" && exec sleep 300' sh " + pidFile + " &\n" +
+		"  n=0\n" +
+		"  while [ ! -e " + pidFile + " ] && [ $n -lt 100000 ]; do n=$((n+1)); done\n" +
+		"  cat /proc/$(cat " + pidFile + ")/comm > " + sleepCommFile + " 2>/dev/null\n" +
+		"fi\n" +
+		`exec "$0"` + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "java"), []byte(java), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "javac"), []byte("#!/bin/sh\necho 'javac 21.0.5'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return pidFile, launcherPidFile, spawnsFile, sleepCommFile
+}
+
+// assertSleeperDown verifies, after the synchronous process-group kill, the
+// facts that distinguish a real one-shot sleeper from the old broken
+// fixture: the handshake pid is readable (never an empty or truncated
+// record), the recorded process has exited, the recorded pid is not the
+// launcher's pid (the old `( ... ) &` fixture recorded exactly that wrong
+// pid, so this assertion catches it), the comm snapshot taken while the
+// sleeper lived names sleep when the platform recorded one, and the exec
+// loop spawned exactly one sleeper across all its rounds.
+func assertSleeperDown(t *testing.T, pidFile, launcherPidFile, spawnsFile, sleepCommFile string) {
+	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	var pid int
 	var ok bool
@@ -354,10 +393,20 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	count1 := countLines(marker)
-	time.Sleep(500 * time.Millisecond)
-	if count2 := countLines(marker); count2 != count1 {
-		t.Fatalf("the launcher loop kept re-executing after the deadline: %d -> %d execs", count1, count2)
+	launcherPID, known := readIntFile(launcherPidFile)
+	if !known {
+		t.Fatalf("the launcher pid record is missing or unreadable")
+	}
+	if pid == launcherPID {
+		t.Fatalf("recorded sleeper pid %d equals the launcher pid: the fixture observed the launcher, not a sleeper child", pid)
+	}
+	if b, err := os.ReadFile(sleepCommFile); err == nil && strings.TrimSpace(string(b)) != "" {
+		if got := strings.TrimSpace(string(b)); got != "sleep" {
+			t.Fatalf("the recorded sleeper pid ran as %q, want sleep", got)
+		}
+	}
+	if n := countLines(spawnsFile); n != 1 {
+		t.Fatalf("the launcher loop spawned %d sleepers across its exec rounds, want exactly one", n)
 	}
 }
 
@@ -445,19 +494,7 @@ func TestEntryLauncherLoopFallbackRetainsCause(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	marker := filepath.Join(base, "execs")
-	// Same one-shot atomic-handshake sleeper as the bounded-probe fixture
-	// above: the launcher loop spawns nothing after the first iteration and
-	// the pid record is never truncated or empty.
-	java := "#!/bin/sh\n" +
-		"printf 'x\\n' >> " + marker + "\n" +
-		"if [ ! -e " + filepath.Join(base, "sleeper.pid") + " ]; then\n" +
-		"  ( if command -v sleep >/dev/null 2>&1; then echo $$ > " + filepath.Join(base, "sleeper.pid") + ".handshake; mv " + filepath.Join(base, "sleeper.pid") + ".handshake " + filepath.Join(base, "sleeper.pid") + "; exec sleep 300; fi ) &\n" +
-		"fi\n" +
-		`exec "$0"` + "\n"
-	if err := os.WriteFile(filepath.Join(bin, "java"), []byte(java), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	pidFile, launcherPidFile, spawnsFile, sleepCommFile := writeLauncherLoopFixture(t, bin, base)
 	t.Setenv("PATH", strings.Join([]string{bin, "/usr/bin", "/bin"}, string(os.PathListSeparator)))
 	saved := probeTimeout
 	probeTimeout = 500 * time.Millisecond
@@ -473,29 +510,15 @@ func TestEntryLauncherLoopFallbackRetainsCause(t *testing.T) {
 			t.Fatalf("fallback error missing %q: %v", want, err)
 		}
 	}
-	// The same three separate assertions as the bounded-probe fixture:
-	// readable handshake pid, exited process, stopped loop.
-	deadline := time.Now().Add(15 * time.Second)
-	var pid int
-	var ok bool
-	for {
-		pid, ok = readIntFile(filepath.Join(base, "sleeper.pid"))
-		if ok && !processAlive(pid) {
-			break
-		}
-		if time.Now().After(deadline) {
-			if !ok {
-				t.Fatalf("the sleeper handshake never reported a readable pid (pid %v, known %v): the child was killed before it confirmed its start, so no sleeper process was observed", pid, ok)
-			}
-			t.Fatalf("the spawned sleeper survived the process-group kill (pid %v)", pid)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	// The same assertions as the bounded-probe fixture, via the shared
+	// helper: readable handshake pid, exited process, pid distinct from the
+	// launcher, real sleep startup state, exactly one spawn.
+	assertSleeperDown(t, pidFile, launcherPidFile, spawnsFile, sleepCommFile)
 	// Loop stopped: the exec loop must have stopped counting after the
-	// bounded kill, exactly as the bounded-probe fixture asserts.
-	count1 := countLines(marker)
+	// bounded kill.
+	count1 := countLines(filepath.Join(base, "execs"))
 	time.Sleep(500 * time.Millisecond)
-	if count2 := countLines(marker); count2 != count1 {
+	if count2 := countLines(filepath.Join(base, "execs")); count2 != count1 {
 		t.Fatalf("the launcher loop kept re-executing after the deadline: %d -> %d execs", count1, count2)
 	}
 }
