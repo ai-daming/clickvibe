@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -290,10 +291,7 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	pidFile, launcherPidFile, spawnsFile, sleepCommFile := writeLauncherLoopFixture(t, bin, base)
-	// The fixture PATH carries the system directories beside the candidate
-	// bin so the spawned sleeper really runs (sleep, mv) instead of failing
-	// to exec inside the restricted probe PATH.
+	pidFile, launcherPidFile, spawnsFile := writeLauncherLoopFixture(t, bin, base)
 	t.Setenv("PATH", strings.Join([]string{bin, "/usr/bin", "/bin"}, string(os.PathListSeparator)))
 	saved := probeTimeout
 	probeTimeout = 500 * time.Millisecond
@@ -314,7 +312,7 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 
 	// No leftover process survives the bounded cleanup, and the sleeper is
 	// a real one-shot child, not the launcher itself.
-	assertSleeperDown(t, pidFile, launcherPidFile, spawnsFile, sleepCommFile)
+	assertSleeperDown(t, pidFile, launcherPidFile, spawnsFile)
 	// The exec loop has stopped counting.
 	count1 := countLines(filepath.Join(base, "execs"))
 	time.Sleep(500 * time.Millisecond)
@@ -327,35 +325,51 @@ func TestResolveHostJDKBoundedProbeKillsLauncherGroup(t *testing.T) {
 // fixture used by both entry tests: a java whose exec loop spawns exactly
 // one real sleeper child and then re-executes itself without spawning.
 //
-// The sleeper is a true one-shot: the launcher starts a fresh `/bin/sh -c`
-// whose $$ is the pid of the very process that execs sleep 300. This is
-// the load-bearing detail — inside `( ... ) &`, POSIX $$ still reports the
-// parent shell's pid (verified experimentally: `sh -c 'echo outer=$$;
-// ( echo inner=$$ ) & sleep 0.2'` prints the same pid twice), so the old
-// fixture recorded the launcher instead of a sleeper. The new shell
-// publishes its pid by atomic rename handshake, and the launcher waits for
-// that handshake on its first iteration before the exec loop continues, so
-// later rounds never re-enter the spawn branch. The launcher also records
-// its own pid (same value across the same-PID exec loop) so the test can
-// prove the recorded sleeper pid differs from the launcher pid, and it
-// snapshots the recorded pid's comm while the sleeper is alive as startup
-// evidence (empty on platforms without /proc).
-func writeLauncherLoopFixture(t *testing.T, bin, base string) (pidFile, launcherPidFile, spawnsFile, sleepCommFile string) {
+// The sleeper is a true one-shot with a publish-once pid record:
+//
+//   - The launcher's first round spawns the external sleep binary directly
+//     (resolved to an absolute path here and verified to exist and be
+//     executable, so the child's exec cannot fail), and publishes the parent
+//     shell's $! — which is the pid of that very sleep process, not a
+//     wrapper shell — by an atomic rename (write .tmp, mv into place), so
+//     the record is never observed truncated or empty.
+//   - The exec loop continues only after the publish succeeded; on publish
+//     failure the launcher exits immediately with a clear message, so a
+//     broken fixture can never masquerade as a passing run.
+//   - Later rounds see the pid file and never re-enter the spawn branch.
+//
+// The launcher also records its own pid once (the same value across the
+// same-PID exec loop) so the test can prove the recorded sleeper pid
+// differs from the launcher pid — inside `( ... ) &`, POSIX $$ still
+// reports the parent shell's pid, which is exactly the wrong pid the old
+// fixture recorded. No /proc/comm sampling: the recorded process is
+// sleep by construction (absolute path, exec cannot fail), so transient
+// sampling of a live or dying process would only add a race.
+func writeLauncherLoopFixture(t *testing.T, bin, base string) (pidFile, launcherPidFile, spawnsFile string) {
 	t.Helper()
+	sleepBin, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatalf("the fixture needs an external sleep on PATH: %v", err)
+	}
+	if !filepath.IsAbs(sleepBin) {
+		t.Fatalf("the fixture needs an absolute sleep path, got %q", sleepBin)
+	}
+	if info, err := os.Stat(sleepBin); err != nil || info.Mode()&0o111 == 0 {
+		t.Fatalf("the fixture sleep %q must exist and be executable: %v", sleepBin, err)
+	}
 	marker := filepath.Join(base, "execs")
 	pidFile = filepath.Join(base, "sleeper.pid")
 	launcherPidFile = filepath.Join(base, "launcher.pid")
 	spawnsFile = filepath.Join(base, "spawns")
-	sleepCommFile = filepath.Join(base, "sleep.comm")
+	// Every Go-spliced path is double-quoted in the script.
 	java := "#!/bin/sh\n" +
-		"printf 'x\\n' >> " + marker + "\n" +
-		"if [ ! -e " + launcherPidFile + " ]; then echo $$ > " + launcherPidFile + ".tmp && mv " + launcherPidFile + ".tmp " + launcherPidFile + "; fi\n" +
-		"if [ ! -e " + pidFile + " ]; then\n" +
-		"  printf 'x\\n' >> " + spawnsFile + "\n" +
-		"  /bin/sh -c 'echo $$ > \"$1.hs\" && mv \"$1.hs\" \"$1\" && exec sleep 300' sh " + pidFile + " &\n" +
-		"  n=0\n" +
-		"  while [ ! -e " + pidFile + " ] && [ $n -lt 100000 ]; do n=$((n+1)); done\n" +
-		"  cat /proc/$(cat " + pidFile + ")/comm > " + sleepCommFile + " 2>/dev/null\n" +
+		"printf 'x\\n' >> \"" + marker + "\"\n" +
+		"if [ ! -e \"" + launcherPidFile + "\" ]; then echo $$ > \"" + launcherPidFile + ".tmp\" && mv \"" + launcherPidFile + ".tmp\" \"" + launcherPidFile + "\" || { echo 'jdk probe fixture: cannot publish launcher pid' >&2; exit 96; }\nfi\n" +
+		"if [ ! -e \"" + pidFile + "\" ]; then\n" +
+		"  printf 'x\\n' >> \"" + spawnsFile + "\"\n" +
+		"  \"" + sleepBin + "\" 300 &\n" +
+		"  sleeper=$!\n" +
+		"  echo \"$sleeper\" > \"" + pidFile + ".tmp\" && mv \"" + pidFile + ".tmp\" \"" + pidFile + "\" || { echo 'jdk probe fixture: cannot publish sleeper pid' >&2; exit 97; }\n" +
 		"fi\n" +
 		`exec "$0"` + "\n"
 	if err := os.WriteFile(filepath.Join(bin, "java"), []byte(java), 0o755); err != nil {
@@ -364,18 +378,17 @@ func writeLauncherLoopFixture(t *testing.T, bin, base string) (pidFile, launcher
 	if err := os.WriteFile(filepath.Join(bin, "javac"), []byte("#!/bin/sh\necho 'javac 21.0.5'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return pidFile, launcherPidFile, spawnsFile, sleepCommFile
+	return pidFile, launcherPidFile, spawnsFile
 }
 
 // assertSleeperDown verifies, after the synchronous process-group kill, the
 // facts that distinguish a real one-shot sleeper from the old broken
-// fixture: the handshake pid is readable (never an empty or truncated
+// fixture: the published pid is readable (never an empty or truncated
 // record), the recorded process has exited, the recorded pid is not the
 // launcher's pid (the old `( ... ) &` fixture recorded exactly that wrong
-// pid, so this assertion catches it), the comm snapshot taken while the
-// sleeper lived names sleep when the platform recorded one, and the exec
-// loop spawned exactly one sleeper across all its rounds.
-func assertSleeperDown(t *testing.T, pidFile, launcherPidFile, spawnsFile, sleepCommFile string) {
+// pid, so this assertion catches it), and the exec loop spawned exactly
+// one sleeper across all its rounds.
+func assertSleeperDown(t *testing.T, pidFile, launcherPidFile, spawnsFile string) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	var pid int
@@ -399,11 +412,6 @@ func assertSleeperDown(t *testing.T, pidFile, launcherPidFile, spawnsFile, sleep
 	}
 	if pid == launcherPID {
 		t.Fatalf("recorded sleeper pid %d equals the launcher pid: the fixture observed the launcher, not a sleeper child", pid)
-	}
-	if b, err := os.ReadFile(sleepCommFile); err == nil && strings.TrimSpace(string(b)) != "" {
-		if got := strings.TrimSpace(string(b)); got != "sleep" {
-			t.Fatalf("the recorded sleeper pid ran as %q, want sleep", got)
-		}
 	}
 	if n := countLines(spawnsFile); n != 1 {
 		t.Fatalf("the launcher loop spawned %d sleepers across its exec rounds, want exactly one", n)
@@ -494,7 +502,7 @@ func TestEntryLauncherLoopFallbackRetainsCause(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	pidFile, launcherPidFile, spawnsFile, sleepCommFile := writeLauncherLoopFixture(t, bin, base)
+	pidFile, launcherPidFile, spawnsFile := writeLauncherLoopFixture(t, bin, base)
 	t.Setenv("PATH", strings.Join([]string{bin, "/usr/bin", "/bin"}, string(os.PathListSeparator)))
 	saved := probeTimeout
 	probeTimeout = 500 * time.Millisecond
@@ -511,9 +519,9 @@ func TestEntryLauncherLoopFallbackRetainsCause(t *testing.T) {
 		}
 	}
 	// The same assertions as the bounded-probe fixture, via the shared
-	// helper: readable handshake pid, exited process, pid distinct from the
-	// launcher, real sleep startup state, exactly one spawn.
-	assertSleeperDown(t, pidFile, launcherPidFile, spawnsFile, sleepCommFile)
+	// helper: readable published pid, exited process, pid distinct from the
+	// launcher, exactly one spawn.
+	assertSleeperDown(t, pidFile, launcherPidFile, spawnsFile)
 	// Loop stopped: the exec loop must have stopped counting after the
 	// bounded kill.
 	count1 := countLines(filepath.Join(base, "execs"))
