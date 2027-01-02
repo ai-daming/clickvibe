@@ -1,0 +1,385 @@
+package team
+
+// Issue #1194 Runner-side tests: the actual-attempt credential-selection
+// sidecar. The spool-level tests run the real capture entry
+// (spoolNativeCapture) against real private CLI state fixtures; the journal
+// test runs SpoolSelection → SpoolNative → Record through the production
+// durableJournal and the strict content-addressed sink.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/usage"
+)
+
+func requireSelection(t *testing.T, spool string) protocol.CredentialSelection {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(spool, selectionName))
+	if err != nil {
+		t.Fatalf("selection.json: %v", err)
+	}
+	var rec protocol.CredentialSelection
+	if err := json.Unmarshal(body, &rec); err != nil {
+		t.Fatalf("selection.json parse: %v", err)
+	}
+	if err := rec.Validate(); err != nil {
+		t.Fatalf("archived selection record is not valid: %v", err)
+	}
+	return rec
+}
+
+func piSessionState(t *testing.T, messages ...string) string {
+	t.Helper()
+	state := t.TempDir()
+	var lines []string
+	lines = append(lines, `{"type":"session","version":3,"id":"sess-sel","timestamp":"2026-12-22T00:00:00.000Z","cwd":"/work"}`)
+	lines = append(lines, messages...)
+	body := ""
+	for _, l := range append([]string{lines[0]}, lines[1:]...) {
+		body += l + "\n"
+	}
+	nativeWriteFile(t, state, "sessions/slug/2026-12-22_sess.jsonl", []byte(body))
+	return state
+}
+
+func selPlan(state string, attempt int, sel launchSelection) nativeCapturePlan {
+	p := planNativeCapture([]string{"pi", "-p"}, state)
+	p.Launch = LaunchIdent{Session: "sess", Member: "api", Deleg: 1, Launch: 3, Attempt: attempt, Inst: "run-a"}
+	p.Attempt = attempt
+	sel.Ident = p.Launch
+	// The journal fills recognition at SpoolNative time; the spool tests do
+	// the same against the same state fixture.
+	sel.Recognized = credrecog.RecognizeIn([]string{"pi", "-p"}, state)
+	sel.Ref = sel.Recognized.Ref(nil)
+	p.Sel = &sel
+	return p
+}
+
+// The spool tests' fixed switch for attempt-2 records.
+var selSwitch = launchSwitch{PreviousProvider: "openai", PreviousModel: "gpt-5", SwitchReason: "rate_limit: 429: too many requests"}
+
+func TestSelectionSidecarInitialConfirmedAnchoredKeys(t *testing.T) {
+	state := piSessionState(t,
+		// Before this launch started: a reused session's earlier request —
+		// real evidence, but never claimed by this launch.
+		`{"type":"message","id":"m1","parentId":"m0","timestamp":"2026-12-22T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"earlier turn"}],"api":"openai-completions","provider":"zai","model":"glm-test","usage":{"input":9,"output":1},"stopReason":"stop","responseId":"resp_old","timestamp":1797811202000}}`,
+		// This launch's request with real usage.
+		`{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-22T00:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"working"}],"api":"openai-completions","provider":"zai","model":"glm-test","usage":{"input":12,"output":3},"stopReason":"stop","responseId":"resp_new","timestamp":1797811205000}}`,
+	)
+	start := time.Date(2026, 12, 22, 0, 0, 4, 0, time.UTC)
+	spool := t.TempDir()
+	sel := launchSelection{Position: 0, StartedAt: start}
+	if _, err := spoolNativeCapture(spool, selPlan(state, 1, sel), nil); err != nil {
+		t.Fatal(err)
+	}
+	rec := requireSelection(t, spool)
+	if rec.Source != protocol.CredentialSourceTeam || rec.Kind != protocol.CredentialSelectionInitial {
+		t.Fatalf("source/kind = %s/%s", rec.Source, rec.Kind)
+	}
+	if rec.Launch.Session != "sess" || rec.Launch.Member != "api" || rec.Launch.Launch != 3 || rec.Launch.Attempt != 1 {
+		t.Fatalf("launch identity = %+v", rec.Launch)
+	}
+	if rec.CandidatePosition != 0 || len(rec.Skipped) != 0 {
+		t.Fatalf("position/skips = %d %+v", rec.CandidatePosition, rec.Skipped)
+	}
+	if rec.Outcome != protocol.CredentialOutcomeConfirmed {
+		t.Fatalf("outcome = %s", rec.Outcome)
+	}
+	if rec.Requests == nil || *rec.Requests != 2 || rec.Reported != 2 || rec.Missing != 0 {
+		t.Fatalf("launch totals = %+v", rec)
+	}
+	if rec.OccurredAt == "" {
+		t.Fatalf("occurred_at is absent")
+	}
+	if ts, err := time.Parse(time.RFC3339, rec.OccurredAt); err != nil || !ts.Equal(start) {
+		t.Fatalf("occurred_at = %v", rec.OccurredAt)
+	}
+	// Only the request this launch provably made is cited: the reused
+	// session's earlier request stays out.
+	facts, _, _ := requireFact(t, spool)
+	want := ""
+	for _, f := range facts {
+		if f.RequestID == "resp_new" {
+			want = f.Key()
+		}
+	}
+	if want == "" || len(rec.RequestKeys) != 1 || rec.RequestKeys[0] != want {
+		t.Fatalf("request keys = %v, want [%s]", rec.RequestKeys, want)
+	}
+}
+
+func TestSelectionSidecarKinds(t *testing.T) {
+	state := piSessionState(t)
+	start := time.Now()
+	spool := t.TempDir()
+	// Cooldown skip: the round's first actual attempt ran the backup after
+	// the primary was provably cooled down.
+	sel := launchSelection{Position: 1, StartedAt: start,
+		Skipped: []protocol.CredentialSkip{{Position: 0, Reason: "rate_limit: 429: rate limited"}}}
+	if _, err := spoolNativeCapture(spool, selPlan(state, 1, sel), nil); err != nil {
+		t.Fatal(err)
+	}
+	rec := requireSelection(t, spool)
+	if rec.Kind != protocol.CredentialSelectionCooldownSkip || rec.CandidatePosition != 1 ||
+		len(rec.Skipped) != 1 || rec.Skipped[0].Position != 0 || rec.Skipped[0].Reason == "" {
+		t.Fatalf("cooldown-skip record = %+v", rec)
+	}
+
+	// Failure switch: attempt 2 follows the failed primary and cites it.
+	spool2 := t.TempDir()
+	sel2 := launchSelection{Position: 1, StartedAt: start}
+	plan := selPlan(state, 2, sel2)
+	plan.PreviousProvider, plan.PreviousModel, plan.SwitchReason = selSwitch.PreviousProvider, selSwitch.PreviousModel, selSwitch.SwitchReason
+	if _, err := spoolNativeCapture(spool2, plan, nil); err != nil {
+		t.Fatal(err)
+	}
+	rec2 := requireSelection(t, spool2)
+	if rec2.Kind != protocol.CredentialSelectionFailureSwitch || rec2.PreviousProvider != "openai" ||
+		rec2.PreviousModel != "gpt-5" || rec2.SwitchReason == "" {
+		t.Fatalf("failure-switch record = %+v", rec2)
+	}
+	// A failure switch that also passed cooled candidates cites them.
+	if len(rec2.Skipped) != 0 {
+		t.Fatalf("unexpected skips on plain switch = %+v", rec2.Skipped)
+	}
+}
+
+func TestSelectionSidecarNoResponseAndFailureOutcomes(t *testing.T) {
+	// No request evidence at all: a launch that never got a response is
+	// unknown — labelled, with a proven zero request count, never filled.
+	spool := t.TempDir()
+	sel := launchSelection{Position: 0, StartedAt: time.Now()}
+	if _, err := spoolNativeCapture(spool, selPlan(piSessionState(t), 1, sel), nil); err != nil {
+		t.Fatal(err)
+	}
+	rec := requireSelection(t, spool)
+	if rec.Outcome != protocol.CredentialOutcomeUnknown || rec.Requests == nil || *rec.Requests != 0 {
+		t.Fatalf("no-response record = %+v", rec)
+	}
+	if len(rec.RequestKeys) != 0 {
+		t.Fatalf("unknown launch cited request keys = %v", rec.RequestKeys)
+	}
+
+	// A request that ran and failed without reporting usage: failed, not
+	// unreported — its key is still proven and still cited.
+	state := piSessionState(t,
+		`{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-22T00:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":""}],"provider":"zai","model":"glm-test","stopReason":"error","errorMessage":"429: rate limited","usage":{"input":0,"output":0},"timestamp":1797811205000}}`,
+	)
+	spool2 := t.TempDir()
+	if _, err := spoolNativeCapture(spool2, selPlan(state, 1, sel), nil); err != nil {
+		t.Fatal(err)
+	}
+	rec2 := requireSelection(t, spool2)
+	if rec2.Outcome != protocol.CredentialOutcomeFailed {
+		t.Fatalf("failed-request outcome = %s", rec2.Outcome)
+	}
+	if rec2.TrueZero != 1 {
+		t.Fatalf("the failed request's explicit zero usage keeps its reported values: %+v", rec2)
+	}
+
+	// Requests that ran without any usage record at all: unreported.
+	state2 := piSessionState(t,
+		`{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-22T00:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"partial"}],"provider":"zai","model":"glm-test","stopReason":"stop","responseId":"resp_u","timestamp":1797811205000}}`,
+	)
+	spool3 := t.TempDir()
+	if _, err := spoolNativeCapture(spool3, selPlan(state2, 1, sel), nil); err != nil {
+		t.Fatal(err)
+	}
+	rec3 := requireSelection(t, spool3)
+	if rec3.Outcome != protocol.CredentialOutcomeUnreported || rec3.Reported != 0 || rec3.Missing != 1 {
+		t.Fatalf("unreported record = %+v", rec3)
+	}
+}
+
+func TestSelectionForCandidatePositions(t *testing.T) {
+	primary := []string{"pi", "-p", "--model", "primary"}
+	backup := []string{"pi", "-p", "--model", "backup"}
+	tertiary := []string{"pi", "-p", "--model", "tertiary"}
+	// The configured order the team holds at launch.
+	posOf := map[string]int{modelKey(primary): 0, modelKey(backup): 1, modelKey(tertiary): 2}
+	start := time.Now()
+	// The primary and the backup are both under cooldown; the round enters
+	// at the tertiary.
+	cooled := []protocol.CredentialSkip{
+		{Position: 0, Reason: "rate_limit: 429"},
+		{Position: 1, Reason: "quota: billing cooldown"},
+		// A candidate that cooled AFTER this round's position (not possible
+		// for a single round, but the filter must never cite it) — a higher
+		// configured position is not a skip this attempt passed.
+		{Position: 3, Reason: "later position"},
+	}
+	sel := selectionForCandidate(tertiary, posOf, cooled, start)
+	if sel.Position != 2 || len(sel.Skipped) != 2 || sel.Skipped[0].Position != 0 || sel.Skipped[1].Position != 1 {
+		t.Fatalf("selection = %+v", sel)
+	}
+	// A plain first attempt in configured order: initial, nothing skipped.
+	if sel2 := selectionForCandidate(primary, posOf, nil, start); sel2.Position != 0 || len(sel2.Skipped) != 0 {
+		t.Fatalf("initial selection = %+v", sel2)
+	}
+	// Old team vs new team: the same "attempt 1" under two different held
+	// configurations resolves to different configured positions, so a
+	// stale-configured Worker's attempt 1 can never masquerade as the
+	// current primary.
+	oldOrder := map[string]int{modelKey(primary): 0, modelKey(backup): 1}
+	newOrder := map[string]int{modelKey(backup): 0, modelKey(primary): 1}
+	if selectionForCandidate(primary, oldOrder, nil, start).Position != 0 {
+		t.Fatal("old order: primary is position 0")
+	}
+	if selectionForCandidate(primary, newOrder, nil, start).Position != 1 {
+		t.Fatal("new order: primary is position 1")
+	}
+}
+
+func TestAnchoredRequestKeysOriginsAndUnprovable(t *testing.T) {
+	start := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	sel := launchSelection{StartedAt: start}
+	sess := "pi\x1fsess\x1f"
+	facts := []usage.Fact{
+		// stdout stream and terminal facts are this launch's own bytes.
+		{CLI: "pi", NativeSessionID: "sess", RequestID: "s1", Origin: usage.OriginStream, Index: 1},
+		{CLI: "pi", NativeSessionID: "sess", Origin: usage.OriginTerminal, Index: 2, OccurredAt: "2025-01-01T00:00:00Z"},
+		// A native fact inside the launch's wall time is anchored.
+		{CLI: "pi", NativeSessionID: "sess", RequestID: "n1", Origin: usage.OriginNative, OccurredAt: "2026-12-22T00:00:03Z"},
+		// A native fact before the launch started is a reused session's
+		// history: never claimed.
+		{CLI: "pi", NativeSessionID: "sess", RequestID: "n0", Origin: usage.OriginNative, OccurredAt: "2025-01-01T00:00:00Z"},
+		// A native fact without a recorded time is unprovable: omitted.
+		{CLI: "pi", NativeSessionID: "sess", RequestID: "n2", Origin: usage.OriginNative},
+		// A fact without any key material is omitted: absent is not proof.
+		{Origin: usage.OriginStream},
+	}
+	keys := anchoredRequestKeys(sel, facts)
+	if len(keys) != 3 {
+		t.Fatalf("keys = %v", keys)
+	}
+	if keys[0] != sess+"req:s1" || keys[1] != sess+"idx:2:2" || keys[2] != sess+"req:n1" {
+		t.Fatalf("keys = %v", keys)
+	}
+	// No start time: only the launch's own bytes stay provable.
+	if keys := anchoredRequestKeys(launchSelection{}, facts); len(keys) != 2 {
+		t.Fatalf("keys without start = %v", keys)
+	}
+}
+
+func TestSelectionJournalSidecarRidesHandoff(t *testing.T) {
+	tm, base, _ := journalTeam(t)
+	tm.credKey = protocol.DeriveCredentialIDKey([]byte("server-master-secret-0123456789abcdef"))
+	j := &durableJournal{t: tm, inst: "run-a"}
+
+	// A codex launch state: the recognized credential is the auth.json API
+	// key, post-provisioning.
+	state := t.TempDir()
+	rel := filepath.Join(state, "sessions", "2026", "rollout-sel.jsonl")
+	if err := os.MkdirAll(filepath.Dir(rel), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"timestamp":"2026-12-22T00:00:00Z","type":"session_meta","payload":{"session_id":"s-sel","model_provider":"openai"}}` + "\n"
+	if err := os.WriteFile(rel, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-launch-key-fixture"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	id := LaunchIdent{Session: "sess", Member: "api", Deleg: 1, Launch: 1, Attempt: 1, Inst: "run-a"}
+	sel := launchSelection{Position: 1, StartedAt: time.Now().Add(-time.Minute),
+		Skipped: []protocol.CredentialSkip{{Position: 0, Reason: "rate_limit: 429: rate limited"}}}
+	if err := j.SpoolSelection(id, sel); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.SpoolNative(id, []string{"codex", "exec", "-m", "gpt-5"}, state, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The record is written beside usage.json and validated before the
+	// handoff; keep its digest to match the archived Files entry.
+	selBody, err := os.ReadFile(filepath.Join(j.spoolDir(id), selectionName))
+	if err != nil {
+		t.Fatalf("selection.json: %v", err)
+	}
+	var rec protocol.CredentialSelection
+	if err := json.Unmarshal(selBody, &rec); err != nil {
+		t.Fatalf("selection parse: %v", err)
+	}
+	if err := rec.Validate(); err != nil {
+		t.Fatalf("selection record is not valid: %v", err)
+	}
+	wantDigest := sha256.Sum256(selBody)
+	now := time.Now()
+	j.Record(LaunchRecord{
+		Ident: id, Role: "worker", CLI: "codex", Model: "openai/gpt-5",
+		Input: "prompt", FinalText: "final", Outcome: LaunchOK,
+		StartedAt: now, EndedAt: now,
+	})
+
+	// The spool is removed on a confirmed archive; the summary's Files
+	// entry citing the selection original with its exact digest is the
+	// handoff evidence.
+	found := false
+	base.mu.Lock()
+	events := append([]protocol.Event(nil), base.events...)
+	base.mu.Unlock()
+	for _, e := range events {
+		if e.Kind != protocol.JournalKind {
+			continue
+		}
+		var js protocol.JournalSummary
+		if json.Unmarshal([]byte(e.Text), &js) != nil || js.Launch != 1 {
+			continue
+		}
+		for _, en := range js.Files {
+			if en.Rel == selectionName && en.Digest == hex.EncodeToString(wantDigest[:]) {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("journal summary does not cite %s with the handoff digest", selectionName)
+	}
+	if _, err := os.Stat(filepath.Join(j.spoolDir(id), selectionName)); !os.IsNotExist(err) {
+		t.Fatalf("confirmed archive left the spool behind: %v", err)
+	}
+	if rec.Kind != protocol.CredentialSelectionCooldownSkip || rec.CandidatePosition != 1 {
+		t.Fatalf("journal record = %+v", rec)
+	}
+	if rec.RecordKey != "sess" || rec.RecordChannel != protocol.CredentialSourceTeam {
+		t.Fatalf("record locator = %+v", rec)
+	}
+	if rec.Credential.State != protocol.CredentialStateIdentified || rec.Credential.Subject != protocol.CredentialSubjectAPIKey {
+		t.Fatalf("credential = %+v", rec.Credential)
+	}
+	credID := rec.Credential.ID
+	if len(credID) != len(protocol.CredentialIDPrefix)+1+64 || credID[:len(protocol.CredentialIDPrefix)] != protocol.CredentialIDPrefix || credID[len(protocol.CredentialIDPrefix)] != '-' {
+		t.Fatalf("credential ID shape = %q", rec.Credential.ID)
+	}
+	if rec.CLI != "codex" || rec.Model != "gpt-5" {
+		t.Fatalf("labels = %s/%s", rec.CLI, rec.Model)
+	}
+}
+
+func TestSelectionRecoveryNeverFabricates(t *testing.T) {
+	// A recovery rescan builds its plan without a selection: the spool gets
+	// usage.json but never a selection record.
+	state := piSessionState(t,
+		`{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-22T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"x"}],"provider":"zai","model":"glm-test","usage":{"input":1,"output":1},"stopReason":"stop","responseId":"resp_r","timestamp":1797811202000}}`,
+	)
+	spool := t.TempDir()
+	plan := planNativeCapture([]string{"pi", "-p"}, state)
+	plan.Launch = LaunchIdent{Session: "sess", Member: "api", Launch: 9, Attempt: 1, Inst: "run-b"}
+	if _, err := spoolNativeCapture(spool, plan, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(spool, selectionName)); !os.IsNotExist(err) {
+		t.Fatalf("recovery fabricated a selection record: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(spool, usageName)); err != nil {
+		t.Fatalf("recovery lost usage facts: %v", err)
+	}
+}

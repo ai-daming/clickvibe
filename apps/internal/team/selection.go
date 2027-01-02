@@ -1,0 +1,219 @@
+package team
+
+// Issue #1194 wave 2, Runner side: the actual-attempt credential-selection
+// sidecar. One record per actual CLI launch, archived as the named journal
+// original protocol.CredentialSelectionName ("selection.json") beside
+// usage.json and cited by the same JournalSummary Files entry — nothing
+// selection-shaped is inlined into the public summary.
+//
+// The record answers, for the launch that actually happened: which
+// configured candidate ran (its position in the pre-cooldown configured
+// order the team held at launch), why it was chosen (initial / cooldown
+// skip / failure switch, each meaning one verified cause), which credential
+// was actually in effect after provisioning (recognized from the launch's
+// own private CLI state by the shared #1193 recognition), and how the
+// launch's request evidence classifies (independent of the native usage
+// rows). A 429 stays a bounded rate-limit cause, never a quota verdict.
+// Missing evidence stays labelled: a launch with no request and no result
+// is unknown, never a fabricated success or zero.
+//
+// The candidate order is always the team's own configured order at launch
+// time (OrderedModelCandidates on the held models). The attempt ordinal
+// stays the post-cooldown actual attempt (#645); the configured position is
+// recorded beside it, so a stale-configured Worker's "attempt 1" can never
+// masquerade as the current primary.
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/usage"
+)
+
+// selectionName is the spool-relative selection sidecar file.
+const selectionName = protocol.CredentialSelectionName
+
+// launchSelection carries one actual launch's configured-selection facts
+// from the member round loop to the journal: the chosen candidate's
+// position in the pre-cooldown configured order, the higher-priority
+// candidates provably skipped under cooldown (each with its bounded
+// redacted cause), and when the launch actually started. The zero value is
+// a round's first candidate in configured order — nothing invented.
+type launchSelection struct {
+	Ident     LaunchIdent               // the actual launch identity (#645)
+	Position  int                       // configured 0-based position of the candidate that runs
+	Skipped   []protocol.CredentialSkip // cooled-down candidates before it, in configured order
+	StartedAt time.Time                 // when this launch actually started
+	// Recognized is the #1193 recognition of the credential actually in
+	// effect for this launch, read against its own post-provisioning
+	// private CLI state (credrecog.RecognizeIn); Ref the redacted
+	// conclusion derived with the Runner's operations-channel key. Both
+	// are filled by the journal from the launch argv and state dir; the
+	// ref stays unknown (key-missing) when recognition or the key is
+	// absent — never invented from a name.
+	Recognized credrecog.Evidence
+	Ref        protocol.CredentialRef
+	// outer locator: the archived record's own project/issue and the team
+	// session key, so a selection quoted alone stays joinable.
+	Project string
+	Issue   string
+	Session string
+}
+
+// WithCredentialKey delivers the Runner's operations-channel credential-ID
+// key (#1193) to the run: the derived HMAC key that turns one launch's
+// recognized credential into its redacted cross-device ID on the selection
+// record. A key that is absent or too short to be the derived key is not
+// stored — every selection then names its credential unknown with the
+// fixed key-missing reason, never a guess.
+func WithCredentialKey(key []byte) RunOption {
+	return func(t *team) {
+		if len(key) >= 32 {
+			t.credKey = append([]byte(nil), key...)
+		}
+	}
+}
+
+// selectionForCandidate assembles the round loop's selection facts for the
+// candidate that is about to run: its configured position from the
+// pre-cooldown order, and only the cooled-down candidates strictly before
+// it — one that cooled after this candidate's position is not a skip this
+// attempt provably passed.
+func selectionForCandidate(candArgv []string, posOf map[string]int, cooledSkips []protocol.CredentialSkip, startedAt time.Time) launchSelection {
+	sel := launchSelection{Position: posOf[modelKey(candArgv)], StartedAt: startedAt}
+	for _, skip := range cooledSkips {
+		if skip.Position < sel.Position {
+			sel.Skipped = append(sel.Skipped, skip)
+		}
+	}
+	return sel
+}
+
+// selectionKind derives the selection kind from the actual attempt ordinal
+// and the switch facts the round carried. An attempt following a failed
+// candidate is a failure-switch; a first attempt that entered past cooled
+// candidates is a cooldown-skip; everything else is the round's initial
+// candidate in configured order. A board or review launch (attempt 0) is
+// its own round's initial candidate.
+func selectionKind(sel launchSelection, attempt int, sw launchSwitch) string {
+	switch {
+	case attempt >= 2 || sw.PreviousProvider != "" || sw.PreviousModel != "" || sw.SwitchReason != "":
+		return protocol.CredentialSelectionFailureSwitch
+	case len(sel.Skipped) > 0:
+		return protocol.CredentialSelectionCooldownSkip
+	default:
+		return protocol.CredentialSelectionInitial
+	}
+}
+
+// anchoredRequestKeys cites the usage.Fact.Key() identities of the requests
+// actually anchored to THIS launch. The raw stdout stream and the terminal
+// record are this launch's own bytes; a native-session fact is anchored
+// only when its recorded time provably falls inside this launch — a reused
+// session's earlier requests, a rotated credential's history and a
+// recovery rescan are never claimed by a later launch. A fact without a
+// usable key is omitted: an absent key is not proof.
+func anchoredRequestKeys(sel launchSelection, facts []usage.Fact) []string {
+	var keys []string
+	seen := map[string]bool{}
+	for _, f := range facts {
+		if f.Origin != usage.OriginStream && f.Origin != usage.OriginTerminal {
+			// native-session fact: provable only inside this launch's wall time
+			if sel.StartedAt.IsZero() || f.OccurredAt == "" {
+				continue
+			}
+			ts, ok := parseNativeTime(f.OccurredAt)
+			if !ok || ts.Before(sel.StartedAt) {
+				continue
+			}
+		}
+		k := f.Key()
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+// selectionOutcome classifies the launch's request evidence into the
+// contract's outcome vocabulary. Confirmed needs at least one verified
+// usage report from a request that did not fail — a failed request keeps
+// its reported values per #645 but never confirms the selection; recorded
+// failures without a successful request are failed; requests that ran
+// without any verifiable usage are unreported; no request evidence at all
+// (a launch that never got a response) stays unknown — labelled, never
+// filled.
+func selectionOutcome(counts usageCounts, facts []usage.Fact) string {
+	confirmed := false
+	failed := false
+	for _, f := range facts {
+		if f.IsError != nil && *f.IsError {
+			failed = true
+			continue
+		}
+		if st := f.State(); st == usage.StateReported || st == usage.StateTrueZero {
+			confirmed = true
+		}
+	}
+	switch {
+	case confirmed:
+		return protocol.CredentialOutcomeConfirmed
+	case failed:
+		return protocol.CredentialOutcomeFailed
+	}
+	if counts.Requests > 0 {
+		return protocol.CredentialOutcomeUnreported
+	}
+	return protocol.CredentialOutcomeUnknown
+}
+
+// selectionRecord assembles the wire record from the launch's own facts.
+// Every field is evidence; one the launch cannot prove stays empty or
+// unknown, never guessed.
+func selectionRecord(sel launchSelection, attempt int, sw launchSwitch, counts usageCounts, facts []usage.Fact) protocol.CredentialSelection {
+	reqs := counts.Requests
+	rec := protocol.CredentialSelection{
+		Source: protocol.CredentialSourceTeam,
+	}
+	if launch := usageLaunchOf(sel.Ident); launch != nil {
+		rec.Launch = *launch
+	}
+	rec.Kind = selectionKind(sel, attempt, sw)
+	rec.CandidatePosition = sel.Position
+	rec.Credential = sel.Ref
+	rec.Outcome = selectionOutcome(counts, facts)
+	rec.Project, rec.Issue = sel.Project, sel.Issue
+	rec.RecordChannel, rec.RecordKey = protocol.CredentialSourceTeam, sel.Session
+	rec.Requests, rec.Reported, rec.TrueZero, rec.Missing = &reqs, counts.Reported, counts.TrueZero, counts.Missing
+	rec.Skipped = append(rec.Skipped, sel.Skipped...)
+	rec.PreviousProvider, rec.PreviousModel, rec.SwitchReason = sw.PreviousProvider, sw.PreviousModel, sw.SwitchReason
+	rec.CLI, rec.Model, rec.Provider = sel.Recognized.CLI, sel.Recognized.Model, sel.Recognized.Provider
+	if !sel.StartedAt.IsZero() {
+		rec.OccurredAt = sel.StartedAt.Format(time.RFC3339)
+	}
+	rec.RequestKeys = anchoredRequestKeys(sel, facts)
+	return rec
+}
+
+// writeSelectionFacts writes spoolDir/selection.json: one launch's
+// credential-selection record beside usage.json, validated against the
+// shared contract before it touches the spool. A failure is a spool
+// failure like an evidence write failure — the record never ships
+// unvalidated, and a broken record never silently disappears.
+func writeSelectionFacts(spoolDir string, sel launchSelection, attempt int, sw launchSwitch, counts usageCounts, facts []usage.Fact) error {
+	rec := selectionRecord(sel, attempt, sw, counts, facts)
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	body, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(spoolDir, selectionName), body, 0o600)
+}

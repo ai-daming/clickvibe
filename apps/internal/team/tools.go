@@ -194,6 +194,7 @@ type toolSession struct {
 	closed        bool
 	attempt       int               // 1-based attempt within this member round (fallback order); set by the round loop
 	sw            launchSwitch      // the fallback switch this attempt follows; zero on the first candidate (#645)
+	sel           launchSelection   // the configured-selection facts of this attempt's candidate (#1194); set by the round loop
 	launch        *launchSpan       // one actual CLI launch; nil without an attached journal
 	answeredLead  bool              // this session sent a private message to the lead
 	execIdent     EvidenceIdent     // cv_exec's preallocated evidence identity; Kind empty otherwise

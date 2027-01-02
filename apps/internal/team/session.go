@@ -197,6 +197,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// removed. Without an attached journal the span stays nil and the run
 	// behaves exactly as before.
 	span := s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
+	span.sel = s.sel
 	s.launch = span
 	if span != nil && span.capture != nil && streamClaude && dpx == nil {
 		// The launch capture taps the already-chosen writer (the explicit
@@ -313,6 +314,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 				_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", "Codex App Server unavailable before turn/start, using exec: "+cause)
 			}
 			span = s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
+			span.sel = s.sel
 			s.launch = span
 		}
 		if s.native != nil && s.native.cli == nativeCLICodex {

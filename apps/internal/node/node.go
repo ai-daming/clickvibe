@@ -589,10 +589,23 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 			err = nil
 		}
 	}
+	// #1194: the selection sidecar names the credential actually in effect
+	// with the #1193 derived ID, so the run needs the operations-channel
+	// credential-ID key. One bounded bootstrap fetch at claim start — never
+	// on the model hot path; a failure is not a claim failure, the selection
+	// then records its credential unknown (key-missing) and nothing is
+	// invented from a name.
+	var runOpts []team.RunOption
+	bootCtx, bootCancel := context.WithTimeout(work, 15*time.Second)
+	boot, bootErr := client.CredentialBootstrap(bootCtx)
+	bootCancel()
+	if bootErr == nil && len(boot.Key) >= 32 {
+		runOpts = append(runOpts, team.WithCredentialKey(boot.Key))
+	}
 	if gap != nil {
 		result = envGapResult(j, gap)
 	} else if err == nil {
-		result, err = run(work, j, c.Models, dir, client)
+		result, err = run(work, j, c.Models, dir, client, runOpts...)
 	}
 	if work.Err() != nil {
 		return work.Err()
