@@ -749,7 +749,12 @@ func claudeSettingsHasOwnLogin(raw json.RawMessage) bool {
 // env block that carries its own key, which one governs is not documented:
 // the binding stays unknown unless both carry the same value. A bearer
 // token that governs on its own is credential material but never an
-// API-key or account subject, so it stays unknown.
+// API-key or account subject, so it stays unknown — with the one documented
+// exception of Zhipu's official Claude Code setup: a settings env block
+// whose sole login is ANTHROPIC_AUTH_TOKEN with ANTHROPIC_BASE_URL exactly
+// the confirmed domestic Coding Plan Claude endpoint (BigModelAnthropicURL)
+// carries the Zhipu API key, recognized as the API-key subject through the
+// existing sink query.
 // Claude Code's documented local credential store holds tokens only and
 // exposes no stable account identifier, so an OAuth login stays unknown
 // with the fixed no-account-evidence reason; when every credential source
@@ -856,7 +861,14 @@ func recognizeClaudeCredential(sel selector, src string) Evidence {
 	case settingsKey != "":
 		// The settings env block is the file evidence the CLI itself applies;
 		// with nothing mapped the host endpoint value is scrubbed and only
-		// the block's own endpoint counts.
+		// the block's own endpoint counts. A bearer token next to the key
+		// with a different value is a second live login whose precedence the
+		// CLI does not document: nothing may be attributed instead. Equal
+		// values are one credential.
+		if settingsToken != "" && settingsToken != settingsKey {
+			ev.Reason = protocol.CredentialReasonUnrecognized
+			return ev
+		}
 		service := protocol.ServiceIdentity{Kind: protocol.ServiceBuiltin, Name: "anthropic"}
 		if settingsBase != "" {
 			service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: settingsBase}
@@ -870,9 +882,33 @@ func recognizeClaudeCredential(sel selector, src string) Evidence {
 		ev.material = settingsKey
 		return ev
 	case settingsToken != "":
-		// A bearer token is credential material but is never an API-key or
-		// account subject: recognition keeps the facts and stays unknown.
-		ev.Reason = protocol.CredentialReasonUnrecognized
+		// A bearer token on its own is credential material but is never an
+		// API-key or account subject: recognition keeps the facts and stays
+		// unknown. The one documented exception is Zhipu's official Claude
+		// Code setup (https://docs.bigmodel.cn/cn/coding-plan/tool/claude):
+		// the settings env block carries the Zhipu API key as
+		// ANTHROPIC_AUTH_TOKEN together with
+		// ANTHROPIC_BASE_URL=https://open.bigmodel.cn/api/anthropic, the
+		// confirmed domestic Coding Plan Claude endpoint. Only when the
+		// settings token is the sole login candidate and the block's own
+		// routing is exactly that confirmed endpoint does the token ride as
+		// the API-key subject through the existing sink query; any other
+		// endpoint — a third-party gateway, a lookalike, the Coding Plan
+		// OpenAI URL, or no endpoint evidence at all (the builtin Anthropic
+		// default) — keeps the binding unknown, and a generic bearer never
+		// becomes an API key.
+		base := strings.TrimSuffix(settingsBase, "/")
+		if base != BigModelAnthropicURL {
+			ev.Reason = protocol.CredentialReasonUnrecognized
+			return ev
+		}
+		if !credentialLabelsReportable(ev.Model, ev.Provider, settingsToken, localKeys) {
+			return unrecognizedEvidence(ev)
+		}
+		ev.State = protocol.CredentialStateIdentified
+		ev.Service = protocol.ServiceIdentity{Kind: protocol.ServiceCustom, Name: "anthropic", BaseURL: settingsBase}
+		ev.Subject = protocol.CredentialSubjectAPIKey
+		ev.material = settingsToken
 		return ev
 	}
 	ev.State = protocol.CredentialStateUnconfigured
