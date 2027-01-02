@@ -45,23 +45,9 @@ func TestCheckMissingErrorKeepsFailureLineWithDescriptionLocationAndCommit(t *te
 	tk.models.TimeoutSeconds = 30
 	defer tk.releaseCacheLease()
 
-	// This fixture owns the repository. Run the two real Git reads at the
-	// launch boundary so the failure-line assertion is independent of the
-	// host's ability to launch a nested sandbox.
-	readHead := append(append([]string{"git"}, privateGitOverrides...), "rev-parse", "HEAD")
-	readStatus := append(append([]string{"git"}, privateGitOverrides...), "status", "--porcelain")
-	build := func(ctx context.Context, argv []string, dir string, _ []string, env []string, _ bool) (*exec.Cmd, func() error, error) {
-		if dir != wt || !(slices.Equal(argv, readHead) || slices.Equal(argv, readStatus)) {
-			t.Fatalf("unexpected launch for a refused check: %v in %s", argv, dir)
-		}
-		cmd := newCommand(ctx, argv, dir, env)
-		cmd.Env = env
-		return cmd, func() error { return nil }, nil
-	}
-
 	// No managed cache is configured: the exact-pinned entry provably has
 	// no satisfying toolchain, so the check fails before anything starts.
-	err := tk.checksWith(build, t.Context(), wt, "review")
+	err := tk.checksWith(fixtureSnapshotGit(t, wt), t.Context(), wt, "review")
 	if err == nil {
 		t.Fatal("an unsatisfiable pinned entry must fail the checks phase")
 	}
@@ -84,5 +70,23 @@ func TestCheckMissingErrorKeepsFailureLineWithDescriptionLocationAndCommit(t *te
 	var missing *execprep.MissingError
 	if !errors.As(err, &missing) || missing != cm.missing {
 		t.Fatalf("unwrap must still reach the typed missing error: %v", err)
+	}
+}
+
+// fixtureSnapshotGit runs the real version reads in test-owned directories.
+// The evidence tests can exercise Git and the readback without requiring a
+// nested sandbox. Any other launch is a test failure.
+func fixtureSnapshotGit(t *testing.T, dirs ...string) isolatedCommand {
+	t.Helper()
+	readHead := append(append([]string{"git"}, privateGitOverrides...), "rev-parse", "HEAD")
+	readStatus := append(append([]string{"git"}, privateGitOverrides...), "status", "--porcelain")
+	return func(ctx context.Context, argv []string, dir string, _ []string, env []string, _ bool) (*exec.Cmd, func() error, error) {
+		t.Helper()
+		if !slices.Contains(dirs, dir) || !(slices.Equal(argv, readHead) || slices.Equal(argv, readStatus)) {
+			t.Fatalf("unexpected snapshot launch: %v in %s", argv, dir)
+		}
+		cmd := newCommand(ctx, argv, dir, env)
+		cmd.Env = env
+		return cmd, func() error { return nil }, nil
 	}
 }

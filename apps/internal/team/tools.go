@@ -328,8 +328,12 @@ func (t *team) nextEvidenceSeqLocked(kind, member string) int {
 // the worker actually left. A read failure names a gap instead of guessing
 // a clean tree or fabricating a commit.
 func (t *team) endWorktreeSnapshot(ctx context.Context, wt string) map[string]string {
+	return t.endWorktreeSnapshotWith(sandboxCommand, ctx, wt)
+}
+
+func (t *team) endWorktreeSnapshotWith(build isolatedCommand, ctx context.Context, wt string) map[string]string {
 	bodies := map[string]string{"bodies/cwd.txt": t.nativeToolWorktreeLabel(wt)}
-	commit, dirty, status, gaps := t.checkVersionSnapshot(ctx, wt)
+	commit, dirty, status, gaps := t.checkVersionSnapshotWith(build, ctx, wt)
 	if commit != "" {
 		bodies["bodies/head.txt"] = commit
 	}
