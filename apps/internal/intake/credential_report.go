@@ -60,6 +60,10 @@ func buildCredentialReport(ctx context.Context, cfg Config, token string, qc *cr
 	// #1194: the same derived key drives per-call credential-selection
 	// derivation; cache it for the selection path (memory only).
 	noteCredentialIDKey(bootstrap.Key)
+	// #1194: the same negotiated answer also gates the call archive's
+	// credential_selection field; a failed bootstrap never reaches this
+	// line, so a transient operations outage cannot downgrade the peer.
+	noteSelectionPeer(bootstrap.SelectionArchiveVersion)
 	ev := credrecog.Recognize(cfg.Model)
 	usage := ev.Usage(protocol.CredentialScopeDevice, protocol.CredentialRoleIntake, bootstrap.Key)
 	report := protocol.CredentialReport{Node: protocol.CredentialRoleIntake, Usages: []protocol.CredentialUsage{usage}}

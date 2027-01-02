@@ -614,6 +614,12 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 	if bootErr == nil && len(boot.Key) >= 32 {
 		runOpts = append(runOpts, team.WithCredentialKey(boot.Key))
 	}
+	// #1194: the same answer also negotiates the selection transport — the
+	// private original ingress kind this Server accepts. A failed bootstrap
+	// keeps the current capability unchanged (fail-safe on transient).
+	if bootErr == nil {
+		client.noteSelectionPeer(boot.SelectionArchiveVersion)
+	}
 	// #1194: the selection record names the device it ran on with the
 	// Runner's own opaque node identity — the same authenticated claim
 	// identity the Runner presents to the Server. Nothing is guessed from a

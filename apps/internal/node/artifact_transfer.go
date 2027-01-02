@@ -57,6 +57,12 @@ func (c *Client) localFailure(err error) error {
 		// Preserve LogValue, which deliberately keeps only the status.
 		return response
 	}
+	var unsupported errPrivateUnsupported
+	if errors.As(err, &unsupported) {
+		// The typed old-peer fact must survive sanitization: the fixed text
+		// "artifact transfer: HTTP 400" carries no path, token or body.
+		return unsupported
+	}
 	msg := err.Error()
 	if c.dir != "" {
 		msg = strings.ReplaceAll(msg, c.dir, "[runtime]")
@@ -129,6 +135,15 @@ func spoolArtifact(ctx context.Context, dir string, ev p.Event, src io.Reader, k
 }
 
 type transferRetry struct{ error }
+
+// errPrivateUnsupported is the typed fact that the peer rejected the private
+// original ingress kind with 400 before staging any byte: only a Server
+// without the selection extension (#1194) — or one rolled back — answers
+// this well-formed request that way. It downgrades the negotiated capability
+// so the entry is retained locally per the private retention semantics and
+// the drain continues with the ordinary work; it is never a permanent
+// refusal of the entry itself.
+type errPrivateUnsupported struct{ error }
 
 type ctxReader struct {
 	ctx context.Context
@@ -268,6 +283,9 @@ func (c *Client) artifactOnce(ctx context.Context, method string, q url.Values, 
 			}
 		}
 		err := fmt.Errorf("artifact transfer: HTTP %d", resp.StatusCode)
+		if method == http.MethodPut && q.Get("kind") == p.OriginalPrivateKind && resp.StatusCode == http.StatusBadRequest {
+			return errPrivateUnsupported{err}
+		}
 		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
 			return transferRetry{err}
 		}

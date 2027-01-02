@@ -369,6 +369,19 @@ type CredentialProjectModels struct {
 	Models  []CredentialIdentityModel `json:"models"`
 }
 
+// CredentialSelectionArchiveVersion is the bootstrap protocol version that
+// marks a Server as credential-selection compatible (#1194). A Server that
+// advertises it (a) accepts the private original ingress kind
+// (OriginalPrivateKind) and persists admin visibility atomically at write
+// time, and (b) strict-decodes IntakeCall.CredentialSelection on the intake
+// archive instead of rejecting the whole call record with 400. An older
+// Server omits the field, so a node keeps every selection-shaped payload —
+// private journal originals and intake call selections — off the wire
+// toward it and retains the evidence locally per the private retention
+// semantics. This is the configuration-free protocol compatibility gate for
+// the selection evidence; no flag, env var or product switch exists.
+const CredentialSelectionArchiveVersion = 1
+
 // CredentialBootstrap is the GET response of the bootstrap endpoint: the
 // derived credential-ID key plus the node's project/identity model
 // projections. It rides only the node-authenticated operations channel and
@@ -382,6 +395,13 @@ type CredentialBootstrap struct {
 	// the field; the node then leaves QuotaObservations empty, which keeps
 	// the old Server's strict JSON decoding intact.
 	QuotaReportVersion int `json:"quota_report_version,omitempty"`
+	// SelectionArchiveVersion, when present and at least
+	// CredentialSelectionArchiveVersion, tells the node this Server accepts
+	// the credential-selection evidence (#1194): the private original
+	// ingress kind and the intake call's credential_selection field. An
+	// older Server omits the field (and strict-decodes both surfaces), so
+	// the node keeps selection evidence off the wire toward it.
+	SelectionArchiveVersion int `json:"selection_archive_version,omitempty"`
 }
 
 // Validate enforces the bootstrap payload shape: each project entry a
