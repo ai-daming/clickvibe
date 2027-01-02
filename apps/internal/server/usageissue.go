@@ -65,16 +65,19 @@ func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project
 		if sum.Kind != "" {
 			continue
 		}
-		digest, evidence := "", ""
+		digest, evidence, selDigest := "", "", ""
 		for _, f := range sum.Files {
 			if f.Rel == p.JournalUsageName && f.Digest != "" {
 				digest = f.Digest
+			}
+			if f.Rel == p.CredentialSelectionName && f.Digest != "" {
+				selDigest = f.Digest
 			}
 			if f.Rel == legacyEvidenceName && f.Digest != "" {
 				evidence = f.Digest
 			}
 		}
-		ref := launchRef{digest: digest, evidence: evidence, eventID: e.ID, sum: sum, project: project, issue: issue}
+		ref := launchRef{digest: digest, evidence: evidence, selectionDigest: selDigest, eventID: e.ID, sum: sum, project: project, issue: issue}
 		id := launchIdentity(sum)
 		if at, seen := at[id]; seen {
 			kept[at] = ref
@@ -83,10 +86,15 @@ func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project
 		at[id] = len(kept)
 		kept = append(kept, ref)
 	}
-	for _, l := range kept {
+	for i := range kept {
+		l := &kept[i]
 		if err := ctx.Err(); err != nil {
 			return out, kept, gaps
 		}
+		// The launch's credential-selection sidecar (#1194) is read back
+		// through the same original store by digest; an unreadable or
+		// invalid record is a bounded gap, never a guessed selection.
+		l.sel = s.readLaunchSelection(ctx, *l, &gaps)
 		if l.digest == "" {
 			// A launch archived before the usage pass cites only its
 			// evidence.json: recover its facts from that original instead
@@ -97,10 +105,10 @@ func (s *Server) readTeamLaunches(ctx context.Context, events []p.Event, project
 					From:   l.sum.StartedAt, To: l.sum.EndedAt})
 				continue
 			}
-			s.readLaunchUsage(ctx, l, &out, &gaps, l.evidence, legacyJournalUsage, legacyEvidenceName)
+			s.readLaunchUsage(ctx, *l, &out, &gaps, l.evidence, legacyJournalUsage, legacyEvidenceName)
 			continue
 		}
-		s.readLaunchUsage(ctx, l, &out, &gaps, l.digest, decodeJournalUsage, p.JournalUsageName)
+		s.readLaunchUsage(ctx, *l, &out, &gaps, l.digest, decodeJournalUsage, p.JournalUsageName)
 	}
 	return out, kept, gaps
 }

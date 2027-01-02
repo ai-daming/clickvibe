@@ -54,7 +54,11 @@ func (s *Server) journalProjection(ctx context.Context, db *sql.DB, e p.Event) (
 			}
 			if present {
 				jf.Status = publishedOriginalContentStatus(adir, f.Digest)
-				if jf.Status == "online" {
+				// #1194: the credential-selection sidecar's download link is
+				// admin-only; an ordinary reader still sees the availability
+				// state, but never the URL to its bytes.
+				if jf.Status == "online" &&
+					(f.Rel != p.CredentialSelectionName || adminRequest(ctx)) {
 					jf.DownloadURL = p.LogArtifactURL(e.Project, e.Issue, f.Digest)
 				}
 			}
