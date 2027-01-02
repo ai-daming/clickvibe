@@ -1,11 +1,13 @@
 package server
 
 import (
+
 	"context"
 	"errors"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -100,7 +102,7 @@ func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i 
 	if current, ok := claimPlatformOf(ctx); ok && current.String() == w.Platform {
 		return true, nil
 	}
-	return false, s.refreshPlatformHandoffDisplay(ctx, pr, i, d, base, w, open, false)
+	return false, s.refreshPlatformHandoffDisplay(ctx, pr, i, d, base, w, open)
 }
 
 // refreshPlatformHandoffDisplay rewrites one queued plain platform
@@ -110,8 +112,11 @@ func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i 
 // #1085 gate refused before any selection can never reach the adjudication
 // in dispatchCandidate, so the gate-refusal pass calls this directly — the
 // page keeps naming what the target platform actually looks like right
-// now, without granting the requester any claim eligibility.
-func (s *Server) refreshPlatformHandoffDisplay(ctx context.Context, pr p.Project, i p.Issue, d *decision, base string, w *extWait, open map[string]bool, refused bool) error {
+// now, without granting the requester any claim eligibility. The displayed
+// cause is the target's current facts only: no poller's own eligibility
+// enters the phrase, so unrelated requesters alternating on the same
+// queued issue can never rewrite it back and forth (#1199).
+func (s *Server) refreshPlatformHandoffDisplay(ctx context.Context, pr p.Project, i p.Issue, d *decision, base string, w *extWait, open map[string]bool) error {
 	// A proved dependency refusal the target's claim wrote (#1199) stays the
 	// displayed blocker while it actually holds: the note from the last
 	// claim failure still carries its live dependency references, so an
@@ -137,13 +142,6 @@ func (s *Server) refreshPlatformHandoffDisplay(ctx context.Context, pr p.Project
 		return err
 	}
 	phrase := fleetPhrase(w.Platform, fleet)
-	// In the gate-refusal path a confirmed qualified vacancy the request
-	// did not hand out stays explicit (#1199): the page names the vacancy
-	// and the known blocker — this very request was refused before any
-	// selection — instead of letting a free slot read as taken over.
-	if refused && fleet.free > 0 {
-		phrase += "；本次请求被项目能力门禁拒绝，尚未接手"
-	}
 	if phrase == w.Load {
 		return nil
 	}
@@ -160,20 +158,41 @@ func (s *Server) refreshPlatformHandoffDisplay(ctx context.Context, pr p.Project
 // must keep the page on the current target facts — a proved mismatch, an
 // unknown condition, or a qualified vacancy that stayed unclaimed — and
 // must never grant the requester claim eligibility, start a Team, consume
-// the wait's failure budget or dissolve the handoff binding. The scan
-// mirrors selectClaim's filters exactly (enrollment, expiry tier) but
-// dispatches nothing: each due plain handoff is display-refreshed under
-// its own keyed lock, reusing the same fleet reads the ordinary due pass
-// runs, and a busy or unreadable issue is left for the next pass.
+// the wait's failure budget or dissolve the handoff binding. Only a pass
+// whose decision snapshots hold an actual due plain handoff lists the host
+// at all; the scan mirrors selectClaim's filters exactly (enrollment,
+// expiry tier) but dispatches nothing: each due plain handoff is
+// display-refreshed under its own keyed lock, reusing the same fleet reads
+// the ordinary due pass runs and the same per-page open facts, and a busy
+// or unreadable issue is left for the next pass.
 func (s *Server) refreshQueuedHandoffDisplays(ctx context.Context, pr p.Project, records map[string]decision, resolved map[string]bool, parked map[string]string, expiredOnly bool) error {
+	// The listing only runs when the decision snapshots this pass already
+	// scanned hold at least one due queued plain platform handoff (#1199):
+	// a project with none — the common case — pays no listing at all, so a
+	// transient list failure can never turn an ordinary #1085 refusal into
+	// an HTTP failure. The snapshot shape below is the same filter the scan
+	// itself applies; the listing and the reloaded record still decide, so
+	// a stale or historical snapshot only costs an extra scan, never a
+	// wrong write.
+	if !queuedPlainHandoff(records, s.now()) {
+		return nil
+	}
 	h := s.hosts[pr.Name]
 	at := s.pl(pr.Name).enrolledAt()
 	var failures error
 	base := ""
 	baseRead := false
+	open := map[string]bool{}
 	for page, err := range claimPages(ctx, h, at, records, s.now(), pr.TrialIssueID) {
 		if err != nil {
 			return err
+		}
+		for _, i := range page {
+			if i.Closed {
+				open[i.ID] = false
+			} else {
+				open[i.ID] = true
+			}
 		}
 		for _, i := range page {
 			if err := ctx.Err(); err != nil {
@@ -205,15 +224,18 @@ func (s *Server) refreshQueuedHandoffDisplays(ctx context.Context, pr p.Project,
 				continue
 			}
 			// The scan snapshot only chose the lock; the reloaded record
-			// decides.
+			// decides — including the wait itself: a snapshot captured
+			// before the lock never rewrites the target, reason or plan
+			// the reloaded record holds (#1199).
 			d, err := readDecision(ctx, pr, i.ID)
 			if err != nil {
 				unlock()
 				failures = errors.Join(failures, err)
 				continue
 			}
-			if w := d.Wait; d.Hold != "" || w == nil || w.Stage != p.WaitStagePlatform ||
-				w.Capability != nil || w.Platform == "" || w.Kind == "env" ||
+			rw := d.Wait
+			if d.Hold != "" || rw == nil || rw.Stage != p.WaitStagePlatform ||
+				rw.Capability != nil || rw.Platform == "" || rw.Kind == "env" ||
 				waiting(&d, s.now()) {
 				unlock()
 				continue
@@ -226,13 +248,30 @@ func (s *Server) refreshQueuedHandoffDisplays(ctx context.Context, pr p.Project,
 				}
 				baseRead = true
 			}
-			if err := s.refreshPlatformHandoffDisplay(ctx, pr, p.Issue{ID: i.ID}, &d, base, w, nil, true); err != nil {
+			if err := s.refreshPlatformHandoffDisplay(ctx, pr, i, &d, base, rw, open); err != nil {
 				failures = errors.Join(failures, err)
 			}
 			unlock()
 		}
 	}
 	return failures
+}
+
+// queuedPlainHandoff reports whether any decision snapshot in the scan
+// already holds a due queued plain platform handoff — the same shape the
+// scan itself filters on. It is a cheap pre-check over facts the pass
+// already read: only a true answer sends the gate-refusal pass to the
+// host's listing at all (#1199).
+func queuedPlainHandoff(records map[string]decision, now time.Time) bool {
+	for _, d := range records {
+		if d.Hold != "" || d.Wait == nil || d.Wait.Stage != p.WaitStagePlatform ||
+			d.Wait.Capability != nil || d.Wait.Platform == "" || d.Wait.Kind == "env" ||
+			waiting(&d, now) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // adjudicateHandoffFleet classifies one target platform's Runners from the

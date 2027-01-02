@@ -762,9 +762,8 @@ func TestHandoffQueue1199ProjectGateKeepsReasonVisible(t *testing.T) {
 	h.beatCap(q1199linuxC, 1, 0, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
 	h.claimEmpty(q1199macID, "darwin/arm64")
 	d = readDecisionOr(t, t.Context(), h.pr, "opaque")
-	if d.Hold != "" || d.Wait == nil || !strings.Contains(d.Wait.Load, "合格且有空位 1 台") ||
-		!strings.Contains(d.Wait.Load, "尚未接手") {
-		t.Fatalf("unclaimed qualified vacancy lost the explicit state: hold %q wait %+v", d.Hold, d.Wait)
+	if d.Hold != "" || d.Wait == nil || !strings.Contains(d.Wait.Load, "合格且有空位 1 台") {
+		t.Fatalf("unclaimed qualified vacancy lost the current target facts: hold %q wait %+v", d.Hold, d.Wait)
 	}
 	j := h.claimMust(q1199linuxC, "linux/amd64")
 	if j.Issue.ID != "opaque" || j.NativeCheck != "native linux check" {
@@ -1051,5 +1050,160 @@ func TestHandoffQueue1199UnattributedRecordStaysUnknown(t *testing.T) {
 	j := h.claimMust(q1199linuxID, "linux/amd64")
 	if j.NativeCheck != "native linux check" {
 		t.Fatalf("appearing target lost the summary: %+v", j)
+	}
+}
+
+// The gate-refusal pass must never clear a real dependency refusal the
+// target's claim wrote: the refresh reads the listed issue with its body,
+// so the note's live dependency references are re-proved against the same
+// open facts the ordinary pass uses — the refusal stays while the blocker
+// holds and the ordinary phrase resumes the first poll after it clears
+// (#1199). A full gate-refused pass that dropped the body would see no
+// references at all, clear the wait and overwrite the real blocker.
+func TestHandoffQueue1199GateRefusalKeepsDependencyRefusal(t *testing.T) {
+	h := newQ1199(t)
+	// The model requirement is configured before the catalog's first read:
+	// every Runner below carries the satisfying opus-4 catalog until it
+	// deliberately lapses, so the target can still be refused by its real
+	// dependency before the gate takes over.
+	h.requireModel("claude", "opus-4")
+	h.beatCap(q1199macID, 1, 0, claudeCaps(&p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"}, []string{"opus-4"}))
+	h.beatCap(q1199linuxID, 5, 5, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	h.finishHandoff("native linux check")
+	h.advance(waitBackoff(1, "model") + time.Second)
+	h.beatCap(q1199linuxID, 5, 5, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || !strings.Contains(d.Wait.Load, "合格但满载 1 台") {
+		t.Fatalf("wait %+v hold %q, want the queued full-load handoff", d.Wait, d.Hold)
+	}
+	if _, err := h.fix.Create(t.Context(), "dep", "blocking dependency", "depq"); err != nil {
+		t.Fatal(err)
+	}
+	h.fix.mu.Lock()
+	for i := range h.fix.issues {
+		if h.fix.issues[i].ID == "depq" {
+			h.fix.issues[i].Labels = []string{"draft"}
+		}
+		if h.fix.issues[i].ID == "opaque" {
+			h.fix.issues[i].Body += "\n\nDepends-on: #depq\n"
+		}
+	}
+	h.fix.mu.Unlock()
+	// The target's own claim is refused by the open dependency: the wait
+	// keeps the handoff binding and the note carries the real blocker.
+	h.beatCap(q1199linuxID, 5, 4, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	h.claimEmpty(q1199linuxID, "linux/amd64")
+	d = readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || !strings.Contains(d.Wait.Load, "目标领取请求被拒绝") {
+		t.Fatalf("dependency refusal lost the binding: hold %q wait %+v", d.Hold, d.Wait)
+	}
+
+	// Both satisfying Runners lapse and only an unsatisfying one remains,
+	// so the project gate refuses every request — including the original
+	// platform's poll — and only the gate-refusal pass runs. The refusal
+	// backoff has elapsed with the same advance, so the pass actually
+	// reaches the display refresh instead of leaving the wait untouched.
+	h.advance(runnerOfflineAfter + time.Second)
+	h.beatUnknown(q1199linuxC, 5, 0)
+	before := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	after := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if after.revision != before.revision || after.Wait == nil ||
+		after.Wait.Load != before.Wait.Load || after.Wait.Platform != "linux/amd64" {
+		t.Fatalf("gate refusal cleared the dependency refusal: rev %q -> %q, %+v -> %+v", before.revision, after.revision, before.Wait, after.Wait)
+	}
+	if !strings.Contains(after.Wait.Load, "目标领取请求被拒绝") {
+		t.Fatalf("gate refusal overwrote the real blocker: %+v", after.Wait)
+	}
+
+	// The dependency clears: the very next gate-refused poll re-proves
+	// recovery through the same listed body and resumes the ordinary
+	// phrase from the target's current facts.
+	h.fix.mu.Lock()
+	for i := range h.fix.issues {
+		if h.fix.issues[i].ID == "opaque" {
+			h.fix.issues[i].Body = strings.Replace(h.fix.issues[i].Body, "\n\nDepends-on: #depq\n", "", 1)
+		}
+	}
+	h.fix.mu.Unlock()
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	d = readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || strings.Contains(d.Wait.Load, "目标领取请求被拒绝") {
+		t.Fatalf("cleared dependency kept the stale refusal: hold %q wait %+v", d.Hold, d.Wait)
+	}
+
+	// The handoff still completes end to end once a Runner satisfies the
+	// requirement: no human step, no lost binding.
+	h.beatCap(q1199linuxC, 1, 0, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	j := h.claimMust(q1199linuxC, "linux/amd64")
+	if j.Issue.ID != "opaque" || j.NativeCheck != "native linux check" {
+		t.Fatalf("recovered claim lost the handoff: %+v", j)
+	}
+}
+
+// The gate-refusal pass lists the host only when the pass's own decision
+// snapshots hold an actual due queued plain handoff (#1199): a project
+// with none — the common refusal — never touches the listing, so a lost
+// list read cannot turn an ordinary #1085 refusal into an HTTP failure.
+func TestHandoffQueue1199GateRefusalSkipsListingWithoutQueuedHandoff(t *testing.T) {
+	h := newQ1199(t)
+	h.requireModel("claude", "opus-9")
+	h.beatCap(q1199macID, 1, 0, claudeCaps(&p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"}, []string{"opus-4"}))
+	h.fix.mu.Lock()
+	h.fix.failList = true
+	h.fix.mu.Unlock()
+	// No queued handoff anywhere: the refusal stays a plain empty answer
+	// even though the host's list is unreadable.
+	h.claimEmpty(q1199macID, "darwin/arm64")
+}
+
+// Where the scan does run — the pass's snapshots hold a due plain handoff
+// — its external I/O failure stays fail-closed: a display that cannot
+// prove the target's current facts is not written on a half-read pass.
+func TestHandoffQueue1199GateRefusalListFailureStaysFailClosed(t *testing.T) {
+	h := newQ1199(t)
+	h.requireModel("claude", "opus-4")
+	h.beatCap(q1199macID, 1, 0, claudeCaps(&p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"}, []string{"opus-4"}))
+	h.beatCap(q1199linuxID, 5, 5, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	h.finishHandoff("native linux check")
+	h.advance(waitBackoff(1, "model") + time.Second)
+	h.beatCap(q1199linuxID, 5, 5, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	h.advance(runnerOfflineAfter + time.Second)
+	h.beatUnknown(q1199linuxC, 5, 0)
+	h.fix.mu.Lock()
+	h.fix.failList = true
+	h.fix.mu.Unlock()
+	resp, raw := h.post("/api/v1/exec/"+p.ClaimAny, map[string]any{}, map[string]string{
+		"Authorization":           "Bearer exec-secret",
+		"X-ClickVibe-Runner-ID":   q1199macID,
+		"X-ClickVibe-Runner-Name": "runner " + q1199macID,
+		p.ClaimPlatformHeader:     "darwin/arm64",
+	})
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+		t.Fatalf("unreadable list with a due handoff: %d %s", resp.StatusCode, raw)
+	}
+}
+
+// The lock, not the scan snapshot, decides what the gate-refusal pass
+// writes: a snapshot captured before the lock never rewrites the target,
+// reason or plan the reloaded record holds (#1199).
+func TestHandoffQueue1199GateRefusalUsesReloadedWait(t *testing.T) {
+	h := newQ1199(t)
+	h.armQueued()
+	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	stale := d
+	stale.Wait.Platform = "darwin/arm64"
+	records := map[string]decision{decisionRef("opaque"): stale}
+	if err := h.s.refreshQueuedHandoffDisplays(t.Context(), h.pr, records, map[string]bool{}, map[string]string{}, false); err != nil {
+		t.Fatal(err)
+	}
+	nd := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if nd.Hold != "" || nd.Wait == nil || nd.Wait.Platform != "linux/amd64" || nd.Wait.Reason != "native linux check" {
+		t.Fatalf("stale snapshot rewrote the reloaded wait: hold %q wait %+v", nd.Hold, nd.Wait)
+	}
+	if !strings.Contains(nd.Wait.Load, "满载") || !strings.Contains(nd.Wait.Load, "linux/amd64") {
+		t.Fatalf("refresh judged the wrong platform: %+v", nd.Wait)
 	}
 }
