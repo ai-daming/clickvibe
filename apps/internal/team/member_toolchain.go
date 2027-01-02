@@ -87,10 +87,12 @@ func memberNote(text string) string {
 // sandboxEnvironmentFacts returns the bounded host-level capability facts
 // of the member sandbox, stated as environment facts so the Worker and the
 // Reviewer judge the boundary honestly. These are capabilities outside the
-// managed toolchain boundary: the sandbox never mounts the host Docker
-// daemon socket or any container runtime, so container integration tests
-// belong to hosted CI rather than being faked or silently skipped inside
-// the sandbox.
+// managed toolchain boundary: the member sandbox itself never mounts the
+// host Docker daemon socket or any container runtime, so a member never
+// runs containers ad hoc; the project's container-based integration
+// coverage travels through its declared formal container checks (the
+// @services entries), which the Runner executes in the platform's isolated
+// task containers — never by mounting a container runtime into the sandbox.
 func sandboxEnvironmentFacts() []string {
 	return []string{
 		sandboxEnvironmentFactDocker,
@@ -99,7 +101,7 @@ func sandboxEnvironmentFacts() []string {
 
 // sandboxEnvironmentFactDocker is the fixed wording of the Docker boundary
 // environment fact.
-const sandboxEnvironmentFactDocker = "sandbox environment fact: host-level capabilities outside the managed toolchains are not available inside the member sandbox (the host Docker daemon socket and container runtimes are never mounted); container integration tests belong to hosted CI"
+const sandboxEnvironmentFactDocker = "sandbox environment fact: the member sandbox never mounts the host Docker daemon socket or any container runtime, so containers are never run ad hoc inside it; container-based integration coverage runs through the project's declared formal container checks (@services entries), which the platform executes in isolated task containers, and coverage with no declared route still belongs to hosted CI or an authorized environment — never faked or silently skipped"
 
 // familyForFactTool maps one checkenv fact tool to its managed family and
 // the executable entry the family serves.

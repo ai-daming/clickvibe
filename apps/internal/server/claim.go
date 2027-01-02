@@ -580,6 +580,11 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
+	if reason := s.taskServicesDispatchBlock(ctx, pr); reason != "" {
+		s.setWait(pr.Name, i.ID, reason)
+		unlock()
+		return p.Job{}, nil
+	}
 	// Revalidate the model-capability gate (#1085 §4.3.2) near admission,
 	// after prepare's slow host and progress reads: a Runner that went
 	// offline, lost its auth or dropped a model while this candidate was
@@ -718,6 +723,9 @@ func (s *Server) admitPrepared(ctx context.Context, j p.Job, rev, expiredKey, ba
 	// Runner that went offline or whose live capability changed while the
 	// claim was being prepared must not receive the lease.
 	if d.Wait != nil && d.Wait.Capability != nil && !s.claimerMeetsCapability(ctx, *d.Wait.Capability, d.Wait.Platform) {
+		return errClaimLost
+	}
+	if s.taskServicesDispatchBlock(ctx, j.Project) != "" {
 		return errClaimLost
 	}
 	if expiredKey == "" {

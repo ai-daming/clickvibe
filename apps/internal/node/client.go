@@ -146,7 +146,8 @@ type Client struct {
 	// cliProbe holds the latest completed #1079 AI CLI / custom path probe
 	// pass, published by its own goroutine; the heartbeat reads it
 	// atomically, so a slow pass never delays a beat.
-	cliProbe atomic.Pointer[cliProbeResult]
+	cliProbe     atomic.Pointer[cliProbeResult]
+	serviceProbe atomic.Pointer[string]
 	// pathsCfg holds the Server's current pushed-path configuration
 	// (#1082), the authoritative downlink this Runner probes and reports
 	// against; pathsProbe holds the latest completed probe pass for it.

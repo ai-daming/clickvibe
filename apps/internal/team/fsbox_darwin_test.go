@@ -32,7 +32,8 @@ func TestFSBoxDarwinNormalizesTmpAndVar(t *testing.T) {
 			t.Fatalf("sandboxArgv(%s): %v", dir, err)
 		}
 		home, _ := personalHomePath()
-		want := []string{fsboxToolPath, "-D", "PH=" + home, "-D", "D0=" + realDir, "-D", "W0=" + realDir, "-p"}
+		want := []string{fsboxToolPath, "-D", "PH=" + home, "-D", "D0=" + realDir, "-D", "W0=" + realDir,
+			"-D", "DS0=/private/var/run/docker.sock", "-D", "DS1=" + filepath.Join(home, ".docker", "run", "docker.sock"), "-p"}
 		if len(wrapped) < len(want)+2 {
 			t.Fatalf("unexpected argv shape: %v", wrapped)
 		}
