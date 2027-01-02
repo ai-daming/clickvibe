@@ -30,9 +30,14 @@ func writeOriginalManifest(dir string, m p.OriginalManifest) error {
 }
 
 // persistOriginalVisibility upgrades an installed original's manifest to
-// admin visibility without touching its bytes. The caller holds the
-// artifact reflock; the swap is a rename inside the original's directory.
+// admin visibility without touching its bytes. The upgrade moves the
+// manifest to version 2, the rollback boundary of the marker (#1194):
+// an ordinary manifest stays at version 1, a private one is version 2,
+// and the legacy reader's own mandatory version check fails closed on
+// the private form. The caller holds the artifact reflock; the swap is a
+// rename inside the original's directory.
 func persistOriginalVisibility(adir, digest string, m p.OriginalManifest) error {
+	m.Version = 2
 	m.Visibility = p.OriginalVisibilityAdmin
 	return writeOriginalManifest(filepath.Join(adir, p.OriginalsRoot, digest), m)
 }
@@ -42,8 +47,9 @@ func persistOriginalVisibility(adir, digest string, m p.OriginalManifest) error 
 // original directory is ordinary (the caller falls through to the other
 // storage forms); an original whose manifest is missing or unreadable
 // fails closed — its state cannot be proven ordinary, so its bytes are
-// never served to an ordinary caller. Legacy manifests without the field
-// carry ordinary visibility and stay readable.
+// never served to an ordinary caller. The marker rides manifest version
+// 2, so an ordinary original is a version-1 manifest and stays readable
+// by every legacy reader.
 // originalReadable is the one read-side boundary of a streamed original
 // (#1194): every byte and detail surface — console download, exec claim
 // GET, export bundle open, journal detail — answers through it, so no

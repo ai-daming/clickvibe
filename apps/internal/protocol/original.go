@@ -88,9 +88,9 @@ type OriginalSegment struct {
 // of the whole original byte sequence — the identity every event,
 // pending flag and read is bound to.
 type OriginalManifest struct {
-	Version     int               `json:"version"`               // 1
+	Version     int               `json:"version"`               // 1 ordinary, 2 admin
 	Compression string            `json:"compression,omitempty"` // "" = raw (legacy), OriginalCompressionZstd
-	Visibility  string            `json:"visibility,omitempty"`  // "" = ordinary, OriginalVisibilityAdmin
+	Visibility  string            `json:"visibility,omitempty"`  // "" = ordinary (version 1), OriginalVisibilityAdmin (version 2)
 	Digest      string            `json:"digest"`
 	Size        int64             `json:"size"`
 	Segments    []OriginalSegment `json:"segments"`
@@ -124,15 +124,30 @@ func OriginalSegmentFile(index int) string {
 // non-negative ranges covering exactly Size, and per-segment digest
 // shapes. A manifest that fails is a corrupt original — a distinct
 // failure, never a partial read.
+//
+// The version is the rollback boundary of the admin visibility marker
+// (#1194): the private-byte fact rides the mandatory version check, not
+// a field a permissive older reader silently ignores. A private
+// original persists version 2, which this reader accepts only with
+// OriginalVisibilityAdmin; an ordinary original stays version 1, which
+// carries no visibility fact at all. A reader that predates the marker
+// still enforces its own version check, so a version-2 manifest it
+// meets after a rollback fails closed instead of serving private bytes.
 func (m *OriginalManifest) Valid() error {
-	if m.Version != 1 {
+	if m.Version != 1 && m.Version != 2 {
 		return fmt.Errorf("unsupported original manifest version %d", m.Version)
 	}
 	if m.Compression != "" && m.Compression != OriginalCompressionZstd {
 		return fmt.Errorf("unsupported original compression %q", m.Compression)
 	}
-	if m.Visibility != "" && m.Visibility != OriginalVisibilityAdmin {
-		return fmt.Errorf("unsupported original visibility %q", m.Visibility)
+	switch {
+	case m.Version == 1 && m.Visibility == "":
+		// The ordinary form every legacy reader has always accepted.
+	case m.Version == 2 && m.Visibility == OriginalVisibilityAdmin:
+		// The private form: the bytes are admin-only by their own
+		// manifest, and no older reader accepts this version.
+	default:
+		return fmt.Errorf("original manifest version %d does not carry visibility %q", m.Version, m.Visibility)
 	}
 	if !ArtifactDigest(m.Digest) {
 		return fmt.Errorf("original digest is not a lowercase 64-hex digest")

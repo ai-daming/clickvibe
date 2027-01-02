@@ -226,12 +226,14 @@ func Test1194VisibilityFailsClosedAndLegacyReadable(t *testing.T) {
 		t.Fatal("manifest-less original served to an ordinary caller")
 	}
 	restore()
-	// A legacy manifest rewritten without the field is ordinary and
-	// readable by both callers (compat with pre-#1194 originals).
+	// A legacy manifest rewritten to the pre-#1194 form (version 1, no
+	// visibility field) is ordinary and readable by both callers (compat
+	// with pre-#1194 originals).
 	var m p.OriginalManifest
 	if err := json.Unmarshal(orig, &m); err != nil {
 		t.Fatal(err)
 	}
+	m.Version = 1
 	m.Visibility = ""
 	lb, _ := json.Marshal(m)
 	if err := os.WriteFile(manifestPath, lb, 0600); err != nil {
