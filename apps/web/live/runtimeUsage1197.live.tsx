@@ -4,12 +4,16 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 import App from '../src/App'
 import type { UsageReportView } from '../src/components/ops/usageContract'
+import type { UsageRuntimeReportView } from '../src/components/ops/usageRuntimeContract'
 
 const origin = process.env.WORKBENCH_SERVER
 const project = 'demo'
 const issue = 't1'
 const runner = '0123456789abcdef'
 const session = 'sess-1197'
+const member = 'worker'
+const requestId = 'req-7b'
+const historyPath = '/api/usage/runtime?history=1'
 const planName = 'Pro 计划'
 
 afterEach(() => {
@@ -24,6 +28,7 @@ function consoleFetch(admin: boolean) {
   const fetchFromServer = globalThis.fetch
   const requests: { path: string; status: number }[] = []
   const reports = new Map<string, UsageReportView>()
+  const historyReports: UsageRuntimeReportView[] = []
   vi.stubGlobal('fetch', async (path: string, options: RequestInit = {}) => {
     const headers = new Headers(options.headers)
     if (admin) headers.set('Authorization', 'Basic ' + btoa('admin:pw'))
@@ -37,13 +42,16 @@ function consoleFetch(admin: boolean) {
       if (response.ok && path.startsWith('/api/usage?')) {
         reports.set(path, await response.clone().json())
       }
+      if (response.ok && path === historyPath) {
+        historyReports.push(await response.clone().json())
+      }
       return response
     } finally {
       options.signal?.removeEventListener('abort', abort)
     }
   })
   window.history.replaceState(null, '', `/system/usage?project=${project}`)
-  return { requests, reports }
+  return { requests, reports, historyReports }
 }
 
 it('keeps direct ordinary usage available through the real Server while its runtime and plan actions require admin', async () => {
@@ -60,7 +68,7 @@ it('keeps direct ordinary usage available through the real Server while its runt
   await user.click(screen.getByRole('button', { name: '运行与额度' }))
   await waitFor(() => {
     expect(requests).toContainEqual({ path: '/api/usage/runtime', status: 401 })
-    expect(requests).toContainEqual({ path: '/api/usage/runtime?history=1', status: 401 })
+    expect(requests).toContainEqual({ path: historyPath, status: 401 })
     expect(requests).toContainEqual({ path: '/api/model-quota-plans', status: 401 })
   })
   expect(screen.queryByRole('button', { name: '定位请求用量' })).toBeNull()
@@ -69,26 +77,37 @@ it('keeps direct ordinary usage available through the real Server while its runt
 })
 
 it('opens a grouped rate-limit recovery and locates its deduplicated request through the real Server', async () => {
-  const { requests, reports } = consoleFetch(true)
+  const { requests, reports, historyReports } = consoleFetch(true)
   const user = userEvent.setup()
   render(<App />)
   await user.click(screen.getByRole('button', { name: '运行与额度' }))
   const recent = within(screen.getByRole('region', { name: '最近异常' }))
-  const recovered = await recent.findByText(new RegExp(`Runner ${runner} .*已有用量证据 · 限流`))
+  const recovered = await recent.findByText(new RegExp(`Runner ${runner} · ${project} · #${issue} · ${member} · .*已有用量证据 · 限流`))
   await user.click(recovered)
   const execution = within(recovered.closest('details')!)
-  expect(execution.getByText(/最终观测：已有用量证据 · 限流 · [2-9] 条尝试记录/)).toBeVisible()
+  expect(execution.getByText('最终观测：已有用量证据 · 限流 · 2 条尝试记录')).toBeVisible()
   expect(execution.getByText(/初始选择 .* 失败/)).toBeVisible()
   expect(execution.getByText(/失败切换 .* 已有用量证据/)).toBeVisible()
   expect(execution.getByText(/切换方向 .* → .*原因 .*429/)).toBeVisible()
   expect(execution.getByText(new RegExp(`套餐 ${planName}`))).toBeVisible()
 
   expect(requests).toContainEqual({ path: '/api/usage/runtime', status: 200 })
-  expect(requests).toContainEqual({ path: '/api/usage/runtime?history=1', status: 200 })
-  const historyReads = requests.filter(({ path }) => path === '/api/usage/runtime?history=1').length
+  expect(requests).toContainEqual({ path: historyPath, status: 200 })
+  await waitFor(() => expect(requests).toContainEqual({ path: '/api/model-quota-plans', status: 200 }))
+  const launch7 = historyReports[0].executions.filter(({ selection }) =>
+    selection.project === project && selection.issue === issue && selection.device === runner &&
+    selection.launch.session === session && selection.launch.member === member && selection.launch.launch === 7,
+  )
+  expect(launch7).toHaveLength(1)
+  expect(launch7[0].attempts?.map(({ launch, kind, outcome }) => [launch.launch, launch.attempt, kind, outcome])).toEqual([
+    [7, 1, 'initial', 'failed'],
+    [7, 2, 'failure-switch', 'confirmed'],
+  ])
+  expect(launch7[0].selection.request_keys).toContain(`codex\x1f${session}\x1freq:${requestId}`)
+  const historyReads = requests.filter(({ path }) => path === historyPath).length
   await user.click(screen.getByRole('button', { name: '刷新实时运行' }))
   await waitFor(() => expect(requests.filter(({ path }) => path === '/api/usage/runtime')).toHaveLength(2))
-  expect(requests.filter(({ path }) => path === '/api/usage/runtime?history=1')).toHaveLength(historyReads)
+  expect(requests.filter(({ path }) => path === historyPath)).toHaveLength(historyReads)
 
   await user.click(execution.getByRole('button', { name: '定位请求用量' }))
   const list = within(await screen.findByRole('list', { name: '用量明细列表' }))
@@ -98,15 +117,18 @@ it('opens a grouped rate-limit recovery and locates its deduplicated request thr
   expect(params.get('channel')).toBe('team')
   expect(params.get('session')).toBe(session)
   expect(params.get('issue')).toBe(issue)
-  expect(params.get('agent')).toBeTruthy()
+  expect(params.get('agent')).toBe(member)
+  expect(requests).toContainEqual({ path: located, status: 200 })
   const report = reports.get(located)!
-  const recoveredRequests = report.details.filter((detail) => detail.fact.request_id && detail.fact.input_tokens === 100)
+  const recoveredRequests = report.details.filter(({ fact }) => fact.request_id === requestId)
   expect(recoveredRequests).toHaveLength(1)
-  expect(recoveredRequests[0].fact.output_tokens).toBe(20)
-  expect(recoveredRequests[0].device).toBe(runner)
-  expect(recoveredRequests[0].credential_attribution).toBe('known')
-  expect(recoveredRequests[0].plan_name).toBe(planName)
-  const requestId = recoveredRequests[0].fact.request_id
+  expect(recoveredRequests[0]).toMatchObject({
+    agent: member,
+    device: runner,
+    credential_attribution: 'known',
+    plan_name: planName,
+    fact: { input_tokens: 100, output_tokens: 20 },
+  })
   const archived = within(list.getAllByTestId('usage-detail').find((card) =>
     within(card).queryByText((text) => text.startsWith(`请求标识：请求 ${requestId}`)),
   )!)
