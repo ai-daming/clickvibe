@@ -1,5 +1,5 @@
 import { executionAttempts, executionKey, locatableAttempts, memberExecutions } from './runtimeUsageEvidence'
-import { attributionReason, credentialText, ExecutionFacts } from './RuntimeSelection'
+import { credentialText, ExecutionFacts } from './RuntimeSelection'
 import type {
   CredentialSelectionView, UsageRuntimeExecutionView, UsageRuntimeMemberView,
   UsageRuntimeReportView, UsageRuntimeRunnerView, UsageRuntimeTeamView,
@@ -56,16 +56,11 @@ function Member({
 }: { member: UsageRuntimeMemberView; team: UsageRuntimeTeamView; history: UsageRuntimeExecutionView[]; actions: RuntimeActions }) {
   const executions = memberExecutions(history, team, member.id)
   const starting = !team.started || team.waiting || member.state === 'queued' || member.state === 'starting'
-  const reason = attributionReason(member.credential_reason)
   const differs = member.model && member.default && member.model !== member.default
   return (
     <li className="space-y-2 rounded border border-line p-3">
       <h4 className="font-medium">{member.id} · {memberStates[member.state] ?? (member.state || '状态未知')}</h4>
-      <p>成员快照 · CLI {member.cli ?? '未知'} · 模型 {member.model ?? '未知'} · Provider {member.provider ?? '未知'}</p>
-      <p>
-        实时归属 · 凭据 {member.credential_state === 'known' && member.credential_id ? member.credential_id : `未知${reason ? `（${reason}）` : ''}`}
-        {' · 套餐 '}{member.plan_name || member.plan_id || '未知'}
-      </p>
+      <p>成员快照 · 模型 {member.model ?? '未知'} · Provider {member.provider ?? '未知'}</p>
       <p>
         当前配置 · {member.default ?? '未知'} · {tiers[member.default_tier ?? ''] ?? '生效层级未知'}
         {differs && ' · 实际模型与当前配置不同'}
@@ -87,7 +82,7 @@ function Member({
             </div>
           ))}
         </details>
-      ) : <p className="text-inkMuted">本轮暂无可关联的近期归档。</p>}
+      ) : <p className="text-inkMuted">本轮暂无可关联的近期归档，实际 CLI、凭据和当前套餐未知。</p>}
     </li>
   )
 }
@@ -109,7 +104,7 @@ function RunnerRoles({
           {defaults.filter((entry) => entry.role === role).map((entry, index) => (
             <div key={index} className="space-y-1 rounded border border-line p-2">
               <p className="font-medium">
-                {runner?.online === false ? '最后上报候选' : '当前候选'} · {tiers[entry.tier || entry.scope] ?? '配置来源未知'}
+                {runner?.online === false ? '最后上报候选' : '当前候选'} · {tiers[entry.scope] ?? '配置来源未知'}
                 {entry.project && ` · 项目 ${entry.project}`}{entry.identity && ` · 身份 ${entry.identity}`}
               </p>
               {entry.candidates?.length ? (
@@ -118,7 +113,7 @@ function RunnerRoles({
                     <li key={candidate.position} className="break-words text-xs">
                       {candidate.position === 0 ? '主用' : `备用 ${candidate.position}`}
                       {' · CLI '}{candidate.cli ?? '未知'} · 模型 {candidate.model ?? '未知'} · Provider {candidate.provider ?? '未知'}
-                      {' · 凭据 '}{credentialText(candidate.credential)} · 套餐 {candidate.plan_name || candidate.plan_id || '未知'}
+                      {' · 凭据 '}{credentialText(candidate.credential)} · 当前套餐 {candidate.plan_name || candidate.plan_id || '未知'}
                     </li>
                   ))}
                 </ol>
@@ -130,7 +125,6 @@ function RunnerRoles({
               <summary className="cursor-pointer">
                 {team.project} · #{team.issue.replace(/^#/, '')}{team.title && ` · ${team.title}`}
               </summary>
-              <p className="text-xs text-inkMuted">成员状态上报于 {team.reported_at ?? '未知'}</p>
               <RuntimeIssueLinks project={team.project} issue={team.issue} actions={actions} />
               <ul className="space-y-2">
                 {team.members.filter((member) => member.role === role).map((member) => (
@@ -173,7 +167,7 @@ export default function RuntimeRunnerOverview({
               {' · '}{runnerTeams.length} 个团队
             </summary>
             <p className="break-words text-xs text-inkMuted">
-              Runner {id} · 最后心跳 {runner?.last_seen ?? '未知'} · 候选上报 {runner?.defaults_reported_at ?? '未知'}
+              Runner {id} · 最后心跳 {runner?.last_seen ?? '未知'} · 候选上报 {runner?.defaults?.[0]?.reported_at ?? '未知'}
             </p>
             <RunnerRoles runner={runner} teams={runnerTeams} history={history} project={project} actions={actions} />
           </details>

@@ -57,7 +57,7 @@ export function SelectionFacts({
         {' · 发生于 '}{selection.occurred_at ?? '未知'}
       </p>
       <p>CLI {selection.cli ?? '未知'} · 模型 {selection.model ?? '未知'} · Provider {selection.provider ?? '未知'}</p>
-      <p>凭据 {credentialText(selection.credential)} · 套餐 {plan ?? '未知'}</p>
+      <p>凭据 {credentialText(selection.credential)} · 当前套餐 {plan ?? '未知'}</p>
       {selection.kind === 'failure-switch' && (
         <p>
           切换方向 {selection.previous_provider ?? '未知'} / {selection.previous_model ?? '未知'}

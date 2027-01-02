@@ -63,7 +63,7 @@ const live: UsageRuntimeReportView = {
     {
       id: nodeA, name: 'Alpha', online: true, last_seen: firstRead,
       defaults: [{
-        scope: 'identity', role: 'worker', project: 'demo', identity: 'worker',
+        scope: 'identity', role: 'worker', project: 'demo', identity: 'worker', reported_at: '2026-12-01T07:54:00Z',
         candidates: [
           { position: 0, credential, cli: 'pi', model: 'updated-model', provider: 'updated', plan_name: '主套餐' },
           { position: 1, credential, cli: 'codex', model: 'shared-model', provider: 'backup' },
@@ -144,11 +144,21 @@ function stub({ ordinary = false }: { ordinary?: boolean } = {}) {
       }, {
         project: 'demo', issue: '#48', role: 'intake', record_channel: 'web', record_conversation: 'intake-conversation', record_key: 'other-call',
         fact: { ...usageDetail.fact, output_tokens: 987 },
-      }] : [{
-        ...usageDetail, credential_selection: undefined, credential_attribution: 'unknown',
-        credential_attribution_reason: 'pre-archive', plan_name: undefined,
-      }]
-      return jsonResponse({ rows: [], details, selections: ordinary ? undefined : [initial, recovered] })
+      }] : [
+        usageDetail,
+        {
+          ...usageDetail, credential_selection: undefined, credential_attribution: 'unknown',
+          credential_attribution_reason: 'pre-archive', plan_name: undefined,
+          fact: { ...usageDetail.fact, request_id: 'legacy-request' },
+        },
+      ]
+      const planFailure = failures.has('model_quota_plans')
+      return jsonResponse({
+        rows: [],
+        details: planFailure ? details.map((detail) => ({ ...detail, plan_name: undefined })) : details,
+        selections: ordinary ? undefined : [initial, recovered],
+        gaps: planFailure ? [{ scope: 'model_quota_plans', reason: 'fixture unavailable' }] : [],
+      })
     }
     if (path.startsWith('/api/logs/collaboration?')) return jsonResponse({ project: 'demo', issue: '42', members: [] })
     if (path === '/api/status') return jsonResponse({ items: [] })
@@ -175,9 +185,10 @@ describe('model usage runtime and quota entry', () => {
     const alpha = within(screen.getByText('Alpha · 在线 · 3 个团队').parentElement!)
     await user.click(alpha.getByText('worker', { exact: true }))
     const candidates = alpha.getByText(/当前候选 · 身份覆盖/).parentElement!
+    expect(alpha.getByText(/候选上报 2026-12-01T07:54:00Z/)).toBeVisible()
     expect(within(candidates).getAllByRole('listitem').map((row) => row.textContent)).toEqual([
-      '主用 · CLI pi · 模型 updated-model · Provider updated · 凭据 api-key · cred-1111111111111111 · 套餐 主套餐',
-      '备用 1 · CLI codex · 模型 shared-model · Provider backup · 凭据 api-key · cred-1111111111111111 · 套餐 未知',
+      '主用 · CLI pi · 模型 updated-model · Provider updated · 凭据 api-key · cred-1111111111111111 · 当前套餐 主套餐',
+      '备用 1 · CLI codex · 模型 shared-model · Provider backup · 凭据 api-key · cred-1111111111111111 · 当前套餐 未知',
     ])
     await user.click(alpha.getByText('demo · #42'))
     const activeTeam = within(alpha.getByText('demo · #42').parentElement!)
@@ -199,6 +210,10 @@ describe('model usage runtime and quota entry', () => {
     const newerTeam = within(alpha.getByText('demo · #47').parentElement!)
     expect(newerTeam.getByText(/成员快照 .* 模型 updated-model/)).toBeVisible()
     expect(newerTeam.queryByText(/实际模型与当前配置不同/)).toBeNull()
+    await user.click(activeTeam.getByText(/本轮成员归档/))
+    await user.click(activeTeam.getByRole('button', { name: '定位请求用量' }))
+    expect(await screen.findByRole('list', { name: '用量明细列表' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '运行与额度' }))
     await user.click(screen.getByText('Beta · 离线 · 1 个团队'))
     const beta = within(screen.getByText('Beta · 离线 · 1 个团队').parentElement!)
     await user.click(beta.getByText('worker', { exact: true }))
@@ -231,7 +246,7 @@ describe('model usage runtime and quota entry', () => {
     expect(within(detail).getByText('7')).toBeVisible()
     expect(within(detail).getByText('2')).toBeVisible()
     expect(screen.getByText('已定位去重请求的用量 · 输入 7 · 输出 3 · 缓存读 2 · 缓存写 未知')).toBeVisible()
-    expect(within(detail).getByText(/凭据 api-key · cred-1111111111111111 · 套餐 恢复套餐/)).toBeVisible()
+    expect(within(detail).getByText(/凭据 api-key · cred-1111111111111111 · 当前套餐 恢复套餐/)).toBeVisible()
     expect(within(detail).getByText(/请求标识：请求 request-0/)).toBeVisible()
     expect(within(detail).getAllByRole('button', { name: '在原始日志中定位该归档原件' })).toHaveLength(2)
     const paths = fetch.mock.calls.filter(([, init]) => !init?.signal?.aborted).map(([path]) => path)
@@ -298,5 +313,22 @@ describe('model usage runtime and quota entry', () => {
     expect(screen.queryByRole('button', { name: '定位请求用量' })).toBeNull()
     await user.click(screen.getByRole('button', { name: '用量明细' }))
     expect(screen.getByTestId('usage-detail')).toBeVisible()
+  })
+
+  it('shows a proven plan from an admin usage response on direct entry without reading recent history', async () => {
+    originalURL = window.location.pathname + window.location.search
+    window.history.replaceState(null, '', '/system/usage?project=demo')
+    const { fetch, failures } = stub()
+    const user = userEvent.setup()
+    render(<App />)
+    expect(await screen.findByText(/凭据 api-key · cred-1111111111111111 · 当前套餐 恢复套餐/)).toBeVisible()
+    expect(screen.getByText('凭据与套餐归属未知 · 旧归档未记录')).toBeVisible()
+    expect(fetch.mock.calls.map(([path]) => path)).not.toContain(historyPath)
+    expect(fetch.mock.calls.map(([path]) => path)).not.toContain('/api/model-quota-plans')
+    failures.add('model_quota_plans')
+    await user.click(screen.getByRole('button', { name: '查询用量' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('套餐关联读取失败：fixture unavailable')
+    expect(screen.getByText(/凭据 api-key · cred-1111111111111111 · 当前套餐 未知/)).toBeVisible()
+    expect(screen.queryByTestId('usage-gaps')).toBeNull()
   })
 })

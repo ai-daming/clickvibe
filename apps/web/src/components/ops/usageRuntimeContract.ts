@@ -25,7 +25,7 @@ export interface UsageRuntimeSourceView {
   state: UsageRuntimeSourceState
   /** RFC 3339 with offset; empty = the source did not date it. */
   updated_at?: string
-  /** Bounded redacted diagnostic, error state only. */
+  /** Bounded redacted source note. */
   detail?: string
 }
 
@@ -37,7 +37,6 @@ export interface UsageRuntimeRunnerView {
   capacity?: number
   active?: number
   defaults?: UsageRuntimeDefaultView[]
-  defaults_reported_at?: string
 }
 
 export interface CredentialRefView {
@@ -52,7 +51,7 @@ export interface UsageRuntimeDefaultView {
   role: string
   project?: string
   identity?: string
-  tier?: UsageRuntimeTier
+  reported_at?: string
   candidates?: (Pick<CredentialSelectionView, 'cli' | 'provider' | 'model' | 'credential'> & {
     position: number
     plan_id?: string
@@ -87,7 +86,6 @@ export type UsageRuntimeTier =
 /** Live member fact joined with the admin-only attributions. Every joined
  * field empty = unproven, never guessed. */
 export interface UsageRuntimeMemberView extends UsageRuntimeMemberLiveFact {
-  cli?: string
   default?: string
   default_tier?: UsageRuntimeTier
   credential_id?: string
@@ -95,7 +93,6 @@ export interface UsageRuntimeMemberView extends UsageRuntimeMemberLiveFact {
   credential_state?: string
   credential_reason?: string
   plan_id?: string
-  plan_name?: string
 }
 
 export interface UsageRuntimeTeamView {
@@ -107,7 +104,6 @@ export interface UsageRuntimeTeamView {
   runner_name?: string
   waiting: boolean
   started: boolean
-  reported_at?: string
   /** Exact live team snapshot (session, members, timing) verbatim. */
   snapshot?: TeamSnapshotView
   members: UsageRuntimeMemberView[]

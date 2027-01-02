@@ -208,6 +208,8 @@ export default function OpsUsage({
   }, [report, selected, evidence])
   const lastLimitNumber = /^\d+$/.test(lastLimit) ? Number(lastLimit) : 0
   const evidenceTotals = evidence && filteredDetails.length ? requestEvidenceTokens(filteredDetails) : null
+  const usageGaps = report?.gaps.filter((gap) => gap.scope !== 'model_quota_plans') ?? []
+  const planGap = report?.gaps.find((gap) => gap.scope === 'model_quota_plans')
   const detailsTruncated = Boolean(
     report && lastLimitNumber > 0 && report.details.length >= lastLimitNumber,
   )
@@ -348,17 +350,23 @@ export default function OpsUsage({
             <span data-testid="usage-report-scope">{lastScope || '全部记录'}</span>
           </p>
 
-          {report.gaps.length > 0 ? (
+          {planGap && (
+            <p role="alert" className="break-words rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+              套餐关联读取失败：{planGap.reason}。已读取的请求、Token 与原件信息仍可使用。
+            </p>
+          )}
+
+          {usageGaps.length > 0 ? (
             <div
               role="alert"
               data-testid="usage-gaps"
               className="space-y-1 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger"
             >
               <p>
-                结果不完整：{report.gaps.length} 个范围无法读取，下列聚合与明细仅覆盖已读取部分。
+                结果不完整：{usageGaps.length} 个范围无法读取，下列聚合与明细仅覆盖已读取部分。
               </p>
               <ul className="space-y-1 text-xs">
-                {report.gaps.map((g, i) => (
+                {usageGaps.map((g, i) => (
                   <li key={`${g.scope}-${i}`} data-testid="usage-gap">
                     <span className="font-mono">{g.scope}</span> · 原因：{g.reason} · 时间窗口：
                     {gapWindowText(g)}
@@ -368,7 +376,7 @@ export default function OpsUsage({
             </div>
           ) : (
             <p className="text-xs text-inkMuted" data-testid="usage-no-gaps">
-              本次响应未报告读取缺口；结果仅覆盖已读取的归档范围。
+              本次响应未报告用量归档读取缺口；结果仅覆盖已读取的归档范围。
             </p>
           )}
 
@@ -388,7 +396,7 @@ export default function OpsUsage({
             </details>
           ) : report.rows.length === 0 ? (
             <p className="text-sm text-inkMuted" data-testid="usage-rows-empty">
-              {report.gaps.length > 0
+              {usageGaps.length > 0
                 ? '已读取范围内没有符合条件的聚合用量记录；上述读取缺口未计入，不能据此判断为零用量或没有执行。'
                 : '本次查询范围内没有符合条件的聚合用量记录。'}
             </p>
@@ -423,7 +431,7 @@ export default function OpsUsage({
               <p className="text-sm text-inkMuted">本次返回的去重明细中未找到与该归档和请求标识同时匹配的记录。</p>
             ) : report.details.length === 0 ? (
               <p className="text-sm text-inkMuted" data-testid="usage-details-empty">
-                {report.gaps.length > 0
+                {usageGaps.length > 0
                   ? '已读取范围内没有可展开的单次请求明细；读取缺口范围未计入，不能据此判断为未执行或零用量。'
                   : '本次查询范围内没有可显示的单次请求明细。'}
               </p>
