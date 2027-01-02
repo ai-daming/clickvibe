@@ -45,7 +45,7 @@ func quotaTestModels(t *testing.T) p.Models {
 	t.Setenv("CLAUDE_CONFIG_DIR", claude)
 	for path, body := range map[string]string{
 		filepath.Join(pi, "models.json"):       fmt.Sprintf(`{"providers":{"pro":{"baseUrl":"https://open.bigmodel.cn/api/coding/paas/v4","apiKey":%q},"max":{"baseUrl":"https://open.bigmodel.cn/api/coding/paas/v4","apiKey":%q}}}`, quotaTestPro, quotaTestMax),
-		filepath.Join(claude, "settings.json"): fmt.Sprintf(`{"env":{"ANTHROPIC_BASE_URL":"https://open.bigmodel.cn/api/anthropic","ANTHROPIC_API_KEY":%q}}`, quotaTestPro),
+		filepath.Join(claude, "settings.json"): fmt.Sprintf(`{"env":{"ANTHROPIC_BASE_URL":"https://open.bigmodel.cn/api/anthropic","ANTHROPIC_AUTH_TOKEN":%q}}`, quotaTestPro),
 	} {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -199,9 +199,9 @@ func quotaTestReport(t *testing.T, view CredentialAdminView, id string) *p.Crede
 	return nil
 }
 
-func quotaTestFresh(t *testing.T, report *p.CredentialReport, id, tier string, start time.Time, want []p.CredentialQuotaWindow) {
+func quotaTestFresh(t *testing.T, observations []p.CredentialQuotaObservation, id, tier string, start time.Time, want []p.CredentialQuotaWindow) {
 	t.Helper()
-	for _, obs := range report.QuotaObservations {
+	for _, obs := range observations {
 		if obs.CredentialID != id {
 			continue
 		}
@@ -211,8 +211,17 @@ func quotaTestFresh(t *testing.T, report *p.CredentialReport, id, tier string, s
 			obs.LastAttempt.After(time.Now()) {
 			t.Fatalf("%s observation has invalid tier, state or times: %+v", tier, obs)
 		}
-		if !reflect.DeepEqual(snap.Windows, want) {
-			t.Fatalf("%s windows do not match sample values or omissions: %+v", tier, snap.Windows)
+		if len(snap.Windows) != len(want) {
+			t.Fatalf("%s reported %d windows, want %d", tier, len(snap.Windows), len(want))
+		}
+		for i, got := range snap.Windows {
+			expect := want[i]
+			if got.Kind != expect.Kind || !reflect.DeepEqual(got.UsedRatio, expect.UsedRatio) {
+				t.Fatalf("%s window %d has the wrong kind or usage ratio: %+v", tier, i, got)
+			}
+			if (got.ResetAt == nil) != (expect.ResetAt == nil) || got.ResetAt != nil && !got.ResetAt.Equal(*expect.ResetAt) {
+				t.Fatalf("%s window %s reset = %v, want %v", tier, got.Kind, got.ResetAt, expect.ResetAt)
+			}
 		}
 		return
 	}
@@ -322,9 +331,9 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 		{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: new(0.42), ResetAt: &reset},
 		{Kind: p.CredentialQuotaWindowWeekly, UsedRatio: new(0.31)},
 	}
-	quotaTestFresh(t, report, proPiID, p.CredentialQuotaTierPro, start, proWindows)
-	quotaTestFresh(t, report, proClaudeID, p.CredentialQuotaTierPro, start, proWindows)
-	quotaTestFresh(t, report, maxID, p.CredentialQuotaTierMax, start, []p.CredentialQuotaWindow{
+	quotaTestFresh(t, report.QuotaObservations, proPiID, p.CredentialQuotaTierPro, start, proWindows)
+	quotaTestFresh(t, report.QuotaObservations, proClaudeID, p.CredentialQuotaTierPro, start, proWindows)
+	quotaTestFresh(t, report.QuotaObservations, maxID, p.CredentialQuotaTierMax, start, []p.CredentialQuotaWindow{
 		{Kind: p.CredentialQuotaWindowFiveHour, ResetAt: &reset},
 	})
 	for range 5 {
@@ -367,11 +376,18 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 	if len(recovered) != 1 {
 		t.Fatalf("Intake recovery reported %d observations, want one", len(recovered))
 	}
-	quotaTestFresh(t, &p.CredentialReport{QuotaObservations: recovered}, proClaudeID, p.CredentialQuotaTierPro, resumedAt, proWindows)
-	if proCalls.Load() != 3 || maxCalls.Load() != 1 {
-		t.Fatalf("Runner and two Intake cycles caused %d Pro and %d Max requests", proCalls.Load(), maxCalls.Load())
+	quotaTestFresh(t, recovered, proClaudeID, p.CredentialQuotaTierPro, resumedAt, proWindows)
+	rateLimited.Store(true)
+	retained := reportIntake()
+	if len(retained) != 1 || retained[0].CredentialID != proClaudeID ||
+		retained[0].State != p.CredentialQuotaStateUnavailable || retained[0].Reason != p.CredentialQuotaReasonRateLimited ||
+		!retained[0].LastAttempt.After(recovered[0].LastAttempt) || !reflect.DeepEqual(retained[0].LastSuccess, recovered[0].LastSuccess) {
+		t.Fatalf("want the prior successful snapshot and its original time after Intake restarts and receives 429, got %+v", retained)
 	}
-	t.Log("Intake verified: 429 with no prior snapshot on this node, then fresh snapshot after restart")
+	if proCalls.Load() != 4 || maxCalls.Load() != 1 {
+		t.Fatalf("Runner and three Intake cycles caused %d Pro and %d Max requests", proCalls.Load(), maxCalls.Load())
+	}
+	t.Log("Intake verified: 429 with no previous success, recovery after restart, then 429 with retained snapshot and original time")
 }
 
 func quotaTestClaimAndRenew(t *testing.T, s *Server, srv *httptest.Server, client *node.Client, runnerID string) {
