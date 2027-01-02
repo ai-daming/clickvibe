@@ -16,7 +16,3 @@ func prepareVerifyProjectHome(ctx context.Context, cache, project, work, scratch
 	}
 	return ctx, home.Close, nil
 }
-
-func verifySandboxWithHome(_ context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
-	return verifySandboxArgv(argv, work, writable, toolPath, readable)
-}

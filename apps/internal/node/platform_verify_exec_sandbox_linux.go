@@ -14,6 +14,7 @@ package node
 // grant, which fsbox re-applies after the mask.
 
 import (
+	"context"
 	"fmt"
 	"os"
 
@@ -21,8 +22,16 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
-var verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
-	return buildVerifySandboxArgv(argv, work, writable, toolPath, readable, nil)
+// verifySandboxArgv is the single overlay-aware sandbox seam: a context
+// carrying a prepared project HOME overlay (verifyHomeOverlayKey) builds
+// the boundary with that overlay, so every stub and call site — including
+// the behavioral isolation tests — exercises this one hook.
+var verifySandboxArgv = func(ctx context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+	var overlay *fsbox.Overlay
+	if o, ok := ctx.Value(verifyHomeOverlayKey{}).(*fsbox.Overlay); ok {
+		overlay = o
+	}
+	return buildVerifySandboxArgv(argv, work, writable, toolPath, readable, overlay)
 }
 
 func buildVerifySandboxArgv(argv []string, work string, writable, toolPath, readable []string, overlay *fsbox.Overlay) ([]string, error) {

@@ -1,6 +1,7 @@
 package team
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -230,6 +231,15 @@ func TestToolCacheFailureFallbacksAndRedaction(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(home, "private"), nil, 0o600); err != nil {
 					t.Fatalf("fallback HOME is unusable: %v", err)
 				}
+				// The launch stage attempts the project HOME overlay on the
+				// same member environment; both stages of the same team report
+				// the refused fallback and share the one deduplicated note.
+				s := &toolSession{team: tt, me: &member{id: "worker-1"}}
+				_, closeHome, err := s.prepareMemberHome(context.Background(), env)
+				if err != nil {
+					t.Fatalf("prepareMemberHome: %v", err)
+				}
+				closeHome()
 			}
 			sink.mu.Lock()
 			defer sink.mu.Unlock()

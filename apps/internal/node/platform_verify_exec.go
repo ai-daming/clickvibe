@@ -330,7 +330,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	// the ambient TMPDIR — which on a managed worker hosts every sibling
 	// attempt's workspace — stays out of reach.
 	readable := verifyReadGrants(accepted)
-	boxed, err := verifySandboxWithHome(pctx, argv, work, []string{scratch}, toolPath, readable)
+	boxed, err := verifySandboxArgv(pctx, argv, work, []string{scratch}, toolPath, readable)
 	if err != nil {
 		// A deterministic policy refusal of the requested command itself
 		// (procenv.ToolPolicyError: an unauthorized selected executable,
@@ -381,7 +381,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 			}
 			restoreLaunch[0] = exe0
 		}
-		restoreBoxed, rerr := verifySandboxWithHome(pctx, restoreLaunch, work, []string{scratch}, toolPath, readable)
+		restoreBoxed, rerr := verifySandboxArgv(pctx, restoreLaunch, work, []string{scratch}, toolPath, readable)
 		if rerr != nil {
 			return preStartVerifyCommand(cmd, verifyPrepPrefix,
 				"dependency restore filesystem isolation unavailable: "+rerr.Error()+"; original command did not run")

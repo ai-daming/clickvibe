@@ -32,7 +32,7 @@ func requireRealVerifySandbox(t *testing.T) {
 	t.Helper()
 	work := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "probe")
-	wrapped, err := verifySandboxArgv([]string{"/bin/sh", "-c", "echo x > " + outside}, work, nil, nil, nil)
+	wrapped, err := verifySandboxArgv(t.Context(), []string{"/bin/sh", "-c", "echo x > " + outside}, work, nil, nil, nil)
 	if err != nil {
 		// A runtime that accepts the sandbox argv but leaves the mounts inert
 		// (fsbox.ErrNotEnforced, seen on a restricted CI runner, Issue #1017)
@@ -192,12 +192,12 @@ func TestPlatformVerifyIsolationFailureRefusesCommand(t *testing.T) {
 	origSandbox := verifySandboxArgv
 	origLauncher := verifyCommandLauncher
 	failures := 0
-	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+	verifySandboxArgv = func(ctx context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 		failures++
 		if failures == 1 {
 			return nil, errors.New("sandbox unavailable: injected failure")
 		}
-		return origSandbox(argv, work, writable, toolPath, readable)
+		return origSandbox(ctx, argv, work, writable, toolPath, readable)
 	}
 	var launchedArgv []string
 	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
@@ -315,7 +315,7 @@ func TestPlatformVerifySandboxApplyRefusalIsUntested(t *testing.T) {
 
 	origSandbox := verifySandboxArgv
 	origLauncher := verifyCommandLauncher
-	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+	verifySandboxArgv = func(_ context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 		return append([]string{"/usr/bin/sandbox-exec", "-p", "(version 1)", "--"}, argv...), nil
 	}
 	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
@@ -392,7 +392,7 @@ func TestPlatformVerifyWrapperRefusalDistinguishesCandidateFailure(t *testing.T)
 	// A non-sandbox launcher whose output opens with the wrapper diagnostic:
 	// without the wrapper in the launch there is no isolation refusal, so
 	// this stays the command's own failure.
-	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+	verifySandboxArgv = func(_ context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 		return append([]string{"/bin/inner-launcher"}, argv...), nil
 	}
 	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
@@ -419,7 +419,7 @@ func TestPlatformVerifyWrapperRefusalDistinguishesCandidateFailure(t *testing.T)
 	// acknowledgement proves the isolation was in force, so the
 	// wrapper-looking output cannot downgrade the executed failure: this
 	// stays the command's failure with its real exit.
-	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+	verifySandboxArgv = func(_ context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 		return append([]string{"/usr/bin/sandbox-exec", "-p", "(version 1)", "--"}, argv...), nil
 	}
 	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
@@ -465,7 +465,7 @@ func TestPlatformVerifyMixedIsolationRefusalKeepsExecutedFailure(t *testing.T) {
 
 	origSandbox := verifySandboxArgv
 	origLauncher := verifyCommandLauncher
-	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+	verifySandboxArgv = func(_ context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 		if strings.Contains(strings.Join(argv, " "), "refused-marker") {
 			return nil, errors.New("sandbox executable: lstat /usr: operation not permitted")
 		}

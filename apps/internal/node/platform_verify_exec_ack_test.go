@@ -26,7 +26,7 @@ func sandboxAckLauncherStub(t *testing.T, outer string) {
 	t.Helper()
 	origSandbox := verifySandboxArgv
 	origLauncher := verifyCommandLauncher
-	verifySandboxArgv = func(argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
+	verifySandboxArgv = func(_ context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
 		return append([]string{"/usr/bin/sandbox-exec", "-p", "(version 1)", "--"}, argv...), nil
 	}
 	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {

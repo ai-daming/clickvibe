@@ -36,10 +36,3 @@ func prepareVerifyProjectHome(ctx context.Context, cache, project, work, scratch
 	}
 	return context.WithValue(ctx, verifyHomeOverlayKey{}, overlay), closeHome, nil
 }
-
-func verifySandboxWithHome(ctx context.Context, argv []string, work string, writable, toolPath, readable []string) ([]string, error) {
-	if overlay, ok := ctx.Value(verifyHomeOverlayKey{}).(*fsbox.Overlay); ok {
-		return buildVerifySandboxArgv(argv, work, writable, toolPath, readable, overlay)
-	}
-	return verifySandboxArgv(argv, work, writable, toolPath, readable)
-}

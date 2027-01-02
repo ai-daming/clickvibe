@@ -115,7 +115,7 @@ func TestFsboxVerifyLiveEntryGrantedAndDenied(t *testing.T) {
 		t.Fatalf("live entry failed: %+v", res)
 	}
 	// The same command, captured directly, proves each grant and refusal.
-	boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath, nil)
+	boxed, err := verifySandboxArgv(t.Context(), []string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath, nil)
 	if err != nil {
 		t.Fatalf("verify sandbox argv: %v", err)
 	}
@@ -210,7 +210,7 @@ func TestFsboxVerifyLivePathEntryExactGrantOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	boxed, err := verifySandboxArgv([]string{selected, "--flag"}, work, []string{scratch}, []string{localBin}, nil)
+	boxed, err := verifySandboxArgv(t.Context(), []string{selected, "--flag"}, work, []string{scratch}, []string{localBin}, nil)
 	if err != nil {
 		t.Fatalf("verify sandbox argv: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestFsboxVerifyLiveSymlinkedLauncherKeepsPackageContext(t *testing.T) {
 	// entry, and the alias spelling must resolve to the canonical file.
 	ambient := filepath.Join(home, ".profile")
 	if _, err := os.Stat(ambient); err == nil {
-		boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c",
+		boxed, err := verifySandboxArgv(t.Context(), []string{"/bin/sh", "-c",
 			"cat " + ambient + " 2>/dev/null && echo AMBIENT-READ; " +
 				"test -L " + piPath + " && echo LINK-RESOLVES; " +
 				"readlink -f " + piPath + " | grep -q cli.js && echo REALPATH-KEPT"},
@@ -333,7 +333,7 @@ func TestFsboxVerifyLiveChildToolDiscovery(t *testing.T) {
 		t.Fatalf("child tool discovery failed under the boundary: %+v", res)
 	}
 	// Capture the per-tool markers directly.
-	boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath, nil)
+	boxed, err := verifySandboxArgv(t.Context(), []string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath, nil)
 	if err != nil {
 		t.Fatalf("verify sandbox argv: %v", err)
 	}

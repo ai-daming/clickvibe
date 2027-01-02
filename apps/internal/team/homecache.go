@@ -80,8 +80,23 @@ func (t *team) startCheckHome(ctx context.Context) (checkHome, error) {
 }
 
 func (t *team) homeCacheNote(ctx context.Context, err error) {
-	if t.sink != nil {
-		_ = t.logf(ctx, "system", "system", "note", "lead", err.Error())
+	if err == nil || t.sink == nil {
+		return
+	}
+	// Per-reason dedup under an independent lock: seedMemberHome calls this
+	// while holding cacheMu, so the note bookkeeping must never take that
+	// lock, and the same refused project HOME fallback (memberEnv seeding
+	// and the launch-time overlay both report) logs once per team.
+	t.homeNoteMu.Lock()
+	if t.homeNotes == nil {
+		t.homeNotes = map[string]bool{}
+	}
+	reason := err.Error()
+	fresh := !t.homeNotes[reason]
+	t.homeNotes[reason] = true
+	t.homeNoteMu.Unlock()
+	if fresh {
+		_ = t.logf(ctx, "system", "system", "note", "lead", reason)
 	}
 }
 
