@@ -134,3 +134,43 @@ func TestIntakeArchiveOwnerProjectionHidesCredentialSelection1194(t *testing.T) 
 		t.Fatalf("non-owner read: %d", resp.Code)
 	}
 }
+
+// TestIntakeArchiveOwnerProjectionKeepsStoreSlice1194: the projection must
+// not replace any slot in a store-owned result slice. Stores may return a
+// slice aliasing their internal state, so mutating records[i].Call in place
+// would rewrite the store; the projection copies the slice once instead.
+func TestIntakeArchiveOwnerProjectionKeepsStoreSlice1194(t *testing.T) {
+	sel := &protocol.CredentialSelection{ID: "call-1", Kind: protocol.CredentialSelectionInitial}
+	owned := []protocol.IntakeRecord{
+		{Key: "call-1", Kind: protocol.IntakeKindCall, Call: &protocol.IntakeCall{Kind: "discussion", CLI: "pi", CredentialSelection: sel}},
+		{Key: "call-2", Kind: protocol.IntakeKindCall, Call: &protocol.IntakeCall{Kind: "discussion", CLI: "pi"}},
+	}
+	store := []protocol.IntakeRecord{
+		{Key: "call-1", Kind: protocol.IntakeKindCall, Call: owned[0].Call},
+		{Key: "call-2", Kind: protocol.IntakeKindCall, Call: owned[1].Call},
+	}
+	got := projectOwnerIntakeRecords(store)
+	if len(got) != len(store) {
+		t.Fatalf("projection changed record count: %d", len(got))
+	}
+	if got[0].Call == nil || got[0].Call.CredentialSelection != nil {
+		t.Fatalf("projected record keeps credential selection: %+v", got[0].Call)
+	}
+	if got[1].Call != store[1].Call {
+		t.Fatal("clean record's Call pointer was replaced")
+	}
+	if store[0].Call.CredentialSelection == nil {
+		t.Fatal("store-owned slice slot was replaced: stored selection lost")
+	}
+	if owned[0].Call.CredentialSelection == nil {
+		t.Fatal("shared *IntakeCall value was mutated")
+	}
+	if got[0].Call == store[0].Call {
+		t.Fatal("projected record aliases the stored *IntakeCall")
+	}
+	// All-clean input must be returned without any copy or replacement.
+	clean := []protocol.IntakeRecord{{Key: "call-2", Call: owned[1].Call}}
+	if out := projectOwnerIntakeRecords(clean); &out[0] != &clean[0] {
+		t.Fatal("clean input was copied or its slots replaced")
+	}
+}

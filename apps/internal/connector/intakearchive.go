@@ -632,21 +632,32 @@ func (e *Engine) archiveRecords(ctx context.Context, scope protocol.IntakeScope,
 // keys stay intact, and the Server's own internal archive read for the
 // admin /api/usage query is unaffected.
 //
-// The projection is non-destructive: it shallow-copies the IntakeCall
-// value instead of mutating the shared *IntakeCall pointer, so stores
-// that hand out records aliasing live or cached call values are never
-// rewritten. Only the CredentialSelection pointer is replaced; all other
-// fields, including slice-backed metadata and usage facts, stay aliased
-// and unmodified.
+// The projection is non-destructive on both levels. It shallow-copies the
+// IntakeCall value instead of mutating the shared *IntakeCall pointer, and
+// it never replaces a slot in the caller-supplied slice: the store may hand
+// out a slice aliasing its own internal state, so the first record that
+// needs stripping triggers a one-shot copy of the slice, and untouched
+// input is returned as-is. Only the CredentialSelection pointer is
+// replaced; all other fields, including slice-backed metadata and usage
+// facts, stay aliased and unmodified.
 func projectOwnerIntakeRecords(records []protocol.IntakeRecord) []protocol.IntakeRecord {
+	out := records
+	copied := false
 	for i := range records {
-		if call := records[i].Call; call != nil && call.CredentialSelection != nil {
-			c := *call
-			c.CredentialSelection = nil
-			records[i].Call = &c
+		call := records[i].Call
+		if call == nil || call.CredentialSelection == nil {
+			continue
 		}
+		if !copied {
+			out = make([]protocol.IntakeRecord, len(records))
+			copy(out, records)
+			copied = true
+		}
+		c := *call
+		c.CredentialSelection = nil
+		out[i].Call = &c
 	}
-	return records
+	return out
 }
 
 // archiveAttachmentBytes reads one original attachment's stored bytes by
