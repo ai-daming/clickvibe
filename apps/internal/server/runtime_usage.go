@@ -107,8 +107,11 @@ func (s *Server) usageRuntimeReport(ctx context.Context, history bool) p.UsageRu
 	}
 	report.Executions = append(report.Executions, execs...)
 	// Runners source: the exact /api/status registry facts, with this
-	// runner's own latest report folded in as defaults.
+	// runner's own latest report folded in as defaults. The source date is
+	// the latest heartbeat the registry itself proves — never the response
+	// time; a registry with no runner proves no date.
 	views := s.runnerViews(s.now())
+	runnerUpdated := ""
 	report.Runners = make([]p.UsageRuntimeRunner, 0, len(views))
 	for _, v := range views {
 		rn := p.UsageRuntimeRunner{
@@ -119,6 +122,9 @@ func (s *Server) usageRuntimeReport(ctx context.Context, history bool) p.UsageRu
 			Capacity: v.Capacity,
 			Active:   v.Active,
 		}
+		if stamp := v.LastSeen.UTC().Format(time.RFC3339); stamp > runnerUpdated {
+			runnerUpdated = stamp
+		}
 		if defaultsState == p.UsageRuntimeSourceOK {
 			if rec, ok := records[v.ID]; ok {
 				rn.Defaults = runtimeRunnerDefaults(rec, plans)
@@ -128,20 +134,39 @@ func (s *Server) usageRuntimeReport(ctx context.Context, history bool) p.UsageRu
 	}
 	// Teams source: the exact /api/status team facts with the per-member
 	// current-default fold and — on a history read — the last archived
-	// credential fact of the same proven project/issue/member.
+	// credential fact of the same proven project/issue/member. The live
+	// team snapshot carries no timestamp of its own, so the source proves
+	// no date: unknown stays empty, never the response time.
 	teams := s.activeTeams()
 	report.Teams = make([]p.UsageRuntimeTeam, 0, len(teams))
 	for _, tv := range teams {
 		report.Teams = append(report.Teams, s.runtimeTeamView(tv, memberCreds, memberSels, plans))
 	}
-	live := func(name string) p.UsageRuntimeSource {
-		return p.UsageRuntimeSource{Name: name, State: p.UsageRuntimeSourceOK, UpdatedAt: generated}
+	// Source dates come only from each source's own proven observations:
+	// the defaults source dates by its latest accepted report, the
+	// executions source by its latest dated archived record. A failed or
+	// empty read keeps the last proven date only when it is already in
+	// hand and otherwise states no date at all — the response time is
+	// `generated`, never reassigned onto a source.
+	defaultsUpdated := ""
+	if recordsErr == nil {
+		for _, rec := range records {
+			if stamp := rec.ReportedAt.UTC().Format(time.RFC3339); stamp > defaultsUpdated {
+				defaultsUpdated = stamp
+			}
+		}
+	}
+	execUpdated, execLatest := "", int64(-1)
+	for i := range execs {
+		if stamp, rec := execs[i].Selection.OccurredAt, runtimeRecency(execs[i].Selection.OccurredAt); rec > execLatest {
+			execUpdated, execLatest = stamp, rec
+		}
 	}
 	report.Sources = append(report.Sources,
-		live(p.UsageRuntimeSourceNameRunners),
-		live(p.UsageRuntimeSourceNameTeams),
-		p.UsageRuntimeSource{Name: p.UsageRuntimeSourceNameDefaults, State: defaultsState, UpdatedAt: generated, Detail: defaultsDetail},
-		p.UsageRuntimeSource{Name: p.UsageRuntimeSourceNameExecutions, State: execState, Detail: execDetail},
+		p.UsageRuntimeSource{Name: p.UsageRuntimeSourceNameRunners, State: p.UsageRuntimeSourceOK, UpdatedAt: runnerUpdated},
+		p.UsageRuntimeSource{Name: p.UsageRuntimeSourceNameTeams, State: p.UsageRuntimeSourceOK},
+		p.UsageRuntimeSource{Name: p.UsageRuntimeSourceNameDefaults, State: defaultsState, UpdatedAt: defaultsUpdated, Detail: defaultsDetail},
+		p.UsageRuntimeSource{Name: p.UsageRuntimeSourceNameExecutions, State: execState, UpdatedAt: execUpdated, Detail: execDetail},
 	)
 	return report
 }
