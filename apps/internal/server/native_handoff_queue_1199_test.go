@@ -44,6 +44,7 @@ import (
 
 const (
 	q1199macID   = "cccccccccccccccc"
+	q1199macB    = "eeeeeeeeeeeeeeee"
 	q1199linuxID = "aaaaaaaaaaaaaaaa"
 	q1199linuxB  = "bbbbbbbbbbbbbbbb"
 	q1199linuxC  = "dddddddddddddddd"
@@ -460,8 +461,10 @@ func TestHandoffQueue1199SurvivesRestartAndKeepsTarget(t *testing.T) {
 	h.armQueued()
 
 	// A Server restart rebuilds from the persisted decision: the queue and
-	// its target platform survive. With no registry yet the target reads
-	// offline — an automatic wait, never a pause.
+	// its target platform survive. The restarted registry is empty — the
+	// target platform was never observed in it — so the queue names the
+	// platform unobserved, an automatic wait, never a pause and never a
+	// proved offline verdict (#1199).
 	s2, err := New(h.root, []p.Project{h.pr}, map[string]p.Host{h.pr.Name: h.fix}, true)
 	if err != nil {
 		t.Fatal(err)
@@ -477,8 +480,13 @@ func TestHandoffQueue1199SurvivesRestartAndKeepsTarget(t *testing.T) {
 	if d.Hold != "" || d.Wait == nil || d.Wait.Platform != "linux/amd64" || d.Wait.Reason != "native linux check" {
 		t.Fatalf("restart lost the queue: hold %q wait %+v", d.Hold, d.Wait)
 	}
-	if !strings.Contains(d.Detail, "离线") {
-		t.Fatalf("restart queue lost the offline cause: %s", d.Detail)
+	if !strings.Contains(d.Wait.Load, "未观测") || strings.Contains(d.Wait.Load, "离线") {
+		t.Fatalf("restart queue misjudged the empty registry: %s", func() string {
+			if d.Wait != nil {
+				return d.Wait.Load
+			}
+			return ""
+		}())
 	}
 	// The target returns with a free slot and the restarted Server hands
 	// the issue over — no clock advance, no human step.
@@ -495,9 +503,12 @@ func TestHandoffQueue1199SurvivesRestartAndKeepsTarget(t *testing.T) {
 func TestHandoffQueue1199OfflineTargetAutoWaitsAndReturns(t *testing.T) {
 	h := newQ1199(t)
 	h.armHandoff("native linux check")
-	// The target platform never registers: the registry goes offline before
-	// the due pass. A brief lapse below the offline window never touches
-	// the queue; the cause is judged at the due pass only.
+	// The target platform registers fully loaded, then its heartbeat
+	// lapses before the due pass: the registry still attributes the
+	// platform, and every attributed Runner's heartbeat is expired — the
+	// proved offline verdict. A brief lapse below the offline window never
+	// touches the queue; the cause is judged at the due pass only.
+	h.beat(q1199linuxID, 5, 5, &p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"})
 	h.advance(waitBackoff(1, "model") + runnerOfflineAfter + time.Second)
 	h.claimEmpty(q1199macID, "darwin/arm64")
 	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
@@ -697,9 +708,13 @@ func TestHandoffQueue1199EvidenceThinFullStaysUnconfirmed(t *testing.T) {
 }
 
 // When the project's model gate refuses every request early — no online
-// Runner satisfies the requirement — the queued issue keeps its visible,
-// recoverable page data without any Team or dispatch, and the persisted
-// wait stays untouched.
+// Runner satisfies the requirement — the queued issue still shows its
+// current target facts: the gate refusal must not freeze the page on the
+// last adjudicated fleet verdict. The gate-refusal pass refreshes the
+// display without granting any claim eligibility, so no Team starts,
+// nothing re-arms, and the original platform never reclaims; once a
+// target Runner proves the required capability with a free slot, the same
+// target completes the handoff with no human step.
 func TestHandoffQueue1199ProjectGateKeepsReasonVisible(t *testing.T) {
 	h := newQ1199(t)
 	h.requireModel("claude", "opus-4")
@@ -715,23 +730,48 @@ func TestHandoffQueue1199ProjectGateKeepsReasonVisible(t *testing.T) {
 	}
 
 	// Both satisfying Runners lapse; only an unsatisfying one remains. The
-	// project gate refuses every request before any dispatch: the page data
-	// keeps the last adjudicated cause, no Team starts, nothing re-arms.
+	// project gate refuses every request before any dispatch — including
+	// the target-platform poller itself — so the ordinary due pass never
+	// runs: the gate-refusal pass refreshes the display from the current
+	// facts instead, naming the capability-unconfirmed online target as
+	// unknown rather than repeating the stale full-load verdict.
 	h.advance(runnerOfflineAfter + time.Second)
 	h.beatUnknown(q1199linuxC, 5, 0)
 	h.claimEmpty(q1199linuxC, "linux/amd64")
 	h.claimEmpty(q1199macID, "darwin/arm64")
 	d = readDecisionOr(t, t.Context(), h.pr, "opaque")
-	if d.Hold != "" || d.Wait == nil || d.Wait.Count != 1 || d.Wait.Load != "目标平台 linux/amd64 在线 Runner：合格但满载 1 台" {
-		t.Fatalf("gate refusal touched the queued wait: hold %q wait %+v", d.Hold, d.Wait)
+	if d.Hold != "" || d.Wait == nil || d.Wait.Count != 1 ||
+		!strings.Contains(d.Wait.Load, "事实不足待确认 1 台") ||
+		strings.Contains(d.Wait.Load, "满载") {
+		t.Fatalf("gate refusal froze the stale display: hold %q wait %+v", d.Hold, d.Wait)
 	}
 	items := h.items()
 	if len(items) != 1 || items[0].Status != "blocked" ||
-		!strings.Contains(p.Diagnostic(items[0].Detail), "合格但满载") {
-		t.Fatalf("gate refusal hid the page data: %+v", items)
+		!strings.Contains(p.Diagnostic(items[0].Detail), "事实不足待确认") {
+		t.Fatalf("gate refusal hid the current target facts: %+v", items)
 	}
 	if teams := h.teams(); len(teams) != 0 {
 		t.Fatalf("gate refusal started teams: %+v", teams)
+	}
+
+	// The refusal never dissolved the binding nor consumed the budget: the
+	// same target proves the required capability with a free slot, and the
+	// next request completes the handoff with no human step. The original
+	// platform's own polls stay refused and empty throughout — it can
+	// never reclaim the issue.
+	h.beatCap(q1199linuxC, 1, 0, claudeCaps(&p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"}, []string{"opus-4"}))
+	h.claimEmpty(q1199macID, "darwin/arm64")
+	d = readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || !strings.Contains(d.Wait.Load, "合格且有空位 1 台") ||
+		!strings.Contains(d.Wait.Load, "尚未接手") {
+		t.Fatalf("unclaimed qualified vacancy lost the explicit state: hold %q wait %+v", d.Hold, d.Wait)
+	}
+	j := h.claimMust(q1199linuxC, "linux/amd64")
+	if j.Issue.ID != "opaque" || j.NativeCheck != "native linux check" {
+		t.Fatalf("recovered claim lost the handoff: %+v", j)
+	}
+	if teams := h.teams(); len(teams) != 1 {
+		t.Fatalf("teams after recovery: %+v", teams)
 	}
 }
 
@@ -889,15 +929,15 @@ func TestHandoffQueue1199TargetRefusalKeepsBinding(t *testing.T) {
 	}
 }
 
-// A target platform nobody has observed — the registry holds only other
-// platforms — is an unknown state, not a满载 or a mismatch: the queue says
-// the platform is unobserved, stays on the persisted target, and completes
-// the moment the target appears.
-func TestHandoffQueue1199UnobservedPlatformStaysUnknown(t *testing.T) {
+// A target platform whose only registered Runner's heartbeat lapsed is a
+// proved offline verdict: the queue names the expired heartbeat as the
+// known blocker, stays on the persisted target, and completes the moment
+// the target asks again.
+func TestHandoffQueue1199ExpiredHeartbeatStaysOffline(t *testing.T) {
 	h := newQ1199(t)
 	h.armQueued()
 	// The linux Runner's heartbeat lapses; only the darwin Runner stays
-	// registered. The target platform is now unobserved.
+	// registered and live. The target platform is observed but expired.
 	h.advance(runnerOfflineAfter + time.Second)
 	h.beat(q1199macID, 1, 0, &p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"})
 	h.claimEmpty(q1199macID, "darwin/arm64")
@@ -906,10 +946,106 @@ func TestHandoffQueue1199UnobservedPlatformStaysUnknown(t *testing.T) {
 		t.Fatalf("hold %q, want the automatic wait", d.Hold)
 	}
 	if d.Wait == nil || d.Wait.Platform != "linux/amd64" || d.Wait.Reason != "native linux check" {
+		t.Fatalf("expired platform lost the target: %+v", d.Wait)
+	}
+	if d.Wait.Load == "" || !strings.Contains(d.Wait.Load, "当前离线") ||
+		!strings.Contains(d.Wait.Load, "心跳超时") {
+		t.Fatalf("expired heartbeat lost the offline detection: %q", func() string {
+			if d.Wait != nil {
+				return d.Wait.Load
+			}
+			return ""
+		}())
+	}
+	if strings.Contains(d.Detail, "满载") || strings.Contains(d.Detail, "不符") {
+		t.Fatalf("expired platform was misjudged as load or mismatch: %s", d.Detail)
+	}
+	// The target platform appears and completes the handoff directly.
+	j := h.claimMust(q1199linuxID, "linux/amd64")
+	if j.NativeCheck != "native linux check" {
+		t.Fatalf("appearing target lost the summary: %+v", j)
+	}
+}
+
+// A target platform nobody has observed — the registry holds only other
+// platforms — is an unknown state, not a proved offline verdict: the queue
+// names the platform unobserved, stays on the persisted target, and
+// completes the moment the target appears.
+func TestHandoffQueue1199UnobservedOnlyOtherPlatformStaysUnknown(t *testing.T) {
+	h := newQ1199(t)
+	h.armQueued()
+	// Retire every existing record and keep exactly one live Runner on
+	// another platform: the registry holds nothing attributable to the
+	// target platform.
+	h.advance(runnerRetention + time.Hour)
+	h.beat(q1199macB, 1, 0, &p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"})
+	h.claimEmpty(q1199macB, "darwin/arm64")
+	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" {
+		t.Fatalf("hold %q, want the automatic wait", d.Hold)
+	}
+	if d.Wait == nil || d.Wait.Platform != "linux/amd64" || d.Wait.Reason != "native linux check" {
 		t.Fatalf("unobserved platform lost the target: %+v", d.Wait)
 	}
-	if !strings.Contains(d.Detail, "离线") || strings.Contains(d.Detail, "满载") || strings.Contains(d.Detail, "不符") {
-		t.Fatalf("unobserved platform was misjudged: %s", d.Detail)
+	if d.Wait.Load == "" || !strings.Contains(d.Wait.Load, "未观测") ||
+		strings.Contains(d.Wait.Load, "离线") || strings.Contains(d.Wait.Load, "满载") ||
+		strings.Contains(d.Wait.Load, "不符") {
+		t.Fatalf("unobserved platform was misjudged: %q", func() string {
+			if d.Wait != nil {
+				return d.Wait.Load
+			}
+			return ""
+		}())
+	}
+	if teams := h.teams(); len(teams) != 0 {
+		t.Fatalf("unobserved platform started teams: %+v", teams)
+	}
+	// The target platform appears and completes the handoff directly.
+	j := h.claimMust(q1199linuxID, "linux/amd64")
+	if j.NativeCheck != "native linux check" {
+		t.Fatalf("appearing target lost the summary: %+v", j)
+	}
+}
+
+// A live registry record that carries no attributable platform evidence —
+// a restarted Runner reporting no capability block — proves nothing about
+// the target platform either: the queue stays unknown, never offline.
+// Every record attributable to the target platform is retired first, so
+// nothing in the registry speaks for it at all.
+func TestHandoffQueue1199UnattributedRecordStaysUnknown(t *testing.T) {
+	h := newQ1199(t)
+	h.armQueued()
+	h.advance(runnerRetention + time.Hour)
+	// One live darwin Runner reclaims the stale history: every
+	// target-platform record leaves the registry.
+	h.beat(q1199macB, 1, 0, &p.RunnerPlatform{GOOS: "darwin", GOARCH: "arm64"})
+	h.claimEmpty(q1199macB, "darwin/arm64")
+	// The darwin Runner restarts and reports no capability block at all:
+	// its registry record loses its platform attribution. Its poll carries
+	// no platform header either, so nothing re-attributes it.
+	h.advance(runnerOfflineAfter + time.Second)
+	snap := p.RunnerSnapshot{ID: q1199macB, Version: "dev", Capacity: 1, Active: 0, StartedAt: h.startedAt.Add(time.Minute).UTC()}
+	resp, raw := h.post("/api/v1/exec/heartbeat-capabilities", snap,
+		map[string]string{"Authorization": "Bearer exec-secret"})
+	if resp.StatusCode != http.StatusOK {
+		h.t.Fatalf("heartbeat %s: %d %s", q1199macB, resp.StatusCode, raw)
+	}
+	resp, raw = h.post("/api/v1/exec/"+p.ClaimAny, map[string]any{}, map[string]string{
+		"Authorization":           "Bearer exec-secret",
+		"X-ClickVibe-Runner-ID":   q1199macB,
+		"X-ClickVibe-Runner-Name": "runner " + q1199macB,
+	})
+	if resp.StatusCode != http.StatusNoContent {
+		h.t.Fatalf("claim %s: %d %s", q1199macB, resp.StatusCode, raw)
+	}
+	d := readDecisionOr(t, t.Context(), h.pr, "opaque")
+	if d.Hold != "" || d.Wait == nil || d.Wait.Platform != "linux/amd64" || d.Wait.Reason != "native linux check" {
+		t.Fatalf("unattributed record lost the target: hold %q wait %+v", d.Hold, d.Wait)
+	}
+	if d.Wait.Load == "" || !strings.Contains(d.Wait.Load, "未观测") ||
+		strings.Contains(d.Wait.Load, "离线") || strings.Contains(d.Wait.Load, "满载") ||
+		strings.Contains(d.Wait.Load, "不符") {
+		t.Fatalf("unattributed record was misjudged: %q", d.Wait.Load)
 	}
 	// The target platform appears and completes the handoff directly.
 	j := h.claimMust(q1199linuxID, "linux/amd64")

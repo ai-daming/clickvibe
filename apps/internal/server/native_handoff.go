@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -99,6 +100,18 @@ func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i 
 	if current, ok := claimPlatformOf(ctx); ok && current.String() == w.Platform {
 		return true, nil
 	}
+	return false, s.refreshPlatformHandoffDisplay(ctx, pr, i, d, base, w, open, false)
+}
+
+// refreshPlatformHandoffDisplay rewrites one queued plain platform
+// handoff's displayed cause from the current target facts (#1199). It is
+// the display half of the due-pass adjudication, shared by the ordinary
+// claim path and the project capability gate's refusal path: a request the
+// #1085 gate refused before any selection can never reach the adjudication
+// in dispatchCandidate, so the gate-refusal pass calls this directly — the
+// page keeps naming what the target platform actually looks like right
+// now, without granting the requester any claim eligibility.
+func (s *Server) refreshPlatformHandoffDisplay(ctx context.Context, pr p.Project, i p.Issue, d *decision, base string, w *extWait, open map[string]bool, refused bool) error {
 	// A proved dependency refusal the target's claim wrote (#1199) stays the
 	// displayed blocker while it actually holds: the note from the last
 	// claim failure still carries its live dependency references, so an
@@ -115,23 +128,111 @@ func (s *Server) adjudicatePlatformHandoff(ctx context.Context, pr p.Project, i 
 	// still judged only by the real host Get, never by the listing alone.
 	if note := s.waitNote(pr.Name, i.ID); len(note.waitingFor) > 0 {
 		if err := s.checkDependencies(ctx, pr, dependencies(i), open); err != nil {
-			return false, nil
+			return nil
 		}
 		s.clearWait(pr.Name, i.ID)
 	}
 	fleet, err := s.adjudicateHandoffFleet(ctx, pr, i.ID, base, w.Platform)
 	if err != nil {
-		return false, err
+		return err
 	}
 	phrase := fleetPhrase(w.Platform, fleet)
+	// In the gate-refusal path a confirmed qualified vacancy the request
+	// did not hand out stays explicit (#1199): the page names the vacancy
+	// and the known blocker — this very request was refused before any
+	// selection — instead of letting a free slot read as taken over.
+	if refused && fleet.free > 0 {
+		phrase += "；本次请求被项目能力门禁拒绝，尚未接手"
+	}
 	if phrase == w.Load {
-		return false, nil
+		return nil
 	}
 	w.Load = phrase
 	d.Wait = w
 	d.Detail = s.waitDetailFor(w)
 	s.auditDelivery(pr, i, d, w.Kind, attemptWaiting, d.Detail)
-	return false, d.save(ctx, pr, i.ID)
+	return d.save(ctx, pr, i.ID)
+}
+
+// refreshQueuedHandoffDisplays refreshes every queued plain platform
+// handoff's displayed cause when the project capability gate (#1085)
+// refused this pass's requester before any selection (#1199): the refusal
+// must keep the page on the current target facts — a proved mismatch, an
+// unknown condition, or a qualified vacancy that stayed unclaimed — and
+// must never grant the requester claim eligibility, start a Team, consume
+// the wait's failure budget or dissolve the handoff binding. The scan
+// mirrors selectClaim's filters exactly (enrollment, expiry tier) but
+// dispatches nothing: each due plain handoff is display-refreshed under
+// its own keyed lock, reusing the same fleet reads the ordinary due pass
+// runs, and a busy or unreadable issue is left for the next pass.
+func (s *Server) refreshQueuedHandoffDisplays(ctx context.Context, pr p.Project, records map[string]decision, resolved map[string]bool, parked map[string]string, expiredOnly bool) error {
+	h := s.hosts[pr.Name]
+	at := s.pl(pr.Name).enrolledAt()
+	var failures error
+	base := ""
+	baseRead := false
+	for page, err := range claimPages(ctx, h, at, records, s.now(), pr.TrialIssueID) {
+		if err != nil {
+			return err
+		}
+		for _, i := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if resolved[i.ID] {
+				continue
+			}
+			snap := records[decisionRef(i.ID)]
+			if expiredOnly && parked[i.ID] == "" {
+				continue
+			}
+			// The confirmed trial issue alone may predate the enrollment
+			// boundary (#1028); every other historical issue stays out.
+			if snap.revision == "" && historical(i, at) && i.ID != pr.TrialIssueID {
+				continue
+			}
+			if (parked[i.ID] != "") != expiredOnly {
+				continue
+			}
+			w := snap.Wait
+			if snap.Hold != "" || w == nil || w.Stage != p.WaitStagePlatform ||
+				w.Capability != nil || w.Platform == "" || w.Kind == "env" ||
+				waiting(&snap, s.now()) {
+				continue
+			}
+			unlock, ok := s.tryLockIssue(ctx, pr.Name, i.ID)
+			if !ok {
+				continue
+			}
+			// The scan snapshot only chose the lock; the reloaded record
+			// decides.
+			d, err := readDecision(ctx, pr, i.ID)
+			if err != nil {
+				unlock()
+				failures = errors.Join(failures, err)
+				continue
+			}
+			if w := d.Wait; d.Hold != "" || w == nil || w.Stage != p.WaitStagePlatform ||
+				w.Capability != nil || w.Platform == "" || w.Kind == "env" ||
+				waiting(&d, s.now()) {
+				unlock()
+				continue
+			}
+			if !baseRead {
+				base, err = s.projectBase(ctx, pr)
+				if err != nil {
+					unlock()
+					return errors.Join(failures, err)
+				}
+				baseRead = true
+			}
+			if err := s.refreshPlatformHandoffDisplay(ctx, pr, p.Issue{ID: i.ID}, &d, base, w, nil, true); err != nil {
+				failures = errors.Join(failures, err)
+			}
+			unlock()
+		}
+	}
+	return failures
 }
 
 // adjudicateHandoffFleet classifies one target platform's Runners from the
@@ -236,7 +337,12 @@ func fleetPhrase(platform string, f handoffFleet) string {
 		if f.offline > 0 {
 			return "目标平台 " + platform + " 当前离线（已注册 " + strconv.Itoa(f.offline) + " 台 Runner 心跳超时）"
 		}
-		return "目标平台 " + platform + " 当前离线，无在线 Runner"
+		// No record of the registry attributes to the target platform — the
+		// registry is empty for it, holds only other platforms, or holds no
+		// attributable platform evidence at all. Nothing was observed, so
+		// nothing is judged: this is an unknown condition, never a proved
+		// offline verdict (#1199).
+		return "目标平台 " + platform + " 暂未观测到 Runner（无该平台的注册记录），排队等待目标平台出现后自动继续"
 	}
 	var parts []string
 	if f.full > 0 {

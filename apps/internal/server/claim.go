@@ -196,7 +196,12 @@ func (s *Server) claimProject(ctx context.Context, pr p.Project, resolved map[st
 		return p.Job{}, errors.Join(failures, gateErr)
 	}
 	if refused != nil {
-		return p.Job{}, failures
+		// The refusal skips selection (#1085), but the queued plain platform
+		// handoffs' displayed cause still follows the current target facts
+		// (#1199): a gate-refused request must not freeze the page on a
+		// stale fleet verdict. The refresh dispatches nothing and grants no
+		// eligibility — it only rewrites what the page can already prove.
+		return p.Job{}, errors.Join(failures, s.refreshQueuedHandoffDisplays(ctx, pr, records, resolved, parked, expiredOnly))
 	}
 	job, listErr := s.selectClaim(ctx, pr, records, resolved, &failures, parked, expiredOnly)
 	failures = errors.Join(failures, listErr)
