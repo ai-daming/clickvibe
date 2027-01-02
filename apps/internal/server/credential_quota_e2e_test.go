@@ -45,7 +45,7 @@ func quotaTestModels(t *testing.T) p.Models {
 	t.Setenv("CLAUDE_CONFIG_DIR", claude)
 	for path, body := range map[string]string{
 		filepath.Join(pi, "models.json"):       fmt.Sprintf(`{"providers":{"pro":{"baseUrl":"https://open.bigmodel.cn/api/coding/paas/v4","apiKey":%q},"max":{"baseUrl":"https://open.bigmodel.cn/api/coding/paas/v4","apiKey":%q}}}`, quotaTestPro, quotaTestMax),
-		filepath.Join(claude, "settings.json"): fmt.Sprintf(`{"env":{"ANTHROPIC_BASE_URL":"https://open.bigmodel.cn/api/anthropic","ANTHROPIC_AUTH_TOKEN":%q}}`, quotaTestPro),
+		filepath.Join(claude, "settings.json"): fmt.Sprintf(`{"env":{"ANTHROPIC_BASE_URL":"https://open.bigmodel.cn/api/anthropic","ANTHROPIC_API_KEY":%q}}`, quotaTestPro),
 	} {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
@@ -302,8 +302,8 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 
 	view := quotaTestAdmin(t, srv, "", true)
 	report := quotaTestReport(t, view, runnerID)
-	if len(view.Credentials) != 2 || len(report.QuotaObservations) != 2 {
-		t.Fatalf("want two separate keys and their observations, got %d groups, %d observations", len(view.Credentials), len(report.QuotaObservations))
+	if len(view.Credentials) != 3 || len(report.QuotaObservations) != 3 {
+		t.Fatalf("want observations for all three service bindings, got %d groups, %d observations", len(view.Credentials), len(report.QuotaObservations))
 	}
 	ids := map[string]string{}
 	for _, use := range report.Usages {
@@ -311,15 +311,19 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 			ids[use.Role] = use.Candidates[0].Credential.ID
 		}
 	}
-	proID, maxID := ids[p.CredentialRoleLead], ids[p.CredentialRoleReviewer]
-	if proID == "" || maxID == "" || ids[p.CredentialRoleWorker] != proID || proID == maxID {
-		t.Fatalf("want Pi and Claude to share the Pro ID and a distinct Max ID, got %v", ids)
+	proPiID, proClaudeID, maxID := ids[p.CredentialRoleLead], ids[p.CredentialRoleWorker], ids[p.CredentialRoleReviewer]
+	// Credential IDs preserve the configured endpoint, while provider calls
+	// are deduplicated by the actual key across these two trusted endpoints.
+	if proPiID == "" || proClaudeID == "" || maxID == "" ||
+		proPiID == proClaudeID || proPiID == maxID || proClaudeID == maxID {
+		t.Fatalf("want three distinct binding IDs for the two endpoints and two keys, got %v", ids)
 	}
 	proWindows := []p.CredentialQuotaWindow{
 		{Kind: p.CredentialQuotaWindowFiveHour, UsedRatio: new(0.42), ResetAt: &reset},
 		{Kind: p.CredentialQuotaWindowWeekly, UsedRatio: new(0.31)},
 	}
-	quotaTestFresh(t, report, proID, p.CredentialQuotaTierPro, start, proWindows)
+	quotaTestFresh(t, report, proPiID, p.CredentialQuotaTierPro, start, proWindows)
+	quotaTestFresh(t, report, proClaudeID, p.CredentialQuotaTierPro, start, proWindows)
 	quotaTestFresh(t, report, maxID, p.CredentialQuotaTierMax, start, []p.CredentialQuotaWindow{
 		{Kind: p.CredentialQuotaWindowFiveHour, ResetAt: &reset},
 	})
@@ -343,8 +347,8 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 		if status := quotaTestAwait(t, posted, "Intake report"); status != http.StatusOK {
 			t.Fatalf("Intake report returned HTTP %d", status)
 		}
-		stop()
 		current := quotaTestAdmin(t, srv, "", true)
+		stop()
 		if !reflect.DeepEqual(quotaTestReport(t, current, runnerID), report) {
 			t.Fatal("Intake observation changed the Runner's last snapshot")
 		}
@@ -352,7 +356,7 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 	}
 	rateLimited.Store(true)
 	failed := reportIntake()
-	if len(failed) != 1 || failed[0].CredentialID != proID || failed[0].LastSuccess != nil ||
+	if len(failed) != 1 || failed[0].CredentialID != proClaudeID || failed[0].LastSuccess != nil ||
 		failed[0].LastAttempt.Before(start) || failed[0].State != p.CredentialQuotaStateUnavailable ||
 		failed[0].Reason != p.CredentialQuotaReasonRateLimited {
 		t.Fatalf("want Intake's unavailable, redacted observation with no history, got %+v", failed)
@@ -363,7 +367,7 @@ func TestCredentialQuotaE2E1195(t *testing.T) {
 	if len(recovered) != 1 {
 		t.Fatalf("Intake recovery reported %d observations, want one", len(recovered))
 	}
-	quotaTestFresh(t, &p.CredentialReport{QuotaObservations: recovered}, proID, p.CredentialQuotaTierPro, resumedAt, proWindows)
+	quotaTestFresh(t, &p.CredentialReport{QuotaObservations: recovered}, proClaudeID, p.CredentialQuotaTierPro, resumedAt, proWindows)
 	if proCalls.Load() != 3 || maxCalls.Load() != 1 {
 		t.Fatalf("Runner and two Intake cycles caused %d Pro and %d Max requests", proCalls.Load(), maxCalls.Load())
 	}
