@@ -283,13 +283,27 @@ func TestWaitingDisplayWriteFailureDoesNotRepeatComment(t *testing.T) {
 	if err := s.Log(ctx, j.Claim, startEvent("start")); err != nil {
 		t.Fatal(err)
 	}
-	// The host accepts the Issue comment while the lease directory is unavailable.
-	s.root = t.TempDir()
+	// The host accepts the Issue comment while the lease write fails.
+	failed := false
+	s.beforePersistLease = func(l *lease) error {
+		if l.QuestionID != "wait1" {
+			return nil
+		}
+		failed = true
+		return errors.New("injected lease write failure")
+	}
 	err = s.leadComment(ctx, j.Claim, p.Comment{Role: "lead", RequestID: "wait1", Text: "Choose one", NeedsInput: true})
-	s.root = root
+	s.beforePersistLease = nil
 	if err != nil || len(f.comments[j.Issue.ID]) != 1 {
 		t.Fatal(err, f.comments)
 	}
+	if !failed {
+		t.Fatal("the display write never reached the injected persist failure")
+	}
+	if l, ok := s.leaseSnapshot(j.Claim); !ok || l.Released || l.QuestionID != "wait1" || !l.RunAt.IsZero() || !l.RunTracked {
+		t.Fatal("delivered question lost from memory after its lease write failed", l.QuestionID, l.RunAt, ok)
+	}
+	// Verify the first successful renewal recovers the question on restart.
 	if _, err = s.current(j.Claim, true); err != nil {
 		t.Fatal(err)
 	}
