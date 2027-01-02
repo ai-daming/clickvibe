@@ -875,6 +875,10 @@ func captureDurableNative(call *captureCall, cli, stateDir string) error {
 	} else {
 		c.Facts, _ = usage.Merge(c.Facts, callFacts)
 	}
+	// #1194: the call's observed request facts just changed — recompute the
+	// credential selection's outcome and launch totals from them while the
+	// record is still under the caller's lock.
+	refreshCallCredentialSelection(c)
 	call.env.Record.Call = c
 	call.mu.Unlock()
 	var allGaps []string

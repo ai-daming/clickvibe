@@ -256,6 +256,18 @@ type CredentialSelection struct {
 	// offset; empty means the source did not date it (unknown, never
 	// reassigned).
 	OccurredAt string `json:"occurred_at,omitempty"`
+	// RequestKeys cites the usage.Fact.Key() identities of the requests
+	// actually anchored to THIS launch/call: for the Runner, the stdout-
+	// stream and terminal facts of its own raw capture plus native-session
+	// facts whose recorded time provably falls inside this launch, and the
+	// same anchoring discipline for Intake's archived call facts. A request
+	// whose key cannot be proven to belong to this selection is omitted —
+	// an absent or empty key is not proof, and a reused session's earlier
+	// requests are never claimed by a later launch (#1194: true request
+	// evidence stays separate from startup; session reuse, rotation and
+	// recovery never widen the anchor). Entries are non-empty and unique;
+	// the launch total bounds them.
+	RequestKeys []string `json:"request_keys,omitempty"`
 }
 
 // ValidateCredentialAttribution checks one per-request attribution
@@ -320,6 +332,24 @@ func (s CredentialSelection) Validate() error {
 	}
 	if s.Requests != nil && s.Reported+s.TrueZero+s.Missing > *s.Requests {
 		return fmt.Errorf("classified request counts exceed the launch total")
+	}
+	seenKeys := map[string]bool{}
+	for i, key := range s.RequestKeys {
+		if key == "" {
+			return fmt.Errorf("request_keys[%d]: a request key is never empty", i)
+		}
+		if seenKeys[key] {
+			return fmt.Errorf("request_keys[%d]: request keys are unique", i)
+		}
+		seenKeys[key] = true
+	}
+	if len(s.RequestKeys) > 0 {
+		if s.Requests == nil {
+			return fmt.Errorf("request keys need the launch total")
+		}
+		if len(s.RequestKeys) > *s.Requests {
+			return fmt.Errorf("request keys exceed the launch total")
+		}
 	}
 	if s.CLI != "" && !validCLIToolName(s.CLI) {
 		return fmt.Errorf("cli is not a trusted identifier")

@@ -36,6 +36,16 @@ func TestCredentialSelectionValidation(t *testing.T) {
 			OccurredAt: "2026-02-11T10:00:00+08:00",
 		},
 		{
+			// The proven request anchors of one launch, cited verbatim as the
+			// existing usage.Fact.Key() identities (#1194).
+			Source: CredentialSourceTeam,
+			Launch: CredentialLaunch{Session: "s1", Member: "alpha", Launch: 6, Attempt: 1, Instance: "i1"},
+			Kind:   CredentialSelectionInitial, CandidatePosition: 0,
+			Credential: ref, CLI: "pi", Provider: "zai", Model: "glm-5",
+			Outcome: CredentialOutcomeConfirmed, Requests: intp(2), Reported: 2,
+			RequestKeys: []string{"pi\x1fsess\x1freq:r1", "pi\x1fsess\x1freq:r2"},
+		},
+		{
 			Source: CredentialSourceTeam,
 			Launch: CredentialLaunch{Session: "s1", Member: "alpha", Launch: 4, Attempt: 1, Instance: "i1"},
 			Kind:   CredentialSelectionCooldownSkip, CandidatePosition: 1,
@@ -127,6 +137,20 @@ func TestCredentialSelectionValidation(t *testing.T) {
 		{"failure switch on first attempt", func(s *CredentialSelection) {
 			s.Kind = CredentialSelectionFailureSwitch
 			s.Launch.Attempt = 1
+		}},
+		{"empty request key", func(s *CredentialSelection) {
+			s.RequestKeys = []string{"", "k"}
+		}},
+		{"duplicate request keys", func(s *CredentialSelection) {
+			s.RequestKeys = []string{"k", "k"}
+		}},
+		{"request keys exceed the launch total", func(s *CredentialSelection) {
+			s.Requests, s.Reported = intp(1), 0
+			s.RequestKeys = []string{"k1", "k2"}
+		}},
+		{"request keys without a launch total", func(s *CredentialSelection) {
+			s.Requests, s.Reported = nil, 0
+			s.RequestKeys = []string{"k"}
 		}},
 	}
 	for _, c := range invalid {

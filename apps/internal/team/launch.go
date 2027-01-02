@@ -114,6 +114,17 @@ type LaunchSourceJournal interface {
 	SpoolSource(id LaunchIdent, argv []string, stateDir string) error
 }
 
+// LaunchSelectionJournal is implemented by journals that record one actual
+// launch's credential-selection facts (#1194). The facts travel before
+// exec — like SpoolBegin's open marker, so a crash mid-launch still leaves
+// an attributable selection — and the journal binds them to the launch
+// identity when it spools the native capture. A journal without this
+// capability simply records no selection; capture itself never blocks on
+// it.
+type LaunchSelectionJournal interface {
+	SpoolSelection(id LaunchIdent, sel launchSelection) error
+}
+
 // CLIJournalRoots returns the native-session subpaths a known CLI keeps
 // inside its private CLI state directory. An unknown CLI reports no roots
 // rather than a guess. The identification is the shared nativeCLIFor one,
@@ -164,6 +175,7 @@ type launchSpan struct {
 	spoolErr string
 	stateDir string       // the private CLI state dir, recorded for the durable source association
 	sw       launchSwitch // set when this launch is a fallback attempt (#645); zero otherwise
+	sel      launchSelection
 	capture  *launchCapture
 }
 
@@ -344,6 +356,15 @@ func (t *team) harvestLaunch(span *launchSpan, stateDir string) bool {
 	var rawStdout []byte
 	if span.capture != nil {
 		rawStdout = span.capture.out.Bytes()
+	}
+	// The selection facts (#1194) travel before the native capture, the
+	// same way the open marker does: the journal binds them to the launch
+	// identity when it spools the capture. A journal without selection
+	// capability records no selection; neither path blocks the other.
+	if sj, ok := t.launch.(LaunchSelectionJournal); ok {
+		if err := sj.SpoolSelection(span.ident, span.sel); err != nil {
+			span.spoolErr = t.spoolFailureCause(err)
+		}
 	}
 	if err := t.launch.SpoolNative(span.ident, span.argv, stateDir, rawStdout, span.sw); err != nil {
 		span.spoolErr = t.spoolFailureCause(err)

@@ -28,8 +28,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/credrecog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -48,6 +50,13 @@ type durableJournal struct {
 	// not archive an interrupted launch must never re-derive the dead
 	// launch's identities for its own fresh launches.
 	inst string
+	// pendingSel holds the actual launch's credential-selection facts
+	// (#1194) delivered by SpoolSelection before exec, consumed by the
+	// next SpoolNative of the same identity. A recovery rescan never
+	// calls SpoolSelection, so its spoolNativeCapture runs without a
+	// selection and never fabricates one.
+	selMu      sync.Mutex
+	pendingSel map[LaunchIdent]launchSelection
 }
 
 // newDurableJournal builds the journal a team attaches at construction.
@@ -55,9 +64,25 @@ type durableJournal struct {
 // claim left behind, so a resumed run never loses native evidence and
 // never double-logs it.
 func newDurableJournal(t *team) LaunchJournal {
-	j := &durableJournal{t: t, inst: hexID(8)}
+	j := &durableJournal{t: t, inst: hexID(8), pendingSel: map[LaunchIdent]launchSelection{}}
 	j.recover()
 	return j
+}
+
+// SpoolSelection receives one actual launch's configured-selection facts
+// (#1194) before exec, so a crash mid-launch still leaves the spool's
+// selection record joinable to the launch identity when recovery salvages
+// it. Delivery carries the facts only — the recognized credential and the
+// outer locator are filled at SpoolNative time from the launch's own argv,
+// state dir and held configuration.
+func (j *durableJournal) SpoolSelection(id LaunchIdent, sel launchSelection) error {
+	j.selMu.Lock()
+	if j.pendingSel == nil {
+		j.pendingSel = map[LaunchIdent]launchSelection{}
+	}
+	j.pendingSel[id] = sel
+	j.selMu.Unlock()
+	return nil
 }
 
 // recover re-attempts the handoff of every spool a previous crash of this
@@ -248,6 +273,23 @@ func (j *durableJournal) SpoolNative(id LaunchIdent, argv []string, stateDir str
 		plan.PreviousProvider = sw[0].PreviousProvider
 		plan.PreviousModel = sw[0].PreviousModel
 		plan.SwitchReason = sw[0].SwitchReason
+	}
+	// The selection facts (#1194): the round loop delivered them before
+	// exec; recognition now reads the launch's own post-provisioning
+	// private CLI state so the credential actually in effect is what the
+	// record names, and the redacted ref is derived with the Runner's
+	// operations-channel key (unknown/key-missing when absent — never
+	// invented). Recovery rescans never carry a pending selection.
+	j.selMu.Lock()
+	sel, ok := j.pendingSel[id]
+	delete(j.pendingSel, id)
+	j.selMu.Unlock()
+	if ok {
+		sel.Recognized = credrecog.RecognizeIn(argv, stateDir)
+		sel.Ref = sel.Recognized.Ref(j.t.credKey)
+		sel.Project, sel.Issue = j.t.job.Project.Name, j.t.job.Issue.ID
+		sel.Session = j.t.session
+		plan.Sel = &sel
 	}
 	_, err := spoolNativeCapture(dir, plan, rawStdout)
 	return err

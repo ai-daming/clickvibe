@@ -352,6 +352,12 @@ type team struct {
 
 	cooldowns *modelCooldownStore // shared per-model cooldown across runs
 	idleWaits int                 // consecutive idle Lead waits or text-only turns (Lead goroutine only)
+	// credKey is the Runner's operations-channel credential-ID key (#1193):
+	// the derived HMAC key the selection record uses to name the credential
+	// actually in effect, delivered by WithCredentialKey. Nil keeps every
+	// selection's credential ref unknown with the fixed key-missing reason
+	// — nothing is ever invented from a name.
+	credKey []byte
 
 	sessMu   sync.Mutex     // serializes the claim directory's session record file
 	sceneMu  sync.Mutex     // serializes exception-scene evidence capture (sequence allocation and spool open)
@@ -2979,12 +2985,22 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	candidates := t.modelCandidates(m)
 	useCooldown := len(candidates) > 1
 	now := time.Now()
+	// The pre-cooldown configured order (#1194): each candidate's position
+	// in the configuration the team holds at launch, and the cooled-down
+	// candidates before whichever one finally runs. The attempt ordinal
+	// stays the post-cooldown actual attempt; the position beside it keeps
+	// a stale-configured Worker's "attempt 1" distinguishable from the
+	// current primary.
+	posOf := make(map[string]int, len(candidates))
+	var cooledSkips []protocol.CredentialSkip
 	var ready [][]string
 	var cooled []cooldownEntry
-	for _, candArgv := range candidates {
+	for pos, candArgv := range candidates {
+		posOf[modelKey(candArgv)] = pos
 		if useCooldown {
 			if ce, ok := t.cooldowns.get(candArgv, now); ok {
 				cooled = append(cooled, ce)
+				cooledSkips = append(cooledSkips, protocol.CredentialSkip{Position: pos, Reason: ce.Reason})
 				continue
 			}
 		}
@@ -3096,6 +3112,11 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 			prevProvider, prevModel := modelPartsOf(ready[i-1])
 			sw = launchSwitch{PreviousProvider: prevProvider, PreviousModel: prevModel, SwitchReason: lastSwitchCause}
 		}
+		// The configured-selection facts (#1194): the candidate's position in
+		// the pre-cooldown order and only the cooled candidates strictly
+		// before it — one that cooled after this round's position is not a
+		// skip this attempt provably passed.
+		session.sel = selectionForCandidate(candArgv, posOf, cooledSkips, time.Now())
 		out, stdout, err := session.run(candArgv, m.wt, in, sw)
 		// The session's mailbox closes with the run itself: on failure its
 		// read claims return to the inbox front, in order, before anything
