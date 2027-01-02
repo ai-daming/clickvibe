@@ -521,10 +521,23 @@ func dedupeUsage(in []usageEntry) []usageEntry {
 		e.Fact = merged[0]
 		// Attribution replay (#1194): a retransmission or repeated delivery
 		// of the same request keeps its proven credential attribution even
-		// when the winning observation's own record predates it.
-		if e.attrState != p.CredentialAttributionKnown {
+		// when the winning observation's own record predates it. The replay
+		// is strictly same-scope: the winner's record locator (its own
+		// selection's, or its archived record fields when it predates any
+		// selection) must equal the proven member's record namespace, so a
+		// different source or record that happens to share the request key
+		// never attributes its credential here — and a proven
+		// session-rotated verdict is negative evidence that a replay must
+		// never overwrite with a borrowed known.
+		if e.attrState != p.CredentialAttributionKnown &&
+			e.attrReason != p.CredentialAttributionReasonSessionRotated {
+			ns := credentialNamespace(e.sel)
+			if ns == "" {
+				ns = e.RecordChannel + "\x1f" + e.RecordConversation + "\x1f" + e.RecordKey
+			}
 			for _, g := range group {
-				if g.attrState == p.CredentialAttributionKnown {
+				if g.attrState == p.CredentialAttributionKnown &&
+					credentialNamespace(g.sel) == ns {
 					e.sel, e.cite = g.sel, g.cite
 					e.attrState, e.attrReason = g.attrState, g.attrReason
 					break

@@ -97,26 +97,53 @@ func (s *Server) readLaunchSelection(ctx context.Context, l launchRef, gaps *[]p
 	return &sel
 }
 
+// credentialNamespace is the record scope a selection's claims live in:
+// the archived record locator the producer wrote (intake channel,
+// conversation and record key, or the team session key). Claims and
+// lookups are joined through this namespace plus the request key, so two
+// different sources or records that happen to produce the same
+// usage.Fact.Key() never contaminate each other's attribution, while a
+// native session genuinely reused across a rotation keeps its
+// session-rotated verdict (both records share the namespace).
+func credentialNamespace(sel *p.CredentialSelection) string {
+	if sel == nil {
+		return ""
+	}
+	return sel.RecordChannel + "\x1f" + sel.RecordConversation + "\x1f" + sel.RecordKey
+}
+
 // attributeUsage computes the per-request known/unknown verdict on every
 // entry from the launch/call selection each entry carries. Attribution is
 // per request, never inferred from the whole launch: a request is known
 // only when its own usage.Fact.Key() is cited by exactly one selection
-// record — its own. A key claimed by more than one record (a native
-// session reused across a credential rotation) stays unknown; a launch
-// without any selection record is pre-archive; a request its own selection
-// does not cite is unlinked. Cross-source and cross-scope claims never
-// become known: an unknown verdict keeps its original error, never a
-// filled-in answer.
+// record in its own namespace — its own. A key claimed by more than one
+// record (a native session reused across a credential rotation) stays
+// unknown — unless every claiming record proves the very credential the
+// request's own record chose, which is a replay/retransmission of the
+// same credential, not a rotation. A launch without any selection record
+// is pre-archive; a request its own selection does not cite is unlinked.
+// Cross-source and cross-scope claims never become known: an unknown
+// verdict keeps its original error, never a filled-in answer.
 func attributeUsage(in []usageEntry) []usageEntry {
-	type claim = string
-	claims := map[string][]claim{}
+	claims := map[string]map[string]map[string]bool{} // namespace -> key -> citing citations
+	credOf := map[string]string{}                    // citation -> the record's proven credential ID
 	for i := range in {
 		e := &in[i]
 		if e.sel == nil || e.cite == "" {
 			continue
 		}
+		credOf[e.cite] = e.sel.Credential.ID
+		ns := credentialNamespace(e.sel)
+		byKey := claims[ns]
+		if byKey == nil {
+			byKey = map[string]map[string]bool{}
+			claims[ns] = byKey
+		}
 		for _, k := range e.sel.RequestKeys {
-			claims[k] = append(claims[k], e.cite)
+			if byKey[k] == nil {
+				byKey[k] = map[string]bool{}
+			}
+			byKey[k][e.cite] = true
 		}
 	}
 	for i := range in {
@@ -132,18 +159,36 @@ func attributeUsage(in []usageEntry) []usageEntry {
 			// The request has no provable identity of its own.
 			e.attrState, e.attrReason = p.CredentialAttributionUnknown, p.CredentialAttributionReasonUnlinked
 		default:
-			owners := map[string]bool{}
-			for _, cite := range claims[k] {
-				owners[cite] = true
-			}
+			owners := claims[credentialNamespace(e.sel)][k]
 			switch {
 			case len(owners) == 1 && owners[e.cite]:
 				e.attrState, e.attrReason = p.CredentialAttributionKnown, ""
 			case len(owners) > 0:
-				// Another launch/call's selection cites the same request:
-				// the native session was reused across a rotation, so the
-				// launch-time selection does not prove the credential.
-				e.attrState, e.attrReason = p.CredentialAttributionUnknown, p.CredentialAttributionReasonSessionRotated
+				// Another record in this namespace cites the same request.
+				// A different credential is a rotation of the shared native
+				// session; the same credential everywhere is a replay of one
+				// record's choice (retransmission, repeated delivery), which
+				// stays proven rather than becoming a false rotation.
+				cred, same := "", true
+				first := true
+				for cite := range owners {
+					c := credOf[cite]
+					if c == "" {
+						same = false
+						break
+					}
+					if first {
+						cred, first = c, false
+					} else if c != cred {
+						same = false
+						break
+					}
+				}
+				if same && cred != "" && owners[e.cite] && cred == e.sel.Credential.ID {
+					e.attrState, e.attrReason = p.CredentialAttributionKnown, ""
+				} else {
+					e.attrState, e.attrReason = p.CredentialAttributionUnknown, p.CredentialAttributionReasonSessionRotated
+				}
 			default:
 				e.attrState, e.attrReason = p.CredentialAttributionUnknown, p.CredentialAttributionReasonUnlinked
 			}
